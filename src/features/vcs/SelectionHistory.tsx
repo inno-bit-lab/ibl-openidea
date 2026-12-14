@@ -1,25 +1,27 @@
-/** Git `Show History for Selection…` dialog. */
+/**
+ * Git `Show History for Selection…` dialog. The block is tracked by the backend's
+ * `git log -L` history when it answers (it follows renames), and by comparing the file
+ * at each commit of its log otherwise; see `loadSelectionHistory`.
+ */
 import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import { Text, type EditorState } from "@codemirror/state";
 import { Chunk } from "@codemirror/merge";
-import type { BlockHistory, BlockRevision, Commit } from "@/bindings";
+import type { BlockHistory, BlockRevision, Commit, RequestId } from "@/bindings";
 import { activeEditor, editorsFor } from "@/editor/api";
 import { tx } from "@/platform/i18n";
 import { call, commands, isCancelled, nextRequestId } from "@/platform/ipc";
-import { Checkbox, Dialog, Icon, IconButton, List, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
-import { maybeEditorService, notifications, type EditorInput } from "@/workbench/contributions";
+import { Checkbox, Dialog, Icon, IconButton, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
+import { maybeEditorService, notifications } from "@/workbench/contributions";
 import { DiffEditor, mapLine } from "./DiffEditor";
 import { openDialog } from "./dialogs";
-import { diffInput, openDiff, type DiffSide } from "./diffInput";
+import { diffInput, openDiff } from "./diffInput";
 import { IssueText } from "./issueLinks";
-import { baseName, formatTime } from "./model";
+import { formatTime } from "./model";
 import { errorMessage, readWorkingText } from "./ops";
+import { repositoryPath } from "./repositoryPaths";
 import { currentRepo, repoOf } from "./store";
-import type { SelectionHistoryData } from "./selectionHistoryKind";
 import styles from "./GitLog.module.css";
-import layout from "./LocalHistory.module.css";
-import blockStyles from "./SelectionHistory.module.css";
 
 const SELECTION_HISTORY_LIMIT = 150;
 
@@ -136,6 +138,11 @@ export interface SelectionRevision {
   beforeText: string;
   afterText: string;
   changed: boolean;
+  /** Absolute path of the file in this commit and in its parent, when it had another name (renames). */
+  path?: string;
+  parentPath?: string;
+  /** The Local Changes row: the working block (unsaved edits included) against HEAD's; `commit` is a placeholder. */
+  local?: boolean;
 }
 
 /**
@@ -217,6 +224,164 @@ export function buildSelectionRevisions(
     curEnd = mapped.endLine;
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Backend history (`git log -L`, upstream's History for Selection) and Local Changes
+
+/** A block as Git prints it (each line ends with a line break), as `sliceLineRange` cuts it. */
+const excerpt = (block: string) => block.replace(/\r\n?/g, "\n").replace(/\n$/, "");
+const lineCount = (block: string) => Math.max(1, excerpt(block).split("\n").length);
+
+/** The Local Changes row's placeholder commit (not a revision: no id to copy or diff). */
+const LOCAL_COMMIT: Commit = {
+  id: "local",
+  shortId: "",
+  parents: [],
+  author: "",
+  email: "",
+  committer: "",
+  committerEmail: "",
+  timeMs: null,
+  commitTimeMs: null,
+  summary: "",
+  message: "",
+  messageTruncated: false,
+  refs: [],
+};
+
+/**
+ * A row of the backend's history: `commit` is the log's commit with that id (message,
+ * parents); without one (beyond the log's limit) it is made from the revision.
+ */
+export function revisionFromBlock(
+  block: BlockRevision,
+  commit: Commit | undefined,
+  repo: string | null,
+): SelectionRevision {
+  const c: Commit = commit ?? {
+    id: block.id,
+    shortId: block.shortId,
+    parents: block.before ? [`${block.id}^`] : [],
+    author: block.author,
+    email: block.email,
+    committer: block.author,
+    committerEmail: block.email,
+    timeMs: block.timeMs,
+    commitTimeMs: block.timeMs,
+    summary: block.summary,
+    message: block.summary,
+    messageTruncated: false,
+    refs: [],
+  };
+  const startLine = block.afterLine + 1;
+  const parentStartLine = block.beforeLine + 1;
+  return {
+    commit: c,
+    parentId: c.parents[0] ?? null,
+    startLine,
+    endLine: startLine + lineCount(block.after) - 1,
+    parentStartLine,
+    parentEndLine: parentStartLine + lineCount(block.before) - 1,
+    beforeText: excerpt(block.before),
+    afterText: excerpt(block.after),
+    changed: true,
+    path: block.path ? repositoryPath(repo, block.path) : undefined,
+  };
+}
+
+/**
+ * The rows when the backend answered: its revisions (the commits that changed the
+ * block, across renames) in its order, with the client-tracked rows of the commits it
+ * left out between them as unchanged (shown with "Changes only" off). Tracked rows
+ * older than the commit that added the block are dropped.
+ */
+export function mergeBlockHistory(
+  history: BlockHistory,
+  tracked: readonly SelectionRevision[],
+  commits: readonly Commit[],
+  repo: string | null,
+): SelectionRevision[] {
+  if (!history.headLines) return [];
+  const trackedAt = new Map(tracked.map((r, i) => [r.commit.id, i]));
+  const commitOf = new Map(commits.map((c) => [c.id, c]));
+  const out: SelectionRevision[] = [];
+  let next = 0;
+  for (const block of history.revisions) {
+    const at = trackedAt.get(block.id);
+    if (at !== undefined && at >= next) {
+      for (; next < at; next++) out.push({ ...tracked[next]!, changed: false });
+      next = at + 1;
+    }
+    const known = at === undefined ? undefined : tracked[at];
+    const row = revisionFromBlock(block, commitOf.get(block.id) ?? known?.commit, repo);
+    const dup = out.findIndex((r) => r.commit.id === block.id);
+    if (dup >= 0) out.splice(dup, 1);
+    out.push(known?.parentPath ? { ...row, parentPath: known.parentPath } : row);
+  }
+  return out;
+}
+
+/**
+ * The Local Changes row: the selected lines of the working text against the block
+ * at HEAD (`headStart..headEnd`, 1-based); none when they are equal.
+ */
+function localRevision(
+  head: string,
+  current: string,
+  { startLine, endLine }: { startLine: number; endLine: number },
+  headStart: number,
+  headEnd: number,
+): SelectionRevision | null {
+  if (head === current) return null;
+  return {
+    commit: LOCAL_COMMIT,
+    parentId: "HEAD",
+    startLine,
+    endLine,
+    parentStartLine: headStart,
+    parentEndLine: headEnd,
+    beforeText: head,
+    afterText: current,
+    changed: true,
+    local: true,
+  };
+}
+
+/** Local Changes from the backend's history: its newest revision holds HEAD's block. */
+export function localFromBlockHistory(
+  history: BlockHistory,
+  workingText: string | null,
+  range: { startLine: number; endLine: number },
+): SelectionRevision | null {
+  const newest = history.revisions[0];
+  if (!history.headLines || !newest || workingText == null) return null;
+  const [from, to] = history.headLines;
+  return localRevision(
+    excerpt(newest.after),
+    sliceLineRange(workingText, range.startLine, range.endLine),
+    range,
+    from + 1,
+    to + 1,
+  );
+}
+
+/** Local Changes without the backend: the selection mapped from the working text to HEAD's file. */
+export function localFromHeadText(
+  headText: string | null,
+  workingText: string | null,
+  range: { startLine: number; endLine: number },
+): SelectionRevision | null {
+  if (headText == null || workingText == null) return null;
+  const mapped = mapRangeToOlder(headText, workingText, range.startLine, range.endLine);
+  const head = mapped.emptyInOld ? "" : sliceLineRange(headText, mapped.startLine, mapped.endLine);
+  return localRevision(
+    head,
+    sliceLineRange(workingText, range.startLine, range.endLine),
+    range,
+    mapped.startLine,
+    mapped.endLine,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -302,10 +467,136 @@ export function showSelectionHistory(arg?: unknown) {
   openDialog((close) => <SelectionHistoryDialog target={target} onClose={close} />);
 }
 
+/** Why the list is empty: the backend's two answers, or no history at all. */
+type EmptyReason = "notCommitted" | "noCommits" | "none";
+
+interface SelectionHistory {
+  revisions: SelectionRevision[];
+  empty: EmptyReason;
+}
+
+/** The fork's client-side tracking: the file at each commit of its log, compared in turn. */
+async function trackSelection(
+  repo: string | null,
+  path: string,
+  range: { startLine: number; endLine: number },
+  workingText: string | null,
+): Promise<{ commits: Commit[]; revisions: SelectionRevision[]; headText: string | null }> {
+  const commits = await call(
+    commands.vcsLog(repo, {
+      branch: "HEAD",
+      path,
+      // Through renames: commits of the file under an older name keep their message and order.
+      follow: true,
+      author: null,
+      text: null,
+      range: null,
+      skip: 0,
+      limit: SELECTION_HISTORY_LIMIT,
+    }),
+  );
+  const blobCache = new Map<string, Promise<string | null>>();
+  const fetchFileAt = (filePath: string, rev: string): Promise<string | null> => {
+    const key = `${filePath}\0${rev}`;
+    let pending = blobCache.get(key);
+    if (!pending) {
+      pending = Promise.resolve(call(commands.vcsFileAt(filePath, rev))).catch(() => null);
+      blobCache.set(key, pending);
+    }
+    return pending;
+  };
+  // Warm cache in parallel for all commit and parent revisions at the initial path.
+  for (const c of commits) {
+    void fetchFileAt(path, c.id);
+    if (c.parents[0]) void fetchFileAt(path, c.parents[0]);
+  }
+  const fileTexts = new Map<string, string | null>();
+  const parentTexts = new Map<string, string | null>();
+  const paths = new Map<string, { path: string; parentPath: string }>();
+  let curPath = path;
+  for (const c of commits) {
+    if (c.historyPath && repo) curPath = repositoryPath(repo, c.historyPath);
+    const commitPath = curPath;
+    const parent = c.parents[0];
+    const atCommit = await fetchFileAt(curPath, c.id);
+    let atParent = parent ? await fetchFileAt(curPath, parent) : null;
+    if (parent && atParent === null && atCommit !== null) {
+      const files = await Promise.resolve(call(commands.vcsCommitFiles(repo, c.id))).catch(() => []);
+      const oldPath = Array.isArray(files) ? resolveRenamedOldPath(curPath, files) : null;
+      if (oldPath) {
+        curPath = oldPath;
+        atParent = await fetchFileAt(curPath, parent);
+      }
+    }
+    fileTexts.set(c.id, atCommit);
+    parentTexts.set(c.id, atParent);
+    paths.set(c.id, { path: commitPath, parentPath: curPath });
+  }
+  const built = buildSelectionRevisions(commits, fileTexts, parentTexts, range, workingText);
+  const revisions = built.map((r) => {
+    const at = paths.get(r.commit.id);
+    return at && (at.path !== path || at.parentPath !== path) ? { ...r, ...at } : r;
+  });
+  return { commits, revisions, headText: commits[0] ? (fileTexts.get(commits[0].id) ?? null) : null };
+}
+
+/**
+ * History for Selection of `range` (1-based) in `path`. Both sources run together:
+ * - the backend's `git log -L` history (`vcsBlockHistory`, allowed in Restricted Mode)
+ *   gives the commits that changed the block, following renames, with the block and its
+ *   real first line before and after each; the client-tracked commits it leaves out
+ *   become the unchanged rows (`mergeBlockHistory`);
+ * - when the backend fails (not when it is cancelled), the client-side tracking alone
+ *   gives the rows, as before the backend existed; when both fail, the backend's error.
+ * A Local Changes row comes first when the working block differs from HEAD's.
+ */
+async function loadSelectionHistory(
+  repo: string | null,
+  path: string,
+  range: { startLine: number; endLine: number },
+  request: RequestId,
+  alive: () => boolean,
+  onBackendStart: () => void,
+  onBackendEnd: () => void,
+): Promise<SelectionHistory | null> {
+  const workingText = await readWorkingText(path);
+  if (!alive()) return null;
+  onBackendStart();
+  const block = call(
+    commands.vcsBlockHistory(request, path, workingText, [range.startLine - 1, range.endLine - 1]),
+  ).finally(onBackendEnd);
+  const [history, tracked] = await Promise.allSettled([block, trackSelection(repo, path, range, workingText)]);
+  if (history.status === "fulfilled") {
+    const t = tracked.status === "fulfilled" ? tracked.value : null;
+    const rows = mergeBlockHistory(history.value, t?.revisions ?? [], t?.commits ?? [], repo);
+    const local = localFromBlockHistory(history.value, workingText, range);
+    return {
+      revisions: local ? [local, ...rows] : rows,
+      empty: history.value.headLines ? "noCommits" : "notCommitted",
+    };
+  }
+  if (isCancelled(history.reason)) return null;
+  if (tracked.status === "rejected") throw history.reason;
+  const local = localFromHeadText(tracked.value.headText, workingText, range);
+  return { revisions: local ? [local, ...tracked.value.revisions] : tracked.value.revisions, empty: "none" };
+}
+
+/** `abcdef12` of a commit id (and of `<id>^`); other revisions (`HEAD`) as they are. */
+function shortRev(rev: string): string {
+  return /^[0-9a-f]{9,}\^?$/i.test(rev) ? `${rev.slice(0, 8)}${rev.endsWith("^") ? "^" : ""}` : rev;
+}
+
+/** The short label and the header title of one side of the excerpt diff. */
+function sideTitles(rev: string | null): { label: string; title: string } {
+  if (rev === null) return { label: tx("Local Changes"), title: tx("Local Changes") };
+  return { label: tx`Revision ${shortRev(rev)}`, title: tx`Revision ${rev}` };
+}
+
 export function SelectionHistoryDialog({ target, onClose }: { target: SelectionHistoryTarget; onClose: () => void }) {
   const { path, startLine, endLine } = target;
   const repo = repoOf(path) ?? currentRepo();
   const [revisions, setRevisions] = useState<SelectionRevision[] | null>(null);
+  const [empty, setEmpty] = useState<EmptyReason>("none");
   const [error, setError] = useState<string | null>(null);
   const [changesOnly, setChangesOnly] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -313,68 +604,33 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
 
   useEffect(() => {
     let alive = true;
-    (async () => {
-      try {
-        const [commits, workingText] = await Promise.all([
-          call(
-            commands.vcsLog(repo, {
-              branch: "HEAD",
-              path,
-              author: null,
-              text: null,
-              range: null,
-              skip: 0,
-              limit: SELECTION_HISTORY_LIMIT,
-            }),
-          ),
-          readWorkingText(path),
-        ]);
-        if (!alive) return;
-        const blobCache = new Map<string, Promise<string | null>>();
-        const fetchFileAt = (filePath: string, rev: string): Promise<string | null> => {
-          const key = `${filePath}\0${rev}`;
-          let pending = blobCache.get(key);
-          if (!pending) {
-            pending = Promise.resolve(call(commands.vcsFileAt(filePath, rev))).catch(() => null);
-            blobCache.set(key, pending);
-          }
-          return pending;
-        };
-        // Warm cache in parallel for all commit and parent revisions at the initial path.
-        for (const c of commits) {
-          void fetchFileAt(path, c.id);
-          if (c.parents[0]) void fetchFileAt(path, c.parents[0]);
-        }
-        const fileTexts = new Map<string, string | null>();
-        const parentTexts = new Map<string, string | null>();
-        let curPath = path;
-        for (const c of commits) {
-          const parent = c.parents[0];
-          const atCommit = await fetchFileAt(curPath, c.id);
-          let atParent = parent ? await fetchFileAt(curPath, parent) : null;
-          if (parent && atParent === null && atCommit !== null) {
-            const files = await Promise.resolve(call(commands.vcsCommitFiles(repo, c.id))).catch(() => []);
-            const oldPath = Array.isArray(files) ? resolveRenamedOldPath(curPath, files) : null;
-            if (oldPath) {
-              curPath = oldPath;
-              atParent = await fetchFileAt(curPath, parent);
-            }
-          }
-          fileTexts.set(c.id, atCommit);
-          parentTexts.set(c.id, atParent);
-        }
-        if (!alive) return;
-        const built = buildSelectionRevisions(commits, fileTexts, parentTexts, { startLine, endLine }, workingText);
-        setRevisions(built);
-        const firstChanged = built.find((r) => r.changed) ?? built[0];
+    let running = false;
+    const request = nextRequestId();
+    loadSelectionHistory(
+      repo,
+      path,
+      { startLine, endLine },
+      request,
+      () => alive,
+      () => (running = true),
+      () => (running = false),
+    ).then(
+      (loaded) => {
+        if (!alive || !loaded) return;
+        setRevisions(loaded.revisions);
+        setEmpty(loaded.empty);
+        // Local Changes when there are some, else the newest commit that changed the block.
+        const firstChanged = loaded.revisions.find((r) => r.changed) ?? loaded.revisions[0];
         setSelectedId(firstChanged?.commit.id ?? null);
         setCompareId(null);
-      } catch (e) {
+      },
+      (e: unknown) => {
         if (alive) setError(errorMessage(e));
-      }
-    })();
+      },
+    );
     return () => {
       alive = false;
+      if (running) void commands.cancelRequest(request);
     };
   }, [path, repo, startLine, endLine]);
 
@@ -396,13 +652,14 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
 
   const diffSides = useMemo(() => {
     if (!activeRev) return null;
+    const revOf = (r: SelectionRevision) => (r.local ? null : r.commit.id);
     if (secondRev && secondRev.commit.id !== activeRev.commit.id) {
       const idxA = visible.indexOf(activeRev);
       const idxB = visible.indexOf(secondRev);
       const [newer, older] = idxA <= idxB ? [activeRev, secondRev] : [secondRev, activeRev];
       return {
-        leftRevId: older.commit.id,
-        rightRevId: newer.commit.id,
+        left: sideTitles(revOf(older)),
+        right: sideTitles(revOf(newer)),
         leftText: older.afterText,
         rightText: newer.afterText,
         leftFirstLine: older.startLine,
@@ -410,8 +667,8 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
       };
     }
     return {
-      leftRevId: activeRev.parentId ?? tx("(initial)"),
-      rightRevId: activeRev.commit.id,
+      left: sideTitles(activeRev.parentId ?? tx("(initial)")),
+      right: sideTitles(revOf(activeRev)),
       leftText: activeRev.beforeText,
       rightText: activeRev.afterText,
       leftFirstLine: activeRev.parentStartLine,
@@ -434,19 +691,19 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
               {diffSides ? (
                 <div className={styles.historyDiffBody}>
                   <DiffEditor
-                    key={`${diffSides.leftRevId}:${diffSides.rightRevId}`}
+                    key={`${diffSides.left.title}:${diffSides.right.title}`}
                     input={diffInput({
                       path,
                       left: {
                         type: "text",
                         text: diffSides.leftText,
-                        label: tx`Revision ${diffSides.leftRevId.slice(0, 8)}`,
+                        label: diffSides.left.label,
                         firstLine: diffSides.leftFirstLine,
                       },
                       right: {
                         type: "text",
                         text: diffSides.rightText,
-                        label: tx`Revision ${diffSides.rightRevId.slice(0, 8)}`,
+                        label: diffSides.right.label,
                         firstLine: diffSides.rightFirstLine,
                       },
                     })}
@@ -454,11 +711,11 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                       <div className={styles.selectionSideHeaders}>
                         <div className={styles.selectionSideHeader}>
                           <Icon name="lock" size={12} />
-                          <span>{tx`Revision ${diffSides.leftRevId}`}</span>
+                          <span>{diffSides.left.title}</span>
                         </div>
                         <div className={styles.selectionSideHeader}>
                           <Icon name="lock" size={12} />
-                          <span>{tx`Revision ${diffSides.rightRevId}`}</span>
+                          <span>{diffSides.right.title}</span>
                         </div>
                       </div>
                     }
@@ -469,6 +726,14 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
               ) : !revisions ? (
                 <div className={styles.message}>
                   <Spinner size={14} />
+                </div>
+              ) : empty === "notCommitted" ? (
+                <div className={styles.message}>
+                  <T>These lines are not committed yet</T>
+                </div>
+              ) : empty === "noCommits" ? (
+                <div className={styles.message}>
+                  <T>No commits changed these lines</T>
                 </div>
               ) : (
                 <div className={styles.message}>
@@ -490,13 +755,23 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                   disabled={!activeRev}
                   onClick={() => {
                     if (!activeRev) return;
+                    if (activeRev.local) {
+                      void openDiff({
+                        path,
+                        left: { type: "rev", rev: "HEAD", path, label: "HEAD" },
+                        right: { type: "worktree" },
+                      });
+                      return;
+                    }
                     const parent = activeRev.parentId;
+                    // The file's name in that commit (and its parent) when it was renamed since.
+                    const revPath = activeRev.path ?? path;
                     void openDiff({
                       path,
                       left: parent
-                        ? { type: "rev", rev: parent, path, label: parent.slice(0, 8) }
+                        ? { type: "rev", rev: parent, path: activeRev.parentPath ?? revPath, label: shortRev(parent) }
                         : { type: "text", text: "", label: "(does not exist)" },
-                      right: { type: "rev", rev: activeRev.commit.id, path, label: activeRev.commit.shortId },
+                      right: { type: "rev", rev: activeRev.commit.id, path: revPath, label: activeRev.commit.shortId },
                     });
                   }}
                 />
@@ -504,8 +779,10 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                   icon="copy"
                   title="Copy Revision Number"
                   size="small"
-                  disabled={!activeRev}
-                  onClick={() => activeRev && void navigator.clipboard?.writeText(activeRev.commit.id)}
+                  disabled={!activeRev || activeRev.local}
+                  onClick={() =>
+                    activeRev && !activeRev.local && void navigator.clipboard?.writeText(activeRev.commit.id)
+                  }
                 />
               </div>
               <div className={styles.selectionTableHeader} role="presentation">
@@ -562,12 +839,27 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                         }
                       }}
                     >
-                      <span className={styles.selectionColVersion}>{rev.commit.shortId}</span>
-                      <span className={styles.selectionColDate}>{formatTime(rev.commit.timeMs)}</span>
-                      <span className={styles.selectionColAuthor}>{rev.commit.author}</span>
-                      <span className={styles.selectionColSubject} title={rev.commit.message}>
-                        {rev.commit.summary}
-                      </span>
+                      {rev.local ? (
+                        <>
+                          <span className={styles.selectionColVersion}>
+                            <T>Local Changes</T>
+                          </span>
+                          <span className={styles.selectionColDate} />
+                          <span className={styles.selectionColAuthor} />
+                          <span className={styles.selectionColSubject}>
+                            <T>Not Committed Yet</T>
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span className={styles.selectionColVersion}>{rev.commit.shortId}</span>
+                          <span className={styles.selectionColDate}>{formatTime(rev.commit.timeMs)}</span>
+                          <span className={styles.selectionColAuthor}>{rev.commit.author}</span>
+                          <span className={styles.selectionColSubject} title={rev.commit.message}>
+                            {rev.commit.summary}
+                          </span>
+                        </>
+                      )}
                     </div>
                   );
                 })}
@@ -581,153 +873,12 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                 <T>Commit Message:</T>
               </div>
               <div className={styles.selectionBottomMessage}>
-                {activeRev ? <IssueText text={activeRev.commit.message} /> : null}
+                {activeRev && !activeRev.local ? <IssueText text={activeRev.commit.message} /> : null}
               </div>
             </div>
           </SplitPanel>
         </SplitGroup>
       </div>
     </Dialog>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Upstream's History for Selection editor tab (l0ng-ai/openidea #1266, v0.1.37).
-// SYNC-TODO(stage1): kept compiling but not reachable from any menu: the fork's dialog above
-// (`showSelectionHistory`, action vcs.showHistoryForSelection) is the active entry point.
-// The owner decides whether to keep one or merge them (see the parity note in the sync log).
-
-export type HistoryRow =
-  | { kind: "local"; head: string; current: string }
-  | { kind: "revision"; revision: BlockRevision };
-
-const HEAD = "HEAD";
-
-/** Lines `from..=to` of `text`, each ending with a line break (as Git prints a block). */
-export function blockOf(text: string, [from, to]: readonly [number, number]): string {
-  return text
-    .split("\n")
-    .slice(from, to + 1)
-    .map((line) => `${line.replace(/\r$/, "")}\n`)
-    .join("");
-}
-
-/** The rows of the list: Local Changes when the block differs from HEAD, then the commits. */
-export function historyRows(history: BlockHistory, current: string): HistoryRow[] {
-  const rows: HistoryRow[] = history.revisions.map((revision) => ({ kind: "revision", revision }));
-  const head = history.revisions[0]?.after;
-  if (history.headLines && head !== undefined && head !== current) rows.unshift({ kind: "local", head, current });
-  return rows;
-}
-
-function sides(row: HistoryRow): [DiffSide, DiffSide] {
-  if (row.kind === "local")
-    return [
-      { type: "text", text: row.head, label: HEAD },
-      { type: "text", text: row.current, label: tx("Local Changes") },
-    ];
-  const r = row.revision;
-  return [
-    { type: "text", text: r.before, label: `${r.shortId}^` },
-    { type: "text", text: r.after, label: r.shortId },
-  ];
-}
-
-export function SelectionHistoryEditor({ input }: { input: EditorInput }) {
-  const data = input.data as SelectionHistoryData;
-  const [history, setHistory] = useState<BlockHistory | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [active, setActive] = useState(0);
-
-  useEffect(() => {
-    const request = nextRequestId();
-    let done = false;
-    call(commands.vcsBlockHistory(request, data.path, data.text, data.lines))
-      .then(setHistory, (e: unknown) => {
-        if (!isCancelled(e)) setError(errorMessage(e));
-      })
-      .finally(() => {
-        done = true;
-      });
-    return () => {
-      if (!done) void commands.cancelRequest(request);
-    };
-  }, [data]);
-
-  const rows = history ? historyRows(history, blockOf(data.text, data.lines)) : [];
-  const current = rows[Math.min(active, rows.length - 1)];
-  const [from, to] = data.lines;
-
-  let detail;
-  if (!current)
-    detail = (
-      <div className={layout.message}>
-        <T>Select a revision</T>
-      </div>
-    );
-  else {
-    const [left, right] = sides(current);
-    detail = (
-      <DiffEditor
-        key={current.kind === "local" ? "local" : current.revision.id}
-        input={diffInput({ path: data.path, left, right })}
-      />
-    );
-  }
-
-  return (
-    <div className={layout.root}>
-      <div className={layout.sidebar}>
-        <div className={layout.header}>
-          <span className={layout.title}>
-            <T>History for Selection</T>
-          </span>
-          <span className={blockStyles.range}>{`${baseName(data.path)}:${from + 1}-${to + 1}`}</span>
-        </div>
-        {error ? (
-          <div className={layout.message}>{error}</div>
-        ) : !history ? (
-          <div className={layout.message}>
-            <Spinner size={14} />
-          </div>
-        ) : (
-          <List
-            items={rows}
-            getKey={(row) => (row.kind === "local" ? "local" : row.revision.id)}
-            activeIndex={Math.min(active, rows.length - 1)}
-            onActiveChange={setActive}
-            onActivate={(_row, i) => setActive(i)}
-            rowHeight={38}
-            aria-label="Revisions"
-            className={layout.list}
-            empty={
-              <span className={layout.message}>
-                {history.headLines ? tx`No commits changed these lines` : tx`These lines are not committed yet`}
-              </span>
-            }
-            renderItem={(row) =>
-              row.kind === "local" ? (
-                <span className={layout.entry}>
-                  <span className={blockStyles.summary}>
-                    <T>Local Changes</T>
-                  </span>
-                  <span className={blockStyles.meta}>
-                    <T>Not Committed Yet</T>
-                  </span>
-                </span>
-              ) : (
-                <span className={layout.entry}>
-                  <span className={blockStyles.summary}>{row.revision.summary}</span>
-                  <span className={blockStyles.meta}>
-                    {`${row.revision.shortId} · ${row.revision.author} · ${formatTime(row.revision.timeMs)}`}
-                  </span>
-                </span>
-              )
-            }
-          />
-        )}
-      </div>
-      <div className={layout.diff}>{detail}</div>
-    </div>
   );
 }

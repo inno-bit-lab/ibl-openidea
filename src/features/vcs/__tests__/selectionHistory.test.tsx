@@ -1,10 +1,20 @@
+/**
+ * History for Selection: the fork's dialog fed by the backend's `git log -L` history
+ * (renames, Local Changes) and its client-side tracking when the backend fails.
+ */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { EditorState } from "@codemirror/state";
-import type { BlockHistory, BlockRevision } from "@/bindings";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { EditorSelection, EditorState } from "@codemirror/state";
+import type { BlockHistory, BlockRevision, Commit } from "@/bindings";
 
+const vcsLog = vi.fn();
+const vcsFileAt = vi.fn();
+const vcsCommitFiles = vi.fn();
 const vcsBlockHistory = vi.fn();
 const cancelRequest = vi.fn();
+const fsReadText = vi.fn();
+const openDiff = vi.fn();
+const editors = vi.hoisted(() => new Map<string, { ctx: { path: string }; view: { state: unknown } }>());
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/platform/ipc")>();
@@ -13,124 +23,304 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
     isTauri: () => true,
     commands: {
       ...real.commands,
+      vcsLog: (...args: unknown[]) => vcsLog(...args),
+      vcsFileAt: (...args: unknown[]) => vcsFileAt(...args),
+      vcsCommitFiles: (...args: unknown[]) => vcsCommitFiles(...args),
       vcsBlockHistory: (...args: unknown[]) => vcsBlockHistory(...args),
       cancelRequest: (id: number) => cancelRequest(id),
+      fsReadText: (path: string) => fsReadText(path),
     },
   };
 });
-vi.mock("../DiffEditor", () => ({
-  DiffEditor: ({
-    input,
-  }: {
-    input: { data: { left: { label: string; text: string }; right: { label: string; text: string } } };
-  }) => (
-    <div data-testid="diff">
-      {`${input.data.left.label}: ${input.data.left.text}| ${input.data.right.label}: ${input.data.right.text}`}
-    </div>
-  ),
-}));
 
-import { SelectionHistoryEditor, blockOf, historyRows } from "../SelectionHistory";
-import { selectedLines, selectionHistoryInput, type SelectionHistoryData } from "../selectionHistoryKind";
-
-const revision = (id: string, summary: string, before: string, after: string): BlockRevision => ({
-  id: id.repeat(40),
-  shortId: id.repeat(7),
-  author: "Ada",
-  email: "ada@example.com",
-  timeMs: 1_700_000_000_000,
-  summary,
-  path: "src/a.txt",
-  before,
-  after,
-  beforeLine: 1,
-  afterLine: 1,
+vi.mock("@/editor/api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/editor/api")>();
+  return {
+    ...real,
+    editorsFor: (path: string) => (editors.has(path) ? [editors.get(path)] : []),
+    activeEditor: () => undefined,
+  };
 });
 
-const TEXT = "one\nTWO\nTHREE\nfour\n";
-const history: BlockHistory = {
+vi.mock("../diffInput", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../diffInput")>();
+  return { ...real, openDiff: (...args: unknown[]) => openDiff(...args) };
+});
+
+vi.mock("../DiffEditor", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../DiffEditor")>();
+  type Side = { label?: string; text?: string; firstLine?: number };
+  return {
+    ...real,
+    DiffEditor: ({ input }: { input: { data: { left: Side; right: Side } } }) => {
+      const { left, right } = input.data;
+      return (
+        <div data-testid="excerpt">
+          {`${left.label}@${left.firstLine}: ${left.text}| ${right.label}@${right.firstLine}: ${right.text}`}
+        </div>
+      );
+    },
+  };
+});
+
+import { SelectionHistoryDialog, mergeBlockHistory, resolveSelectionTarget } from "../SelectionHistory";
+import { useVcs } from "../store";
+
+const ok = (data: unknown) => Promise.resolve({ status: "ok", data });
+const fail = (message: string) => Promise.resolve({ status: "error", error: { kind: "internal", message } });
+
+function commit(id: string, summary: string, parent: string | null, historyPath: string): Commit {
+  return {
+    id: id.repeat(40),
+    shortId: id.repeat(7),
+    parents: parent ? [parent.repeat(40)] : [],
+    historyPath,
+    author: "Ada",
+    email: "ada@example.com",
+    committer: "Ada",
+    committerEmail: "ada@example.com",
+    timeMs: 1_700_000_000_000,
+    commitTimeMs: 1_700_000_000_000,
+    summary,
+    message: `${summary}\n\nBody of ${summary}`,
+    messageTruncated: false,
+    refs: [],
+  };
+}
+
+function revision(id: string, summary: string, path: string, before: string, after: string, lines: [number, number]) {
+  return {
+    id: id.repeat(40),
+    shortId: id.repeat(7),
+    author: "Ada",
+    email: "ada@example.com",
+    timeMs: 1_700_000_000_000,
+    summary,
+    path,
+    before,
+    after,
+    beforeLine: lines[0],
+    afterLine: lines[1],
+  } satisfies BlockRevision;
+}
+
+// a.txt: added, line 2 edited, line 5 edited, renamed to b.txt, line 3 edited (the backend's own fixture).
+const COMMITS = [
+  commit("e", "Shout three", "d", "b.txt"),
+  commit("d", "Rename a to b", "c", "b.txt"),
+  commit("c", "Shout five", "b", "a.txt"),
+  commit("b", "Shout two", "a", "a.txt"),
+  commit("a", "Add a", null, "a.txt"),
+];
+const FILES: Record<string, string> = {
+  "/p/a.txt@a": "one\ntwo\nthree\nfour\nfive\n",
+  "/p/a.txt@b": "one\nTWO\nthree\nfour\nfive\n",
+  "/p/a.txt@c": "one\nTWO\nthree\nfour\nFIVE\n",
+  "/p/b.txt@d": "one\nTWO\nthree\nfour\nFIVE\n",
+  "/p/b.txt@e": "one\nTWO\nTHREE\nfour\nFIVE\n",
+};
+const HEAD_TEXT = FILES["/p/b.txt@e"]!;
+const HISTORY: BlockHistory = {
   headLines: [1, 2],
   revisions: [
-    revision("a", "Shout three", "TWO\nthree\n", "TWO\nTHREE\n"),
-    revision("b", "Shout two", "two\nthree\n", "TWO\nthree\n"),
+    revision("e", "Shout three", "b.txt", "TWO\nthree\n", "TWO\nTHREE\n", [1, 1]),
+    revision("b", "Shout two", "a.txt", "two\nthree\n", "TWO\nthree\n", [1, 1]),
+    revision("a", "Add a", "a.txt", "", "two\nthree\n", [0, 1]),
   ],
 };
-const ok = (data: unknown) => Promise.resolve({ status: "ok", data });
 
-function open(data: SelectionHistoryData) {
-  return render(<SelectionHistoryEditor input={selectionHistoryInput(data)} />);
+function editWith(text: string, from = 0, to = from) {
+  const state = EditorState.create({ doc: text, selection: EditorSelection.single(from, to) });
+  editors.set("/p/b.txt", { ctx: { path: "/p/b.txt" }, view: { state } });
+}
+
+function open(startLine = 2, endLine = 3) {
+  return render(<SelectionHistoryDialog target={{ path: "/p/b.txt", startLine, endLine }} onClose={() => {}} />);
+}
+
+async function rows(count: number) {
+  const listbox = await screen.findByRole("listbox", { name: "Selection revisions" });
+  await waitFor(() => expect(within(listbox).getAllByRole("option")).toHaveLength(count));
+  return within(listbox).getAllByRole("option");
 }
 
 beforeEach(() => {
-  vcsBlockHistory.mockReset();
-  cancelRequest.mockReset().mockReturnValue(ok(null));
+  editors.clear();
+  vcsLog.mockReset().mockImplementation(() => ok(COMMITS));
+  vcsFileAt.mockReset().mockImplementation((path: string, rev: string) => ok(FILES[`${path}@${rev[0]}`] ?? null));
+  vcsCommitFiles
+    .mockReset()
+    .mockImplementation((_repo: string, id: string) =>
+      ok(id[0] === "d" ? [{ path: "b.txt", oldPath: "a.txt", kind: "renamed" }] : []),
+    );
+  vcsBlockHistory.mockReset().mockImplementation(() => ok(HISTORY));
+  cancelRequest.mockReset().mockReturnValue(Promise.resolve(null));
+  fsReadText.mockReset().mockImplementation(() => ok(HEAD_TEXT));
+  openDiff.mockReset();
+  useVcs.setState({ available: true, root: "/p", roots: ["/p"], repo: "/p" });
 });
 
 describe("selected lines", () => {
-  const doc = EditorState.create({ doc: "zero\none\ntwo\nthree\n" }).doc;
+  // Upstream's cases, on the fork's target resolution (1-based lines).
   it.each([
-    ["the caret line without a selection", 6, 6, [1, 1]],
-    ["every line the selection touches", 7, 11, [1, 2]],
-    ["a selection backwards", 11, 7, [1, 2]],
-    ["not the line a selection ends at the start of", 5, 13, [1, 2]],
-    ["the line itself when selecting just its start", 9, 9, [2, 2]],
-  ])("%s", (_, from, to, expected) => {
-    expect(selectedLines(doc, Math.min(from, to), Math.max(from, to))).toEqual(expected);
+    ["the caret line without a selection", 6, 6, [2, 2]],
+    ["every line the selection touches", 7, 11, [2, 3]],
+    ["a selection backwards", 11, 7, [2, 3]],
+    ["not the line a selection ends at the start of", 5, 13, [2, 3]],
+    ["the line itself when selecting just its start", 9, 9, [3, 3]],
+  ])("%s", (_, from, to, [startLine, endLine]) => {
+    editWith("zero\none\ntwo\nthree\n", from, to);
+    expect(resolveSelectionTarget({ path: "/p/b.txt" })).toEqual({ path: "/p/b.txt", startLine, endLine });
   });
 });
 
-describe("rows", () => {
-  it("cuts the block out of the text as Git prints it", () => {
-    expect(blockOf(TEXT, [1, 2])).toBe("TWO\nTHREE\n");
-    expect(blockOf("a\r\nb\r\n", [0, 1])).toBe("a\nb\n");
-  });
-
-  it("lists Local Changes only when the block differs from HEAD", () => {
-    expect(historyRows(history, "TWO\nTHREE\n").map((r) => r.kind)).toEqual(["revision", "revision"]);
-    const edited = historyRows(history, "TWO\nTHREE!\n");
-    expect(edited[0]).toEqual({ kind: "local", head: "TWO\nTHREE\n", current: "TWO\nTHREE!\n" });
-    expect(edited).toHaveLength(3);
-    expect(historyRows({ headLines: null, revisions: [] }, "new\n")).toEqual([]);
-  });
-});
-
-describe("History for Selection tab", () => {
-  it("asks for the selected lines of the editor's text and diffs each commit's block", async () => {
-    vcsBlockHistory.mockReturnValue(ok(history));
-    open({ path: "/p/src/a.txt", lines: [1, 2], text: "one\nTWO\nTHREE!\nfour\n" });
-    await screen.findByText("Shout three");
+describe("History for Selection with the backend's history", () => {
+  it("asks for the editor's text and the selected lines, and follows the block through a rename", async () => {
+    open();
+    const options = await rows(3);
     const [request, path, text, lines] = vcsBlockHistory.mock.calls[0]!;
-    expect([typeof request, path, text, lines]).toEqual(["number", "/p/src/a.txt", "one\nTWO\nTHREE!\nfour\n", [1, 2]]);
-    expect(screen.getByText("a.txt:2-3")).toBeTruthy();
-    // The unsaved edit comes first, against HEAD's block.
-    expect(screen.getByTestId("diff").textContent).toBe("HEAD: TWO\nTHREE\n| Local Changes: TWO\nTHREE!\n");
-    fireEvent.click(screen.getByText("Shout two"));
-    await waitFor(() =>
-      expect(screen.getByTestId("diff").textContent).toBe("bbbbbbb^: two\nthree\n| bbbbbbb: TWO\nthree\n"),
+    expect([typeof request, path, text, lines]).toEqual(["number", "/p/b.txt", HEAD_TEXT, [1, 2]]);
+    expect(vcsLog).toHaveBeenCalledWith("/p", expect.objectContaining({ path: "/p/b.txt", follow: true }));
+    // Edits outside the block and the pure rename are left out while "Changes only" is on.
+    expect(options.map((o) => o.textContent)).toEqual([
+      expect.stringContaining("Shout three"),
+      expect.stringContaining("Shout two"),
+      expect.stringContaining("Add a"),
+    ]);
+    expect(screen.getByTestId("excerpt").textContent).toBe(
+      "Revision dddddddd@2: TWO\nthree| Revision eeeeeeee@2: TWO\nTHREE",
     );
-    expect(screen.getByText(/^bbbbbbb · Ada · /)).toBeTruthy();
+
+    // A commit from before the rename: its block, real line numbers, message, and file name.
+    fireEvent.click(options[1]!);
+    expect(screen.getByTestId("excerpt").textContent).toBe(
+      "Revision aaaaaaaa@2: two\nthree| Revision bbbbbbbb@2: TWO\nthree",
+    );
+    expect(screen.getByText(/Body of Shout two/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show Diff" }));
+    expect(openDiff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "/p/b.txt",
+        left: expect.objectContaining({ rev: "a".repeat(40), path: "/p/a.txt" }),
+        right: expect.objectContaining({ rev: "b".repeat(40), path: "/p/a.txt" }),
+      }),
+    );
+
+    // The commit that added the block: nothing before it.
+    fireEvent.click(options[2]!);
+    expect(screen.getByTestId("excerpt").textContent).toBe("Revision (initial)@1: | Revision aaaaaaaa@2: two\nthree");
+
+    // "Changes only" off: the commits that left the block alone, in log order.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Changes only" }));
+    expect((await rows(5)).map((o) => o.textContent)).toEqual(
+      ["Shout three", "Rename a to b", "Shout five", "Shout two", "Add a"].map((s) => expect.stringContaining(s)),
+    );
+  });
+
+  it("keeps the backend's history when the log fails, with commits made from its revisions", async () => {
+    vcsLog.mockImplementation(() => fail("log failed"));
+    open();
+    const options = await rows(3);
+    fireEvent.click(options[1]!);
+    expect(screen.getByTestId("excerpt").textContent).toBe(
+      "Revision bbbbbbbb^@2: two\nthree| Revision bbbbbbbb@2: TWO\nthree",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Show Diff" }));
+    expect(openDiff.mock.calls[0]![0]).toMatchObject({
+      left: { rev: `${"b".repeat(40)}^`, path: "/p/a.txt" },
+      right: { rev: "b".repeat(40), path: "/p/a.txt" },
+    });
   });
 
   it("says why there is nothing to show", async () => {
-    vcsBlockHistory.mockReturnValue(ok({ headLines: null, revisions: [] }));
-    const { unmount } = open({ path: "/p/a.txt", lines: [0, 0], text: "new\n" });
+    vcsBlockHistory.mockImplementation(() => ok({ headLines: null, revisions: [] }));
+    const { unmount } = open();
     await screen.findByText("These lines are not committed yet");
     unmount();
-    vcsBlockHistory.mockReturnValue(ok({ headLines: [0, 0], revisions: [] }));
-    open({ path: "/p/a.txt", lines: [0, 0], text: "old\n" });
+    vcsBlockHistory.mockImplementation(() => ok({ headLines: [1, 2], revisions: [] }));
+    open();
     await screen.findByText("No commits changed these lines");
   });
 
-  it("shows Git's error and cancels a request still running when closed", async () => {
-    vcsBlockHistory.mockReturnValueOnce(
-      Promise.resolve({ status: "error", error: { kind: "internal", message: "fatal: bad range" } }),
-    );
-    const { unmount } = open({ path: "/p/a.txt", lines: [0, 0], text: "x\n" });
-    await screen.findByText(/fatal: bad range/);
+  it("cancels the backend request still running when closed", async () => {
+    const { unmount } = open();
+    await rows(3);
     unmount();
     expect(cancelRequest).not.toHaveBeenCalled();
-    vcsBlockHistory.mockReturnValue(new Promise(() => {}));
-    open({ path: "/p/a.txt", lines: [0, 0], text: "x\n" }).unmount();
+    vcsBlockHistory.mockImplementation(() => new Promise(() => {}));
+    const pending = open();
+    await waitFor(() => expect(vcsBlockHistory).toHaveBeenCalledTimes(2));
+    pending.unmount();
     expect(cancelRequest).toHaveBeenCalledWith(vcsBlockHistory.mock.calls.at(-1)![0]);
+  });
+});
+
+describe("Local Changes", () => {
+  it("comes first, selected, when the editor's block differs from HEAD's", async () => {
+    editWith("one\nTWO\nTHREE!\nfour\nFIVE\n");
+    open();
+    const options = await rows(4);
+    expect(vcsBlockHistory.mock.calls[0]![2]).toBe("one\nTWO\nTHREE!\nfour\nFIVE\n");
+    expect(options[0]!.textContent).toBe("Local ChangesNot Committed Yet");
+    expect(options[0]).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("excerpt").textContent).toBe("Revision HEAD@2: TWO\nTHREE| Local Changes@2: TWO\nTHREE!");
+    expect(screen.getByRole("button", { name: "Copy Revision Number" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Show Diff" }));
+    expect(openDiff.mock.calls[0]![0]).toMatchObject({
+      left: { type: "rev", rev: "HEAD" },
+      right: { type: "worktree" },
+    });
+
+    // Compared with a commit: the commit's block against the working one.
+    fireEvent.click(options[2]!, { ctrlKey: true });
+    expect(screen.getByTestId("excerpt").textContent).toBe(
+      "Revision bbbbbbbb@2: TWO\nthree| Local Changes@2: TWO\nTHREE!",
+    );
+  });
+
+  it("is left out when the block is as in HEAD", async () => {
+    editWith(HEAD_TEXT);
+    open();
+    expect((await rows(3))[0]!.textContent).toContain("Shout three");
+  });
+
+  it("maps the selection to HEAD's lines when lines were inserted above it", async () => {
+    // Two unsaved lines at the top: lines 4..5 are HEAD's 2..3, unchanged.
+    editWith(`new\nnew\n${HEAD_TEXT}`);
+    vcsBlockHistory.mockImplementation(() => ok(HISTORY));
+    open(4, 5);
+    expect((await rows(3))[0]!.textContent).toContain("Shout three");
+    expect(vcsBlockHistory.mock.calls[0]![3]).toEqual([3, 4]);
+  });
+});
+
+describe("History for Selection without the backend", () => {
+  it("falls back to the client-side tracking, through the rename, with Local Changes", async () => {
+    vcsBlockHistory.mockImplementation(() => fail("fatal: bad range"));
+    editWith("one\nTWO\nTHREE!\nfour\nFIVE\n");
+    open();
+    const options = await rows(4);
+    expect(options.map((o) => o.textContent)).toEqual(
+      ["Local Changes", "Shout three", "Shout two", "Add a"].map((s) => expect.stringContaining(s)),
+    );
+    expect(screen.getByTestId("excerpt").textContent).toBe("Revision HEAD@2: TWO\nTHREE| Local Changes@2: TWO\nTHREE!");
+    fireEvent.click(options[2]!);
+    expect(screen.getByTestId("excerpt").textContent).toBe(
+      "Revision aaaaaaaa@2: two\nthree| Revision bbbbbbbb@2: TWO\nthree",
+    );
+    expect(screen.queryByText(/fatal: bad range/)).toBeNull();
+  });
+
+  it("shows the backend's error when the client-side tracking fails too", async () => {
+    vcsBlockHistory.mockImplementation(() => fail("fatal: bad range"));
+    vcsLog.mockImplementation(() => fail("log failed"));
+    open();
+    await screen.findByText(/fatal: bad range/);
+  });
+});
+
+describe("mergeBlockHistory", () => {
+  it("lists nothing when no selected line is committed", () => {
+    expect(mergeBlockHistory({ headLines: null, revisions: [] }, [], [], "/p")).toEqual([]);
   });
 });

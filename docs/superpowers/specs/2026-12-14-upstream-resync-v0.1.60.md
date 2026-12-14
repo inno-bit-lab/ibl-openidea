@@ -175,10 +175,11 @@ Follow-up work on the same branch:
 
 Parity notes and decisions:
 
-- **History for Selection.** The fork version stays. Upstream adds a backend `git log -L` that follows renames, a "Local Changes" row and an editor tab. The fork has client-side block tracking, a "Changes only" filter, a comparison of two revisions and real line numbers. Upstream's search keywords were added to the fork action. Open question for the owner: should the fork version also follow renames?
+- **History for Selection.** The fork version stays. Upstream adds a backend `git log -L` that follows renames, a "Local Changes" row and an editor tab. The fork has client-side block tracking, a "Changes only" filter, a comparison of two revisions and real line numbers. Upstream's search keywords were added to the fork action. The owner decided on 2026-12-14 to graft rename following and the Local Changes row onto the fork version, then remove upstream's unused code.
+- **Worktrees panel.** During the merge, upstream's tree of every repository's worktrees replaced the fork's repository picker. On 2026-12-14 the owner asked for the picker back, on top of upstream's panel.
+- **Italian product names.** Product, language and protocol names, and short technical labels, stay in English (for example Ruby, FTP, SFTP, class loader). They are listed in `SAME_IN_IT` (owner, 2026-12-14).
 - **Generate Commit Message.** The fork's Suggest stays. Upstream runs a short real agent task that is deleted afterwards. The fork uses a throwaway read-only session, the light Pi profile and the Restricted Mode cancel.
 - **Push from one repository of several.** Upstream's dialog, restricted to that repository, now with the fork's "Set upstream" checkbox on top (owner, 2026-12-14).
 - **Show Diff with Working Tree and Show Diff Between Branches.** These now use upstream's Compare tool window and comparison windows instead of the fork dialogs (owner, 2026-12-14).
 - **Update of the current branch.** This now goes through upstream's `vcs.update` action, with the same effect (owner, 2026-12-14).
-- **Worktrees panel.** Upstream's tree of every repository's worktrees replaces the fork's repository picker.
 - **Process tree.** The fork's Windows job object and upstream's process-group and `taskkill` kill both remain, in `claude/cli.rs` and `ide-jsonrpc`. Folding them into one is left for a later tidy-up.

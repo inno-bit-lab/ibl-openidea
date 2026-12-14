@@ -5,6 +5,7 @@ import type { Commit } from "@/bindings";
 const vcsLog = vi.fn();
 const vcsFileAt = vi.fn();
 const vcsCommitFiles = vi.fn();
+const vcsBlockHistory = vi.fn();
 const vcsCommitsChanges = vi.fn();
 const vcsConfigGet = vi.fn();
 const vcsDiffWithWorktree = vi.fn();
@@ -23,6 +24,8 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsLog: (repo: string | null, opts: unknown) => vcsLog(repo, opts),
       vcsFileAt: (path: string, rev: string) => vcsFileAt(path, rev),
       vcsCommitFiles: (repo: string | null, id: string) => vcsCommitFiles(repo, id),
+      vcsBlockHistory: (...args: unknown[]) => vcsBlockHistory(...args),
+      cancelRequest: () => Promise.resolve(null),
       vcsCommitsChanges: (repo: string | null, ids: string[]) => vcsCommitsChanges(repo, ids),
       vcsConfigGet: (repo: string | null, key: string) => vcsConfigGet(repo, key),
       vcsDiffWithWorktree: (repo: string | null, rev: string) => vcsDiffWithWorktree(repo, rev),
@@ -116,6 +119,10 @@ beforeEach(() => {
   vcsLog.mockReset().mockResolvedValue({ status: "ok", data: [] });
   vcsFileAt.mockReset().mockResolvedValue({ status: "ok", data: "" });
   vcsCommitFiles.mockReset().mockResolvedValue({ status: "ok", data: [] });
+  // No `git log -L` history: the Selection History dialog tests below cover its client-side fallback.
+  vcsBlockHistory
+    .mockReset()
+    .mockResolvedValue({ status: "error", error: { kind: "internal", message: "no backend" } });
   fsReadText.mockReset().mockRejectedValue(new Error("not open"));
 
   useVcs.setState({

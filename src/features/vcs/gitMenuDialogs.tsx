@@ -747,7 +747,7 @@ export function defaultWorktreePath(repoRoot: string, branch: string): string {
   return `${parent}${sep}${name}-${suffix || "worktree"}`;
 }
 
-/** Worktrees…; `repo` (a project repository) is selected first; the panel lists every repository's worktrees. */
+/** Worktrees…; `repo` (a project repository) is selected first, the panel's picker switches it. */
 export function showWorktrees(repo?: string | null) {
   if (repo && useVcs.getState().roots.includes(repo)) void selectRepo(repo);
   openDialog((close) => <WorktreesDialog onClose={close} />);
@@ -787,16 +787,25 @@ interface WorktreeNode {
   children?: WorktreeNode[];
 }
 
+/** The Worktrees picker's choice of every repository at once. */
+const ALL_REPOS = "\u0000all";
+
 /**
- * The worktrees of every repository of the project as one tree, styled like the Log's
- * Branches pane, with New / Remove / Open: the Worktrees dialog's content and the Git
- * tool window's Worktrees tab. `listClassName` replaces the dialog's default height.
+ * The worktrees of the project's repositories as a tree, styled like the Log's Branches
+ * pane, with New / Remove / Move / Open: the Worktrees dialog's content and the Git tool
+ * window's Worktrees tab. With several repositories a picker chooses the one shown and
+ * acted upon (the selected repository first, as the other Git dialogs), or All of them.
+ * `listClassName` replaces the dialog's default height.
  */
 export function WorktreesPanel({ className, listClassName }: { className?: string; listClassName?: string }) {
   const projectRoot = useProject((s) => s.project?.root);
   const repo = useVcs((s) => s.repo);
   const repos = useVcs((s) => s.roots);
-  const [groups, setGroups] = useState<RepoWorktrees[]>([]);
+  /** "All" in the picker: every repository's worktrees, the picked one otherwise. */
+  const [showAll, setShowAll] = useState(false);
+  const picked = repo && repos.includes(repo) ? repo : (repos[0] ?? null);
+  const scoped = !showAll && repos.length > 1 && !!picked;
+  const [loaded, setLoaded] = useState<RepoWorktrees[]>([]);
   /** The selected tree row (`r:` repository, `w:` worktree). */
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -813,13 +822,24 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
       ),
     ).then((lists) => {
       if (id !== run.current) return;
-      setGroups(groupWorktrees(lists));
+      setLoaded(groupWorktrees(lists));
       setError(null);
     });
   };
   useEffect(() => {
     void reload();
   }, [repos]);
+  // The picked repository's group: a linked worktree opened as a root of its own is
+  // grouped under its main repository, so the group is found by any of its worktrees.
+  const groups = useMemo(
+    () =>
+      scoped && picked
+        ? loaded.filter(
+            (g) => isCurrentWorktree(g.root, picked) || g.worktrees.some((w) => isCurrentWorktree(w.path, picked)),
+          )
+        : loaded,
+    [loaded, scoped, picked],
+  );
   const tree = useMemo(
     () =>
       groups.map((group): WorktreeNode => ({
@@ -912,12 +932,29 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
   return (
     <div className={className}>
       <div className={styles.manageBar} role="toolbar" aria-label={tx("Worktrees")}>
+        {repos.length > 1 && (
+          <Select
+            aria-label="Repository"
+            value={showAll ? ALL_REPOS : picked}
+            options={[
+              { value: ALL_REPOS, label: "All" },
+              ...repos.map((r) => ({ value: r, label: repoName(r), verbatim: true, icon: "folder" as const })),
+            ]}
+            onChange={(r) => {
+              setSelected(null);
+              setShowAll(r === ALL_REPOS);
+              if (r !== ALL_REPOS) void selectRepo(r);
+            }}
+          />
+        )}
         <IconButton icon="refresh" title="Refresh" size="small" onClick={() => void reload()} />
         <IconButton
           icon="plus"
           title="New Worktree…"
           size="small"
-          onClick={() => showNewWorktree(() => void reload(), currentGroup?.root ?? repo ?? repos[0])}
+          onClick={() =>
+            showNewWorktree(() => void reload(), scoped ? picked : (currentGroup?.root ?? repo ?? repos[0]))
+          }
         />
         <IconButton
           icon="minus"

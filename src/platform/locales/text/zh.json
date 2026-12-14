@@ -6041,7 +6041,6 @@
   "Set DEFAULT": "设为默认值",
   "Shallow clone with a history truncated to": "浅克隆，历史记录截断为",
   "History for Selection": "所选内容的历史记录",
-  "Open a file to show the history of its selection": "打开文件以显示所选内容的历史记录",
   "No commits changed these lines": "没有提交更改过这些行",
   "These lines are not committed yet": "这些行尚未提交",
   "Not Committed Yet": "尚未提交",
