@@ -86,7 +86,9 @@ export function checkBuild(dir: string): string[] {
   for (const file of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
     if (!file.endsWith(".js")) continue;
     const path = resolve(dir, file);
-    for (const error of checkSource(readFileSync(path, "utf8"), startup.has(path))) errors.push(`${file}: ${error}`);
+    // Fork: `readdirSync` lists Windows paths with `\`; report them with `/` on every OS.
+    const name = file.replaceAll("\\", "/");
+    for (const error of checkSource(readFileSync(path, "utf8"), startup.has(path))) errors.push(`${name}: ${error}`);
   }
   return errors;
 }

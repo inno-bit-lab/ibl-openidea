@@ -147,6 +147,10 @@ export const commands = {
 	/**  Streams the project's agent events to this window; returns every task. */
 	agentSubscribe: (onEvent: Channel<AgentEvent_Deserialize>) => typedError<AgentTask_Serialize[], IdeError>(__TAURI_INVOKE("agent_subscribe", { onEvent })),
 	agentProviders: () => typedError<AgentProvider[], IdeError>(__TAURI_INVOKE("agent_providers")),
+	/**  Stores additional CLI arguments without replacing agent definitions. */
+	agentSetArgs: (provider: string, args: string[]) => typedError<AgentProvider[], IdeError>(__TAURI_INVOKE("agent_set_args", { provider, args })),
+	/**  Answers one question in a read-only throwaway agent session. */
+	agentComplete: (provider: string, prompt: string, config: AgentConfigChoice[]) => typedError<string, IdeError>(__TAURI_INVOKE("agent_complete", { provider, prompt, config })),
 	/**  Refreshes the model catalog; force bypasses freshness, not the cooldown. */
 	agentRefreshModels: (provider: string, force: boolean, model: string | null) => typedError<AgentModelCatalog, IdeError>(__TAURI_INVOKE("agent_refresh_models", { provider, force, model })),
 	/**
@@ -706,6 +710,8 @@ export const commands = {
 	vcsStatus: () => typedError<FileStatus[], IdeError>(__TAURI_INVOKE("vcs_status")),
 	/**  Changes of `paths` only: the dirty-scope refresh after a watcher batch. */
 	vcsStatusPaths: (paths: string[]) => typedError<FileStatus[], IdeError>(__TAURI_INVOKE("vcs_status_paths", { paths })),
+	/**  Files git ignores in every repository of the project (Commit view › Show Ignored Files). */
+	vcsIgnored: () => typedError<FileStatus[], IdeError>(__TAURI_INVOKE("vcs_ignored")),
 	/**  The project's repositories, the primary one first. */
 	vcsRoots: () => typedError<VcsRoot[], IdeError>(__TAURI_INVOKE("vcs_roots")),
 	vcsBranchInfo: (repo: string | null) => typedError<BranchInfo, IdeError>(__TAURI_INVOKE("vcs_branch_info", { repo })),
@@ -2358,6 +2364,8 @@ export type AgentPrompt = {
 };
 
 export type AgentProvider = {
+	/**  Additional user arguments, independent of the provider definition. */
+	extraArgs?: string[],
 	id: string,
 	name: string,
 	/**  The command line that starts its ACP server. */
@@ -3545,6 +3553,10 @@ export type CommitSelectionRepo = {
 
 /**  Version Control › Commit: commit checks and commit-message inspections. */
 export type CommitSettings = {
+	suggestAgent?: string,
+	suggestModel?: string,
+	suggestThinking?: string,
+	suggestRules?: string,
 	/**
 	 *  Commit from the Commit tool window; off = Local Changes in the Git tool
 	 *  window and a Commit dialog.
@@ -8289,6 +8301,8 @@ export type NavigationResult = {
 };
 
 export type NewAgentTask = {
+	/**  Instructions prepended to the first wire prompt, outside the displayed conversation. */
+	instructions?: string | null,
 	/**  Validated by the host; defaults to the window project root. */
 	projectRoot?: IpcPath | null,
 	prompt: AgentPrompt,

@@ -278,42 +278,53 @@ export function updateDraft(patch: Partial<Draft>) {
   save(DRAFT_KEY, draft);
 }
 
-/** Builds a draft `config` map from a preset's model, effort, and mode for `provider`. */
-// SYNC-TODO(stage1): upstream's `draftConfig` reads per-model options (effort / thinking level) from
-// `draft.thoughtLevels[model]`, not from `draft.config`, so a preset's effort written here may not reach
-// the new task. Decide whether presets should also fill `thoughtLevels` for the preset's model.
+/**
+ * Builds a draft `config` map from a preset's model and mode for `provider`. The preset's effort is not
+ * stored here: it is a per-model option, which `draftConfig` resolves for the selected model.
+ */
 export function presetConfigFor(
-  preset: Pick<AgentPreset, "model" | "effort" | "mode">,
+  preset: Pick<AgentPreset, "model" | "mode">,
   provider?: AgentProvider,
 ): Record<string, string> {
   const config: Record<string, string> = {};
   const modelId = provider?.config.find((c) => c.category === "model" || c.id === "model")?.id ?? "model";
-  const effortId =
-    provider?.config.find((c) => c.category === "thought_level" || c.id === "thought_level")?.id ?? "thought_level";
   const modeId = provider?.config.find((c) => c.category === "mode" || c.id === "mode")?.id ?? "mode";
   if (preset.model.trim()) config[modelId] = preset.model.trim();
-  if (preset.effort.trim()) config[effortId] = preset.effort.trim();
   if (preset.mode.trim()) config[modeId] = preset.mode.trim();
   return config;
+}
+
+/**
+ * The effort of the draft's active preset (fork: agent presets). `draftConfig` applies it to the selected
+ * model's thinking-level option after a manual pick and before the Settings default, so it reaches the task
+ * whatever the option's id and even when the model's levels arrive after the preset was applied.
+ */
+function activePresetEffort(draft: Draft): string | undefined {
+  if (!draft.presetId) return undefined;
+  const preset = useAgents.getState().presets.find((p) => p.id === draft.presetId && p.provider === draft.provider);
+  return preset?.effort.trim() || undefined;
+}
+
+/** Selects `preset`: its model and mode replace the draft's settings, and earlier effort picks are dropped. */
+function selectPreset(preset: AgentPreset) {
+  const prov = useAgents.getState().providers.find((p) => p.id === preset.provider);
+  updateDraft({
+    provider: preset.provider,
+    presetId: preset.id,
+    config: presetConfigFor(preset, prov),
+    thoughtLevels: {},
+  });
 }
 
 export function savePresets(presets: AgentPreset[]) {
   presets = presets.map(canonicalPreset);
   useAgents.setState({ presets });
   save(PRESETS_KEY, presets);
-  const { draft, providers } = useAgents.getState();
+  const { draft } = useAgents.getState();
   if (draft.presetId) {
     const active = presets.find((p) => p.id === draft.presetId);
-    if (!active) {
-      updateDraft({ presetId: null });
-    } else {
-      const prov = providers.find((p) => p.id === active.provider);
-      updateDraft({
-        provider: active.provider,
-        presetId: active.id,
-        config: presetConfigFor(active, prov),
-      });
-    }
+    if (!active) updateDraft({ presetId: null });
+    else selectPreset(active);
   }
 }
 
@@ -322,15 +333,8 @@ export function applyPreset(presetId: string | null) {
     updateDraft({ presetId: null });
     return;
   }
-  const { presets, providers } = useAgents.getState();
-  const preset = presets.find((p) => p.id === presetId);
-  if (!preset) return;
-  const prov = providers.find((p) => p.id === preset.provider);
-  updateDraft({
-    provider: preset.provider,
-    presetId: preset.id,
-    config: presetConfigFor(preset, prov),
-  });
+  const preset = useAgents.getState().presets.find((p) => p.id === presetId);
+  if (preset) selectPreset(preset);
 }
 
 export function toggleProviderEnabled(providerId: string, enabled?: boolean) {
@@ -544,9 +548,15 @@ export function draftConfig(
     });
   const model = config.find((o) => o.category === "model")?.current;
   if (model) {
+    // Fork: an active preset's effort, when this model offers it.
+    const presetEffort = activePresetEffort(draft);
     config.push(
       ...((catalog ?? provider)?.thoughtLevels?.[model] ?? []).map((o) => {
-        const choice = draft.thoughtLevels?.[model]?.[o.id] ?? defaults[o.id];
+        const preset =
+          o.category === "thought_level" && presetEffort && o.values.some((v) => v.value === presetEffort)
+            ? presetEffort
+            : undefined;
+        const choice = draft.thoughtLevels?.[model]?.[o.id] ?? preset ?? defaults[o.id];
         return {
           ...o,
           defaultValue: o.defaultValue ?? o.current,

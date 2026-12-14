@@ -159,7 +159,11 @@ export function ManagePresetsDialog({ open, onClose }: { open: boolean; onClose:
 
   const provider = providers.find((p) => p.id === selected?.provider);
   const modelOpt = provider?.config.find((c) => c.category === "model" || c.id === "model");
-  const effortOpt = provider?.config.find((c) => c.category === "thought_level" || c.id === "thought_level");
+  // Upstream lists thinking levels per model (`thoughtLevels`), no longer in `config`.
+  const effortModel = selected?.model || modelOpt?.current || "";
+  const effortOpt =
+    provider?.config.find((c) => c.category === "thought_level" || c.id === "thought_level") ??
+    provider?.thoughtLevels?.[effortModel]?.find((c) => c.category === "thought_level");
   const modeOpt = provider?.config.find((c) => c.category === "mode" || c.id === "mode");
 
   const agentOptions: SelectOption[] = providers.map((p) => ({

@@ -15,7 +15,6 @@ import {
   registerEditorDropHandler,
   registerEditorKind,
   registerMenuGroup,
-  registerMenuSlotItem,
   registerOverlay,
   registerSettingsPage,
   registerStatusItem,
@@ -202,13 +201,8 @@ export function activate(): () => void {
       accepts: (type) => type === TASK_DRAG,
       drop: ({ payload }) => void executeAction("agents.openTaskInEditor", payload),
     }),
-    // The button above the commit message (the Commit tool window and dialog).
-    registerMenuSlotItem("commitMessage", {
-      action: "agents.generateCommitMessage",
-      label: "Generate Commit Message with Agent",
-      icon: "toolwindow-agents",
-      when: "projectOpen && vcsAvailable",
-    }),
+    // Fork: upstream's button above the commit message (agents.generateCommitMessage) is not
+    // registered; the Commit view's own Suggest button is the one entry point.
     registerEditorKind({
       kind: CATALOG_KIND,
       component: lazyComponent(() => import("./AgentsCatalogEditor").then((m) => m.AgentsCatalogEditor)),
@@ -352,6 +346,8 @@ export function activate(): () => void {
         icon: "toolwindow-agents",
         when: "projectOpen && vcsAvailable",
         keywords: ["agent", "commit", "message", "ai", "copilot", "generate"],
+        // Fork: kept callable but out of Find Action / Search Everywhere; Suggest in the Commit view does this job.
+        hidden: true,
         indicatesRunning: true,
         run: async () => {
           const { generateCommitMessage } = await import("./commitMessage");

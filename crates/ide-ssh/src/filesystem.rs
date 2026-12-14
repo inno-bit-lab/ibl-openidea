@@ -95,6 +95,8 @@ impl RemoteFs {
     pub async fn lstat(&self, path: &str) -> IdeResult<Option<RemoteEntry>> {
         match self {
             Self::Sftp(fs) => fs.lstat(path).await,
+            // FTP stat already reports the entry as its parent lists it, so a link stays a link.
+            Self::Ftp(fs) => fs.stat(path).await,
             Self::Local => match tokio::fs::symlink_metadata(path).await {
                 Ok(meta) => Ok(Some(local_entry(path, meta).await?)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -248,6 +250,7 @@ impl RemoteFs {
     pub async fn remove_empty_dir(&self, path: &str) -> IdeResult<()> {
         match self {
             Self::Sftp(fs) => fs.remove_empty_dir(path).await,
+            Self::Ftp(fs) => fs.remove_empty_dir(path).await,
             Self::Local => Ok(tokio::fs::remove_dir(path).await?),
         }
     }

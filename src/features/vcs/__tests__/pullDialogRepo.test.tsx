@@ -83,7 +83,7 @@ it("pulls into the repository picked in the dialog, with that repository's remot
   expect(await screen.findByText("Pull to main")).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole("button", { name: "Repository" }));
-  fireEvent.click(await screen.findByRole("option", { name: "b" }));
+  fireEvent.click(await screen.findByRole("option", { name: /^b\b/ }));
 
   expect(await screen.findByText("Pull to dev")).toBeInTheDocument();
   await waitFor(() => expect(screen.getByRole("button", { name: "Remote" })).toHaveTextContent("upstream"));
@@ -104,12 +104,12 @@ it("keeps the repository choice when the picked repository has no remotes", asyn
   await waitFor(() => expect(screen.getByRole("button", { name: "Remote" })).toHaveTextContent("origin"));
 
   fireEvent.click(screen.getByRole("button", { name: "Repository" }));
-  fireEvent.click(await screen.findByRole("option", { name: "c" }));
+  fireEvent.click(await screen.findByRole("option", { name: /^c\b/ }));
   expect(await screen.findByText(/No remotes are configured/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Pull" })).toBeDisabled();
 
   fireEvent.click(screen.getByRole("button", { name: "Repository" }));
-  fireEvent.click(await screen.findByRole("option", { name: "a" }));
+  fireEvent.click(await screen.findByRole("option", { name: /^a\b/ }));
   await waitFor(() => expect(screen.getByRole("button", { name: "Remote" })).toHaveTextContent("origin"));
   expect(await screen.findByText("Pull to main")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Pull" })).toBeEnabled();

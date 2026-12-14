@@ -374,7 +374,7 @@ describe("main menu names in Italian", () => {
         kind: "submenu",
         id: "build",
         label: "Build",
-        children: [{ kind: "action", id: "test.open", label: "Open", hint: null, arg: null }],
+        children: [{ kind: "action", id: "test.open", label: "Open", hint: null, arg: null, checked: null }],
       },
     ]);
     setStyle("merged");

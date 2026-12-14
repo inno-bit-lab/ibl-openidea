@@ -1051,6 +1051,7 @@ async fn authenticates_and_retries_session_setup_once_on_auth_error() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "copilot".into(),
             config: vec![],
             isolation: Isolation::Local,
@@ -1870,6 +1871,7 @@ async fn renamed_titles_survive_updates_forks_and_restart() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: Vec::new(),
             isolation: Isolation::Local,
@@ -2109,6 +2111,7 @@ async fn remembered_settings_drop_per_model_choices_for_the_next_task() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: vec![],
             isolation: Isolation::Local,
@@ -2144,6 +2147,7 @@ async fn thinking_levels_are_remembered_per_provider_and_model() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: vec![],
             isolation: Isolation::Local,
@@ -2411,6 +2415,7 @@ async fn unreported_model_switch_does_not_cache_the_previous_models_levels() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: vec![],
             isolation: Isolation::Local,
@@ -2472,6 +2477,7 @@ async fn reported_levels_refresh_even_without_a_model_option() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: vec![],
             isolation: Isolation::Local,
@@ -3268,6 +3274,7 @@ async fn a_background_task_is_stopped_on_its_own() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: Vec::new(),
             isolation: Isolation::Local,
@@ -3472,6 +3479,7 @@ async fn config_choice_shows_before_the_agent_answers() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: vec![],
             isolation: Isolation::Local,
@@ -4022,6 +4030,7 @@ async fn attention_finished_not_cancelled() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: Vec::new(),
             isolation: Isolation::Local,
@@ -4146,6 +4155,7 @@ async fn attention_not_emitted_on_restore() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: Vec::new(),
             isolation: Isolation::Local,
@@ -4209,6 +4219,7 @@ async fn per_session_mcp_overrides_filter_session_and_reload_when_idle() {
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "claude".into(),
             config: Vec::new(),
             isolation: Isolation::Local,
@@ -4336,6 +4347,7 @@ async fn copilot_falls_back_to_acp_when_headless_probe_session_or_prompt_fails()
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "copilot".into(),
             config: vec![AgentConfigChoice { id: "context_tier".into(), value: "long_context".into() }],
             isolation: Isolation::Local,
@@ -4360,6 +4372,7 @@ async fn copilot_falls_back_to_acp_when_headless_probe_session_or_prompt_fails()
         .create(NewAgentTask {
             project_root: None,
             prompt: text("again"),
+            instructions: None,
             provider: "copilot".into(),
             config: vec![],
             isolation: Isolation::Local,
@@ -4483,9 +4496,17 @@ fn restrictive_mode_prefers_read_only_variants_before_default() {
             description: None,
             category: Some("mode".into()),
             current: None,
+            default_value: None,
             values: vals
                 .iter()
-                .map(|v| AgentConfigValue { value: (*v).into(), name: (*v).into(), description: None })
+                .map(|v| AgentConfigValue {
+                    value: (*v).into(),
+                    name: (*v).into(),
+                    description: None,
+                    cost_category: None,
+                    usage_multiplier: None,
+                    pricing: None,
+                })
                 .collect(),
             via: AgentConfigVia::Mode,
         }]
@@ -4947,8 +4968,10 @@ async fn argument_store_errors_keep_their_public_error_kinds() {
     let tmp = tempfile::tempdir().unwrap();
     let agents = tmp.path().join("agents");
     let models = agents.join("models.json");
-    let mut mgr = manager(tmp.path(), Arc::new(FakeAgent::default()));
-    Arc::get_mut(&mut mgr.shared).unwrap().paths.custom_agents_dir = Some(agents.clone());
+    // `manager` already points the custom agents directory at `<tmp>/agents` (upstream fixture);
+    // `Shared` is no longer uniquely owned once the model catalogs subscribe to it.
+    let mgr = manager(tmp.path(), Arc::new(FakeAgent::default()));
+    assert_eq!(mgr.shared.paths.custom_agents_dir.as_deref(), Some(agents.as_path()));
     for error in [
         mgr.set_custom_args("unknown", &[]).unwrap_err(),
         set_custom_args_in(&agents, &models, "unknown", &[]).unwrap_err(),

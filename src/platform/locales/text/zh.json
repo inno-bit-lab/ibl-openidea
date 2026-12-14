@@ -5825,7 +5825,6 @@
   "Delete {count} items?": "删除 {count} 个项目？",
   "Delete {count} items (including folder contents)?": "删除 {count} 个项目（包括文件夹内容）？",
   "Items are moved to the Trash.": "项目将被移到回收站。",
-  "Delete Remote Branches": "删除远程分支",
   "Staging State": "暂存状态",
   "Staged Changes": "已暂存的更改",
   "Unstaged Changes": "未暂存的更改",
@@ -6041,7 +6040,6 @@
   "No matching sessions": "没有匹配的会话",
   "Set DEFAULT": "设为默认值",
   "Shallow clone with a history truncated to": "浅克隆，历史记录截断为",
-  "Show History for Selection": "显示所选内容的历史记录",
   "History for Selection": "所选内容的历史记录",
   "Open a file to show the history of its selection": "打开文件以显示所选内容的历史记录",
   "No commits changed these lines": "没有提交更改过这些行",
@@ -6087,7 +6085,7 @@
   "Include ({key})": "包括 ({key})",
   "Exclude ({key})": "排除 ({key})",
   "Restart to apply imported templates, macros, layouts and view options.": "重启以应用导入的模板、宏、布局和视图选项。",
-  "OpenIDEA or JetBrains settings": "OpenIDEA 或 JetBrains 设置",
+  "IBLOpenIdea or JetBrains settings": "IBLOpenIdea 或 JetBrains 设置",
   "Import JetBrains Settings": "导入 JetBrains 设置",
   "Import Settings from JetBrains IDE": "从 JetBrains IDE 导入设置",
   "Import Settings from JetBrains IDE…": "从 JetBrains IDE 导入设置…",
@@ -6199,7 +6197,6 @@
   "Update {displayName}": "更新 {displayName}",
   "Version {latest} is available.": "有新版本 {latest} 可用。",
   "Branch '{name}'": "分支 '{name}'",
-  "Delete the {length} branches '{names}' on the remote? The remote-tracking branches are removed as well.": "是否删除远程上的 {length} 个分支 '{names}'？远程跟踪分支也将被移除。",
   "Pushed {n} commit to {remote}": "已推送 {n} 个提交到 {remote}",
   "Pushed {n} commits to {remote}": "已推送 {n} 个提交到 {remote}",
   "global": "全局",
@@ -8800,5 +8797,6 @@
   "Choose an agent to suggest commit messages in the Commit settings.": "请在“提交”设置中选择用于建议提交消息的智能体。",
   "The agent returned an invalid commit suggestion. Your draft was kept.": "智能体返回的提交建议无效。已保留您的草稿。",
   "The agent could not suggest a commit message: {error}": "智能体无法建议提交消息：{error}",
-  "Type text to search the project": "输入要在项目中搜索的文本"
+  "Filter by Path": "按路径筛选",
+  "File or folder": "文件或文件夹"
 }

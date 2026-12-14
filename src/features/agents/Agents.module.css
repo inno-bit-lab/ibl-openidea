@@ -39,7 +39,7 @@
   height: 28px;
   border: 1px solid var(--border);
   border-radius: var(--radius-small);
-  background: var(--bg-elevated, var(--bg-panel));
+  background: var(--bg-elev);
   overflow: hidden;
 }
 
@@ -48,7 +48,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   border: 0;
   background: none;
   color: var(--fg-strong);
@@ -89,7 +89,7 @@
 .settingsBtn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   border: 0;
   border-radius: var(--radius-small);
   background: none;

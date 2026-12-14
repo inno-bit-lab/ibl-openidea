@@ -56,6 +56,11 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
   };
 });
 
+// Upstream's store imports `confirm` / `showError` from the dialog module, which loads the whole `@/ui`
+// barrel (about 1.2 s per fresh import). The fork suites below re-import the store after
+// `vi.resetModules()` in every test; none of them opens a dialog.
+vi.mock("@/workbench/messages", () => ({ confirm: vi.fn(async () => true), showError: vi.fn() }));
+
 function task(id: string, status: AgentStatus, updatedMs: number): AgentTask {
   return {
     id,
@@ -674,11 +679,9 @@ describe("fork agent selections and arguments", () => {
     ];
     expect(parseCliArgs(formatCliArgs(args))).toEqual(args);
     expect(parseCliArgs("\"\" ''")).toEqual(["", ""]);
-    expect(presetConfigFor({ model: "m", effort: "xhigh", mode: "read-only" })).toEqual({
-      model: "m",
-      thought_level: "xhigh",
-      mode: "read-only",
-    });
+    // The effort is per model: `draftConfig` resolves it (see "a preset's effort reaches the created task").
+    const fullPreset = { model: "m", effort: "xhigh", mode: "read-only" };
+    expect(presetConfigFor(fullPreset)).toEqual({ model: "m", mode: "read-only" });
     expect(withInjectedInstructions("Fix bug", "")).toBe("Fix bug");
     expect(withInjectedInstructions("Fix bug", "  Run tests.  ")).toBe("Run tests.\n\nFix bug");
   });
@@ -815,6 +818,122 @@ describe("fork agent selections and arguments", () => {
     await refreshProviders();
     expect(argsApi.agentSetArgs).not.toHaveBeenCalled();
     expect(JSON.parse(localStorage.getItem(argsKey)!)).toEqual({ agy: "--keep" });
+  });
+
+  describe("a preset's effort reaches the created task", () => {
+    const option = (id: string, category: string, values: string[], current: string) =>
+      ({
+        id,
+        name: id,
+        description: null,
+        category,
+        current,
+        values: values.map((value) => ({ value, name: value, description: null })),
+        via: "option",
+      }) as AgentConfigOption;
+    // Upstream keeps the effort out of `config`: it is listed per model, with the agent's own option id.
+    const levels = {
+      big: [option("effort", "thought_level", ["low", "high", "max"], "low")],
+      small: [option("effort", "thought_level", ["minimal", "medium"], "minimal")],
+    };
+    const claude = (thoughtLevels?: Record<string, AgentConfigOption[]>): AgentProvider =>
+      ({
+        ...provider("claude"),
+        config: [
+          option("model", "model", ["big", "small"], "big"),
+          option("mode", "mode", ["default", "plan"], "default"),
+        ],
+        thoughtLevels,
+      }) as unknown as AgentProvider;
+    const effortPreset = (id: string, effort: string, model = "big") => ({
+      ...preset(id, "claude"),
+      model,
+      effort,
+      mode: "plan",
+    });
+
+    async function created(steps: (store: typeof import("./store")) => void) {
+      const store = await import("./store");
+      argsApi.agentCreate.mockResolvedValue({ status: "error", error: { kind: "invalid", message: "stop here" } });
+      store.useAgents.setState({
+        providers: [claude(levels)],
+        presets: [effortPreset("high", "high"), effortPreset("plain", "low"), effortPreset("small", "high", "small")],
+        disabledProviders: [],
+        draft: { provider: "claude", config: {}, isolation: "local", base: null },
+      });
+      steps(store);
+      store.updateComposer(store.HOME, { text: "Work" });
+      await expect(store.startTask()).rejects.toThrow("stop here");
+      const request = argsApi.agentCreate.mock.calls.at(-1)![0] as { config: { id: string; value: string }[] };
+      return Object.fromEntries(request.config.map((c) => [c.id, c.value]));
+    }
+
+    it("sends the preset's model, mode and effort under the option id the model lists", async () => {
+      expect(await created((s) => s.applyPreset("high"))).toEqual({ model: "big", mode: "plan", effort: "high" });
+    });
+
+    it("applies the effort once the model's levels arrive after the preset", async () => {
+      const config = await created((s) => {
+        s.useAgents.setState({ providers: [claude()] });
+        s.applyPreset("high");
+        s.useAgents.setState({ providers: [claude(levels)] });
+      });
+      expect(config.effort).toBe("high");
+    });
+
+    it("sends no effort while the model's levels are unknown (known limit, as upstream's picker)", async () => {
+      const config = await created((s) => {
+        s.useAgents.setState({ providers: [claude()] });
+        s.applyPreset("high");
+      });
+      expect(config).toEqual({ model: "big", mode: "plan" });
+    });
+
+    it("applies the effort to the agent's default model when the preset names none", async () => {
+      const config = await created((s) => {
+        s.useAgents.setState({ presets: [effortPreset("default", "max", "")] });
+        s.applyPreset("default");
+      });
+      expect(config).toMatchObject({ model: "big", effort: "max" });
+    });
+
+    it("lets a manual pick win and drops it when another preset of the same agent is applied", async () => {
+      expect(
+        await created((s) => {
+          s.applyPreset("high");
+          s.setDraftOption("effort", "max");
+        }),
+      ).toMatchObject({ effort: "max" });
+      expect(
+        await created((s) => {
+          s.applyPreset("high");
+          s.setDraftOption("effort", "max");
+          s.applyPreset("plain");
+        }),
+      ).toMatchObject({ effort: "low" });
+    });
+
+    it("stops applying the effort once the plain agent is picked again", async () => {
+      const config = await created((s) => {
+        s.applyPreset("high");
+        s.updateDraft({ provider: "claude", presetId: null, config: {} });
+      });
+      // A mode left at the agent's default is not sent.
+      expect(config).toEqual({ model: "big", effort: "low" });
+    });
+
+    it("keeps the model's own level when the model does not offer the preset's effort", async () => {
+      expect(await created((s) => s.applyPreset("small"))).toMatchObject({ model: "small", effort: "minimal" });
+    });
+
+    it("re-applies the edited effort of the active preset when presets are saved", async () => {
+      const config = await created((s) => {
+        s.applyPreset("high");
+        s.setDraftOption("effort", "low");
+        s.savePresets(s.useAgents.getState().presets.map((p) => (p.id === "high" ? { ...p, effort: "max" } : p)));
+      });
+      expect(config.effort).toBe("max");
+    });
   });
 });
 

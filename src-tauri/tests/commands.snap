@@ -6,6 +6,7 @@ agent_base_text                              trusted            project_host bin
 agent_cancel                                 always             project_host bindings sync
 agent_changes                                trusted            project_host bindings async
 agent_commands                               always             project_host bindings async
+agent_complete                               trusted            project_host bindings async
 agent_create                                 trusted            project_host bindings async
 agent_custom_import                          trusted            desktop      bindings sync
 agent_custom_remove                          trusted            desktop      bindings sync
@@ -27,7 +28,7 @@ agent_mcp_set_enabled                        always             project_host bin
 agent_mcp_test                               trusted            project_host bindings async
 agent_probe                                  trusted            project_host bindings async
 agent_prompt                                 trusted            project_host bindings async
-agent_providers                              trusted            project_host bindings sync
+agent_providers                              always             project_host bindings sync
 agent_refresh_models                         trusted            project_host bindings sync
 agent_registry_install                       always             project_host bindings async
 agent_registry_list                          always             project_host bindings async
@@ -37,6 +38,7 @@ agent_respond                                trusted            project_host bin
 agent_rollback                               trusted            project_host bindings async
 agent_rollback_changes                       trusted            project_host bindings async
 agent_send_queued_now                        trusted            project_host bindings sync
+agent_set_args                               always             project_host bindings sync
 agent_set_command                            trusted            project_host bindings sync
 agent_set_config                             trusted            project_host bindings async
 agent_set_env                                trusted            project_host bindings sync
@@ -635,6 +637,7 @@ vcs_file_mode                                trusted            project_host bin
 vcs_git_version                              trusted            project_host bindings async
 vcs_has_hook                                 always             project_host bindings async
 vcs_ignore_blame_revision                    trusted            project_host bindings async
+vcs_ignored                                  always             project_host bindings async
 vcs_init                                     always             project_host bindings async
 vcs_line_hunks                               always             project_host bindings async
 vcs_log                                      always             project_host bindings async

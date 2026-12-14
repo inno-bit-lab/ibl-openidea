@@ -1,27 +1,11 @@
 import { tx } from "@/platform/i18n";
 import { call, commands } from "@/platform/ipc";
 import { useWorkflowSettings } from "@/platform/workflowSettings";
-import {
-  EmptyState,
-  fileIconName,
-  Icon,
-  IconButton,
-  showContextMenu,
-  SplitGroup,
-  SplitHandle,
-  SplitPanel,
-  T,
-  Tabs,
-  type MenuItem,
-} from "@/ui";
+import { EmptyState, IconButton, SplitGroup, SplitHandle, SplitPanel, T, Tabs } from "@/ui";
 import { copySelectionOnKeyDown } from "@/ui/selectableText";
 import { spanStyle } from "@/ui/ansi";
 import clsx from "clsx";
-import { useContext, useEffect, useLayoutEffect, useRef, type MouseEvent as ReactMouseEvent } from "react";
-import type { ChangedFile } from "@/bindings";
-import type { FileTreeNode } from "./fileTree";
-import type { LogChange } from "./logChanges";
-import { KIND_COLOR, baseName, dirName, fileCount, type EffectiveKind } from "./model";
+import { useContext, useEffect, useLayoutEffect, useRef } from "react";
 import { LocalChangesView, StashContent, tabItems, useStashTabCounts } from "./CommitView";
 import styles from "./GitLog.module.css";
 import { WorktreesPanel } from "./gitMenuDialogs";
@@ -300,96 +284,5 @@ function ConsoleView() {
         ))}
       </div>
     </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Log pieces the fork's two-pane Compare Branches editor (CompareBranches.tsx) reuses.
-// Upstream moved them into `./log/*`, where most of them are private.
-// SYNC-TODO(stage1): export DAY, DATE_OPTIONS, FilterButton (log/FilterBar.tsx) and
-// ChangedFileRow (log/CommitDetails.tsx) from their upstream modules, import them in
-// CompareBranches.tsx from there, and drop the copies below.
-
-export { CommitMessage, RefLabels } from "./log/CommitMessage";
-export { GraphCell } from "./log/GraphCell";
-export { commitMenu } from "./log/commitMenu";
-
-export const DAY = 86_400_000;
-
-export const DATE_OPTIONS: { label: string; days: number }[] = [
-  { label: "Last 24 Hours", days: 1 },
-  { label: "Last 7 Days", days: 7 },
-  { label: "Last 30 Days", days: 30 },
-  { label: "Last Year", days: 365 },
-];
-
-export function menuBelow(anchor: HTMLElement | ReactMouseEvent<HTMLElement>, items: MenuItem[]) {
-  const r = ("currentTarget" in anchor ? anchor.currentTarget : anchor).getBoundingClientRect();
-  showContextMenu({ x: r.left, y: r.bottom + 2 }, items);
-}
-
-interface LogFilter {
-  label: string;
-  value: string | null;
-  onOpen: (anchor: HTMLElement) => void;
-  onClear: () => void;
-}
-
-export function FilterButton({ label, value, onOpen, onClear, hidden }: LogFilter & { hidden?: boolean }) {
-  return (
-    <span
-      className={clsx(styles.filterButton, value && styles.filterActive, hidden && styles.filterHidden)}
-      inert={hidden}
-    >
-      <button type="button" className={styles.filterMain} onClick={(e) => onOpen(e.currentTarget)} aria-haspopup="menu">
-        {value ? (
-          <>
-            {tx(label)}: <span className={styles.filterValue}>{value}</span>
-          </>
-        ) : (
-          tx(label)
-        )}
-        {!value && <Icon name="chevron-down" size={12} className={styles.filterChevron} />}
-      </button>
-      {value && (
-        <IconButton
-          type="button"
-          className={styles.filterClear}
-          aria-label={tx`Clear ${tx(label)} filter`}
-          onClick={onClear}
-          icon="close"
-          size="small"
-        />
-      )}
-    </span>
-  );
-}
-
-export function ChangedFileRow({
-  node,
-  flat = false,
-}: {
-  node: FileTreeNode<ChangedFile | LogChange>;
-  flat?: boolean;
-}) {
-  if (!node.file)
-    return (
-      <span className={styles.fileRow}>
-        <Icon name="folder" size={16} className={styles.fileIcon} />
-        <span className={styles.fileName}>{node.name}</span>
-        <span className={styles.fileDir}>{fileCount(node.count)}</span>
-      </span>
-    );
-  const f = node.file;
-  const kind: EffectiveKind = f.kind === "untracked" ? "added" : f.kind;
-  return (
-    <span className={styles.fileRow} title={f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}>
-      <Icon name={fileIconName(node.name)} size={16} className={styles.fileIcon} />
-      <span className={styles.fileName} style={{ color: KIND_COLOR[kind] }}>
-        {node.name}
-      </span>
-      {flat && dirName(f.path) && <span className={styles.fileDir}>{dirName(f.path)}</span>}
-      {f.oldPath && <span className={styles.fileDir}>{tx`renamed from ${baseName(f.oldPath)}`}</span>}
-    </span>
   );
 }

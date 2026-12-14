@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentTask, ProjectInfo } from "@/bindings";
+import type { AgentProvider, AgentTask, ProjectInfo } from "@/bindings";
 import { useProject } from "@/platform/project";
 import { HOME_KEY, SESSION_KIND, TOOL_WINDOW, sessionKey } from "./model";
 import {
@@ -14,6 +14,19 @@ import {
   useAgents,
 } from "./store";
 
+// Fork: `startTask` refuses an agent that is not in the provider list (no fallback agent), so the agents
+// these tests start with (before and after a project transition) are listed.
+const agents = vi.hoisted(() =>
+  ["codex", "current-agent"].map((id) => ({
+    id,
+    name: id,
+    command: id,
+    installed: true,
+    config: [],
+    commands: [],
+    source: { kind: "builtin" },
+  })),
+);
 const backend = vi.hoisted(() => ({
   create: vi.fn(),
   fork: vi.fn(),
@@ -37,7 +50,7 @@ vi.mock("@/platform/ipc", async (original) => ({
     agentCreate: backend.create,
     agentFork: backend.fork,
     agentSubscribe: backend.subscribe,
-    agentProviders: async () => ({ status: "ok", data: [] }),
+    agentProviders: async () => ({ status: "ok", data: agents }),
   },
 }));
 vi.mock("@/workbench/contributions", async (original) => ({
@@ -97,7 +110,7 @@ beforeEach(() => {
     loaded: true,
     tasks: new Map([["source", task("source")]]),
     entries: new Map(),
-    providers: [],
+    providers: agents as unknown as AgentProvider[],
     draft: { provider: "codex", config: {}, isolation: "local", base: "main" },
     history: [],
     composers: new Map(),

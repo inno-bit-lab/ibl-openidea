@@ -52,6 +52,7 @@ import { MessagesHost } from "@/workbench/messages";
 import { registerVcsActions } from "../actions";
 import { branchMenu, inRepo } from "../branchMenu";
 import { VcsDialogHost } from "../dialogs";
+import { registerLogPaneActions } from "../logPaneActions";
 import syncStyles from "../BranchSync.module.css";
 import { BranchesPanel } from "../log/BranchesPanel";
 import { emptyFilters, useGitLog } from "../logStore";
@@ -214,17 +215,18 @@ describe("Git Log branches pane", () => {
   });
 });
 
-// SYNC-TODO(stage1): the fork's multi-repository Branches pane tests below were written for the fork's
-// BranchesPanel in GitLog.tsx (toolbar on every selected branch, Manage Remotes… button, one "Delete
-// Branches" question for a selection). Upstream moved the pane to log/BranchesPanel.tsx and mocks
-// executeAction in this file; port those fork features to log/BranchesPanel.tsx, then re-check these.
+// The fork's multi-repository features of the pane (toolbar on every selected branch, Manage Remotes…,
+// the multi-selection menu with one "Delete Branches" question) run the real actions end to end.
 describe("Git Log branches pane with several repositories", () => {
   const FRONT = "/p/front";
   const BACK = "/p/back";
   let off: () => void = () => {};
 
-  beforeEach(() => {
+  beforeEach(async () => {
     hideContextMenu();
+    // This file mocks executeAction; here the actions run for real (dialogs, Git calls).
+    const actual = await vi.importActual<typeof import("@/platform/actions")>("@/platform/actions");
+    execute.mockImplementation(actual.executeAction);
     off = registerVcsActions();
     setContext("vcsAvailable", true);
     provideNotificationService({ notify: () => {} });
@@ -254,7 +256,10 @@ describe("Git Log branches pane with several repositories", () => {
     });
   });
 
-  afterEach(() => off());
+  afterEach(() => {
+    off();
+    execute.mockReset();
+  });
 
   const renderPane = () =>
     render(
@@ -317,5 +322,40 @@ describe("Git Log branches pane with several repositories", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Remotes…" }));
     expect(await screen.findByRole("dialog", { name: "Git Remotes" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Manage Remotes…" })).toBeInTheDocument();
+  });
+
+  it("offers Manage Remotes… on a repository under Remote", async () => {
+    renderPane();
+    // Each group lists the repositories in order: Local, Remote, Tags.
+    const tree = screen.getByRole("tree", { name: "Branches" });
+    await waitFor(() => expect(within(tree).getAllByText("back")).toHaveLength(3));
+    fireEvent.contextMenu(within(tree).getAllByText("back")[1]!);
+    // Dialogs of earlier tests may still be open: one more must appear.
+    const before = screen.queryAllByRole("dialog", { name: "Git Remotes" }).length;
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Remotes…" }));
+    await waitFor(() => expect(screen.queryAllByRole("dialog", { name: "Git Remotes" })).toHaveLength(before + 1));
+  });
+
+  it("Manage Remotes… in the toolbar opens the selected branch's repository", async () => {
+    renderPane();
+    const back = await selectBothFeatures();
+    fireEvent.mouseDown(back);
+    fireEvent.click(screen.getByRole("button", { name: "Manage Remotes…" }));
+    await waitFor(() => expect(execute).toHaveBeenCalledWith("vcs.manageRemotes", { repo: BACK }));
+  });
+
+  it("New Branch in the toolbar creates the branch in the repository of each selected branch", async () => {
+    const offPane = registerLogPaneActions();
+    renderPane();
+    await selectBothFeatures();
+    fireEvent.click(screen.getByRole("button", { name: "New Branch…" }));
+    await waitFor(() =>
+      expect(execute).toHaveBeenCalledWith("vcs.log.branches.new", [
+        expect.objectContaining({ ref: "feature", repo: FRONT }),
+        expect.objectContaining({ ref: "feature", repo: BACK }),
+      ]),
+    );
+    expect(await screen.findByLabelText(/in 2 repositories/)).toBeInTheDocument();
+    offPane();
   });
 });

@@ -2752,7 +2752,7 @@ impl Task {
                         }
                     }
                 }
-                let mut guard = RollbackGuard { task: &**self, settled: false };
+                let mut guard = RollbackGuard { task: self, settled: false };
                 match peer.request::<_, Value>("_openidea/rollback", params, None).await {
                     Ok(_) => {
                         guard.settled = true;
@@ -3580,6 +3580,7 @@ async fn ask(
                 description: None,
                 category: Some(choice.id.clone()),
                 current: None,
+                default_value: None,
                 values: Vec::new(),
                 via: AgentConfigVia::Option,
             });

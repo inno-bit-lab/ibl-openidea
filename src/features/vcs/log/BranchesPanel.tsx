@@ -14,7 +14,7 @@ import {
   isFavoriteBranch,
   type BranchTreeNode,
 } from "../branches";
-import { branchMenu, inRepo, tagMenu } from "../branchMenu";
+import { branchMenu, inRepo, selectedBranchesMenu, tagMenu } from "../branchMenu";
 import { canDeleteBranch, loadFavoriteBranches, useFavoriteBranches } from "../branchOps";
 import { BranchSync } from "../BranchSync";
 import styles from "../GitLog.module.css";
@@ -166,14 +166,21 @@ export function BranchesPanel() {
         <IconButton icon="chevron-left" title="Hide Branches" size="small" action="vcs.log.showBranches" />
         {!readOnly && (
           <>
-            <IconButton icon="plus" title="New Branch…" size="small" action="vcs.log.branches.new" actionArg={target} />
+            {/* New Branch and Update act on every selected branch, each in its own repository. */}
+            <IconButton
+              icon="plus"
+              title="New Branch…"
+              size="small"
+              action="vcs.log.branches.new"
+              actionArg={targets}
+            />
             <IconButton
               icon="git-pull"
               size="small"
               title="Update Selected"
               action="vcs.log.branches.update"
-              actionArg={target}
-              disabled={!canUpdateBranch(target ?? null)}
+              actionArg={targets}
+              disabled={!canUpdateBranch(targets)}
             />
             <IconButton
               icon="trash"
@@ -201,6 +208,13 @@ export function BranchesPanel() {
               disabled={!target?.branch}
             />
             <IconButton icon="git-fetch" title="Fetch" size="small" action="vcs.fetch" />
+            <IconButton
+              icon="web"
+              title="Manage Remotes…"
+              size="small"
+              action="vcs.manageRemotes"
+              actionArg={target?.repo ? { repo: target.repo } : undefined}
+            />
           </>
         )}
         <IconButton
@@ -271,6 +285,18 @@ export function BranchesPanel() {
             // The menu acts on the whole selection when the right-clicked branch is part of it.
             const picked: BranchTarget[] =
               n && selected.has(n.key) ? targets : n?.ref ? [{ ref: n.ref, branch: n.branch, repo: n.repo }] : [];
+            // Several selected branches (in one or more repositories): each entry acts on every one, in its repository.
+            if (picked.filter((t) => t.branch).length > 1) {
+              e.preventDefault();
+              showContextMenu(e, selectedBranchesMenu(picked));
+              return;
+            }
+            // A repository under Remote: Manage Remotes… of that repository.
+            if (n?.kind === "repository" && n.repo && n.key.startsWith("g:remote:")) {
+              e.preventDefault();
+              showContextMenu(e, [{ kind: "action", action: "vcs.manageRemotes", arg: { repo: n.repo } }]);
+              return;
+            }
             const menu = n?.branch
               ? branchMenu(
                   n.branch,

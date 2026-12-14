@@ -31,6 +31,7 @@ import {
   Tree,
   showContextMenu,
   tooltipAttrs,
+  type MenuItem,
 } from "@/ui";
 import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
 import { compareBranchesInput, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
@@ -45,22 +46,21 @@ import { commitKey, commitRepo, graphCommit, mergeRepoLogs, type RepoCommit } fr
 import { cherryPick, showCompareRevisions } from "./operations";
 import { errorMessage } from "./ops";
 import { currentRepo, repoName, repoOf, useVcs } from "./store";
-import {
-  ChangedFileRow,
-  CommitMessage,
-  commitMenu,
-  DATE_OPTIONS,
-  DAY,
-  FilterButton,
-  GraphCell,
-  menuBelow,
-  RefLabels,
-} from "./GitLog";
+import { ChangedFileRow } from "./log/CommitDetails";
+import { CommitMessage, RefLabels } from "./log/CommitMessage";
+import { commitMenu } from "./log/commitMenu";
+import { DATE_OPTIONS, DAY, FilterButton } from "./log/FilterBar";
+import { GraphCell } from "./log/GraphCell";
 import styles from "./common.module.css";
 import logStyles from "./GitLog.module.css";
 import { tx } from "@/platform/i18n";
 
 const LIMIT = 2000;
+/** A filter button's menu, under it (the Git log uses an anchored dropdown; these panes keep a context menu). */
+function menuBelow(anchor: HTMLElement, items: MenuItem[]) {
+  const r = anchor.getBoundingClientRect();
+  showContextMenu({ x: r.left, y: r.bottom + 2 }, items);
+}
 const COMPARE_LIMIT = 500;
 
 /** Commits reachable from `to` but not from `from` (git's `from..to`), computed by git, unbounded by any window. */

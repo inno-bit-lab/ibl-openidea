@@ -1749,7 +1749,7 @@ mod tests {
         std::fs::write(dir.path().join("extra-args.json"), bad).unwrap();
         write_agent(dir.path(), "codex", "extra_args = [\"--one\"]\n");
         let before = files(dir.path());
-        assert!(load(Some(dir.path())).iter().any(|s| s.id == "claude"));
+        assert!(load(Some(dir.path()), None).iter().any(|s| s.id == "claude"));
         let error = set_custom_args(dir.path(), "claude", &["--x".into()]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         let error = set_custom_args(dir.path(), "unknown-provider", &[]).unwrap_err();

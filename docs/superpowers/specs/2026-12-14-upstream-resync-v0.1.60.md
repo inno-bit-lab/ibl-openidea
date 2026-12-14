@@ -162,4 +162,23 @@ Still open:
 
 ## 6. Stage log
 
-Empty until stage 1.
+### Stage 1: upstream v0.1.47
+
+Merge commit `8150ea97`: 118 conflicting files. Twenty-five were mechanical, and three resolvers worked through the other 93 on disjoint sets (VCS, other frontend, backend with agents). Before the merge commit, the token guard and the "only fork files differ from v0.1.47" check both passed.
+
+Follow-up work on the same branch:
+
+- **Build.** `cargo check --workspace --all-targets` is clean. The fork initializers were adapted to upstream's new fields, and the fork's deploy `lstat` and `remove_empty_dir` were extended to upstream's FTP backend. `src/bindings.ts` was regenerated and has `agentComplete`, `agentSetArgs` and `vcsIgnored` again. `pnpm typecheck` is clean.
+- **Branches pane.** The GitLog split dropped three fork features, which were ported onto upstream's `log/BranchesPanel.tsx`: New Branch and Update on every selected branch, the Manage Remotes… button, and the multi-selection menu.
+- **Generate Commit Message.** Upstream's action is hidden. The fork's Suggest is the only entry point.
+- **Italian.** The catalogs have every key of stage 1: 80 keyed and 3,454 text entries were added, and stale entries were dropped. Upstream text catalogs in other languages had their brand keys renamed to IBLOpenIdea, and entries for strings the fork replaced were removed. The locale tests pass.
+
+Parity notes and decisions:
+
+- **History for Selection.** The fork version stays. Upstream adds a backend `git log -L` that follows renames, a "Local Changes" row and an editor tab. The fork has client-side block tracking, a "Changes only" filter, a comparison of two revisions and real line numbers. Upstream's search keywords were added to the fork action. Open question for the owner: should the fork version also follow renames?
+- **Generate Commit Message.** The fork's Suggest stays. Upstream runs a short real agent task that is deleted afterwards. The fork uses a throwaway read-only session, the light Pi profile and the Restricted Mode cancel.
+- **Push from one repository of several.** Upstream's dialog, restricted to that repository, now with the fork's "Set upstream" checkbox on top (owner, 2026-12-14).
+- **Show Diff with Working Tree and Show Diff Between Branches.** These now use upstream's Compare tool window and comparison windows instead of the fork dialogs (owner, 2026-12-14).
+- **Update of the current branch.** This now goes through upstream's `vcs.update` action, with the same effect (owner, 2026-12-14).
+- **Worktrees panel.** Upstream's tree of every repository's worktrees replaces the fork's repository picker.
+- **Process tree.** The fork's Windows job object and upstream's process-group and `taskkill` kill both remain, in `claude/cli.rs` and `ide-jsonrpc`. Folding them into one is left for a later tidy-up.

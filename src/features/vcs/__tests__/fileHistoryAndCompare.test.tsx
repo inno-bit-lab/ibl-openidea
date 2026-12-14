@@ -9,6 +9,7 @@ const vcsCommitsChanges = vi.fn();
 const vcsConfigGet = vi.fn();
 const vcsDiffWithWorktree = vi.fn();
 const vcsDiffRevisions = vi.fn();
+const windowOpenComparison = vi.fn();
 const fsReadText = vi.fn();
 const editor = vi.hoisted(() => ({ current: undefined as { openInput: (...args: unknown[]) => unknown } | undefined }));
 
@@ -26,6 +27,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsConfigGet: (repo: string | null, key: string) => vcsConfigGet(repo, key),
       vcsDiffWithWorktree: (repo: string | null, rev: string) => vcsDiffWithWorktree(repo, rev),
       vcsDiffRevisions: (repo: string | null, from: string, to: string) => vcsDiffRevisions(repo, from, to),
+      windowOpenComparison: (comparison: unknown, background: unknown) => windowOpenComparison(comparison, background),
       fsReadText: (path: string) => fsReadText(path),
     },
   };
@@ -82,6 +84,7 @@ import { ContextMenuHost, hideContextMenu } from "@/ui/Menu";
 import { commonBranchMenu, selectedBranchesMenu } from "../branchMenu";
 import { CompareBranchesEditor, showCompareBranches } from "../CompareBranches";
 import { compareBranchesInput, compareBranchesTitle } from "../compareBranchesKind";
+import { useCompareTool } from "../compareTool";
 import { VcsDialogHost } from "../dialogs";
 import { computeGraph } from "../graph";
 import { commitKey } from "../multiRoot";
@@ -362,6 +365,12 @@ describe("CompareBranchesEditor", () => {
     expect(item).toBeDefined();
     (item as { run: () => void }).run();
   };
+  /** Comparison windows asked for: repository, from and to revision. */
+  const comparisons = () =>
+    windowOpenComparison.mock.calls.map(([c]) => {
+      const { repo, from, to } = c as { repo: string; from: { rev: string }; to: { rev: string } | null };
+      return [repo, from.rev, to?.rev ?? null];
+    });
   const closeDialogs = (name: string) => {
     for (const d of screen.queryAllByRole("dialog", { name }))
       fireEvent.click(within(d).getAllByRole("button", { name: "Close" })[0]!);
@@ -374,6 +383,7 @@ describe("CompareBranchesEditor", () => {
     vcsConfigGet.mockReset().mockResolvedValue({ status: "ok", data: "alice@example.com" });
     vcsDiffWithWorktree.mockReset().mockResolvedValue({ status: "ok", data: [] });
     vcsDiffRevisions.mockReset().mockResolvedValue({ status: "ok", data: [] });
+    windowOpenComparison.mockReset().mockResolvedValue({ status: "ok", data: null });
     vi.mocked(computeGraph).mockClear();
     useVcs.setState({
       branches: [
@@ -544,8 +554,9 @@ describe("CompareBranchesEditor", () => {
       </>,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Show Diff Between Branches" }));
+    // Upstream's comparison window (taken in the resync), one per compared repository.
     await waitFor(() =>
-      expect(vcsDiffRevisions.mock.calls).toEqual([
+      expect(comparisons()).toEqual([
         ["/p/a", "develop", "HEAD"],
         ["/p/b", "develop", "HEAD"],
       ]),
@@ -599,15 +610,19 @@ describe("CompareBranchesEditor", () => {
     expect(vcsLog).toHaveBeenCalledWith(a, expect.objectContaining({ range: "HEAD..develop" }));
     closeDialogs("Compare: develop and main");
 
-    // Each selected branch against the working tree of its own repository.
+    // Each selected branch against the working tree of its own repository: the selected repository's
+    // in upstream's Compare tool window, another one's in a comparison window of that repository.
     run(items, "Show Diff with Working Tree");
-    await waitFor(() =>
-      expect(vcsDiffWithWorktree.mock.calls).toEqual([
-        [a, "develop"],
-        [b, "develop"],
-      ]),
-    );
-    closeDialogs("Changes between develop and Local Working Tree");
+    await waitFor(() => expect(comparisons()).toEqual([[b, "develop", null]]));
+    expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "develop" }, to: null });
+    useCompareTool.getState().close();
+
+    // Two branches of the selected repository: the second does not replace the first.
+    windowOpenComparison.mockClear();
+    run(selectedBranchesMenu([develop(a), develop(a, "feature")]), "Show Diff with Working Tree");
+    await waitFor(() => expect(comparisons()).toEqual([[a, "feature", null]]));
+    expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "develop" }, to: null });
+    useCompareTool.getState().close();
   });
 
   it("keeps identical SHAs distinct across Compare repositories", async () => {

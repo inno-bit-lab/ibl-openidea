@@ -46,7 +46,7 @@ function deps(counts: number[] | "pending", limitHit = false): FindDeps {
 }
 
 async function show(d: FindDeps) {
-  act(() => void openInFindWindow(query, "Find 'order'", null, d));
+  act(() => void openInFindWindow(query, "Find 'order'", { deps: d }));
   render(<FindToolWindow />);
   await act(() => new Promise((r) => setTimeout(r, 50)));
 }

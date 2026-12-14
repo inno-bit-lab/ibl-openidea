@@ -725,7 +725,7 @@
   flex: none;
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 4px 10px;
   border-bottom: 1px solid var(--border);
   font-family: var(--font-mono);
@@ -735,7 +735,7 @@
 .selectionSideHeader {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -746,7 +746,7 @@
   height: 30px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 0 10px;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
@@ -762,7 +762,7 @@
   height: 22px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 0 10px;
   border-bottom: 1px solid var(--border);
   color: var(--fg-subtle);
@@ -779,7 +779,7 @@
   height: 22px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 0 10px;
   font-size: var(--fs-ui);
   white-space: nowrap;
@@ -864,7 +864,7 @@
   min-height: 26px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 2px 10px;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);

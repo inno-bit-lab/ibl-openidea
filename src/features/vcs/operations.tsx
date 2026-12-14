@@ -548,10 +548,12 @@ export function showFileAtRevision(commit: Commit, target: string, external = fa
 /**
  * Files that differ between `rev` (a commit or branch) and the working tree, in the Compare
  * tool window. Another repository than the selected one (`repo`, from the multi-repository
- * Branches popup) is compared in a comparison window of its own.
+ * Branches popup) is compared in a comparison window of its own; so is any one with `ownWindow`
+ * (one of several branches compared at once, which the single tool window cannot hold).
  */
-export function showDiffWithWorkingTree(rev: string, label = rev, repo?: string) {
-  if (repo && repo !== currentRepo()) return showComparison({ rev, label }, null, undefined, repo);
+export function showDiffWithWorkingTree(rev: string, label = rev, repo?: string, ownWindow = false) {
+  if (ownWindow || (repo && repo !== currentRepo()))
+    return showComparison({ rev, label }, null, undefined, repo ?? currentRepo());
   showWorktreeComparison(rev, label);
 }
 

@@ -32,7 +32,6 @@ import {
 import { showDiffWithWorkingTree } from "./operations";
 import type { CommonBranch } from "./repoBranches";
 import { runRemote, saveAll } from "./ops";
-import { showUpdateDialog } from "./remoteUi";
 import { currentRepo, focusRepo, useVcs } from "./store";
 import { tx } from "@/platform/i18n";
 
@@ -81,7 +80,7 @@ export function branchMenu(
     return [
       { label: tx`New Branch from '${b.name}'…`, icon: "branch", run: run(() => newBranch()) },
       { kind: "separator" },
-      { label: "Update", icon: "git-pull", run: run(() => showUpdateDialog({ repo: currentRepo() })) },
+      { label: "Update", icon: "git-pull", run: run(() => executeAction("vcs.update", { repo: currentRepo() })) },
       { label: "Push…", icon: "git-push", run: run(() => executeAction("vcs.push", { repo: currentRepo() })) },
       { kind: "separator" },
       { label: "Rename…", run: run(() => renameBranch(b)) },
@@ -193,7 +192,7 @@ export function commonBranchMenu(b: CommonBranch, roots: readonly string[], done
  * repositories: each acts on every selected branch in its own repository.
  */
 export function selectedBranchesMenu(
-  targets: readonly { branch?: Branch; repo?: string }[],
+  targets: readonly { ref?: string; branch?: Branch; repo?: string }[],
   done: () => void = () => {},
 ): MenuItem[] {
   const run = (fn: () => unknown) => () => {
@@ -229,7 +228,11 @@ export function selectedBranchesMenu(
       : []),
     {
       label: "Show Diff with Working Tree",
-      run: run(() => list.forEach((t) => showDiffWithWorkingTree(t.branch.name, t.branch.name, t.repo ?? undefined))),
+      // The first one in the Compare tool window (when it is in the selected repository), every other
+      // one in a comparison window of its own, so none replaces another.
+      run: run(() =>
+        list.forEach((t, i) => showDiffWithWorkingTree(t.branch.name, t.branch.name, t.repo ?? undefined, i > 0)),
+      ),
     },
     { kind: "separator" },
     {
@@ -237,7 +240,8 @@ export function selectedBranchesMenu(
       danger: true,
       icon: "trash",
       disabled: allCurrent,
-      run: run(() => deleteBranches(list)),
+      // The whole selection: deleteBranches itself skips tags, groups and current branches.
+      run: run(() => deleteBranches(targets)),
     },
   ];
 }

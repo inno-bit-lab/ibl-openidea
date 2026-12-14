@@ -1334,10 +1334,8 @@ export function CommitMessageField({
           disabled={restricted || !included || suggesting}
           onClick={() => void suggest()}
         />
-        {/* SYNC-TODO(stage1): the fork's Suggest above is the active entry point; upstream's
-            "Generate Commit Message with Agent" slot item is left out of this bar (no duplicate
-            button) until the owner picks one. Other contributions to the slot still show. */}
-        <CommitMessageActions exclude={GENERATE_COMMIT_MESSAGE} />
+        {/* Plugin contributions to the slot; upstream's agent button is not registered (Suggest above does that job). */}
+        <CommitMessageActions />
         <span className={styles.grow} />
         {tooLong && (
           <span className={clsx(styles.lineLen, styles.lineLenWarn)} title={tx("Subject line length")}>
@@ -1447,17 +1445,14 @@ export function CommitMessageField({
   );
 }
 
-/** Upstream's agent action in the `commitMessage` slot; the fork's Suggest button does the same job. */
-const GENERATE_COMMIT_MESSAGE = "agents.generateCommitMessage";
-
-/** Actions contributed above the message (a plugin's `commit.message` menu items), but `exclude`. */
-function CommitMessageActions({ exclude }: { exclude?: string } = {}) {
+/** Actions contributed above the message (a plugin's `commit.message` menu items). */
+function CommitMessageActions() {
   const items = useMenuSlotItems((s) => s.slots.commitMessage);
   useContextKeys();
   return (
     <>
       {(items ?? [])
-        .filter((i) => i.action !== exclude && evaluateWhen(i.when ?? undefined))
+        .filter((i) => evaluateWhen(i.when ?? undefined))
         .map((i) => (
           <IconButton key={i.action} icon={i.icon ?? "plugin"} action={i.action} actionArg={i.arg} size="small" />
         ))}

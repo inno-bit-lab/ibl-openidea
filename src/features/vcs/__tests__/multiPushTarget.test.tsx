@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { RemoteOp } from "@/bindings";
 
 const mocks = vi.hoisted(() => ({
   ops: [] as Array<{ repo: string | null; op: RemoteOp }>,
   failing: new Set<string>(),
   upToDate: new Set<string>(),
+  untracked: new Set<string>(),
   changes: vi.fn(),
   ask: vi.fn(),
 }));
@@ -31,7 +32,15 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
     commands: {
       ...real.commands,
       vcsBranchInfo: (repo: string) =>
-        ok({ head: "feat-x", headCommit: "c1", upstream: "origin/feat-x", ahead: 1, behind: 0, operation: null, repo }),
+        ok({
+          head: "feat-x",
+          headCommit: "c1",
+          upstream: mocks.untracked.has(repo) ? null : "origin/feat-x",
+          ahead: 1,
+          behind: 0,
+          operation: null,
+          repo,
+        }),
       vcsRemotes: (repo: string) => ok(repo === "/p/b" ? [remote("origin"), remote("fork")] : [remote("origin")]),
       vcsLog: (repo: string) =>
         ok(
@@ -82,6 +91,7 @@ beforeEach(() => {
   mocks.ops = [];
   mocks.failing = new Set();
   mocks.upToDate = new Set();
+  mocks.untracked = new Set();
   mocks.changes.mockReset();
   mocks.ask.mockReset();
   mocks.ask.mockResolvedValue({ button: "force", checked: false });
@@ -262,4 +272,65 @@ it("does not ask without Force", async () => {
 
   await waitFor(() => expect(mocks.ops).toHaveLength(3));
   expect(mocks.ask).not.toHaveBeenCalled();
+});
+
+/** The Set upstream checkbox of one repository's row, found from its target branch field. */
+const setUpstreamOf = (name: string) =>
+  within(screen.getByRole("textbox", { name: `Target branch of ${name}` }).parentElement!).getByRole("checkbox", {
+    name: "Set upstream",
+  });
+
+it("offers Set upstream for the one repository Push was invoked from, off for a tracked branch", async () => {
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog({ repo: "/p/b" }));
+
+  await screen.findByRole("textbox", { name: "Target branch of b" });
+  expect(screen.getAllByRole("checkbox", { name: "Set upstream" })).toHaveLength(1);
+  const box = setUpstreamOf("b");
+  expect(box).not.toBeChecked();
+  expect(box).toBeEnabled();
+
+  fireEvent.click(box);
+  expect(box).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await waitFor(() => expect(mocks.ops).toHaveLength(1));
+  expect(mocks.ops[0]).toEqual({
+    repo: "/p/b",
+    op: { op: "push", force_with_lease: false, set_upstream: true, tags: null, no_verify: false },
+  });
+});
+
+it("sends Set upstream with a retargeted push of the one row it is checked in", async () => {
+  await openPushDialog();
+  for (const name of ["a", "b"])
+    fireEvent.change(screen.getByRole("textbox", { name: `Target branch of ${name}` }), {
+      target: { value: "renamed" },
+    });
+  fireEvent.click(setUpstreamOf("a"));
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+
+  await waitFor(() => expect(mocks.ops).toHaveLength(3));
+  const setUpstream = mocks.ops.map(({ repo, op }) => [repo, op.op, "set_upstream" in op ? op.set_upstream : null]);
+  expect(setUpstream).toEqual([
+    ["/p/a", "pushBranch", true],
+    ["/p/b", "pushBranch", false],
+    ["/p/c", "push", false],
+  ]);
+  expect(mocks.ops[0]?.op).toMatchObject({ op: "pushBranch", branch: "feat-x", target: "renamed" });
+});
+
+it("always sets the upstream of a branch that has none, even pushed to another target", async () => {
+  mocks.untracked.add("/p/b");
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog({ repo: "/p/b" }));
+
+  const target = await screen.findByRole("textbox", { name: "Target branch of b" });
+  const box = setUpstreamOf("b");
+  expect(box).toBeChecked();
+  expect(box).toBeDisabled();
+  fireEvent.change(target, { target: { value: "elsewhere" } });
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+
+  await waitFor(() => expect(mocks.ops).toHaveLength(1));
+  expect(mocks.ops[0]?.op).toMatchObject({ op: "pushBranch", target: "elsewhere", set_upstream: true });
 });

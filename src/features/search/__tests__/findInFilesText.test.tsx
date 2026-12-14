@@ -55,7 +55,14 @@ beforeEach(() => {
   localStorage.clear();
   mode = { kind: "files", counts: [], limitHit: false };
   // The popup keeps the last search text: each test starts from an empty field.
-  useFindPopup.setState({ pattern: "", pinned: false, maskEnabled: false, context: "any", replacement: "" });
+  useFindPopup.setState({
+    pattern: "",
+    pinned: false,
+    maskEnabled: false,
+    context: "any",
+    replacement: "",
+    caseSensitive: false,
+  });
 });
 
 afterEach(() => {
@@ -87,31 +94,40 @@ describe("Find in Files text in Italian", () => {
     await setLocale("en");
   });
 
+  // Upstream's layout (v0.1.47): the header shows a spinner and the match count only; why nothing
+  // is listed is the empty text of the results list.
   it("asks for text while the field is empty", async () => {
     await find();
-    expect(screen.getByText("Digita il testo da cercare nel progetto")).toBeInTheDocument();
-    expect(screen.queryByText("Type text to search the project")).toBeNull();
+    expect(screen.getByText("Digita la query di ricerca per cercare nei file")).toBeInTheDocument();
+    expect(screen.queryByText("Type search query to find in files")).toBeNull();
   });
 
-  it("shows a running search in the header and in the list", async () => {
+  it("shows a running search in the list", async () => {
     mode = { kind: "pending" };
     await find("order");
-    expect(screen.getAllByText("Ricerca in corso…")).toHaveLength(2);
+    expect(screen.getAllByText("Ricerca in corso…")).toHaveLength(1);
     expect(screen.queryByText("Searching…")).toBeNull();
   });
 
-  it("names an invalid pattern and keeps the error of the search engine as written", async () => {
+  it("keeps the error of the search engine as written for an invalid pattern", async () => {
     mode = { kind: "invalid", message: "Unclosed group near index 1" };
     await find("(order");
-    expect(screen.getByText("Modello non valido")).toBeInTheDocument();
     expect(screen.queryByText("Invalid pattern")).toBeNull();
-    expect(screen.getAllByText("Unclosed group near index 1").length).toBeGreaterThan(0);
+    // Under the field and in the results list.
+    expect(screen.getAllByText("Unclosed group near index 1")).toHaveLength(2);
   });
 
   it("says when nothing was found", async () => {
     await find("order");
-    expect(screen.getByText("Nessuna corrispondenza")).toBeInTheDocument();
     expect(screen.getByText("Nessun elemento trovato")).toBeInTheDocument();
+    expect(screen.queryByText("Nothing found")).toBeNull();
+  });
+
+  it("names the search options used when nothing was found", async () => {
+    useFindPopup.setState({ caseSensitive: true });
+    await find("order");
+    expect(screen.getByText("Opzione di ricerca usata: Maiuscole/minuscole")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancella opzione" })).toBeInTheDocument();
   });
 
   it.each(SUMMARIES)("summarizes $counts (limit hit: $limitHit) as $italian", async ({ counts, limitHit, italian }) => {

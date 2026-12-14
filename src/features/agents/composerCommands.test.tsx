@@ -71,8 +71,12 @@ vi.mock("@tauri-apps/api/webview", () => ({
   }),
 }));
 const invokeLocal = vi.fn();
+// `@tauri-apps/api/core` is an alias of this module (vite.config.ts): this mock is the one that applies.
 vi.mock("@/platform/tauriCore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/platform/tauriCore")>()),
+  Channel: class {
+    onmessage?: unknown;
+  },
   invokeLocal: (cmd: string, args: unknown) => invokeLocal(cmd, args),
 }));
 
@@ -589,7 +593,7 @@ describe("agent preferences and presets", () => {
     render(<HomeEditor />);
     fireEvent.click(screen.getByRole("button", { name: "Agent" }));
     fireEvent.click(screen.getByRole("option", { name: "Italian" }));
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Fix the login bug" } });
+    typeIn(screen.getByRole("textbox"), "Fix the login bug");
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     await waitFor(() => expect(agentCreate).toHaveBeenCalledOnce());
     expect(agentCreate.mock.calls[0]![0]).toMatchObject({
@@ -621,7 +625,7 @@ describe("agent preferences and presets", () => {
     agentCommands.mockResolvedValue({ status: "ok", data: [] });
     useAgents.setState({ disabledProviders: ["claude"] });
     render(<HomeEditor />);
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Fix a bug" } });
+    typeIn(screen.getByRole("textbox"), "Fix a bug");
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(agentCreate).not.toHaveBeenCalled();
@@ -632,7 +636,7 @@ describe("agent preferences and presets", () => {
     useAgents.setState({ draft: { ...useAgents.getState().draft, provider: "antigravity-acp", presetId: null } });
     render(<HomeEditor />);
     expect(screen.getByRole("button", { name: "Agent" })).toHaveTextContent("antigravity-acp");
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Fix a bug" } });
+    typeIn(screen.getByRole("textbox"), "Fix a bug");
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(agentCreate).not.toHaveBeenCalled();
@@ -647,7 +651,7 @@ describe("agent preferences and presets", () => {
     });
     render(<HomeEditor />);
     expect(screen.getByRole("button", { name: "Agent" })).toHaveTextContent("Italian");
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Fix a bug" } });
+    typeIn(screen.getByRole("textbox"), "Fix a bug");
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(agentCreate).not.toHaveBeenCalled();
@@ -692,6 +696,37 @@ describe("agent preferences and presets", () => {
     view.rerender(<ManagePresetsDialog open={false} onClose={() => {}} />);
     view.rerender(<ManagePresetsDialog open onClose={() => {}} />);
     expect(screen.getByLabelText("Name")).toHaveValue("Italian");
+  });
+
+  it("offers the efforts the preset's model lists per model", () => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    const option = (id: string, category: string, values: string[]) => ({
+      id,
+      name: id,
+      description: null,
+      category,
+      current: values[0]!,
+      values: values.map((value) => ({ value, name: value, description: null })),
+      via: "option" as const,
+    });
+    useAgents.setState({
+      providers: [
+        {
+          ...claude,
+          config: [option("model", "model", ["big", "small"])],
+          thoughtLevels: { big: [option("effort", "thought_level", ["low", "max"])] },
+        },
+      ],
+      presets: [{ ...italianPreset, model: "big" }],
+    });
+    render(<ManagePresetsDialog open onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Preset Effort" }));
+    const menu = screen.getAllByRole("listbox").at(-1)!;
+    expect(
+      within(menu)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual(["Default", "low", "max"]);
   });
 
   it("reopens Manage Presets only for a new catalog request", async () => {
@@ -797,11 +832,12 @@ describe("review regressions: transient presets and provider loading", () => {
   ])(
     "waits for the provider response before classifying a missing agent ($missing)",
     async ({ providers, missing }) => {
-      let resolveProviders!: (result: { status: "ok"; data: AgentProvider[] }) => void;
+      // Upstream's New Task page also asks for the providers when it mounts: every request waits.
+      const resolvers: ((result: { status: "ok"; data: AgentProvider[] }) => void)[] = [];
       agentProviders.mockImplementation(
         () =>
           new Promise((resolve) => {
-            resolveProviders = resolve;
+            resolvers.push(resolve);
           }),
       );
       useAgents.setState({ providers: [], providersLoaded: false });
@@ -815,7 +851,7 @@ describe("review regressions: transient presets and provider loading", () => {
       expect(screen.queryByText("Not installed")).toBeNull();
       fireEvent.keyDown(document, { key: "Escape" });
       await act(async () => {
-        resolveProviders({ status: "ok", data: providers });
+        for (const resolve of resolvers) resolve({ status: "ok", data: providers });
         await loading;
       });
       if (missing) expect(screen.getByText("Not installed")).toBeInTheDocument();

@@ -281,6 +281,13 @@ const PUSH_DIALOG_MAX_HEIGHT = 720;
 const PUSH_DIALOG_WIDTH = 960;
 const PUSH_SPLIT_KEY = "openidea.vcs.pushSides";
 
+/** What the user changed in one repository's row of the multi-repository Push tree. */
+interface PushRowEdit {
+  remote?: string;
+  target?: string;
+  setUpstream?: boolean;
+}
+
 interface MultiPushDialogProps {
   /** Push… from one repository: only it, checked. */
   only?: string;
@@ -312,8 +319,8 @@ function MultiPushDialog({ only, subset, onClose }: MultiPushDialogProps) {
   const hasHook = usePrePushHook(roots);
   const [runHooks, setRunHooks] = useState(true);
   const [remotesOf, setRemotesOf] = useState<Record<string, string[]>>({});
-  const [edits, setEdits] = useState<Record<string, { remote?: string; target?: string }>>({});
-  const edit = (root: string, change: { remote?: string; target?: string }) =>
+  const [edits, setEdits] = useState<Record<string, PushRowEdit>>({});
+  const edit = (root: string, change: PushRowEdit) =>
     setEdits((prev) => ({ ...prev, [root]: { ...prev[root], ...change } }));
 
   useEffect(() => {
@@ -376,13 +383,15 @@ function MultiPushDialog({ only, subset, onClose }: MultiPushDialogProps) {
     );
   };
   const targetNameOf = (r: RepoPush) => edits[r.root]?.target?.trim() || targetOf(r);
+  // Like the single-repository dialog: on for a branch without upstream (always), off otherwise.
+  const setUpstreamOf = (r: RepoPush) => edits[r.root]?.setUpstream ?? !r.branch.upstream;
   const choiceOf = (r: RepoPush, tags: PushTags | null): PushChoice => ({
     head: r.branch.head!,
     tracked: r.branch.upstream,
     remote: edits[r.root]?.remote ?? null,
     target: edits[r.root]?.target ?? "",
     forceWithLease: force && !isProtectedBranch(targetNameOf(r)),
-    setUpstream: false,
+    setUpstream: setUpstreamOf(r),
     tags,
     noVerify: hasHook && !runHooks,
   });
@@ -561,6 +570,9 @@ function MultiPushDialog({ only, subset, onClose }: MultiPushDialogProps) {
                           target={edits[n.repo.root]?.target ?? targetOf(n.repo)}
                           onTarget={(target) => edit(n.repo.root, { target })}
                           changed={pushOperation(choiceOf(n.repo, null)).op === "pushBranch"}
+                          tracked={!!n.repo.branch.upstream}
+                          setUpstream={setUpstreamOf(n.repo)}
+                          onSetUpstream={(setUpstream) => edit(n.repo.root, { setUpstream })}
                           onEnter={() => {
                             if (picked.length) void push();
                           }}
@@ -602,6 +614,10 @@ function PushRowTarget(props: {
   onTarget: (target: string) => void;
   /** Pushed elsewhere than to the upstream: the field is marked so the difference is not missed. */
   changed: boolean;
+  /** The branch has an upstream: Set upstream can be unchecked (a new branch always records it). */
+  tracked: boolean;
+  setUpstream: boolean;
+  onSetUpstream: (setUpstream: boolean) => void;
   onEnter: () => void;
 }) {
   return (
@@ -640,6 +656,13 @@ function PushRowTarget(props: {
           props.onEnter();
         }}
         className={styles.pushRowInput}
+      />
+      <Checkbox
+        checked={props.setUpstream || !props.tracked}
+        disabled={!props.tracked}
+        onChange={props.onSetUpstream}
+        label="Set upstream"
+        className={styles.pushRowUpstream}
       />
     </span>
   );

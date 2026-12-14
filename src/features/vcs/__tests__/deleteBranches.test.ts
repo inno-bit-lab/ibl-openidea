@@ -184,7 +184,8 @@ it("View Commits keeps the deleted branch's repository without changing focus", 
   await deleteBranches([target("one", "/p/b")]);
   const notification = mocks.notify.mock.calls[0]![0];
   notification.actions.find((a: { label: string }) => a.label === "View Commits").run();
-  expect(mocks.range).toHaveBeenCalledWith("Commits of one", "HEAD", "abc", "/p/b");
+  // The fork loads the Compare editor when asked for (dynamic import), so the call comes a tick later.
+  await vi.waitFor(() => expect(mocks.range).toHaveBeenCalledWith("Commits of one", "HEAD", "abc", "/p/b"));
 });
 
 it("keeps the primary repository focused implicitly", async () => {

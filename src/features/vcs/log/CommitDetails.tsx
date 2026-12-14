@@ -551,7 +551,13 @@ function LineStats({ added, removed }: { added: number; removed: number }) {
   );
 }
 
-function ChangedFileRow({ node, flat = false }: { node: FileTreeNode<ChangedFile | LogChange>; flat?: boolean }) {
+export function ChangedFileRow({
+  node,
+  flat = false,
+}: {
+  node: FileTreeNode<ChangedFile | LogChange>;
+  flat?: boolean;
+}) {
   const stats = nodeLineCount(node);
   if (!node.file)
     return (

@@ -318,6 +318,8 @@ it("reports a locked worktree's force-removal error and keeps the branch", async
 
 it.each([false, true])("continues a multi-repository selection after cancelling (force: %s)", async (force) => {
   mocks.worktrees.mockImplementation(async (repo) => ok([worktree(`${repo}/wt`, "feature/wt")]));
+  // Fork: one "Delete Branches" question for the whole selection comes first, then each worktree's.
+  mocks.confirm.mockResolvedValueOnce(true);
   if (force) {
     mocks.removeWorktree.mockRejectedValueOnce(new Error("dirty"));
     mocks.confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
@@ -326,6 +328,7 @@ it.each([false, true])("continues a multi-repository selection after cancelling 
     { repo: "/p/front", branch: local("feature/wt") },
     { repo: "/p/back", branch: local("feature/wt") },
   ]);
+  expect(mocks.confirm.mock.calls[0]?.[0]).toMatchObject({ title: "Delete Branches", okLabel: "Delete" });
   expect(mocks.worktrees.mock.calls).toEqual([["/p/front"], ["/p/back"]]);
   expect(mocks.removeWorktree).toHaveBeenLastCalledWith("/p/back", "/p/back/wt", false);
   expect(mocks.deleteBranch).toHaveBeenCalledExactlyOnceWith("/p/back", "feature/wt");

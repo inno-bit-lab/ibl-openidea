@@ -384,16 +384,17 @@ describe("Branches pane", () => {
   });
 });
 
-// SYNC-TODO(stage1): these fork tests drive the real deleteBranches ("Delete Branches" question) through
-// the fork's Branches pane; upstream mocks deleteBranches in this file and moved the pane to
-// log/BranchesPanel.tsx. Port the fork's pane features there and let this block use the real
-// deleteBranches (e.g. `deleteBranches.mockImplementation(real)` in its beforeEach).
+// The fork's multi-repository toolbar end to end: the real deleteBranches (one "Delete Branches"
+// question) and Update in the repository of each selected branch.
 describe("Branches pane with branches selected in several repositories", () => {
   const FRONT = "/p/front";
   const BACK = "/p/back";
   let off: () => void = () => {};
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    // This file mocks deleteBranches (and the file-level afterEach resets it): use the real one here.
+    const actual = await vi.importActual<typeof import("../branchOps")>("../branchOps");
+    deleteBranches.mockImplementation(actual.deleteBranches);
     off = registerLogPaneActions();
     setContext("vcsAvailable", true);
     provideNotificationService({ notify: () => {} });

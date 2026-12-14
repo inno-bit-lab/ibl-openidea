@@ -374,6 +374,11 @@ impl FtpFs {
         }
     }
 
+    /// Removes an empty folder; the server refuses, and keeps it, while anything is still in it.
+    pub async fn remove_empty_dir(&self, path: &str) -> IdeResult<()> {
+        self.ftp.lock().await.rmdir(path).await.map_err(|e| err(path, e))
+    }
+
     pub async fn rename(&self, from: &str, to: &str) -> IdeResult<()> {
         self.ftp.lock().await.rename(from, to).await.map_err(|e| err(from, e))
     }

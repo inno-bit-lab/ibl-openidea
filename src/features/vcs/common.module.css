@@ -425,6 +425,10 @@
 .pushRowSeparator {
   color: var(--fg-faint);
 }
+.pushRowUpstream {
+  flex-shrink: 0;
+  margin-left: var(--space-2);
+}
 .pushRowInput {
   min-width: 0;
   font-size: var(--fs-small);

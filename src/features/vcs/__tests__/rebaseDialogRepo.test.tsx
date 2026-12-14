@@ -45,7 +45,9 @@ beforeEach(() => {
 
 const pick = async (combo: string, option: string) => {
   fireEvent.click(screen.getByRole("button", { name: combo }));
-  fireEvent.click(await screen.findByRole("option", { name: option }));
+  // Fork: a repository option also shows its path, so its accessible name starts with the repository's name.
+  const name = combo === "Repository" ? new RegExp(`^${option}\\b`) : option;
+  fireEvent.click(await screen.findByRole("option", { name }));
 };
 
 it("offers no repository choice when the project has one repository", async () => {

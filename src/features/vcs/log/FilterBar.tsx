@@ -32,9 +32,9 @@ import { toggle } from "./shared";
 
 // --- filters ----------------------------------------------------------------
 
-const DAY = 86_400_000;
+export const DAY = 86_400_000;
 
-const DATE_OPTIONS: { label: string; days: number }[] = [
+export const DATE_OPTIONS: { label: string; days: number }[] = [
   { label: "Last 24 Hours", days: 1 },
   { label: "Last 7 Days", days: 7 },
   { label: "Last 30 Days", days: 30 },
@@ -48,7 +48,7 @@ interface LogFilter {
   onClear: () => void;
 }
 
-function FilterButton({ label, value, onOpen, onClear, hidden }: LogFilter & { hidden?: boolean }) {
+export function FilterButton({ label, value, onOpen, onClear, hidden }: LogFilter & { hidden?: boolean }) {
   return (
     <span
       className={clsx(styles.filterButton, value && styles.filterActive, hidden && styles.filterHidden)}

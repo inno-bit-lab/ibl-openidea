@@ -76,13 +76,14 @@ describe("Group By › Repository in the changes tree", () => {
 
   it("is offered, checked, with several repositories", () => {
     render(<ChangesTree mode="commit" />);
-    expect(groupByItems()).toEqual({ Directory: false, Repository: true, "Staging State": false });
+    // The fork's Group By › Module is offered too.
+    expect(groupByItems()).toEqual({ Directory: false, Module: false, Repository: true, "Staging State": false });
   });
 
   it("is not offered with one repository", () => {
     useVcs.setState({ roots: ["/p"], status: [change("/p/src/App.kt")] });
     render(<ChangesTree mode="commit" />);
-    expect(groupByItems()).toEqual({ Directory: false, "Staging State": false });
+    expect(groupByItems()).toEqual({ Directory: false, Module: false, "Staging State": false });
   });
 
   it("unchecked, lists both repositories' files together and remembers the choice", () => {

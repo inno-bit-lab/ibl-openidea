@@ -488,11 +488,14 @@ describe("Update Project and Push scoped to repositories", () => {
     );
   });
 
-  it("Push for one repository opens that repository's push dialog", async () => {
+  // Upstream #3782 (taken in the resync): one repository of several opens the multi-repository dialog
+  // restricted to it, which pushes only that repository without changing the selected one.
+  it("Push for one repository opens the push dialog restricted to that repository", async () => {
     render(createElement(VcsDialogHost));
+    const selected = useVcs.getState().repo;
     void showPushDialog({ repo: "/p/b" });
-    const dialog = await screen.findByRole("dialog", { name: "Push Commits to origin/main" });
-    expect(useVcs.getState().repo).toBe("/p/b");
+    const dialog = await screen.findByRole("dialog", { name: "Push Commits to b" });
+    expect(useVcs.getState().repo).toBe(selected);
     await within(dialog).findByText("outgoing change");
     expect(vcsLog.mock.calls.map(([repo]) => repo)).toEqual(["/p/b"]);
     fireEvent.click(within(dialog).getByRole("button", { name: "Push" }));
