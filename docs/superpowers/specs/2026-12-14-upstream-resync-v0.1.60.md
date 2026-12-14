@@ -199,3 +199,25 @@ Owner decisions on 2026-12-14:
 - **Group By › Module.** Upstream's rule: it is offered only when the project has modules.
 - **New Worktree.** Upstream's behaviour: a branch that no worktree uses is checked out directly, with no `-wt` branch.
 - **Agent launch arguments.** The fork's arguments field is the only one shown. Upstream's "Additional arguments" row for built-in ACP agents is hidden.
+
+Security fixes after an independent review of the merged trust code (`30930494`):
+
+- **Model-catalog discovery.** Merged upstream code made it reachable from an untrusted project through `agent_commands` (allowed in Restricted Mode) and `load_levels`, and it launched the agent CLI in the project folder. It now runs only when the project admits agents. A lookup in flight stops on revoke, close and shutdown.
+- **Deleting or archiving a task while its session opens.** This left an untracked running agent, a bug inherited from upstream. Registration now refuses the session and kills it.
+- **Revocation.** Agents are killed before upstream's content-root refresh, which can be slow with Maven.
+- **`complete()`.** It re-checks the trust epoch after the launch lookup and before spawning.
+- **Native agent processes.** Copilot and Codex run in the fork's Windows job object. Copilot discovery and its auth probe kill their process on drop.
+- **Properties files.** A `\` escape keeps its meaning on save. Upstream #650 had removed the encoder branch that the fork's decoder relied on.
+- **Identity.** The credential store and the plugin CLI use the fork's identifier. Secrets saved under the old service are copied once and never deleted. `dogfood:remote` reads the fork's settings folder, and the Windows icon source is the fork logo.
+
+These fixes were made on stage 2. The first attempt, on stage 1, stopped part-way; its partial patch is kept only as a reference. The stage 1 branch must not be released on its own.
+
+Verification (stage 2 code, before the trust fixes for the frontend; after them for Rust):
+
+- `cargo check --workspace --all-targets --locked` passes.
+- Clippy is clean with `-D warnings` on the crates touched.
+- Fork-heavy Rust tests pass. Examples: `ide-agent` 529, the trust suites, `ide-vfs`, `ide-ssh`.
+- Typecheck, knip, oxlint and the format check pass.
+- Vitest: 17,907 passed. The failures are environment-only on this machine: Windows paths, timers and CRLF, the it-IT locale, tools missing from PATH, and timeouts under load.
+
+Local test recipe on Windows: put `~/.cargo/bin` on a trimmed PATH, because the deep worktree path pushes test PATHs past cmd.exe's 8,191-character limit. Set `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false`. Commit from a short `subst` drive, so lint-staged's argument lists fit, and pass `--max-arg-length` to lint-staged through `SIMPLE_GIT_HOOKS_RC`.
