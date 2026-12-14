@@ -281,6 +281,8 @@ struct Execution {
 }
 
 const RESTRICTED_EXECUTION: &str = "Project is in Restricted Mode. Trust the project to enable execution.";
+/// Fork (trust races): a session start refused because its task was archived or deleted.
+const TASK_STOPPED: &str = "The task was stopped while its agent started.";
 
 /// What an agent offered, for the New Task page.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -913,6 +915,12 @@ struct Task {
     /// Peer currently running `open_session` before it is published to `live`, so `kill()`
     /// can terminate it immediately during shutdown, archive or delete.
     connecting_peer: Mutex<Option<Peer>>,
+    /// Fork (trust races): bumped by archive and delete under the `live` lock. A session that
+    /// started opening before is refused when it registers (and its agent killed): `kill()`
+    /// finds nothing while the program is still being looked up.
+    stops: AtomicU64,
+    /// Fork (trust races): set by delete under the `live` lock; no session registers any more.
+    deleted: AtomicBool,
     /// Serializes starting the agent.
     connecting: tokio::sync::Mutex<()>,
     /// Serializes replies from multiple windows to the same async question.
@@ -1372,7 +1380,10 @@ impl AgentManager {
         // Commands the agent implements itself and never lists (its CLI builtins):
         // merged without duplicating what `availableCommands` or the disk offer.
         let mut offered = offered;
+        // Fork (trust races): the lookup starts the agent; without admission (Restricted Mode,
+        // LightEdit) only what is known and on disk.
         if task.is_none()
+            && self.shared.admit().is_ok()
             && let Some(spec) =
                 provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets())
                     .into_iter()
@@ -1561,15 +1572,19 @@ impl AgentManager {
         };
         let mut scope = CompletionScope { cwd, peer: None, finished: false };
         let dialect = acp::Dialect::wrap(collector.clone());
-        if epoch.is_cancelled() {
-            scope.finish().await;
-            return Err(IdeError::unavailable(RESTRICTED_EXECUTION));
-        }
         // As upstream's `open_session`: the newest native install, the program resolved on `PATH`.
         let launch_cwd = scope.cwd.clone();
         let spec = tokio::task::spawn_blocking(move || spec.resolve_for_launch(&launch_cwd))
             .await
             .map_err(|e| IdeError::internal(e.to_string()))?;
+        #[cfg(test)]
+        pause::point(&self.shared.paths.store_dir, "complete:before-connect").await;
+        // Fork (trust races): checked after the launch lookup, right before the spawn, so a
+        // revocation during that lookup starts nothing.
+        if epoch.is_cancelled() {
+            scope.finish().await;
+            return Err(IdeError::unavailable(RESTRICTED_EXECUTION));
+        }
         let peer = match (self.shared.connector)(&spec, &scope.cwd, dialect.clone(), on_stderr) {
             Ok(p) => p,
             Err(e) => {
@@ -2646,7 +2661,7 @@ impl AgentManager {
     /// Stops the agent and moves the task to Archived; its worktree stays.
     pub fn archive(&self, id: &str) -> IdeResult<()> {
         let task = self.task(id)?;
-        task.kill();
+        task.retire(false);
         // Not kept while archived; see `AgentManager::new`.
         task.state.lock().task.commands = Vec::new();
         task.set_status(AgentStatus::Archived, None);
@@ -2698,7 +2713,7 @@ impl AgentManager {
     /// Forgets the task; with `remove_worktree` also deletes its worktree (the branch stays).
     pub async fn delete(&self, id: &str, remove_worktree: bool) -> IdeResult<()> {
         let task = self.task(id)?;
-        let live = task.kill();
+        let live = task.retire(true);
         let (isolation, cwd, root) = {
             let s = task.state.lock();
             (
@@ -3168,8 +3183,7 @@ impl AgentManager {
     pub fn revoke(&self) -> AgentRevocation {
         // SYNC-TODO(stage2): unlike upstream's revoke-by-`shutdown`, this leaves `shutdown_epoch`
         // alone, so a running turn ends Failed ("Restricted Mode") instead of settling to Ready, as
-        // the fork's trust-race tests expect. Confirm with those tests once the tree builds; and
-        // model discovery (`catalogs` / `acp::discover`) still launches agents without admission.
+        // the fork's trust-race tests expect. Model lookups (`catalogs`) stop with the epoch.
         {
             let mut execution = self.shared.execution.lock();
             execution.allowed = false;
@@ -3322,6 +3336,8 @@ impl Task {
             live: Mutex::new(None),
             pending_instructions: Mutex::new(None),
             connecting_peer: Mutex::new(None),
+            stops: AtomicU64::new(0),
+            deleted: AtomicBool::new(false),
             connecting: tokio::sync::Mutex::new(()),
             answering_questions: tokio::sync::Mutex::new(()),
             permissions: Mutex::new(HashMap::new()),
@@ -3800,7 +3816,8 @@ impl Task {
             }
             let instructions = self.pending_instructions.lock().clone();
             let result = self.turn(&prompt, epoch, instructions.as_deref()).await;
-            if self.shared.shut_down_since(epoch) {
+            // Fork (trust races): a deleted task ends quietly; the list already dropped it.
+            if self.shared.shut_down_since(epoch) || self.deleted.load(Ordering::Acquire) {
                 return;
             }
             self.cancel_pending.store(false, Ordering::Release);
@@ -4353,6 +4370,11 @@ impl Task {
         }
         // Fork (trust races): admitted first; a revocation cancels `admission`.
         let admission = self.shared.admit().map_err(|e| e.to_string())?;
+        // Fork (trust races): an archive or a delete from here on refuses this start.
+        let stops = self.stops.load(Ordering::Acquire);
+        if self.deleted.load(Ordering::Acquire) {
+            return Err(TASK_STOPPED.into());
+        }
         if let Some(live) = self.live.lock().clone()
             && !live.peer.is_closed()
         {
@@ -4421,9 +4443,12 @@ impl Task {
         // Published only while admission holds (fork) and the manager did not shut down
         // (upstream); `kill()` finds the peer in `connecting_peer` until then.
         let mut published = false;
+        let mut stopped = false;
         let admitted = self.shared.register(&admission, || {
             let mut slot = self.live.lock();
-            if !self.shared.shut_down_since(epoch) && !live.peer.is_closed() {
+            // Fork (trust races): not for a task archived or deleted while this session opened.
+            stopped = self.deleted.load(Ordering::Acquire) || self.stops.load(Ordering::Acquire) != stops;
+            if !stopped && !self.shared.shut_down_since(epoch) && !live.peer.is_closed() {
                 *slot = Some(live.clone());
                 published = true;
             }
@@ -4431,10 +4456,12 @@ impl Task {
         *self.connecting_peer.lock() = None;
         if !published {
             live.peer.kill();
-            return Err(if admitted {
-                "The agent manager shut down.".into()
-            } else {
+            return Err(if !admitted {
                 RESTRICTED_EXECUTION.to_string()
+            } else if stopped {
+                TASK_STOPPED.into()
+            } else {
+                "The agent manager shut down.".into()
             });
         }
         Ok(live)
@@ -4483,6 +4510,8 @@ impl Task {
         // Speaks ACP v1 or v2, whichever the agent chooses; the task sees v1 either way.
         let client = Client::new(self, epoch, saved.as_deref().filter(|_| pending_model.is_some()));
         let handler = acp::Dialect::wrap(client.clone());
+        #[cfg(test)]
+        pause::point(&self.shared.paths.store_dir, "session:before-connect").await;
         let raw_peer =
             (self.shared.connector)(&spec, cwd, handler.clone(), on_stderr).map_err(|e| SessionOpenError {
                 message: format!("Couldn't start {} (`{}`): {e}", spec.name, spec.command),
@@ -5481,6 +5510,28 @@ impl Task {
         if let Some(live) = self.live.lock().clone() {
             let _ = live.peer.notify("session/cancel", json!({ "sessionId": live.session }));
         }
+    }
+
+    /// Fork (trust races): `kill` for archive (`deleted` false) and delete. The mark and the
+    /// taken session share the `live` lock that `ensure_session` registers under: a session
+    /// that opens later is refused and its agent killed, instead of running untracked.
+    fn retire(&self, deleted: bool) -> Option<acp::Conn> {
+        self.cancel_permissions();
+        let live = {
+            let mut slot = self.live.lock();
+            self.stops.fetch_add(1, Ordering::AcqRel);
+            if deleted {
+                self.deleted.store(true, Ordering::Release);
+            }
+            slot.take()
+        };
+        if let Some(peer) = self.connecting_peer.lock().take() {
+            peer.kill();
+        }
+        let live = live?;
+        live.peer.kill();
+        self.clear_shown_background();
+        Some(live.peer)
     }
 
     /// Stops the agent; returns its connection, to wait for its process to exit.

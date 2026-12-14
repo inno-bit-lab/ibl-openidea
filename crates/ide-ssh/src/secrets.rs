@@ -17,7 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const SERVICE: &str = "ai.l0ng.openidea";
+/// Fork identity: the credential-store service, after the app identifier (`tauri.conf.json`).
+const SERVICE: &str = "it.innobitlab.iblopenidea";
+/// Upstream's identifier, which the fork used for its secrets up to v0.3.x. Read as a fallback
+/// and copied once, never deleted: an installed OpenIDEA shares these entries (`migrate.rs`
+/// copies the profile, index ids included, the same way).
+const LEGACY_SERVICE: &str = "ai.l0ng.openidea";
 
 /// Serialises read-modify-write of the index files (several stores may share one).
 static LOCK: Mutex<()> = Mutex::new(());
@@ -111,6 +116,10 @@ fn service(id: &str) -> String {
     format!("{SERVICE}/{id}")
 }
 
+fn legacy_service(id: &str) -> String {
+    format!("{LEGACY_SERVICE}/{id}")
+}
+
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -154,7 +163,19 @@ impl SecretFile {
             let _g = LOCK.lock();
             match self.load() {
                 Contents::Index(mut index) if index.keys.contains(key) => {
-                    match self.vault.get(&service(&index.id), key) {
+                    let own = self.vault.get(&service(&index.id), key);
+                    // Fork identity: an indexed secret not under the fork's service yet was saved
+                    // under upstream's; copied once (only indexed keys are read, so a forgotten
+                    // secret never comes back from the old entry).
+                    let own = match own {
+                        Err(StoreError::NoEntry) => self.vault.get(&legacy_service(&index.id), key).inspect(|secret| {
+                            if let Err(e) = self.vault.set(&service(&index.id), key, secret) {
+                                tracing::warn!("saved passwords: could not copy {key}: {e}");
+                            }
+                        }),
+                        own => own,
+                    };
+                    match own {
                         Ok(secret) => Some(secret),
                         Err(StoreError::NoEntry) => {
                             // Removed outside the app: stop listing it.
@@ -713,6 +734,32 @@ mod tests {
         std::fs::write(&path, "{ not json either").unwrap();
         assert_eq!(file.keys(), Vec::<String>::new());
         assert_eq!(files_containing(tmp.path(), "{ not json").len(), 2, "both kept, neither overwritten");
+    }
+
+    /// Fork identity: up to v0.3.x the fork saved its secrets under upstream's service. They stay
+    /// reachable under the fork's own service (copied once, never moved: an installed OpenIDEA
+    /// shares the old entries), and forgetting one does not bring the old copy back.
+    #[test]
+    fn secrets_saved_under_the_legacy_service_stay_reachable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ssh-passwords.json");
+        let vault = Arc::new(FakeVault::default());
+        let id = "0123";
+        std::fs::write(&path, format!(r#"{{"id":"{id}","keys":["a","b"]}}"#)).unwrap();
+        let legacy = format!("ai.l0ng.openidea/{id}");
+        vault.entries.lock().insert((legacy.clone(), "a".into()), "pw-a".into());
+        vault.entries.lock().insert((legacy.clone(), "b".into()), "pw-b".into());
+        let file = with_fake(&path, &vault);
+        assert_eq!(file.get("a").as_deref(), Some("pw-a"));
+        let own = format!("it.innobitlab.iblopenidea/{id}");
+        assert_eq!(vault.entries.lock().get(&(own.clone(), "a".into())).map(String::as_str), Some("pw-a"));
+        file.delete("a");
+        assert_eq!(file.get("a"), None, "a forgotten secret stays forgotten");
+        assert_eq!(vault.entries.lock().get(&(legacy.clone(), "a".into())).map(String::as_str), Some("pw-a"));
+        file.set("b", "new-b").unwrap();
+        assert_eq!(file.get("b").as_deref(), Some("new-b"));
+        assert_eq!(vault.entries.lock().get(&(legacy, "b".into())).map(String::as_str), Some("pw-b"));
+        assert_eq!(file.keys(), ["b"]);
     }
 
     #[test]

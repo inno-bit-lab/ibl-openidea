@@ -8367,3 +8367,196 @@ async fn completion_scope_cancellation_during_finish_with_real_process_waits_for
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+// Fork (trust races): model-catalog discovery starts the agent in the project, so it is
+// execution like a session, a probe or a completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricted_commands_without_a_task_start_no_model_discovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(tmp.path(), agent.clone());
+    mgr.set_execution_allowed(false);
+    mgr.commands("cursor", None).await.unwrap();
+    assert!(agent.cwds.lock().is_empty(), "Restricted `commands` must not reach the connector");
+    let refreshed = mgr.refresh_models("cursor", true, None).unwrap();
+    assert!(!refreshed.refreshing, "Restricted Mode must not start a model lookup");
+    // `set_config`'s and the session model switch's entry point.
+    let levels = mgr.shared.paths.catalogs.load_levels(&mgr.shared, "cursor", "big").await;
+    assert_eq!(levels.unwrap_err(), RESTRICTED_EXECUTION);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(agent.cwds.lock().is_empty(), "Restricted Mode must not reach the connector");
+    assert!(agent.calls.lock().is_empty());
+    // Control: the same lookup starts once execution is allowed, with no cooldown left behind.
+    mgr.set_execution_allowed(true);
+    mgr.commands("cursor", None).await.unwrap();
+    assert!(agent.calls.lock().iter().any(|m| m == "session/new"), "the trusted control must discover");
+}
+
+/// Starts a model lookup that the agent holds at `session/new`; returns the waiting `commands`
+/// call and the agent's connection.
+async fn held_discovery(
+    mgr: &Arc<AgentManager>,
+    agent: &FakeAgent,
+) -> (tokio::task::JoinHandle<IdeResult<Vec<AgentCommand>>>, Peer, ReleaseOnDrop) {
+    let hold = Hold::new("session/new");
+    *agent.hold.lock() = Some(hold.clone());
+    let lookup = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.commands("cursor", None).await }
+    });
+    hold.wait_reached().await;
+    (lookup, agent.latest(), ReleaseOnDrop(hold))
+}
+
+/// Lets a held agent go when the test ends, also on failure (it blocks a runtime thread).
+struct ReleaseOnDrop(Hold);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+async fn stopped_at_once(peer: &Peer) {
+    // Well within the discovery timeout (3 s in tests): the revocation itself stops it.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !peer.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the discovery agent must stop at once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_stops_an_in_flight_model_discovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = Arc::new(manager(tmp.path(), agent.clone()));
+    let (lookup, peer, _hold) = held_discovery(&mgr, &agent).await;
+    mgr.revoke().finish();
+    stopped_at_once(&peer).await;
+    let commands = tokio::time::timeout(Duration::from_secs(1), lookup).await.expect("commands must return");
+    assert!(commands.unwrap().is_ok());
+    // A cancelled lookup records no failure: after a new grant it runs again at once.
+    mgr.set_execution_allowed(true);
+    mgr.commands("cursor", None).await.unwrap();
+    assert_eq!(agent.calls.lock().iter().filter(|m| m.as_str() == "session/new").count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_stops_an_in_flight_model_discovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = Arc::new(manager(tmp.path(), agent.clone()));
+    let (lookup, peer, _hold) = held_discovery(&mgr, &agent).await;
+    mgr.close();
+    stopped_at_once(&peer).await;
+    let commands = tokio::time::timeout(Duration::from_secs(1), lookup).await.expect("commands must return");
+    assert!(commands.unwrap().is_ok());
+    // Closed for good: no later lookup starts the agent.
+    mgr.set_execution_allowed(true);
+    mgr.commands("cursor", None).await.unwrap();
+    assert_eq!(agent.cwds.lock().len(), 1);
+}
+
+/// Creates a task whose first session is held at pause point `at`.
+async fn task_held_at(mgr: &AgentManager, store: &Path, at: &str) -> (AgentTask, pause::ArmHandle) {
+    let arm = pause::arm(store, at);
+    let task = mgr
+        .create(NewAgentTask {
+            instructions: None,
+            project_root: None,
+            prompt: text("start"),
+            provider: "claude".into(),
+            config: vec![],
+            isolation: Isolation::Local,
+            base: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    arm.wait_reached().await;
+    (task, arm)
+}
+
+/// The agent the held session start launches once released: it must be stopped, not run.
+async fn started_then_stopped(agent: &FakeAgent) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while agent.servers.lock().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the held start must reach the connector");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Otherwise the agent would run untracked: no later revocation or close could stop it.
+    wait_for_closed(agent.latest()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!agent.calls.lock().iter().any(|m| m == "session/prompt"), "a stopped task must not prompt");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_task_before_its_agent_starts_stops_that_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(tmp.path(), agent.clone());
+    let (task, arm) = task_held_at(&mgr, &tmp.path().join("store"), "session:before-connect").await;
+    mgr.delete(&task.id, false).await.unwrap();
+    arm.release();
+    started_then_stopped(&agent).await;
+    assert!(mgr.task(&task.id).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_task_while_its_agent_registers_stops_that_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(tmp.path(), agent.clone());
+    let (task, arm) = task_held_at(&mgr, &tmp.path().join("store"), "session:before-register").await;
+    mgr.delete(&task.id, false).await.unwrap();
+    arm.release();
+    started_then_stopped(&agent).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archiving_a_task_before_its_agent_starts_stops_that_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(tmp.path(), agent.clone());
+    let (task, arm) = task_held_at(&mgr, &tmp.path().join("store"), "session:before-connect").await;
+    mgr.archive(&task.id).unwrap();
+    arm.release();
+    started_then_stopped(&agent).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while mgr.task(&task.id).unwrap().state.lock().busy {
+        assert!(std::time::Instant::now() < deadline, "the refused turn must end");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(mgr.task(&task.id).unwrap().state.lock().task.status, AgentStatus::Archived);
+    // Control: the refusal is for that one start only.
+    mgr.unarchive(&task.id).unwrap();
+    mgr.prompt(&task.id, text("again"), false).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !agent.calls.lock().iter().any(|m| m == "session/prompt") {
+        assert!(std::time::Instant::now() < deadline, "the restored task must start its agent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_while_a_completion_resolves_its_agent_never_starts_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::with_modes("default", &[("default", "Default")]));
+    let mgr = Arc::new(manager(tmp.path(), agent.clone()));
+    completion_control(&mgr, &agent).await;
+    let arm = pause::arm(tmp.path().join("store"), "complete:before-connect");
+    let running = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.complete("claude", "late", &[], Duration::from_secs(5)).await }
+    });
+    arm.wait_reached().await;
+    mgr.revoke().finish();
+    arm.release();
+    let result = running.await.unwrap();
+    completion_cleaned(&agent).await;
+    assert!(agent.cwds.lock().is_empty(), "a revocation during the launch lookup must prevent the spawn");
+    assert_eq!(result.unwrap_err().message, RESTRICTED_EXECUTION);
+}

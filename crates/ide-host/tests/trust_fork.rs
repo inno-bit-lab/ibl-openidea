@@ -326,3 +326,32 @@ async fn host_shutdown_is_terminal_for_retained_projects() {
         "Project is in Restricted Mode. Trust the project to enable execution."
     );
 }
+
+/// `agent_commands` is allowed in Restricted Mode, and without a task it looks up the agent's
+/// models: that lookup starts the agent in the project, so it waits for trust (and never runs
+/// in LightEdit, in the loose file's folder).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restricted_and_light_edit_commands_start_no_model_discovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let root = base.join("project");
+    let loose = base.join("downloads");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&loose).unwrap();
+    std::fs::write(loose.join("notes.txt"), "loose file\n").unwrap();
+    let host = host(&base);
+    let marker = base.join("agent.marker");
+    agent_profile(&host, &base, &marker);
+    host.open_project("main", &root).unwrap();
+    host.open_light("light", &loose.join("notes.txt")).unwrap();
+    ops::agent::agent_commands(&host, "main", "witness".into(), None).await.unwrap();
+    ops::agent::agent_commands(&host, "light", "witness".into(), None).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let restricted_spawned = marker.exists();
+    host.set_project_trust(&root, true, false).await.unwrap();
+    ops::agent::agent_commands(&host, "main", "witness".into(), None).await.unwrap();
+    let control_spawned = marker.exists();
+    host.shutdown().await;
+    assert!(control_spawned, "the trusted lookup must execute the same witness");
+    assert!(!restricted_spawned, "Restricted Mode or LightEdit started the agent for model discovery");
+}

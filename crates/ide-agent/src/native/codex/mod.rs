@@ -82,7 +82,8 @@ pub(crate) async fn discover(
     })
     .await
     .map_err(|e| e.to_string())?;
-    let peer = Peer::spawn_framed(
+    // Fork (Windows): in a job object, like the Codex connection.
+    let peer = Peer::spawn_contained(
         &spec.command,
         &spec.args,
         &cwd,

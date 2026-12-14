@@ -426,9 +426,25 @@ fn plugins_dir() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("OPENIDEA_PLUGINS_DIR") {
         return Ok(PathBuf::from(dir));
     }
-    ide_host::data_dirs::data_dir("ai.l0ng.openidea")
-        .map(|d| d.join("plugins"))
+    profile_plugins_dir(ide_host::data_dirs::data_dir(APP_IDENTIFIER), ide_host::data_dirs::data_dir(LEGACY_IDENTIFIER))
         .map_err(|error| format!("{error}; set OPENIDEA_PLUGINS_DIR"))
+}
+
+/// Fork identity: the app's identifier (`src-tauri/tauri.conf.json`).
+const APP_IDENTIFIER: &str = "it.innobitlab.iblopenidea";
+/// Upstream's identifier, the fork's up to v0.2.2 (`src-tauri/src/migrate.rs`).
+const LEGACY_IDENTIFIER: &str = "ai.l0ng.openidea";
+
+/// The app's plugins directory: the fork profile's. Before the app's first start under the fork
+/// identifier only the legacy profile exists: its plugins directory then, which the first start
+/// copies (creating the fork profile here would make that start skip the whole copy).
+fn profile_plugins_dir(app: Result<PathBuf, String>, legacy: Result<PathBuf, String>) -> Result<PathBuf, String> {
+    let app = app?;
+    let profile = match legacy {
+        Ok(legacy) if !app.exists() && legacy.is_dir() => legacy,
+        _ => app,
+    };
+    Ok(profile.join("plugins"))
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -785,6 +801,19 @@ fn write_index(index: &Index, out: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugins_go_to_the_fork_profile_unless_only_the_legacy_one_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, legacy) = (tmp.path().join(APP_IDENTIFIER), tmp.path().join(LEGACY_IDENTIFIER));
+        let dir = || profile_plugins_dir(Ok(app.clone()), Ok(legacy.clone())).unwrap();
+        assert_eq!(dir(), app.join("plugins"), "no profile yet");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(dir(), legacy.join("plugins"), "not migrated yet: the first start copies it");
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(dir(), app.join("plugins"));
+        assert!(profile_plugins_dir(Ok(app.clone()), Err("no home".into())).is_ok());
+    }
 
     #[test]
     fn a_new_key_is_endorsed_by_the_previous_one() {

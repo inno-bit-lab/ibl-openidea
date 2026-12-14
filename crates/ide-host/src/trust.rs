@@ -292,25 +292,8 @@ impl crate::Host {
             if !changed {
                 continue;
             }
-            // Maven reactor modules outside the project are content roots of a trusted project only.
-            if project.content_roots() != roots {
-                project.refresh_index_scope();
-                let p = project.clone();
-                tokio::task::spawn_blocking(move || p.refresh_repositories());
-                project.sink.emit(ide_core::IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
-            }
-            if let Some(bridge) = &project.kotlin_bridge {
-                bridge.schedule();
-            }
-            if let Some(phpstan) = &project.phpstan {
-                phpstan.interrupt();
-            }
-            if let Some(watch) = &project.tsc_watch {
-                watch.apply(&self.runtime);
-            }
-            if trusted {
-                project.lsp.prewarm_java_configuration();
-            }
+            // Fork (trust races): the revoked agents and the project's processes stop first, as in
+            // v0.3.2; upstream's content-root refresh below (Maven POM reads) comes after.
             if let Some(r) = revocation {
                 crate::pause::point(&project.root, "refresh:after-gate").await;
                 r.finish();
@@ -333,6 +316,25 @@ impl crate::Host {
                     }
                     self.debugger.stop_key(&window).await;
                 }
+            }
+            // Maven reactor modules outside the project are content roots of a trusted project only.
+            if project.content_roots() != roots {
+                project.refresh_index_scope();
+                let p = project.clone();
+                tokio::task::spawn_blocking(move || p.refresh_repositories());
+                project.sink.emit(ide_core::IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
+            }
+            if let Some(bridge) = &project.kotlin_bridge {
+                bridge.schedule();
+            }
+            if let Some(phpstan) = &project.phpstan {
+                phpstan.interrupt();
+            }
+            if let Some(watch) = &project.tsc_watch {
+                watch.apply(&self.runtime);
+            }
+            if trusted {
+                project.lsp.prewarm_java_configuration();
             }
             project.lsp.reconfigure().await;
             crate::ops::sdk::container_python::ensure(self, &project);
@@ -519,6 +521,47 @@ mod races {
         assert!(project.is_trusted(), "project must remain trusted");
         assert!(!g_epoch.is_cancelled(), "Grant G epoch must NOT be cancelled by stale R finish");
         assert!(project.agents.admit().is_ok(), "admission must remain valid");
+        host.shutdown().await;
+    }
+
+    /// A revocation stops the captured agents and the project's processes before upstream's
+    /// slow content-root refresh (Maven POM reads), not after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation_kills_before_the_content_root_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("aggregator");
+        let service = base.join("service-a");
+        std::fs::create_dir_all(root.join("core")).unwrap();
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            "<project><artifactId>aggregator</artifactId><packaging>pom</packaging>\
+             <modules><module>core</module><module>../service-a</module></modules></project>",
+        )
+        .unwrap();
+        std::fs::write(root.join("core/pom.xml"), "<project><artifactId>core</artifactId></project>").unwrap();
+        std::fs::write(service.join("pom.xml"), "<project><artifactId>service-a</artifactId></project>").unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+        host.set_project_trust(&root, true, false).await.unwrap();
+        // The reactor module beside the project is a content root of the trusted project only.
+        assert_eq!(project.lsp.jdtls_import_roots(), vec![service.clone()]);
+
+        let arm = crate::pause::arm(&root, "refresh:after-gate");
+        let revoke = tokio::spawn({
+            let (host, root) = (host.clone(), root.clone());
+            async move { host.set_project_trust(&root, false, false).await }
+        });
+        arm.wait_reached().await;
+        // The kill comes right after this point: nothing of the refresh may have run yet.
+        let refreshed_first = project.lsp.jdtls_import_roots().is_empty();
+        arm.release();
+        revoke.await.unwrap().unwrap();
+        assert!(!refreshed_first, "the content-root refresh ran before the revoked agents were stopped");
+        // Upstream's refresh still runs, after the kill.
+        assert!(project.lsp.jdtls_import_roots().is_empty());
+        assert!(project.content_roots().is_empty());
         host.shutdown().await;
     }
 }

@@ -147,11 +147,11 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
     clear(&markers);
     let project = arm(&base.join("project"), &markers);
     let external = arm(&base.join("external"), &markers);
-    let host = Host::new(common::host_config(&base));
+    let shared = std::sync::Arc::new(Host::new(common::host_config(&base)));
+    let host = &*shared;
     host.trust.decide(&project.root, false, false).unwrap();
     clear(&markers);
     assert!(!host.open_project("main", &project.root).unwrap().is_trusted());
-    let host = &host;
     let w = "main";
     let file = project.root.join("src/a.txt");
     let root = || Some(project.root.clone());
@@ -164,7 +164,25 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
     }
     let calls: Vec<Call> = vec![
         call!("vcs_status", "", ops::vcs::vcs_status(host, w)),
+        // Upstream's ignored-files listing always asks the git CLI (`status --ignored=matching`),
+        // so this call covers the CLI path with Restricted Mode's overrides.
         call!("vcs_ignored_files", "", ops::vcs::vcs_ignored_files(host, w)),
+        // Settings › Git › status through `git status` (`vcs.git.cliStatus`): the gitoxide-free
+        // status, deterministic on every OS (an unreadable directory, the other way to reach
+        // `cli_status`, depends on the platform's permissions).
+        call!("vcs_status", "git CLI", async {
+            let cli = |on: bool| {
+                let scope = ide_workspace::settings::SettingsScope::Global;
+                ops::project::settings_set(&shared, w, scope, "vcs.git.cliStatus".into(), on.to_string()).unwrap();
+                assert_eq!(host.project(w).unwrap().settings.effective().vcs.git.cli_status, on);
+            };
+            cli(true);
+            let result = ops::vcs::vcs_status(host, w).await;
+            cli(false);
+            let listed = result.as_ref().is_ok_and(|files| files.iter().any(|f| f.rel_path == "src/a.txt"));
+            assert!(listed, "git status lists the changed file: {result:?}");
+            result
+        }),
         call!("vcs_status_paths", "", ops::vcs::vcs_status_paths(host, w, vec![file.clone()])),
         call!("vcs_roots", "", vcs::vcs_roots(host, w)),
         call!("vcs_project_update_plan", "", vcs::vcs_project_update_plan(host, w, vec![root()])),

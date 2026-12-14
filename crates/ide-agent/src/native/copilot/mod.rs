@@ -61,7 +61,8 @@ pub(crate) fn connect(
     attach_with_args(client, launch_args, |events| {
         let command = super::newest_install(&spec.command);
         let args = headless_args(&spec.args);
-        Peer::spawn_framed(&command, &args, cwd, &spec.env, events, on_stderr, Framing::ContentLength)
+        // Fork (Windows): in the agent's job object, like the ACP and Codex connections.
+        Peer::spawn_contained(&command, &args, cwd, &spec.env, events, on_stderr, Framing::ContentLength)
     })
 }
 
@@ -148,7 +149,7 @@ async fn discover_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) ->
     .map_err(|e| DiscoverError { message: e, allow_acp_fallback: false })?;
     let cwd = dunce::canonicalize(&cwd).unwrap_or(cwd);
     let args = headless_args(&launch.args);
-    let peer = Peer::spawn_framed(
+    let peer = Peer::spawn_contained(
         &launch.command,
         &args,
         &cwd,
@@ -161,6 +162,8 @@ async fn discover_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) ->
         message: format!("Couldn't start {} (`{}`): {e}", launch.name, launch.command),
         allow_acp_fallback: !is_missing_binary_error(&e),
     })?;
+    // Fork (trust races): a revocation or a timeout drops this future mid-lookup; the agent dies with it.
+    let _stop = crate::catalogs::KillPeer(peer.clone());
     let user_args = launch.args.clone();
     let work = async {
         handshake(&peer).await?;
@@ -177,12 +180,10 @@ async fn discover_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) ->
             per_model: models::per_model_options(&catalog, &defaults),
         })
     };
-    let res = work.await.map_err(|e| DiscoverError {
+    work.await.map_err(|e| DiscoverError {
         allow_acp_fallback: e.code != AUTH_REQUIRED && !crate::acp::auth_required(e.code, &e.message),
         message: e.message,
-    });
-    peer.kill();
-    res
+    })
 }
 
 #[derive(Clone, Debug, Default)]
@@ -228,7 +229,7 @@ async fn probe_auth_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) 
     .ok()?;
     let cwd = dunce::canonicalize(&cwd).unwrap_or(cwd);
     let args = headless_args(&launch.args);
-    let peer = Peer::spawn_framed(
+    let peer = Peer::spawn_contained(
         &launch.command,
         &args,
         &cwd,
@@ -238,7 +239,9 @@ async fn probe_auth_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) 
         Framing::ContentLength,
     )
     .ok()?;
-    let res = async {
+    // Fork: the caller's 8 s timeout drops this future mid-probe; the agent dies with it.
+    let _stop = crate::catalogs::KillPeer(peer.clone());
+    async {
         handshake(&peer).await.ok()?;
         let auth: Value = peer.request("auth.getStatus", json!({}), None).await.ok()?;
         let authenticated = auth.get("isAuthenticated").and_then(Value::as_bool).unwrap_or(false);
@@ -252,9 +255,7 @@ async fn probe_auth_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) 
             status_message: str_field("statusMessage"),
         })
     }
-    .await;
-    peer.kill();
-    res
+    .await
 }
 
 #[cfg(test)]

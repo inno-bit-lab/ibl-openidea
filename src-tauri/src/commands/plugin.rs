@@ -641,35 +641,65 @@ pub async fn plugin_set_secret(
     blocking(move || host.set_secret(&plugin_id, &name, value.as_deref())).await
 }
 
-/// Plugin secrets in the login keychain (service `ai.l0ng.openidea.plugin.<id>`).
+/// Plugin secrets in the login keychain (service `it.innobitlab.iblopenidea.plugin.<id>`).
 #[cfg(target_os = "macos")]
 struct KeychainSecrets;
 
 #[cfg(target_os = "macos")]
 impl ide_host::plugins::SecretStore for KeychainSecrets {
     fn get(&self, plugin: &str, name: &str) -> Option<String> {
-        let bytes = security_framework::passwords::get_generic_password(&Self::service(plugin), name).ok()?;
-        String::from_utf8(bytes).ok()
+        keychain_read(plugin, |service| security_framework::passwords::get_generic_password(service, name).ok())
     }
 
     fn set(&self, plugin: &str, name: &str, value: Option<&str>) -> Result<(), String> {
-        let service = Self::service(plugin);
-        match value {
-            Some(v) => security_framework::passwords::set_generic_password(&service, name, v.as_bytes()),
-            None => match security_framework::passwords::delete_generic_password(&service, name) {
-                // Deleting what isn't there is fine.
-                Err(e) if e.code() == -25300 => Ok(()),
-                other => other,
-            },
-        }
-        .map_err(|e| e.to_string())
+        // Forgetting writes an empty value instead of deleting: see `keychain_read`.
+        let service = keychain_service(SECRETS_SERVICE, plugin);
+        security_framework::passwords::set_generic_password(&service, name, value.unwrap_or_default().as_bytes())
+            .map_err(|e| e.to_string())
     }
 }
 
-#[cfg(target_os = "macos")]
-impl KeychainSecrets {
-    fn service(plugin: &str) -> String {
-        format!("ai.l0ng.openidea.plugin.{plugin}")
+/// Fork identity: the keychain service of plugin secrets, after the app identifier.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const SECRETS_SERVICE: &str = "it.innobitlab.iblopenidea.plugin";
+/// Upstream's, which the fork used up to v0.3.x. Read as a fallback, never written or deleted:
+/// an installed OpenIDEA shares these entries.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+const LEGACY_SECRETS_SERVICE: &str = "ai.l0ng.openidea.plugin";
+
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn keychain_service(base: &str, plugin: &str) -> String {
+    format!("{base}.{plugin}")
+}
+
+/// A plugin secret: the fork service's entry, else (none there yet) the one saved under the
+/// legacy service. An empty entry under the fork service is a forgotten secret (`set_secret`
+/// never stores an empty value) and hides the legacy one, which stays for OpenIDEA.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+fn keychain_read(plugin: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    let bytes = read(&keychain_service(SECRETS_SERVICE, plugin))
+        .or_else(|| read(&keychain_service(LEGACY_SECRETS_SERVICE, plugin)))?;
+    String::from_utf8(bytes).ok().filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod keychain_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn secrets_saved_under_the_legacy_service_stay_reachable_until_forgotten() {
+        let mut keychain: HashMap<String, Vec<u8>> = HashMap::new();
+        keychain.insert("ai.l0ng.openidea.plugin.acme".into(), b"old".to_vec());
+        let get = |keychain: &HashMap<String, Vec<u8>>| keychain_read("acme", |service| keychain.get(service).cloned());
+        assert_eq!(get(&keychain).as_deref(), Some("old"));
+        keychain.insert("it.innobitlab.iblopenidea.plugin.acme".into(), b"new".to_vec());
+        assert_eq!(get(&keychain).as_deref(), Some("new"));
+        // Forgotten: the empty entry hides the legacy one, which OpenIDEA may still use.
+        keychain.insert("it.innobitlab.iblopenidea.plugin.acme".into(), Vec::new());
+        assert_eq!(get(&keychain), None);
+        assert!(keychain.contains_key("ai.l0ng.openidea.plugin.acme"));
+        assert_eq!(keychain_read("other", |service| keychain.get(service).cloned()), None);
     }
 }
 

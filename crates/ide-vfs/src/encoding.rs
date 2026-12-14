@@ -44,12 +44,11 @@ fn unicode_character(text: &str) -> Option<(char, usize)> {
 /// Whether a backslash shown before `after` saves as `\u005C` again (see
 /// [`encode_properties_ascii`]), so a `\u005C` there can be shown decoded.
 fn backslash_saves_escaped(after: &str) -> bool {
-    let mut end = after.len().min(11);
-    while !after.is_char_boundary(end) {
-        end -= 1;
-    }
+    // Fork: only a non-ASCII character next. Since upstream #650 the encoder keeps an existing
+    // escape (such as the text `u00E9` after a backslash) as written, so a backslash shown
+    // before one would save as that escape and change the value.
     let next = unicode_character(after).map(|(c, _)| c).or_else(|| after.chars().next());
-    unicode_character(&format!("\\{}", &after[..end])).is_some() || next.is_some_and(|c| !c.is_ascii())
+    next.is_some_and(|c| !c.is_ascii())
 }
 
 /// Decodes eligible Java properties Unicode escapes once. Backslash pairs,
@@ -551,7 +550,8 @@ mod tests {
             (r"\\u0041", r"\\u0041"),
             (r"\\\u0041", r"\\A"),
             (r"\\\\u0041", r"\\\\u0041"),
-            (r"\u005Cu0041", r"\u0041"),
+            // Shown as the escape text it would save as that escape and reload as `A`.
+            (r"\u005Cu0041", r"\u005Cu0041"),
             (r"\u123 \u12xz \uu0041 \uD800 \uDC00", r"\u123 \u12xz \uu0041 \uD800 \uDC00"),
             (r"\uD800\u0041", r"\uD800A"),
             (r"\uD800\uD83D\uDE00", "\\uD800😀"),
@@ -613,6 +613,8 @@ mod tests {
             r"v=\u005Cu003D",
             r"v=\u005C\u005C",
             r"v=\u005C\\",
+            // The literal text `\u00E9`: shown decoded it would save as an escape of `é`.
+            r"v=\u005Cu00E9",
         ] {
             let displayed = decode_properties_escapes(source);
             assert_eq!(displayed, source);

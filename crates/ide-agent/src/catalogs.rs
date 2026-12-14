@@ -3,7 +3,7 @@
 use crate::{
     AgentCommand, AgentConfigOption, AgentEvent, AgentModelCatalog, Known, Shared, acp, config, native, provider,
 };
-use ide_core::{IdeError, IdeResult};
+use ide_core::{CancellationToken, IdeError, IdeResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -47,6 +47,9 @@ struct Entry {
     error: Option<String>,
     flight: Option<watch::Receiver<bool>>,
     abort: Option<tokio::task::AbortHandle>,
+    /// Fork (trust races): the admission epoch the flight runs under; a revocation or a close
+    /// cancels it, and the flight stops its agent.
+    flight_epoch: Option<CancellationToken>,
     flight_model: Option<String>,
     requested_model: Option<String>,
     model_failures: HashMap<String, ModelFailure>,
@@ -253,6 +256,9 @@ impl AgentCatalogs {
             return Ok(levels);
         }
         let unavailable = || "The agent did not report settings for the selected model".to_owned();
+        // Fork (trust races): looking the levels up starts the agent (see `request`).
+        let restricted = || crate::RESTRICTED_EXECUTION.to_owned();
+        shared.admit().map_err(|_| restricted())?;
         let spec = shared.spec(provider).ok_or_else(unavailable)?;
         let (_, flight) = self.request(shared, spec, false, Some(model));
         if let Some(mut ready) = flight {
@@ -261,6 +267,12 @@ impl AgentCatalogs {
                     break;
                 }
             }
+        }
+        if let Some(levels) = self.levels(shared, provider, model) {
+            return Ok(levels);
+        }
+        if shared.admit().is_err() {
+            return Err(restricted());
         }
         self.levels(shared, provider, model).ok_or_else(|| {
             let state = self.state.lock();
@@ -331,6 +343,12 @@ impl AgentCatalogs {
         force: bool,
         model: Option<&str>,
     ) -> (AgentModelCatalog, Option<watch::Receiver<bool>>) {
+        // Fork (trust races): a lookup starts the agent in the project (and `LaunchContext`
+        // resolves its program, which can run `--version`): admitted like a session, a probe or
+        // a completion. Restricted Mode, LightEdit and a closed project get what is known.
+        let Ok(epoch) = shared.admit() else {
+            return (self.unadmitted(shared, &spec.id), None);
+        };
         let key = Self::key(shared, &spec.id);
         let context = LaunchContext::new(spec.clone(), &shared.paths.project_root);
         let now = self.now();
@@ -379,6 +397,7 @@ impl AgentCatalogs {
                     error: None,
                     flight: None,
                     abort: None,
+                    flight_epoch: None,
                     flight_model: None,
                     requested_model: None,
                     model_failures: HashMap::new(),
@@ -388,6 +407,17 @@ impl AgentCatalogs {
         state.generation += 1;
         let generation = state.generation;
         let entry = state.entries.get_mut(&key).expect("catalog entry");
+        // Fork (trust races): a flight of a revoked admission is ending; a later grant never
+        // joins it (it would get no result), it starts its own.
+        if entry.flight.is_some() && entry.flight_epoch.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            if let Some(abort) = entry.abort.take() {
+                abort.abort();
+            }
+            entry.flight = None;
+            entry.flight_epoch = None;
+            entry.flight_model = None;
+            entry.generation = generation;
+        }
         let empty = CatalogData::default();
         let catalog = entry.catalog.as_ref().unwrap_or(&empty);
         let fresh = entry.successful.is_some_and(|at| now.duration_since(at) < FRESH_FOR);
@@ -409,6 +439,7 @@ impl AgentCatalogs {
                 abort.abort();
             }
             entry.flight = None;
+            entry.flight_epoch = None;
             entry.generation = generation;
             entry.flight_model = None;
         }
@@ -421,6 +452,7 @@ impl AgentCatalogs {
         if entry.flight.is_none() && eligible {
             let (done, ready) = watch::channel(false);
             entry.flight = Some(ready);
+            entry.flight_epoch = Some(epoch.clone());
             entry.flight_model = target.clone();
             entry.error = None;
             if let Some(model) = target.as_ref() {
@@ -443,8 +475,12 @@ impl AgentCatalogs {
             let shared = shared.clone();
             let flight_key = key.clone();
             let task = shared.runtime.clone().spawn(async move {
-                let result = discover(&shared, spec, model.as_deref()).await;
-                coordinator.complete(&shared, flight_key, generation, model, result);
+                let result = discover(&shared, &epoch, spec, model.as_deref()).await;
+                if epoch.is_cancelled() {
+                    coordinator.cancelled(&shared, flight_key, generation);
+                } else {
+                    coordinator.complete(&shared, flight_key, generation, model, result);
+                }
                 let _ = done.send(true);
             });
             // A subscriber can re-enter and change configuration during the start event.
@@ -458,6 +494,43 @@ impl AgentCatalogs {
             }
         }
         (snapshot, flight)
+    }
+
+    /// What a lookup that may not run returns: the catalog known for this project, unchanged
+    /// and not refreshing.
+    fn unadmitted(&self, shared: &Shared, provider: &str) -> AgentModelCatalog {
+        let state = self.state.lock();
+        let mut snapshot = match state.entries.get(&Self::key(shared, provider)) {
+            Some(entry) => self.snapshot(shared, provider, entry),
+            None => {
+                let catalog = Self::saved(shared, provider);
+                AgentModelCatalog {
+                    provider: provider.to_owned(),
+                    config: shared.config_for_new_task(catalog.config, provider),
+                    thought_levels: shared.thought_levels_for_new_task(catalog.thought_levels, provider),
+                    refreshing: false,
+                    refreshed_at_ms: catalog.refreshed_at_ms,
+                    retry_at_ms: None,
+                    error: None,
+                }
+            }
+        };
+        snapshot.refreshing = false;
+        snapshot
+    }
+
+    /// Fork (trust races): a flight stopped by a revocation or a close. It is no failure: no
+    /// error and no cooldown, so the next admitted request looks up again at once.
+    fn cancelled(&self, shared: &Shared, key: Key, generation: u64) {
+        let mut state = self.state.lock();
+        let Some(entry) = state.entries.get_mut(&key).filter(|e| e.generation == generation) else { return };
+        entry.flight = None;
+        entry.abort = None;
+        entry.flight_epoch = None;
+        entry.flight_model = None;
+        let snapshot = self.snapshot(shared, &key.2, entry);
+        drop(state);
+        self.broadcast(shared, &snapshot);
     }
 
     fn complete(
@@ -478,6 +551,7 @@ impl AgentCatalogs {
         if current.as_ref() != Some(&entry.context) {
             entry.flight = None;
             entry.abort = None;
+            entry.flight_epoch = None;
             entry.flight_model = None;
             entry.completed = None;
             entry.retry_at_ms = None;
@@ -495,6 +569,7 @@ impl AgentCatalogs {
         }
         entry.flight = None;
         entry.abort = None;
+        entry.flight_epoch = None;
         entry.flight_model = None;
         let success = match result {
             Ok(found) => {
@@ -640,7 +715,9 @@ impl crate::AgentManager {
         if !account.is_empty() {
             spec.env.push((provider::COPILOT_GITHUB_ACCOUNT_ENV.into(), account.to_owned()));
         }
-        match discover(&self.shared, spec, model).await {
+        // Fork (trust races): starts Copilot in the project, so admitted and raced like a lookup.
+        let epoch = self.shared.admit()?;
+        match discover(&self.shared, &epoch, spec, model).await {
             Ok(found) => Ok(AgentModelCatalog {
                 provider: "copilot".into(),
                 config: self.shared.config_for_new_task(found.config, "copilot"),
@@ -663,7 +740,22 @@ impl crate::AgentManager {
     }
 }
 
+/// Fork (trust races): every lookup races its admission epoch; dropping the lookup stops its
+/// agent (`KillPeer` in the ACP, Codex and Copilot paths, the kill guard in Claude's).
 async fn discover(
+    shared: &Arc<Shared>,
+    epoch: &CancellationToken,
+    spec: provider::ProviderSpec,
+    model: Option<&str>,
+) -> Result<Discovered, String> {
+    tokio::select! {
+        biased;
+        _ = epoch.cancelled() => Err(crate::RESTRICTED_EXECUTION.to_owned()),
+        found = discover_admitted(shared, spec, model) => found,
+    }
+}
+
+async fn discover_admitted(
     shared: &Arc<Shared>,
     spec: provider::ProviderSpec,
     model: Option<&str>,
