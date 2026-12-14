@@ -29,7 +29,7 @@ import { useKeymap } from "@/platform/keymap";
 import { ContextMenuHost, hideContextMenu, useContextMenuStore } from "@/ui";
 import { PageContext, useSetting } from "../components/context";
 import { DEFAULT_SETTINGS, setAt, validateSettings } from "../model/schema";
-import { openSettings, stage, useSettingsDialog } from "../model/staging";
+import { closeSettings, openSettings, selectPage, stage, useSettingsDialog } from "../model/staging";
 import { SettingsDialog } from "../dialog/SettingsDialog";
 import { ProjectStructureDialog } from "../languages/ProjectStructurePage";
 import { SettingsWindow } from "../window/SettingsWindow";
@@ -39,6 +39,7 @@ import { MessagesHost } from "@/workbench/messages";
 
 let current: Settings;
 let dispose: () => void = () => {};
+const HTTP_PROXY_CONTEXT = { pageId: "general.httpProxy", scope: "global" } as const;
 
 beforeEach(() => {
   current = structuredClone(DEFAULT_SETTINGS) as Settings;
@@ -72,11 +73,15 @@ async function openDialog(page?: string) {
 }
 
 describe("Settings dialog", () => {
-  it("offers only new window, current window and ask, including old attach settings", async () => {
+  it("offers new window, current window, a new tab and ask, but not attach", async () => {
     current = setAt(current, "general.openProjectIn", "attach");
     const dialog = await openDialog("general");
     const group = within(dialog).getByRole("radiogroup", { name: "Open project in" });
-    expect(within(group).getAllByRole("radio")).toHaveLength(3);
+    expect(
+      within(group)
+        .getAllByRole("radio")
+        .map((r) => r.closest("label")?.textContent),
+    ).toEqual(["New window", "Current window", "New tab in current window", "Ask"]);
     expect(within(group).getByRole("radio", { name: "Ask" })).toBeChecked();
     expect(within(group).queryByRole("radio", { name: "Attach" })).not.toBeInTheDocument();
   });
@@ -223,6 +228,32 @@ describe("Settings dialog", () => {
     expect(settingsGet).toHaveBeenCalled();
     expect(useProject.getState().settings?.editor?.softWrap).toBe(false);
     expect(within(dialog).getByRole("button", { name: "Apply" })).toBeDisabled();
+  });
+
+  it("keeps Ruff safe fixes on save separate from formatting", async () => {
+    useProject.setState({ project: { root: "/project" } as never });
+    const dialog = await openDialog("python.ruff");
+    const format = within(dialog).getByRole("checkbox", { name: "Format on save" });
+    const fix = within(dialog).getByRole("checkbox", { name: "Fix safe lint issues on save" });
+    expect(format).not.toBeChecked();
+    expect(fix).not.toBeChecked();
+    expect(within(dialog).getByText(/ruff check --fix-only/)).toBeInTheDocument();
+    fireEvent.click(fix);
+    expect(format).not.toBeChecked();
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Apply" })));
+    expect(settingsSet).toHaveBeenCalledExactlyOnceWith("project", "languages.ruff.fixOnSave", "true");
+  });
+
+  it("offers Ruff safe fixes as a distinct before-commit modification", async () => {
+    const dialog = await openDialog("vcs.commit");
+    const fix = within(dialog).getByRole("checkbox", { name: "Fix Ruff safe lint issues" });
+    const reformat = within(dialog).getByRole("checkbox", { name: "Reformat code" });
+    expect(fix).not.toBeChecked();
+    expect(reformat).not.toBeChecked();
+    fireEvent.click(fix);
+    expect(reformat).not.toBeChecked();
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Apply" })));
+    expect(settingsSet).toHaveBeenCalledWith("global", "vcs.commit.fixOnCommit", "true");
   });
 
   it("stages manual editor and proportional CJK fallback names and applies them", async () => {
@@ -630,7 +661,7 @@ describe("Settings dialog", () => {
     }
     openSettings("general.httpProxy");
     const view = render(
-      <PageContext.Provider value={{ pageId: "general.httpProxy", scope: "global" }}>
+      <PageContext.Provider value={HTTP_PROXY_CONTEXT}>
         <Probe />
       </PageContext.Provider>,
     );
@@ -668,6 +699,72 @@ describe("Settings dialog", () => {
     const dialog = await openDialog("appearance");
     const tree = within(dialog).getByRole("tree", { name: "Settings pages" });
     expect(within(tree).queryByText("Project Structure")).toBeNull();
+  });
+
+  it("navigates the page history from breadcrumb links and the Back / Forward buttons", async () => {
+    const dialog = await openDialog("editor.font");
+    // Font sits under the Editor group: its breadcrumb links back up.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Editor" }));
+    expect(useSettingsDialog.getState().pageId).toBe("group:Editor");
+    expect(within(dialog).queryByRole("button", { name: "Editor" })).toBeNull();
+    // Back returns to Font; Forward becomes available again.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back" }));
+    expect(useSettingsDialog.getState().pageId).toBe("editor.font");
+    expect(within(dialog).getByRole("button", { name: "Forward" })).toBeEnabled();
+    // Forward walks to the Editor group; visiting a new page truncates ahead of it.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Forward" }));
+    expect(useSettingsDialog.getState().pageId).toBe("group:Editor");
+    fireEvent.click(within(dialog).getByRole("button", { name: "General" }));
+    expect(useSettingsDialog.getState().pageId).toBe("editor.general");
+    expect(within(dialog).getByRole("button", { name: "Forward" })).toBeDisabled();
+  });
+
+  it("routes navigate.back / navigate.forward to the page history while Settings is open", async () => {
+    await openDialog("appearance");
+    selectPage("keymap");
+    expect(useSettingsDialog.getState().pageId).toBe("keymap");
+    await act(async () => {
+      await executeAction("navigate.back");
+    });
+    expect(useSettingsDialog.getState().pageId).toBe("appearance");
+    await act(async () => {
+      await executeAction("navigate.forward");
+    });
+    expect(useSettingsDialog.getState().pageId).toBe("keymap");
+    await act(async () => {
+      await executeAction("navigate.back");
+    });
+    expect(useSettingsDialog.getState().pageId).toBe("appearance");
+    // Closing hands the actions back: with the dialog shut there is nothing to navigate.
+    await act(async () => {
+      await closeSettings();
+    });
+  });
+
+  it("restores the previous navigate.back / navigate.forward actions on close", async () => {
+    const editorBack = vi.fn();
+    const editorForward = vi.fn();
+    const remove = registerAction({ id: "navigate.back", title: "Back", run: editorBack });
+    const removeForward = registerAction({ id: "navigate.forward", title: "Forward", run: editorForward });
+    try {
+      await openDialog("appearance");
+      selectPage("keymap");
+      await act(async () => {
+        await executeAction("navigate.back");
+      });
+      expect(useSettingsDialog.getState().pageId).toBe("appearance");
+      expect(editorBack).not.toHaveBeenCalled();
+      await act(async () => {
+        await closeSettings();
+      });
+      await act(async () => {
+        await executeAction("navigate.back");
+      });
+      expect(editorBack).toHaveBeenCalledOnce();
+    } finally {
+      remove();
+      removeForward();
+    }
   });
 
   it("opens Project Structure as its own standalone IDEA-style dialog instead of Settings", async () => {

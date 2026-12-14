@@ -1,8 +1,9 @@
 //! Separate project windows share discovery and its backend-enforced cooldown.
 #![cfg(unix)]
 
+mod common;
+
 use ide_agent::AgentEvent;
-use ide_core::NullSink;
 use ide_host::{Host, HostConfig, ops};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,32 +44,25 @@ done
         ),
     )
     .unwrap();
-    let host = Host::new(HostConfig {
-        config_dir: config,
-        data_dir: tmp.path().join("data"),
-        local_data_dir: tmp.path().join("local"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
-        sink_for: Box::new(|_| Arc::new(NullSink)),
-        owner: |window| window,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
-    });
+    let host = Host::new(HostConfig { local_data_dir: tmp.path().join("local"), ..common::host_config(tmp.path()) });
     host.trust.decide(&root, true, false).unwrap();
     host.open_project("first", &root).unwrap();
     host.open_project("second", &root).unwrap();
     let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
     for window in ["first", "second"] {
         let send = send.clone();
-        host.project(window).unwrap().agents.subscribe(Arc::new(move |event| {
-            if let AgentEvent::ModelCatalog { catalog } = event {
-                let _ = send.send((window, catalog));
-            }
-        }));
+        host.project(window).unwrap().agents.subscribe_as(
+            "",
+            Arc::new(move |event| {
+                if let AgentEvent::ModelCatalog { catalog } = event {
+                    let _ = send.send((window, catalog));
+                }
+            }),
+        );
     }
     for _ in 0..20 {
         for window in ["first", "second"] {
-            let state = ops::agent::refresh_models(&host, window, "catalog-test".into(), true, None).unwrap();
+            let state = ops::agent::agent_refresh_models(&host, window, "catalog-test".into(), true, None).unwrap();
             assert!(state.refreshing);
         }
     }
@@ -87,7 +81,7 @@ done
     assert!(completed.is_ok(), "both windows must receive the completed catalog");
     for _ in 0..20 {
         for window in ["first", "second"] {
-            let catalog = ops::agent::refresh_models(&host, window, "catalog-test".into(), true, None).unwrap();
+            let catalog = ops::agent::agent_refresh_models(&host, window, "catalog-test".into(), true, None).unwrap();
             assert!(!catalog.refreshing);
             assert!(catalog.retry_at_ms.is_some());
             let models = catalog.config.iter().find(|o| o.category.as_deref() == Some("model")).unwrap();

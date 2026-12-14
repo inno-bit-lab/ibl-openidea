@@ -13,7 +13,9 @@ import { Composer } from "./Composer";
 import { SubmitButton } from "./SubmitButton";
 import { canSend, emptyDraft } from "./composerModel";
 import { ConfigPickers } from "./ConfigPickers";
+import { HermesProfilePicker } from "./HermesProfilePicker";
 import { McpPicker } from "./McpPicker";
+import { SkillsPicker } from "./SkillsPicker";
 import { useEffortFocus } from "./effortFocus";
 import { useAgentFontZoomSurface } from "./fontZoom";
 import { HOME_KEY, providerIcon } from "./model";
@@ -27,6 +29,7 @@ import {
   refreshProviders,
   refreshModels,
   setDraftMcpOverrides,
+  setDraftSkillOverrides,
   setDraftOption,
   startTask,
   updateDraft,
@@ -53,6 +56,10 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   );
   const members = project?.workspace?.projects ?? [];
   const root = members.includes(selected ?? "") ? selected! : (members[0] ?? project?.root ?? "");
+  // Send to Agent resolves references against the project picked here.
+  useEffect(() => {
+    if (members.length && draft.projectRoot !== root) updateDraft({ projectRoot: root });
+  }, [members.length, root, draft.projectRoot]);
   // A window without a project yet has no fact to show: the where row stays empty until it does.
   const projectLabel = members.length ? basename(root) : project?.name;
   const [repoState, setRepoState] = useState<{
@@ -66,6 +73,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [mcpOpenRequest, setMcpOpenRequest] = useState(0);
+  const [skillsOpenRequest, setSkillsOpenRequest] = useState(0);
   // Kept mounted while another tab shows: what changed meanwhile is read again when it shows.
   const shown = useEditorShown();
 
@@ -100,8 +108,9 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const catalog = useAgents((s) => s.modelCatalogs.get(provider?.id ?? ""));
   const requestingModels = useAgents((s) => s.modelRequests.has(provider?.id ?? ""));
   const requestTarget = useAgents((s) => s.modelRequestTargets.get(provider?.id ?? ""));
-  const { defaults, fitWindowWidth } = useAgentSettings();
-  const config = draftConfig(provider, draft, (provider && defaults[provider.id]) || {});
+  const { defaults, fitWindowWidth, newTaskApprovals } = useAgentSettings();
+  const providerDefaults = (provider && defaults[provider.id]) || {};
+  const config = draftConfig(provider, draft, providerDefaults, newTaskApprovals);
   const model = config.find((o) => o.category === "model");
   const selectedModel = model?.current ?? null;
   const selectedModelRef = useRef(selectedModel);
@@ -205,6 +214,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
     (!project?.workspace || repoState?.root === root);
 
   const openMcp = () => setMcpOpenRequest((n) => n + 1);
+  const openSkills = () => setSkillsOpenRequest((n) => n + 1);
   // The agent shows as its icon; its name (and the fork preset's) and version are in the tooltip.
   const activePresetName = draft.presetId ? presets.find((p) => p.id === draft.presetId)?.name : undefined;
   const agentTitle = [activePresetName, provider?.name ?? tx("Agent"), probe?.version].filter(Boolean).join(" ");
@@ -224,7 +234,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
       className={clsx(styles.home, docked && styles.docked, fitWindowWidth && styles.fitWidth)}
       style={zoomStyle}
     >
-      {/* In the tool window the box sits at the bottom, under the question centred in the space above. */}
+      {/* In the tool window the box sits at the bottom, with the question as a hint line just above it. */}
       {docked && (
         <div className={styles.dockedIntro}>
           <h1 className={styles.heading}>
@@ -251,8 +261,16 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
           onConfig={setDraftOption}
           onSubmit={start}
           onOpenMcp={openMcp}
+          onOpenSkills={openSkills}
           disabled={!canStart}
-          addMenu={provider ? [{ id: "mcp", label: "MCP Servers…", icon: "plugin", run: openMcp }] : undefined}
+          addMenu={
+            provider
+              ? [
+                  { id: "mcp", label: "MCP Servers…", icon: "plugin", run: openMcp },
+                  { id: "skills", label: "Skills…", icon: "bulb", run: openSkills },
+                ]
+              : undefined
+          }
           toolbar={
             <>
               <span className={styles.agentPicker} {...tooltipAttrs(agentTitle, undefined, true)}>
@@ -282,6 +300,10 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                   }}
                 />
               </span>
+              <HermesProfilePicker
+                provider={provider?.id}
+                onChange={(id) => updateDraft({ provider: id, config: {} })}
+              />
               <ConfigPickers
                 key={provider?.id}
                 config={config}
@@ -289,6 +311,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                 modelRefresh={
                   provider?.installed
                     ? {
+                        draft: true,
                         refreshing: requestingModels || (catalog?.refreshing ?? false),
                         loadingSettings: unknownModelSettings && (requestingModels || (catalog?.refreshing ?? false)),
                         retryAtMs:
@@ -296,7 +319,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                             ? (catalog?.retryAtMs ?? null)
                             : null,
                         error: !requestingModels && currentModelRequest ? (catalog?.error ?? null) : null,
-                        onRefresh: () => void executeAction("agents.refreshModels"),
+                        onRefresh: () => void executeAction("agents.refreshModels", null),
                       }
                     : undefined
                 }
@@ -307,6 +330,15 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                   overrides={draft.mcpOverrides}
                   onChange={setDraftMcpOverrides}
                   openRequest={mcpOpenRequest}
+                  hideTrigger
+                />
+              )}
+              {provider && (
+                <SkillsPicker
+                  provider={provider.id}
+                  overrides={draft.skillOverrides}
+                  onChange={setDraftSkillOverrides}
+                  openRequest={skillsOpenRequest}
                   hideTrigger
                 />
               )}
@@ -332,6 +364,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               options={members.map((path) => ({
                 value: path,
                 label: basename(path),
+                verbatim: true,
                 detail: path,
                 icon: "folder",
               }))}
@@ -382,7 +415,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               aria-label="Base branch"
               searchable
               value={base}
-              options={branches.map((b) => ({ value: b.name, label: b.name, icon: "branch" }))}
+              options={branches.map((b) => ({ value: b.name, label: b.name, verbatim: true, icon: "branch" }))}
               onChange={(b) => updateDraft({ base: b === current ? null : b })}
             />
           )}

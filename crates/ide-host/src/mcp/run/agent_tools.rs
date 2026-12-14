@@ -305,7 +305,7 @@ pub fn list_runs() -> Tool {
 start of the command, exit code and times. `get_run_status` gives a tab's whole status.",
         |call| async move {
             let page = Page::of(&call, LIST_LIMIT)?;
-            let dir = crate::mcp::scope::Scope::of(&call)?;
+            let paths = crate::mcp::search::PathScope::of(&call)?;
             let wanted = call.opt_str("state")?.filter(|s| s != "all");
             let states = match wanted.as_deref() {
                 None => None,
@@ -327,7 +327,7 @@ start of the command, exit code and times. `get_run_status` gives a tab's whole 
                 .rev()
                 .map(|r| r.status())
                 // A tab belongs where its command runs.
-                .filter(|s| dir.contains_shown(call.root(), s["workingDirectory"].as_str().unwrap_or_default()))
+                .filter(|s| paths.matches_dir(&call.root().join(s["workingDirectory"].as_str().unwrap_or_default())))
                 .filter(|s| {
                     states.as_ref().is_none_or(|states| s["state"].as_str().is_some_and(|v| states.contains(&v)))
                 })
@@ -344,7 +344,7 @@ start of the command, exit code and times. `get_run_status` gives a tab's whole 
         ParamType::String,
         "all (default), running, idle (not running), error (failed, crashed, startFailed), or one state",
     ))
-    .param(crate::mcp::scope::param())
+    .param(crate::mcp::search::paths_param())
     .param(Param::optional("limit", ParamType::Integer, "Tabs to return at most (default 10)"))
     .param(Param::optional("offset", ParamType::Integer, OFFSET))
 }
@@ -418,10 +418,10 @@ input). Terminal keys (arrows, Escape, Backspace, Ctrl+Z…) are refused. To ans
                             host.processes.write_stdin(id, &std::mem::take(&mut data))?;
                         }
                         if key == Key::EndOfInput {
-                            crate::ops::run::close_stdin(&host, id)?;
+                            crate::ops::run::run_close_stdin(&host, id)?;
                         } else {
                             run.agent_stopping();
-                            crate::ops::run::stop(&host, &run.window(), id)?;
+                            crate::ops::run::run_stop(&host, &run.window(), id)?;
                             break;
                         }
                     }
@@ -446,19 +446,25 @@ pub fn stop_run() -> Tool {
             "Stops the running command of an agent tab, the way the Run tool window's Stop does: it asks the \
 process tree to exit and, with `force`, kills it. Waits up to `timeout` milliseconds (default {STOP_TIMEOUT_MS}) \
 for it to end and returns the tab's status (`stoppedByAgent` once it ended). A process that ignores the request \
-keeps `stopping`: call again with `force`. The tab stays open with its output."
+keeps `stopping`: call again with `force`. The tab stays open with its output.
+
+Pass `runId` instead of `name` to stop a run `execute_run_configuration` started and left running; the result is \
+its `state` (`stopped` or `stopping`) and `exitCode` when it has one."
         ),
         |call| async move {
+            if let Some(id) = call.opt_i64("runId")? {
+                return stop_configuration_run(&call, id).await;
+            }
             let run = find(&call)?;
             let id = run.live_process().ok_or_else(|| IdeError::invalid(format!("`{}` is not running", run.name)))?;
             let force = call.flag("force", false)?;
             let deadline = deadline(&call, STOP_TIMEOUT_MS)?;
             let host = call.host();
             run.agent_stopping();
-            crate::ops::run::stop(&host, &run.window(), id)?;
+            crate::ops::run::run_stop(&host, &run.window(), id)?;
             if force {
                 // A second Stop kills the tree.
-                crate::ops::run::stop(&host, &run.window(), id)?;
+                crate::ops::run::run_stop(&host, &run.window(), id)?;
             }
             let end = run.wait(deadline, None, run.log_len(), &call.cancel).await?;
             let mut extra = Map::new();
@@ -467,9 +473,46 @@ keeps `stopping`: call again with `force`. The tab stays open with its output."
         },
     )
     .write()
-    .param(Param::required("name", ParamType::String, NAME))
+    .param(Param::optional("name", ParamType::String, NAME))
+    .param(Param::optional("runId", ParamType::Integer, "`runId` from `execute_run_configuration`, instead of `name`"))
     .param(Param::optional("force", ParamType::Boolean, "Kill the process tree instead of asking it to exit"))
     .param(Param::optional("timeout", ParamType::Integer, "Milliseconds to wait for the command to end"))
+}
+
+/// `stop_run` for a run `execute_run_configuration` started (#6127).
+async fn stop_configuration_run(call: &Call, raw: i64) -> IdeResult<Output> {
+    use super::configs::{forget_started, run_exit, started_by_mcp, wait_exit};
+    if call.opt_str("name")?.is_some() {
+        return Err(IdeError::invalid("pass either `name` or `runId`, not both"));
+    }
+    let id = u32::try_from(raw)
+        .ok()
+        .map(ide_core::RunId)
+        .filter(|id| started_by_mcp(*id))
+        .ok_or_else(|| IdeError::not_found(format!("no run {raw} started by execute_run_configuration")))?;
+    let host = call.host();
+    let deadline = std::time::Instant::now() + timeout(call, STOP_TIMEOUT_MS)?;
+    let exit = match run_exit(&host, id) {
+        Some(exit) => Some(exit),
+        None => {
+            crate::ops::run::run_stop(&host, call.window(), id)?;
+            if call.flag("force", false)? {
+                // A second Stop kills the tree.
+                crate::ops::run::run_stop(&host, call.window(), id)?;
+            }
+            wait_exit(call, id, Some(deadline)).await?
+        }
+    };
+    if exit.is_some() {
+        forget_started(id);
+    }
+    let mut out = Map::new();
+    out.insert("runId".into(), id.0.into());
+    out.insert("state".into(), if exit.is_some() { "stopped" } else { "stopping" }.into());
+    if let Some(Some(code)) = exit {
+        out.insert("exitCode".into(), code.into());
+    }
+    Output::json(Value::Object(out))
 }
 
 pub fn tools() -> Vec<Tool> {

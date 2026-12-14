@@ -102,6 +102,70 @@ const css = (reply: ReturnType<Page["locator"]>, selector: string, property: str
     .evaluate((el, name) => getComputedStyle(el).getPropertyValue(name), property);
 const px = (value: string) => Number.parseFloat(value);
 
+test("opens Windows file links in the editor at their line and column", async ({ page }) => {
+  const path = "E:/work/笔记 list.txt";
+  const reply = await openReply(
+    page,
+    "[Windows file](E:/work/笔记%20list.txt:3:5)\n\n[Backslash path](E:%5Cwork%5C笔记%20list.txt#L7)",
+  );
+  await page.evaluate(async (path) => {
+    const backendPath = "/src/editor/core/backend.ts";
+    const { docBackend } = await import(backendPath);
+    docBackend().files.set(path, Array.from({ length: 12 }, (_, i) => `Line ${i + 1}: Windows file link`).join("\n"));
+  }, path);
+
+  await reply.getByRole("link", { name: "Windows file", exact: true }).click();
+  const cursor = () =>
+    page.evaluate(async () => {
+      const servicePath = "/src/workbench/contributions.ts";
+      const { editorService } = await import(servicePath);
+      return { path: editorService().activePath(), cursor: editorService().activeCursor() };
+    });
+  await expect.poll(cursor).toMatchObject({ path, cursor: { line: 2, col: 4 } });
+  await expect(page.locator(".cm-content").first()).toContainText("Line 3: Windows file link");
+
+  await reply.getByRole("link", { name: "Backslash path", exact: true }).click();
+  await expect.poll(cursor).toMatchObject({ path, cursor: { line: 6, col: 0 } });
+});
+
+test("opens slash-prefixed Windows Markdown links with preview content and hover targets", async ({ page }) => {
+  const spec = "E:/work/feature/spec.md";
+  const skill = "E:/work/.agents/skills/work-spec/SKILL.md";
+  const reply = await openReply(page, `[Specification](/${spec})\n\n[Work skill](/${skill})`);
+  await page.evaluate(
+    async ({ spec, skill }) => {
+      const backendPath = "/src/editor/core/backend.ts";
+      const modePath = "/src/features/viewers/markdown/modes.ts";
+      const { docBackend } = await import(backendPath);
+      const { setMarkdownMode } = await import(modePath);
+      docBackend().files.set(spec, "# Windows specification\n\nThe specification is not empty.");
+      docBackend().files.set(skill, "# Work specification skill\n\nThe skill is not empty.");
+      setMarkdownMode(spec, "preview");
+      setMarkdownMode(skill, "preview");
+    },
+    { spec, skill },
+  );
+
+  for (const [label, path, heading] of [
+    ["Specification", spec, "Windows specification"],
+    ["Work skill", skill, "Work specification skill"],
+  ] as const) {
+    const link = reply.getByRole("link", { name: label, exact: true });
+    await link.hover();
+    await expect(link).toHaveAttribute("title", path);
+    await link.click();
+    await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const servicePath = "/src/workbench/contributions.ts";
+          return (await import(servicePath)).editorService().activePath();
+        }),
+      )
+      .toBe(path);
+  }
+});
+
 test("styles tables so a reply reads as a table", async ({ page }) => {
   const reply = await openReply(page, REPLY);
   expect(await css(reply, "td", "border-top-width")).toBe("1px");
@@ -349,8 +413,7 @@ test("keeps chat history readable and selections free of timestamps and status l
   expect(selected).not.toMatch(/AM|PM|5s|Reasoning|Requesting task context/);
   await page.keyboard.press("ControlOrMeta+c");
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(selected);
-  // The finished turn's reasoning is folded with its work.
-  await stream.locator("[class*='_turnFold_'] > summary").click();
+  // The latest turn stays open: its reasoning shows as its own collapsed row.
   await stream.locator("[class*='_thought_'] > summary").click();
   await expect(stream.locator("[class*='_thoughtPreview_']")).toHaveText("Requesting task context");
   await expect(stream.locator("[class*='_thoughtBody_'] strong")).toHaveText("Requesting task context");
@@ -731,9 +794,8 @@ test("Find in Conversation skips user-select:none summaries and closed <details>
   }, TASK);
 
   const stream = page.locator("[class*='_stream_']:visible");
-  const runSummary = stream.locator("details[class*='_processRun_'] > summary");
-  await runSummary.click();
-  await expect(stream.getByText("stop_bash")).toBeVisible();
+  // The reasoning and the command fold into one run.
+  await expect(stream.getByText("1 other tool call")).toBeVisible();
 
   await stream.focus();
   await page.keyboard.press("Meta+f");
@@ -830,13 +892,14 @@ test("indents process-run thoughts and tool calls clearly and aligns output-less
       entries: new Map([
         [
           task.id,
+          // Reasoning and read-only calls group into one run; commands and edits would be rows of their own.
           [
             { type: "thought", text: "**Checking CI Status**\n\nInspecting workflow runs." },
             {
               type: "tool",
               id: "t1",
               title: "gh pr checks 3631 --repo l0ng-ai/openidea",
-              kind: "execute",
+              kind: "fetch",
               status: "completed",
               locations: [],
               output: "All checks pending",
@@ -847,7 +910,7 @@ test("indents process-run thoughts and tool calls clearly and aligns output-less
               type: "tool",
               id: "t2",
               title: "read_bash",
-              kind: "other",
+              kind: "read",
               status: "completed",
               locations: [],
               output: "E2E pass",
@@ -857,7 +920,7 @@ test("indents process-run thoughts and tool calls clearly and aligns output-less
               type: "tool",
               id: "t3",
               title: "read_bash",
-              kind: "other",
+              kind: "read",
               status: "running",
               locations: [],
               output: "",
@@ -883,8 +946,9 @@ test("indents process-run thoughts and tool calls clearly and aligns output-less
     const expandableToolChevron = toolRows[0]!
       .querySelector<SVGElement>("[class*='_toolChevron_']")!
       .getBoundingClientRect();
-    const completedReadIcon = [...toolRows[1]!.querySelectorAll("svg")].at(-1)!.getBoundingClientRect();
-    const runningReadIcon = toolRows[2]!.querySelector("svg")!.getBoundingClientRect();
+    const kindIcon = (row: HTMLElement) => row.querySelector<SVGElement>("[class*='_toolKindIcon_']")!;
+    const completedReadIcon = kindIcon(toolRows[1]!).getBoundingClientRect();
+    const runningReadIcon = kindIcon(toolRows[2]!).getBoundingClientRect();
     return {
       summaryChevronCenter: summaryChevron.left + summaryChevron.width / 2,
       guideLeft: processBody.left,
@@ -959,4 +1023,38 @@ test("aligns Mermaid diagrams in replies to their container align attribute", as
   expect(offsets[2]!.leftGap).toBeGreaterThan(40);
   expect(Math.abs(offsets[2]!.rightGap)).toBeLessThanOrEqual(1);
   expect(Math.abs(offsets[3]!.leftGap - offsets[3]!.rightGap)).toBeLessThanOrEqual(1.5);
+});
+
+test("renders LaTeX math formulas with KaTeX and keeps wide equations scrollable", async ({ page }) => {
+  const reply = await openReply(
+    page,
+    [
+      "Inline $E = mc^2$ and \\(a^2 + b^2 = c^2\\), prices $5 and $10 stay plain.",
+      "",
+      "$$",
+      "\\int_{-\\infty}^{\\infty} e^{-x^2} \\, dx = \\sqrt{\\pi}",
+      "$$",
+      "",
+      "```math",
+      "\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2} + a_1 + a_2 + a_3 + a_4 + a_5 + a_6 + a_7 + a_8 + a_9 + a_{10}",
+      "```",
+    ].join("\n"),
+  );
+  await expect(reply.locator(".katex")).toHaveCount(4);
+  await expect(reply.locator(".katex-display")).toHaveCount(2);
+  await expect(reply).toContainText("prices $5 and $10 stay plain.");
+
+  const layout = await reply.evaluate((el) => {
+    const firstKatex = el.querySelector<HTMLElement>(".katex")!;
+    const display = el.querySelectorAll<HTMLElement>(".katex-display");
+    const font = getComputedStyle(firstKatex).fontFamily;
+    return {
+      font,
+      height: firstKatex.getBoundingClientRect().height,
+      overflowX: getComputedStyle(display[1]!).overflowX,
+    };
+  });
+  expect(layout.font).toContain("KaTeX_Main");
+  expect(layout.height).toBeGreaterThan(10);
+  expect(layout.overflowX).toBe("auto");
 });

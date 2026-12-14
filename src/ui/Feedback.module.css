@@ -101,25 +101,28 @@
 }
 
 .toast {
-  position: relative;
-  display: flex;
-  gap: 10px;
-  width: 340px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
+  width: 360px;
   max-width: 100%;
-  /* A balloon with a long body stays inside the window: its body scrolls and the close button
-     stays reachable. */
+  /* Fork: a balloon with a long body stays inside the window (title and status bars excluded):
+     its body scrolls and the close button stays reachable. */
   max-height: min(320px, calc(100vh - var(--h-titlebar, 40px) - var(--h-statusbar, 30px) - 28px));
-  padding: 14px 34px 14px 14px;
+  padding: var(--space-2) var(--space-3);
   background: var(--bg-popup);
   border: 1px solid var(--border-popup);
   border-radius: var(--radius-popup-large, 10px);
   box-shadow: var(--shadow-balloon);
   color: var(--fg);
+  font-size: var(--fs-ui);
   overflow: hidden;
 }
 .toastIcon {
-  flex: none;
-  margin-top: 0;
+  grid-area: 1 / 1;
+  margin-top: var(--space-0-5);
 }
 .level-info {
   color: var(--info);
@@ -133,20 +136,12 @@
 .level-success {
   color: var(--success);
 }
-.toastMain {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
 .toastHead {
-  flex: none;
+  grid-area: 1 / 2;
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
-  min-height: 16px;
+  min-height: 20px;
 }
 .toastTitle {
   flex: 1;
@@ -160,40 +155,82 @@
   color: var(--fg-subtle);
   font-size: var(--fs-small);
 }
+.toastBody,
+.toastActions {
+  grid-column: 2 / -1;
+}
 .toastBody {
-  flex: 1 1 auto;
-  min-height: 0;
-  max-height: min(200px, 40vh, calc(100vh - var(--h-titlebar, 40px) - var(--h-statusbar, 30px) - 120px));
-  overflow-y: auto;
-  white-space: pre-line;
   color: var(--fg-secondary);
   overflow-wrap: anywhere;
+  /* Bodies list one item per line (compile errors, failed paths). */
+  white-space: pre-line;
   /* A huge message (stack trace, build output) scrolls inside the balloon instead
-     of growing past the window and pushing the close button off-screen. The max-height
-     above (fork clamp) already bounds it; upstream's 40vh is folded into it. */
+     of growing past the window and pushing the close button off-screen. Fork clamp: also
+     capped at 200px and by the window height minus the bars, so head and actions still fit. */
+  max-height: min(200px, 40vh, calc(100vh - var(--h-titlebar, 40px) - var(--h-statusbar, 30px) - 120px));
   overflow: auto;
   -webkit-user-select: text;
   user-select: text;
 }
 .toastActions {
-  flex: none;
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
-  margin-top: 4px;
+  gap: var(--space-1) var(--space-3);
+  margin-top: var(--space-1);
 }
 .link {
   color: var(--link);
   cursor: pointer;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 .link:hover {
   color: var(--link-hover);
 }
 .toastClose {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 1;
+  grid-area: 1 / 3;
+}
+
+.toastHistory {
+  container: toast-history / inline-size;
+  width: 100%;
+  /* The tool window lists whole notifications; only balloons are clamped (fork). */
+  max-height: none;
+  overflow: visible;
+  padding: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-selection);
+  background: transparent;
+  box-shadow: none;
+}
+.toastHistory:hover,
+.toastHistory:focus-within {
+  background: var(--bg-tree-hover);
+}
+.toastHistory .toastMeta {
+  font-variant-numeric: tabular-nums;
+}
+.toastHistory .toastBody {
+  max-height: none;
+  overflow: visible;
+  white-space: pre-wrap;
+}
+
+@container toast-history (max-width: 220px) {
+  .toastHistory .toastHead {
+    display: contents;
+  }
+  .toastHistory .toastTitle {
+    grid-area: 1 / 2 / 2 / -1;
+  }
+  .toastHistory .toastMeta {
+    grid-area: 2 / 2;
+    place-self: center end;
+  }
+  .toastHistory .toastClose {
+    grid-area: 2 / 3;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

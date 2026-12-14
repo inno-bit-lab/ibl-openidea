@@ -33,6 +33,7 @@ import {
   tooltipAttrs,
   type MenuItem,
 } from "@/ui";
+import { useRowHeight } from "@/ui/density";
 import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
 import { compareBranchesInput, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
 import { chooseDateRange, chooseMany, openDialog, promptText } from "./dialogs";
@@ -55,7 +56,6 @@ import styles from "./common.module.css";
 import logStyles from "./GitLog.module.css";
 import { tx } from "@/platform/i18n";
 
-const LIMIT = 2000;
 /** A filter button's menu, under it (the Git log uses an anchored dropdown; these panes keep a context menu). */
 function menuBelow(anchor: HTMLElement, items: MenuItem[]) {
   const r = anchor.getBoundingClientRect();
@@ -63,26 +63,15 @@ function menuBelow(anchor: HTMLElement, items: MenuItem[]) {
 }
 const COMPARE_LIMIT = 500;
 
-/** Commits reachable from `to` but not from `from` (git's `from..to`), computed by git, unbounded by any window. */
-const commitsBetween = (from: string, to: string, repo: string | null = currentRepo()) =>
-  call(
-    commands.vcsLog(repo, {
-      branch: null,
-      path: null,
-      author: null,
-      text: null,
-      range: `${from}..${to}`,
-      skip: 0,
-      limit: LIMIT,
-    }),
-  ).then((commits) => commits.map((c) => ({ ...c, repo })));
-
 /**
  * Opens the `Compare: <branch> and <current>` editor tab (a dialog when there is no editor
  * area): `branch` against the current branch of `repo`, or of each of several repositories.
  */
-export function showCompareBranches(branch: string, repo?: string | readonly string[]) {
-  const repos = typeof repo === "string" ? [repo] : repo?.length ? repo : null;
+export function showCompareBranches(target: string | BranchComparisonTarget, repo?: string | readonly string[]) {
+  // Upstream's callers (`vcs.log.compareBranches`) pass a target; the fork's editor compares by name.
+  const branch = typeof target === "string" ? target : target.name;
+  const named = typeof target === "string" ? repo : target.repositories;
+  const repos = typeof named === "string" ? [named] : named?.length ? named : null;
   const { heads, branch: info } = useVcs.getState();
   // Named after the current branch when every repository has the same one checked out.
   const names = new Set(repos ? repos.map((r) => heads[r]?.head ?? "HEAD") : [info?.head ?? "HEAD"]);
@@ -113,24 +102,84 @@ export function showCompareBranches(branch: string, repo?: string | readonly str
   ));
 }
 
-/** IDEA's "View Commits" of a notification: the commits of `from..to`. */
-export function showCommitRange(title: string, from: string, to: string, repo: string | null = currentRepo()) {
-  openDialog((close) => <RangeDialog title={title} from={from} to={to} repo={repo} onClose={close} />);
+/**
+ * Upstream's branch comparison editor kind and data (`BranchComparisonEditor.tsx`). Fork: kept so restored
+ * tabs and upstream callers compile; Compare with Current opens the fork's two-pane editor below instead.
+ */
+export const BRANCH_COMPARISON_KIND = "git-branch-comparison";
+
+interface ComparisonRef {
+  name: string;
+  rev: string;
 }
 
-function RangeDialog(props: { title: string; from: string; to: string; repo: string | null; onClose: () => void }) {
-  const { title, from, to, repo, onClose } = props;
-  const [commits, setCommits] = useState<Commit[] | null>(null);
+export interface BranchComparisonTarget extends ComparisonRef {
+  repositories?: readonly string[];
+}
+
+export interface BranchComparisonData {
+  branch: ComparisonRef;
+  current: ComparisonRef;
+  repositories: string[];
+}
+
+export function branchComparisonTitle({ branch, current }: BranchComparisonData) {
+  return tx`Compare ${current.name} with ${branch.name}`;
+}
+
+export function comparisonPaneIds(key: string): [string, string] {
+  return [`${key}:incoming`, `${key}:outgoing`];
+}
+
+interface CommitRange {
+  repo: string | null;
+  from: string;
+  to: string;
+}
+
+/** Reviews unmerged commits from the branch-deleted notification. */
+export function showCommitRanges(title: string, ranges: readonly CommitRange[], restore: () => void) {
+  openDialog((close) => <RangeDialog title={title} ranges={ranges} restore={restore} onClose={close} />);
+}
+
+function RangeDialog({
+  title,
+  ranges,
+  restore,
+  onClose,
+}: {
+  title: string;
+  ranges: readonly CommitRange[];
+  restore: () => void;
+  onClose: () => void;
+}) {
+  const [commits, setCommits] = useState<(Commit & { repo: string | null })[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const rowHeight = useRowHeight(22);
   useEffect(() => {
     let alive = true;
-    commitsBetween(from, to, repo)
-      .then((c) => alive && setCommits(c))
+    void Promise.all(
+      ranges.map(async ({ repo, from, to }) => {
+        const entries = await call(
+          commands.vcsLog(repo, {
+            branch: null,
+            path: null,
+            author: null,
+            text: null,
+            range: `${from}..${to}`,
+            skip: 0,
+            limit: 2000,
+          }),
+        );
+        return entries.map((commit) => ({ ...commit, repo }));
+      }),
+    )
+      .then((entries) => alive && setCommits(entries.flat()))
       .catch((e) => alive && setError(e instanceof Error ? e.message : String(e)));
     return () => {
       alive = false;
     };
-  }, [from, to, repo]);
+  }, [ranges]);
   return (
     <Dialog
       open
@@ -140,61 +189,60 @@ function RangeDialog(props: { title: string; from: string; to: string; repo: str
       minWidth={420}
       resizable="both"
       className={styles.listDialog}
-      buttons={[{ label: "Close", role: "cancel" }]}
-    >
-      <CommitList commits={commits} error={error} onClose={onClose} />
-    </Dialog>
-  );
-}
-
-function CommitList({
-  commits,
-  error,
-  onClose,
-}: {
-  commits: Commit[] | null;
-  error: string | null;
-  onClose: () => void;
-}) {
-  return (
-    <div className={styles.commitListBody}>
-      {error ? (
-        <div className={styles.error} style={{ padding: 14 }}>
-          {error}
-        </div>
-      ) : !commits ? (
-        <div className={styles.empty}>
-          <Spinner size={14} />
-        </div>
-      ) : (
-        <List
-          items={commits}
-          getKey={(c) => c.id}
-          rowHeight={22}
-          aria-label="Commits"
-          className={styles.grow}
-          empty={
-            <span>
-              <T>No commits</T>
-            </span>
-          }
-          onActivate={(c) => {
+      buttons={[
+        {
+          label: "Restore",
+          onClick: () => {
             onClose();
-            void executeAction("vcs.showCommit", c);
-          }}
-          renderItem={(c) => (
-            <span className={styles.commitRow} style={{ flex: 1, minWidth: 0, padding: 0 }}>
-              <span className={styles.commitHash}>{c.shortId}</span>
-              <span className={styles.commitSubject} {...tooltipAttrs(c.message || c.summary, undefined, true)}>
-                {c.summary}
+            restore();
+          },
+        },
+        { label: "Close", role: "cancel" },
+      ]}
+    >
+      <div className={styles.commitListBody}>
+        {error ? (
+          <div className={styles.error} style={{ padding: 14 }}>
+            {error}
+          </div>
+        ) : !commits ? (
+          <div className={styles.empty}>
+            <Spinner size={14} />
+          </div>
+        ) : (
+          <List
+            items={commits}
+            getKey={(commit) => `${commit.repo}:${commit.id}`}
+            rowHeight={rowHeight}
+            aria-label="Commits"
+            className={styles.grow}
+            empty={
+              <span>
+                <T>No commits</T>
               </span>
-              <span className={styles.commitMeta}>{c.author}</span>
-              <span className={styles.commitMeta}>{formatTime(c.timeMs)}</span>
-            </span>
-          )}
-        />
-      )}
-    </div>
+            }
+            onActivate={(commit) => {
+              onClose();
+              void executeAction("vcs.showCommit", commit);
+            }}
+            renderItem={(commit) => (
+              <span className={styles.commitRow} style={{ flex: 1, minWidth: 0, padding: 0 }}>
+                <span className={styles.commitHash}>{commit.shortId}</span>
+                <span
+                  className={styles.commitSubject}
+                  {...tooltipAttrs(commit.message || commit.summary, undefined, true)}
+                >
+                  {commit.summary}
+                </span>
+                <span className={styles.commitMeta}>{commit.author}</span>
+                {ranges.length > 1 && commit.repo && <span className={styles.commitMeta}>{repoName(commit.repo)}</span>}
+                <span className={styles.commitMeta}>{formatTime(commit.timeMs)}</span>
+              </span>
+            )}
+          />
+        )}
+      </div>
+    </Dialog>
   );
 }
 

@@ -9,11 +9,15 @@ pub mod application_update;
 pub mod compile;
 pub mod gradle;
 mod gradle_deps;
+pub mod jbuild;
 pub mod kotlin_bridge;
 pub mod maven;
 pub mod pom_edit;
 mod process;
+#[cfg(test)]
+mod process_numbers;
 pub mod sbt;
+pub mod surefire;
 mod sync;
 pub mod web;
 mod xml;
@@ -23,7 +27,8 @@ pub use gradle_deps::{GradleDependency, GradleReport, gradle_dependencies, gradl
 pub use maven::{MavenDependency, MavenModel, MavenPlugin, MavenProfile, MavenProject, Omission};
 pub use sbt::{SbtBuild, SbtProject};
 pub use sync::{
-    SyncOptions, SyncProgress, maven_profiles, save_maven_profiles, sync_gradle, sync_gradle_model, sync_maven,
+    SyncOptions, SyncProgress, maven_offline, maven_profiles, save_maven_offline, save_maven_profiles, sync_gradle,
+    sync_gradle_model, sync_maven,
 };
 
 use serde::{Deserialize, Serialize};
@@ -80,10 +85,22 @@ pub fn load_linked(
     settings: &ide_core::settings::MavenSettings,
     gradle_settings: &ide_core::settings::GradleSettings,
 ) -> BuildModel {
+    load_linked_with_jdk(root, cache_dir, maven_repo, settings, gradle_settings, None)
+}
+
+/// [`load_linked`] with the JDK Maven runs on, for JDK-activated Maven profiles.
+pub fn load_linked_with_jdk(
+    root: &Path,
+    cache_dir: &Path,
+    maven_repo: Option<PathBuf>,
+    settings: &ide_core::settings::MavenSettings,
+    gradle_settings: &ide_core::settings::GradleSettings,
+    maven_jdk_version: Option<u32>,
+) -> BuildModel {
     let maven = maven::has_projects(root, settings).then(|| {
         let profiles = settings.profiles(&sync::maven_profiles(cache_dir));
         let repo = maven_repo.or_else(maven::default_local_repo);
-        let mut m = maven::load_with_linked(root, repo, &profiles, &settings.linked_projects);
+        let mut m = maven::load_with_linked_jdk(root, repo, &profiles, maven_jdk_version, &settings.linked_projects);
         maven::UnlinkedProjects::from_model(&m, settings).filter(&mut m);
         // The user settings' profiles can be chosen too (`-P` applies to them as well).
         for p in maven::user_settings_file(root, settings).map(|f| maven::settings_profiles(&f)).unwrap_or_default() {
@@ -147,12 +164,13 @@ pub fn maven_external_roots(
     gradle::external_roots(root, owned.iter().map(String::as_str))
 }
 
-/// Source, resource and build folders of the last Gradle sync, absolute.
+/// Source, resource and build folders of the last Gradle sync, with the folder of the
+/// project reporting each; all absolute.
 pub fn gradle_source_roots(
     root: &Path,
     cache_dir: &Path,
     settings: &ide_core::settings::GradleSettings,
-) -> Vec<(PathBuf, gradle::ReportedRoot)> {
+) -> Vec<(PathBuf, gradle::ReportedRoot, PathBuf)> {
     let reported = gradle::linked_dirs(root, settings)
         .iter()
         .flat_map(|dir| sync::reported_gradle_projects(&gradle::cache_dir(cache_dir, dir)).as_ref().clone())

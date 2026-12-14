@@ -19,6 +19,7 @@ mod translate;
 mod tests;
 
 use super::Shim;
+use crate::BACKGROUND_TASKS_UPDATE;
 use crate::acp::AUTH_REQUIRED;
 use crate::provider::ProviderSpec;
 use ide_jsonrpc::{Framing, Handler, Peer, RpcError, codes};
@@ -113,7 +114,7 @@ pub(crate) fn is_missing_binary_error(err: &std::io::Error) -> bool {
 pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discovered, DiscoverError> {
     tokio::time::timeout(DISCOVER_TIMEOUT, async move {
         let prefer_stored = crate::provider::prefer_stored_copilot_auth();
-        let has_ambient = crate::provider::has_unconfigured_copilot_ambient_token(&spec.env);
+        let has_ambient = crate::provider::has_unconfigured_copilot_ambient_token(&spec.env, &cwd);
         match discover_once(spec.clone(), cwd.clone(), prefer_stored).await {
             Err(err)
                 if !prefer_stored
@@ -143,7 +144,8 @@ async fn discover_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) ->
         move || spec.resolve_for_launch_with_copilot_env(&cwd, strip_ambient)
     })
     .await
-    .map_err(|e| DiscoverError { message: e.to_string(), allow_acp_fallback: false })?;
+    .map_err(|e| DiscoverError { message: e.to_string(), allow_acp_fallback: false })?
+    .map_err(|e| DiscoverError { message: e, allow_acp_fallback: false })?;
     let cwd = dunce::canonicalize(&cwd).unwrap_or(cwd);
     let args = headless_args(&launch.args);
     let peer = Peer::spawn_framed(
@@ -179,6 +181,78 @@ async fn discover_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) ->
         allow_acp_fallback: e.code != AUTH_REQUIRED && !crate::acp::auth_required(e.code, &e.message),
         message: e.message,
     });
+    peer.kill();
+    res
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CliAuthStatus {
+    pub authenticated: bool,
+    pub login: Option<String>,
+    pub auth_type: Option<String>,
+    pub status_message: Option<String>,
+}
+
+/// Queries `auth.getStatus` on Copilot's headless server (ignoring any IDE-selected `gh`
+/// account override so the UI can show what the "Default" account resolves to).
+pub(crate) async fn probe_auth_status(mut spec: ProviderSpec, cwd: PathBuf) -> Option<CliAuthStatus> {
+    spec.env.retain(|(name, _)| name != crate::provider::COPILOT_GITHUB_ACCOUNT_ENV);
+    tokio::time::timeout(Duration::from_secs(8), async move {
+        let prefer_stored = crate::provider::prefer_stored_copilot_auth();
+        let has_ambient = crate::provider::has_unconfigured_copilot_ambient_token(&spec.env, &cwd);
+        let first = probe_auth_once(spec.clone(), cwd.clone(), prefer_stored).await;
+        if !prefer_stored
+            && has_ambient
+            && first.as_ref().is_none_or(|s| !s.authenticated)
+            && let Some(retry) = probe_auth_once(spec, cwd, true).await
+        {
+            if retry.authenticated {
+                crate::provider::mark_prefer_stored_copilot_auth();
+            }
+            return Some(retry);
+        }
+        first
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn probe_auth_once(spec: ProviderSpec, cwd: PathBuf, strip_ambient: bool) -> Option<CliAuthStatus> {
+    let launch = tokio::task::spawn_blocking({
+        let cwd = cwd.clone();
+        move || spec.resolve_for_launch_with_copilot_env(&cwd, strip_ambient)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let cwd = dunce::canonicalize(&cwd).unwrap_or(cwd);
+    let args = headless_args(&launch.args);
+    let peer = Peer::spawn_framed(
+        &launch.command,
+        &args,
+        &cwd,
+        &launch.env,
+        Arc::new(ide_jsonrpc::NoopHandler),
+        Box::new(|_| {}),
+        Framing::ContentLength,
+    )
+    .ok()?;
+    let res = async {
+        handshake(&peer).await.ok()?;
+        let auth: Value = peer.request("auth.getStatus", json!({}), None).await.ok()?;
+        let authenticated = auth.get("isAuthenticated").and_then(Value::as_bool).unwrap_or(false);
+        let str_field = |key: &str| {
+            auth.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        };
+        Some(CliAuthStatus {
+            authenticated,
+            login: str_field("login"),
+            auth_type: str_field("authType"),
+            status_message: str_field("statusMessage"),
+        })
+    }
+    .await;
     peer.kill();
     res
 }
@@ -296,6 +370,25 @@ struct SessionEntry {
     prompt: Option<oneshot::Sender<TurnTerminal>>,
     early_cancel: Option<Instant>,
     temp_files: Vec<PathBuf>,
+    /// Copilot's main agent loop is processing. It goes idle (`assistant.idle`) before the
+    /// turn ends (`session.idle`) while background shells or agents it started still run.
+    main_busy: bool,
+    /// Counts `session.tasks.list` requests, so only the latest answer is reported.
+    tasks_seq: u64,
+}
+
+impl SessionEntry {
+    fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            translator: EventTranslator::default(),
+            prompt: None,
+            early_cancel: None,
+            temp_files: Vec::new(),
+            main_busy: false,
+            tasks_seq: 0,
+        }
+    }
 }
 
 struct CopilotEvents(Weak<CopilotShim>);
@@ -349,6 +442,24 @@ struct ResponseError {
 
 fn error(code: i64, message: impl Into<String>) -> ResponseError {
     ResponseError { code, message: message.into(), data: None }
+}
+
+/// Adds the session's staged skills to a `session.create`/`session.resume` request:
+/// `skillDirectories` (the farm's `copilot` tree) and `disabledSkills` (the off and
+/// slash-only ones; Copilot invokes skills with the model only, so a slash-only skill has
+/// no other switch here).
+fn apply_skills(params: &Value, req: &mut Value) {
+    let skills = params.pointer("/_meta/openidea/skills");
+    if let Some(dirs) = skills.and_then(|s| s.get("copilotSkillDirectories")).and_then(Value::as_array)
+        && !dirs.is_empty()
+    {
+        req["skillDirectories"] = json!(dirs.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    }
+    if let Some(disabled) = skills.and_then(|s| s.get("copilotDisabledSkills")).and_then(Value::as_array)
+        && !disabled.is_empty()
+    {
+        req["disabledSkills"] = json!(disabled.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    }
 }
 
 fn invalid(message: impl Into<String>) -> ResponseError {
@@ -411,6 +522,8 @@ impl CopilotShim {
             "session/set_config_option" => self.set_config(&params).await,
             "session/prompt" => self.prompt(&params, false).await,
             "_openidea/steer" => self.prompt(&params, true).await,
+            "_openidea/context_usage" => self.context_usage(&params).await,
+            "_openidea/stop_task" => self.stop_task(&params).await,
             "session/close" => self.close_session(&params).await,
             _ => Err(error(codes::METHOD_NOT_FOUND, format!("unsupported method {method}"))),
         }
@@ -425,7 +538,7 @@ impl CopilotShim {
                 "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                 "mcpCapabilities": { "http": true, "sse": true, "stdio": true },
                 "sessionCapabilities": { "close": {}, "list": {} },
-                "_meta": { "openidea": { "steer": true } },
+                "_meta": { "openidea": { "steer": true, "backgroundTasks": true, "contextUsage": true } },
             },
             "agentInfo": {
                 "name": "copilot",
@@ -471,6 +584,10 @@ impl CopilotShim {
         if let Some(mcp) = translate::wire_mcp_servers(params.get("mcpServers")) {
             req["mcpServers"] = mcp;
         }
+        if let Some(disabled) = translate::wire_disabled_mcp_servers(params) {
+            req["disabledMcpServers"] = disabled;
+        }
+        apply_skills(params, &mut req);
 
         let created = self.call("session.create", req).await?;
         let session_id = created
@@ -489,16 +606,7 @@ impl CopilotShim {
         }
 
         let options = models::config_options(&catalog, &settings);
-        self.state.lock().sessions.insert(
-            session_id.clone(),
-            SessionEntry {
-                settings,
-                translator: EventTranslator::default(),
-                prompt: None,
-                early_cancel: None,
-                temp_files: Vec::new(),
-            },
-        );
+        self.state.lock().sessions.insert(session_id.clone(), SessionEntry::new(settings));
         self.publish_commands(&session_id, cwd);
         Ok(json!({
             "sessionId": session_id,
@@ -527,6 +635,10 @@ impl CopilotShim {
         if let Some(mcp) = translate::wire_mcp_servers(params.get("mcpServers")) {
             req["mcpServers"] = mcp;
         }
+        if let Some(disabled) = translate::wire_disabled_mcp_servers(params) {
+            req["disabledMcpServers"] = disabled;
+        }
+        apply_skills(params, &mut req);
 
         let resumed = self.call("session.resume", req).await?;
         if let Ok(current) = self.call("session.model.getCurrent", json!({ "sessionId": session_id })).await {
@@ -542,21 +654,47 @@ impl CopilotShim {
         }
         let actual_id = resumed.get("sessionId").and_then(Value::as_str).unwrap_or(&session_id).to_owned();
         let options = models::config_options(&catalog, &settings);
-        self.state.lock().sessions.insert(
-            actual_id.clone(),
-            SessionEntry {
-                settings,
-                translator: EventTranslator::default(),
-                prompt: None,
-                early_cancel: None,
-                temp_files: Vec::new(),
-            },
-        );
+        self.state.lock().sessions.insert(actual_id.clone(), SessionEntry::new(settings));
         self.publish_commands(&actual_id, cwd);
+        self.sync_usage_metrics(&actual_id);
         Ok(json!({
             "sessionId": actual_id,
             "configOptions": options,
         }))
+    }
+
+    fn sync_usage_metrics(self: &Arc<Self>, session_id: &str) {
+        let shim = self.clone();
+        let sid = session_id.to_owned();
+        self.runtime.spawn(async move {
+            let Ok(metrics) = shim.call("session.usage.getMetrics", json!({ "sessionId": sid })).await else {
+                return;
+            };
+            let Some(nano_aiu) = metrics.get("totalNanoAiu").and_then(Value::as_f64) else {
+                return;
+            };
+            let catalog = shim.catalog.try_lock().ok().and_then(|g| g.clone());
+            let update = {
+                let mut st = shim.state.lock();
+                st.sessions.get_mut(&sid).and_then(|entry| {
+                    entry.translator.set_total_nano_aiu(nano_aiu);
+                    let used = entry.translator.last_used_tokens?;
+                    let size = entry
+                        .translator
+                        .last_usage_snapshot
+                        .as_ref()
+                        .map(|s| s.token_limit)
+                        .filter(|&s| s > 0)
+                        .or_else(|| {
+                            catalog.as_deref().and_then(|m| entry.settings.active_context_tokens(m)).filter(|&s| s > 0)
+                        })?;
+                    Some(entry.translator.usage_update(used, size))
+                })
+            };
+            if let Some(update) = update {
+                shim.send_update(&sid, update);
+            }
+        });
     }
 
     fn publish_commands(self: &Arc<Self>, session_id: &str, cwd: &str) {
@@ -633,18 +771,137 @@ impl CopilotShim {
 
         let new_limit = next_settings.active_context_tokens(&catalog);
         let options = models::config_options(&catalog, &next_settings);
-        {
+        let usage_update = {
             let mut st = self.state.lock();
             if let Some(entry) = st.sessions.get_mut(session_id) {
                 entry.settings = next_settings;
+                if matches!(option, MODEL | CONTEXT_TIER)
+                    && let (Some(used), Some(size)) = (last_used, new_limit.filter(|&s| s > 0))
+                {
+                    Some(entry.translator.usage_update(used, size))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-        }
-        if matches!(option, MODEL | CONTEXT_TIER)
-            && let (Some(used), Some(size)) = (last_used, new_limit.filter(|&s| s > 0))
-        {
-            self.send_update(session_id, json!({ "sessionUpdate": "usage_update", "used": used, "size": size }));
+        };
+        if let Some(update) = usage_update {
+            self.send_update(session_id, update);
         }
         Ok(json!({ "configOptions": options }))
+    }
+
+    async fn context_usage(&self, params: &Value) -> Result<Value, ResponseError> {
+        let session_id = str_param(params, "sessionId")?;
+        let catalog = self.models().await.ok();
+        let (model_id, fallback_limit, snapshot) = {
+            let st = self.state.lock();
+            let entry = st.sessions.get(session_id).ok_or_else(|| invalid(format!("unknown session {session_id}")))?;
+            let limit = catalog.as_deref().and_then(|models| entry.settings.active_context_tokens(models));
+            (entry.settings.model.clone(), limit, entry.translator.last_usage_snapshot.clone())
+        };
+
+        let (attr_res, metrics_res) = tokio::join!(
+            self.call("session.metadata.getContextAttribution", json!({ "sessionId": session_id })),
+            self.call("session.usage.getMetrics", json!({ "sessionId": session_id })),
+        );
+
+        if let Ok(metrics) = metrics_res
+            && let Some(nano_aiu) = metrics.get("totalNanoAiu").and_then(Value::as_f64)
+            && let Some(entry) = self.state.lock().sessions.get_mut(session_id)
+        {
+            entry.translator.set_total_nano_aiu(nano_aiu);
+        }
+
+        let mut usage =
+            attr_res.ok().and_then(|v| translate::context_usage_from_attribution(&v, &model_id, fallback_limit));
+
+        if usage.is_none()
+            && !model_id.is_empty()
+            && let Ok(info) = self
+                .call("session.metadata.contextInfo", json!({ "sessionId": session_id, "modelName": model_id }))
+                .await
+        {
+            usage = translate::context_usage_from_context_info(&info, &model_id, fallback_limit);
+        }
+
+        let usage = usage
+            .or_else(|| snapshot.as_ref().map(|snap| translate::context_usage_from_snapshot(snap, &model_id)))
+            .ok_or_else(|| error(codes::INTERNAL_ERROR, "Context details are not available yet"))?;
+
+        let meter_update = {
+            let mut st = self.state.lock();
+            st.sessions.get_mut(session_id).map(|entry| {
+                entry.translator.last_used_tokens = Some(usage.total_tokens);
+                entry.translator.usage_update(usage.total_tokens, usage.max_tokens)
+            })
+        };
+        if let Some(update) = meter_update {
+            self.send_update(session_id, update);
+        }
+
+        serde_json::to_value(usage).map_err(|e| error(codes::INTERNAL_ERROR, e.to_string()))
+    }
+
+    async fn compact_session(&self, session_id: &str, instructions: Option<&str>) -> Result<Value, ResponseError> {
+        let mut req = json!({
+            "sessionId": session_id,
+            "trigger": "manual",
+        });
+        if let Some(text) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+            req["customInstructions"] = json!(text);
+        }
+        let res = self.call("session.history.compact", req).await?;
+        let success = res.get("success").and_then(Value::as_bool).unwrap_or(true);
+        if !success {
+            let msg = res.get("error").and_then(Value::as_str).unwrap_or("Conversation compaction failed");
+            return Err(error(codes::INTERNAL_ERROR, msg));
+        }
+
+        let catalog = self.models().await.ok();
+        let meter_update = {
+            let mut st = self.state.lock();
+            st.sessions.get_mut(session_id).and_then(|entry| {
+                let cw = res.get("contextWindow")?;
+                let used = cw.get("currentTokens").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())?;
+                let fallback_limit = catalog.as_deref().and_then(|models| entry.settings.active_context_tokens(models));
+                let size = cw
+                    .get("tokenLimit")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .or(fallback_limit.filter(|&n| n > 0))?;
+                let u32_field = |k: &str| cw.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+                entry.translator.record_snapshot(translate::UsageSnapshot {
+                    current_tokens: used,
+                    token_limit: size,
+                    system_tokens: u32_field("systemTokens"),
+                    tool_definitions_tokens: u32_field("toolDefinitionsTokens"),
+                    conversation_tokens: u32_field("conversationTokens"),
+                });
+                Some(entry.translator.usage_update(used, size))
+            })
+        };
+        if let Some(update) = meter_update {
+            self.send_update(session_id, update);
+        }
+
+        let tokens_removed = res.get("tokensRemoved").and_then(Value::as_u64).unwrap_or(0);
+        let messages_removed = res.get("messagesRemoved").and_then(Value::as_u64).unwrap_or(0);
+        let summary = if tokens_removed > 0 || messages_removed > 0 {
+            format!("Compacted conversation ({tokens_removed} tokens, {messages_removed} messages removed).")
+        } else {
+            "Conversation compacted.".to_owned()
+        };
+        self.send_update(
+            session_id,
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": summary } }),
+        );
+        if let Some(entry) = self.state.lock().sessions.get_mut(session_id) {
+            entry.early_cancel = None;
+        }
+        Ok(json!({ "stopReason": "end_turn" }))
     }
 
     async fn prompt(&self, params: &Value, steer: bool) -> Result<Value, ResponseError> {
@@ -652,8 +909,20 @@ impl CopilotShim {
         let blocks = params.get("prompt").and_then(Value::as_array).ok_or_else(|| invalid("missing prompt"))?;
         let (text, attachments, temp_files) = build_prompt_payload(&session_id, blocks);
 
+        if !steer
+            && attachments.is_empty()
+            && let Some(instructions) = parse_compact_command(&text)
+        {
+            cleanup_files(&temp_files);
+            return self.compact_session(&session_id, instructions).await;
+        }
+
         if steer {
-            let is_running = self.state.lock().sessions.get(&session_id).is_some_and(|e| e.prompt.is_some());
+            let (is_running, main_busy) = {
+                let st = self.state.lock();
+                let entry = st.sessions.get(&session_id);
+                (entry.is_some_and(|e| e.prompt.is_some()), entry.is_some_and(|e| e.main_busy))
+            };
             if !is_running {
                 cleanup_files(&temp_files);
                 return Err(error(codes::INVALID_PARAMS, "no turn running to steer"));
@@ -661,14 +930,25 @@ impl CopilotShim {
             let mut send_req = json!({
                 "sessionId": session_id,
                 "prompt": text,
-                "mode": "immediate",
             });
+            // Joins the running loop; once it went idle (only background work is left), a plain
+            // send starts the loop again with this message.
+            if main_busy {
+                send_req["mode"] = json!("immediate");
+            }
             if !attachments.is_empty() {
                 send_req["attachments"] = Value::Array(attachments);
+            }
+            if !main_busy && let Some(entry) = self.state.lock().sessions.get_mut(&session_id) {
+                // Stop must abort the run this send starts, even before `assistant.turn_start`.
+                entry.main_busy = true;
             }
             let res = self.call("session.send", send_req).await;
             if let Some(entry) = self.state.lock().sessions.get_mut(&session_id) {
                 entry.temp_files.extend(temp_files);
+                if res.is_err() && !main_busy {
+                    entry.main_busy = false;
+                }
             }
             res?;
             return Ok(json!({}));
@@ -685,6 +965,7 @@ impl CopilotShim {
             let mode = entry.settings.mode.wire();
             if !early {
                 entry.prompt = Some(done_tx);
+                entry.main_busy = true;
             }
             (mode, early)
         };
@@ -734,19 +1015,24 @@ impl CopilotShim {
     }
 
     fn cancel(&self, session_id: &str) {
-        let has_turn = {
+        let (has_turn, ended) = {
             let mut st = self.state.lock();
-            if let Some(entry) = st.sessions.get_mut(session_id) {
-                if entry.prompt.is_none() {
+            match st.sessions.get_mut(session_id) {
+                Some(entry) if entry.prompt.is_none() => {
                     entry.early_cancel = Some(Instant::now());
-                    false
-                } else {
-                    true
+                    (false, None)
                 }
-            } else {
-                false
+                // The agent is done with the turn and only its background work runs, which
+                // `session.idle` waits for: the turn ends now and that work keeps running
+                // (it shows as background tasks, stoppable one by one).
+                Some(entry) if !entry.main_busy => (false, entry.prompt.take()),
+                Some(_) => (true, None),
+                None => (false, None),
             }
         };
+        if let Some(tx) = ended {
+            let _ = tx.send(TurnTerminal::Idle { aborted: true });
+        }
         if has_turn {
             let peer = self.copilot().clone();
             let sid = session_id.to_owned();
@@ -790,10 +1076,23 @@ impl CopilotShim {
             return;
         }
 
+        let main_agent = event.get("agentId").and_then(Value::as_str).is_none_or(str::is_empty);
+        let event_type = event.get("type").and_then(Value::as_str).unwrap_or_default();
+        if main_agent && event_type == "session.background_tasks_changed" {
+            self.refresh_background_tasks(session_id);
+        }
+
         let catalog_snapshot = self.catalog.try_lock().ok().and_then(|g| g.clone());
         let (updates, done) = {
             let mut st = self.state.lock();
             let Some(entry) = st.sessions.get_mut(session_id) else { return };
+            if main_agent {
+                match event_type {
+                    "assistant.turn_start" => entry.main_busy = true,
+                    "assistant.idle" | "session.idle" | "session.error" => entry.main_busy = false,
+                    _ => {}
+                }
+            }
             let fallback_limit =
                 catalog_snapshot.as_deref().and_then(|models| entry.settings.active_context_tokens(models));
             let translated = entry.translator.translate(session_id, event, fallback_limit);
@@ -803,9 +1102,42 @@ impl CopilotShim {
         for (target_session, update) in updates {
             self.send_update(&target_session, update);
         }
+        if main_agent && event_type == "session.idle" {
+            // Nothing runs in the background any more.
+            self.send_update(session_id, json!({ "sessionUpdate": BACKGROUND_TASKS_UPDATE, "tasks": [] }));
+        }
         if let Some((tx, outcome)) = done {
             let _ = tx.send(outcome);
         }
+    }
+
+    /// Reports the session's running background shells and agents (`session.tasks.list`).
+    fn refresh_background_tasks(self: &Arc<Self>, session_id: &str) {
+        let seq = {
+            let mut st = self.state.lock();
+            let Some(entry) = st.sessions.get_mut(session_id) else { return };
+            entry.tasks_seq += 1;
+            entry.tasks_seq
+        };
+        let shim = self.clone();
+        let sid = session_id.to_owned();
+        self.runtime.spawn(async move {
+            let Ok(list) = shim.call("session.tasks.list", json!({ "sessionId": sid })).await else { return };
+            let latest = shim.state.lock().sessions.get(&sid).is_some_and(|e| e.tasks_seq == seq);
+            if latest {
+                let tasks = translate::background_tasks(&list);
+                shim.send_update(&sid, json!({ "sessionUpdate": BACKGROUND_TASKS_UPDATE, "tasks": tasks }));
+            }
+        });
+    }
+
+    /// Stops one background shell or agent (`session.tasks.cancel`).
+    async fn stop_task(self: &Arc<Self>, params: &Value) -> Result<Value, ResponseError> {
+        let session_id = str_param(params, "sessionId")?;
+        let task_id = str_param(params, "taskId")?;
+        self.call("session.tasks.cancel", json!({ "sessionId": session_id, "id": task_id })).await?;
+        self.refresh_background_tasks(session_id);
+        Ok(json!({}))
     }
 
     fn handle_permission_event(self: &Arc<Self>, session_id: &str, event: &Value) {
@@ -898,6 +1230,21 @@ impl CopilotShim {
             }
             _ => Err((codes::METHOD_NOT_FOUND, format!("unsupported request {method}"))),
         }
+    }
+}
+
+fn parse_compact_command(text: &str) -> Option<Option<&str>> {
+    let trimmed = text.trim();
+    if trimmed == "/compact" {
+        return Some(None);
+    }
+    let rest = trimmed.strip_prefix("/compact")?;
+    let first = rest.chars().next()?;
+    if first.is_whitespace() {
+        let focus = rest.trim();
+        Some((!focus.is_empty()).then_some(focus))
+    } else {
+        None
     }
 }
 

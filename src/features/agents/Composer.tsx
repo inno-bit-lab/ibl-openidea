@@ -2,7 +2,8 @@
  * The message box of the New Task page and of sessions: `@` file and folder references
  * (project index search) shown as chips, `/` agent commands, `>` quotes as blocks, ↑ / ↓
  * history, pasted or dropped images, files dropped from outside the project as attachments,
- * pasted project paths as references, Shift+Tab to cycle the agent's mode. Its draft lives
+ * pasted project paths as references, pasted links (over selected text as `[text](url)`, a GitHub
+ * link to a file of this repository as a reference to it), Shift+Tab to cycle the agent's mode. Its draft lives
  * in the store under `id`; the text there is what's sent (see `composerEditor`).
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -11,19 +12,31 @@ import type { VirtualElement } from "@floating-ui/react-dom";
 import { history, historyKeymap, insertNewline, standardKeymap } from "@codemirror/commands";
 import { Annotation, Compartment, EditorState, Prec } from "@codemirror/state";
 import { EditorView, keymap, placeholder as placeholderText, type ViewUpdate } from "@codemirror/view";
-import type { AgentCommand, AgentConfigOption, AgentImage, SendKey, SymbolMatch, WhileRunning } from "@/bindings";
+import type {
+  AgentCommand,
+  AgentCommandChoice,
+  AgentConfigOption,
+  AgentImage,
+  SendKey,
+  SymbolMatch,
+  WhileRunning,
+} from "@/bindings";
 import { useEditorRegistry, openEditorPaths } from "@/editor/api";
 import { call, commands, isTauri } from "@/platform/ipc";
+import { isDraggingOut } from "@/platform/dragOut";
 import { nativeDropPoint } from "@/platform/nativeDrop";
 import { invokeLocal } from "@/platform/tauriCore";
 import { useTx } from "@/platform/i18n";
-import { basename } from "@/platform/project";
+import { basename, useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
 import { registerKeyClaim } from "@/platform/keymap";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { copySourceOf } from "@/platform/clipboardSource";
+import { blobLink, blobPathCandidates, isRemoteOf, markdownLink, pastedUrl } from "./composerLinks";
 import {
+  EDITOR_TAB_MIME,
   getAgentContextSources,
+  maybeEditorService,
   notifications,
   OWNS_FILE_DROP,
   type AgentContextSource,
@@ -46,9 +59,13 @@ import {
   MAX_IMAGE_BYTES,
   applyCompletion,
   atEdgeLine,
+  commandArgSuggestions,
+  commandChoices,
   isMentioned,
   isPathQuery,
+  shellHistoryMatches,
   mergeMatches,
+  referenceOf,
   resolveTyped,
   completionAt,
   fenced,
@@ -66,10 +83,11 @@ import {
   type Completion,
   type FileRef,
 } from "./composerModel";
-import { referenceExtensions, setReferences } from "./composerEditor";
+import { referenceExtensions, setCommands, setReferences } from "./composerEditor";
 import { referenceHover } from "./ReferenceChip";
 import { composerDraft, provideIdeContext, setIdeContext, updateComposer, useAgents } from "./store";
-import { ImagePreview, imageSrc } from "./ImagePreview";
+import { ImagePreview } from "./ImagePreview";
+import { imageSrc } from "./imageActions";
 import { useAgentSettings } from "./agentSettings";
 import styles from "./Composer.module.css";
 import { isImeKey } from "@/platform/ime";
@@ -88,11 +106,26 @@ type Item =
       indices?: readonly number[];
     }
   | { kind: "command"; command: AgentCommand }
+  | { kind: "commandArg"; command: string; subcommand?: string; choice: AgentCommandChoice }
   | { kind: "context"; source: AgentContextSource }
-  | { kind: "symbol"; symbol: SymbolMatch; path: string }
+  | { kind: "symbol"; symbol: SymbolMatch; path: string; rel: string }
+  /** A `!` command line's completion: an earlier command, or a path for the word at the caret. */
+  | { kind: "shell"; text: string; dir?: boolean; history?: boolean }
   | { kind: "section"; source: Section };
 
 const isSection = (item: Item) => item.kind === "section";
+
+/** The file of an editor tab drag payload (`{paneId, tabId}`), null for virtual and non-file tabs. */
+const tabFilePath = (payload: string): string | null => {
+  try {
+    const p = JSON.parse(payload) as { paneId?: unknown; tabId?: unknown };
+    if (typeof p.paneId !== "string" || typeof p.tabId !== "string") return null;
+    const input = maybeEditorService()?.tabInput?.(p.paneId, p.tabId);
+    return input?.kind === "file" && input.path && !isVirtualUri(input.path) ? input.path : null;
+  } catch {
+    return null;
+  }
+};
 
 const SECTION_TITLES: Record<Section, string> = {
   command: "Commands",
@@ -106,24 +139,14 @@ const SECTION_TITLES: Record<Section, string> = {
 /** A change the store made (a quote, a reference sent from the editor): not written back. */
 const fromStore = Annotation.define<boolean>();
 
-/** `abs` relative to the first of `bases` it is under ("." for the base itself). */
-function relativeTo(bases: readonly string[], abs: string): string | null {
-  const source = resolveTyped("", abs.replace(/\\/g, "/"));
-  const base = bases
-    .filter(Boolean)
-    .map((path) => resolveTyped(path, "."))
-    .find((path) => source === path || source.startsWith(`${path}/`));
-  if (!base) return null;
-  return source === base ? "." : source.slice(base.length + 1);
-}
-
 export interface ComposerProps {
   /** Store key of the draft. */
   id: string;
   placeholder: string;
   /** Directory `@` references resolve in (the task's worktree, or the project root). */
   root: string;
-  /** The project root the file index covers. */
+  /** The project `root` is a worktree of (or `root` itself); the workspace's other projects are
+   * referenced too, by path. */
   projectRoot: string;
   commands: readonly AgentCommand[];
   /** Sent messages, newest first. */
@@ -135,6 +158,8 @@ export interface ComposerProps {
   onSubmit: (now: boolean) => void;
   /** Opens the per-session MCP servers picker when `/mcp` is run. */
   onOpenMcp?: () => void;
+  /** Opens the per-session skills picker when `/skills` is run. */
+  onOpenSkills?: () => void;
   disabled?: boolean;
   autoFocus?: boolean;
   /** A request from this host to focus its input without changing the selection. */
@@ -210,6 +235,11 @@ function Matched({ text, indices, offset = 0 }: { text: string; indices?: readon
 export function Composer(props: ComposerProps) {
   const { id, root, projectRoot } = props;
   const tx = useTx();
+  const members = useProject((s) => s.project?.workspace?.projects);
+  const refOf = useCallback(
+    (abs: string) => referenceOf({ root, projectRoot, members }, abs),
+    [root, projectRoot, members],
+  );
   const draft = useAgents((s) => s.composers.get(id));
   const text = draft?.text ?? "";
   const images = draft?.images ?? [];
@@ -324,6 +354,10 @@ export function Composer(props: ComposerProps) {
     viewRef.current?.dispatch({ effects: setReferences.of(draftFiles ?? []) });
   }, [draftFiles, id]);
 
+  useLayoutEffect(() => {
+    viewRef.current?.dispatch({ effects: setCommands.of(props.commands) });
+  }, [props.commands, id]);
+
   const onUpdate = (u: ViewUpdate) => {
     if (u.docChanged && !u.transactions.some((t) => t.annotation(fromStore))) {
       updateComposer(id, { text: u.state.doc.toString() });
@@ -376,11 +410,10 @@ export function Composer(props: ComposerProps) {
           .then((found) => {
             if (!alive) return;
             setFiles(
-              found.map((symbol) => ({
-                kind: "symbol",
-                symbol,
-                path: root === projectRoot ? symbol.path : `${root}/${symbol.relPath}`,
-              })),
+              found.map((symbol) => {
+                const ref = refOf(symbol.path);
+                return { kind: "symbol", symbol, path: ref?.path ?? symbol.path, rel: ref?.rel ?? symbol.relPath };
+              }),
             );
           })
           .catch(() => alive && setFiles([]));
@@ -420,9 +453,9 @@ export function Composer(props: ComposerProps) {
           if (!query && found.length + dirs.length === 0) {
             const open: Item[] = [];
             for (const path of openEditorPaths()) {
-              const rel = isVirtualUri(path) ? null : relativeTo([projectRoot, root], path);
-              if (!rel || rel === "." || open.some((o) => o.kind === "file" && o.rel === rel)) continue;
-              open.push({ kind: "file", rel, path: resolveTyped(root, rel) });
+              const ref = isVirtualUri(path) ? null : refOf(path);
+              if (!ref || ref.rel === "." || open.some((o) => o.kind === "file" && o.rel === ref.rel)) continue;
+              open.push({ kind: "file", ...ref });
               if (open.length >= MAX_OPEN_EDITORS) break;
             }
             const top = await call(commands.pathCompletions(`${root}/_`, "")).catch(() => []);
@@ -441,13 +474,13 @@ export function Composer(props: ComposerProps) {
             return;
           }
           setFiles(
-            mergeMatches(found, dirs, MAX_ITEMS).map((f) => ({
-              kind: "file",
-              rel: f.rel,
-              dir: f.dir,
-              indices: f.indices,
-              path: root === projectRoot ? f.path : `${root}/${f.rel}`,
-            })),
+            mergeMatches(found, dirs, MAX_ITEMS).map((f) => {
+              const ref = refOf(f.path) ?? { path: f.path, rel: f.rel };
+              // The index names a file from the window's root; the highlight follows the shorter name.
+              const cut = f.rel.endsWith(ref.rel) ? f.rel.length - ref.rel.length : null;
+              const indices = cut === null ? [] : f.indices.filter((i) => i >= cut).map((i) => i - cut);
+              return { kind: "file", rel: ref.rel, dir: f.dir, indices, path: ref.path };
+            }),
           );
         })
         .catch(() => alive && setFiles([]));
@@ -456,10 +489,51 @@ export function Composer(props: ComposerProps) {
       alive = false;
       clearTimeout(timer);
     };
-  }, [completion?.kind, completion?.query, root, projectRoot]);
+  }, [completion?.kind, completion?.query, root, refOf]);
+
+  // `!` completion: paths under the task's folder for the word being typed.
+  // Every task's `!` commands, for a conversation that hasn't run one yet.
+  const recentCommands = useAgents((s) => s.history);
+  const [shellFound, setShellFound] = useState<{ query: string; items: Item[] } | null>(null);
+  const shellQuery = completion?.kind === "shell" && completion.query ? completion.query : null;
+  useEffect(() => {
+    if (shellQuery === null) return;
+    let alive = true;
+    const typed = /(^|\/)\.\.?$/.test(shellQuery) ? `${shellQuery}/` : shellQuery;
+    const dirPart = typed.slice(0, typed.lastIndexOf("/") + 1);
+    const last = typed.slice(dirPart.length);
+    const timer = setTimeout(() => {
+      call(commands.pathCompletions(`${typed.startsWith("/") ? "" : root}/_`, typed))
+        .then((found) => {
+          if (!alive) return;
+          setShellFound({
+            query: shellQuery,
+            items: found
+              .filter((f) => f.name.startsWith(last) && `${dirPart}${f.name}` !== shellQuery)
+              .slice(0, MAX_ITEMS)
+              .map((f) => ({ kind: "shell", text: `${dirPart}${f.name}`, dir: f.dir })),
+          });
+        })
+        .catch(() => alive && setShellFound({ query: shellQuery, items: [] }));
+    }, 60);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [shellQuery, root]);
 
   const items: Item[] = useMemo(() => {
     if (!completion) return [];
+    if (completion.kind === "shell") {
+      const earlier: Item[] = completion.command
+        ? shellHistoryMatches([...props.history, ...recentCommands], completion.query, MAX_ITEMS).map((text) => ({
+            kind: "shell",
+            text,
+            history: true,
+          }))
+        : [];
+      return shellFound?.query === shellQuery ? [...earlier, ...shellFound.items] : earlier;
+    }
     if (completion.kind === "file") {
       const q = completion.query.toLowerCase();
       if (q.startsWith("#") || isPathQuery(q)) return files;
@@ -474,17 +548,36 @@ export function Composer(props: ComposerProps) {
         ...rest,
       ];
     }
+    if (completion.kind === "commandArg") {
+      return commandArgSuggestions(props.commands, completion.command, completion.subcommand, completion.query).map(
+        (choice) => ({
+          kind: "commandArg" as const,
+          command: completion.command,
+          subcommand: completion.subcommand,
+          choice,
+        }),
+      );
+    }
+    const openPickerCommands: AgentCommand[] = [];
+    if (props.onOpenMcp && !props.commands.some((c) => c.name === "mcp")) {
+      openPickerCommands.push({
+        name: "mcp",
+        description: tx("Configure MCP servers for this session"),
+        hint: null,
+        source: "command" as const,
+      });
+    }
+    if (props.onOpenSkills && !props.commands.some((c) => c.name === "skills")) {
+      openPickerCommands.push({
+        name: "skills",
+        description: tx("Configure skills for this session"),
+        hint: null,
+        source: "command" as const,
+      });
+    }
     const availableCommands =
-      props.onOpenMcp && completion.query.length > 0 && !props.commands.some((c) => c.name === "mcp")
-        ? [
-            {
-              name: "mcp",
-              description: tx("Configure MCP servers for this session"),
-              hint: null,
-              source: "command" as const,
-            },
-            ...props.commands,
-          ]
+      completion.query.length > 0 && openPickerCommands.length > 0
+        ? [...openPickerCommands, ...props.commands]
         : props.commands;
     const out: Item[] = [];
     let source: "command" | "skill" | undefined;
@@ -497,8 +590,26 @@ export function Composer(props: ComposerProps) {
       out.push({ kind: "command", command });
     }
     return out;
-  }, [completion, files, props.commands, props.onOpenMcp, tx]);
+  }, [
+    completion,
+    files,
+    shellFound,
+    shellQuery,
+    recentCommands,
+    props.history,
+    props.commands,
+    props.onOpenMcp,
+    props.onOpenSkills,
+    tx,
+  ]);
   const activeIndex = items[active] && !isSection(items[active]!) ? active : firstSelectable(items, isSection);
+  const activeItem = items[activeIndex];
+  const showSubcommandHint =
+    completion?.kind === "command" &&
+    activeItem?.kind === "command" &&
+    ((activeItem.command.name === "mcp" && !!props.onOpenMcp) ||
+      (activeItem.command.name === "skills" && !!props.onOpenSkills)) &&
+    commandChoices(activeItem.command).length > 0;
   const open = !!completion && items.some((item) => !isSection(item));
   const anchorAt = open ? completion.to : null;
   const completionAnchor = useMemo<VirtualElement | null>(() => {
@@ -536,8 +647,8 @@ export function Composer(props: ComposerProps) {
             insertBlock(view, at.from, at.to, context.info, context.text);
           } else {
             const refs = context.paths.flatMap((path) => {
-              const rel = relativeTo([root, projectRoot], path);
-              return rel && rel !== "." && !/\s/.test(rel) ? [{ path: resolveTyped(root, rel), rel }] : [];
+              const ref = refOf(path);
+              return ref && ref.rel !== "." && !/\s/.test(ref.rel) ? [ref] : [];
             });
             const known = new Set(composerDraft(id).files.map((f) => f.path));
             updateComposer(id, { files: [...composerDraft(id).files, ...refs.filter((r) => !known.has(r.path))] });
@@ -549,12 +660,41 @@ export function Composer(props: ComposerProps) {
       );
       return;
     }
+    if (item.kind === "shell") {
+      if (item.history) {
+        setText(`!${item.text}`, item.text.length + 1);
+      } else if (item.dir) {
+        // A folder keeps completing inside it, as a shell's Tab does.
+        replace(completion.from, completion.to, `${item.text}/`);
+        return;
+      } else {
+        const next = applyCompletion(current, completion, item.text);
+        setText(next.text, next.caret);
+      }
+      setCompletion(null);
+      return;
+    }
     if (item.kind === "symbol") {
-      const rel = item.symbol.relPath;
+      const rel = item.rel;
       const line = item.symbol.range.start.line + 1;
       updateComposer(id, { files: [...composerDraft(id).files, { path: item.path, rel } satisfies FileRef] });
       const next = applyCompletion(current, completion, mentionOf(rel, { from: line, to: line }));
       setText(next.text, next.caret);
+      setCompletion(null);
+      return;
+    }
+    const keepsArgCompletion = (next: { text: string; caret: number }) => {
+      if (next.text.slice(next.caret).trim()) return false;
+      const follow = completionAt(next.text, next.caret);
+      return (
+        follow?.kind === "commandArg" &&
+        commandArgSuggestions(props.commands, follow.command, follow.subcommand, follow.query).length > 0
+      );
+    };
+    if (item.kind === "commandArg") {
+      const next = applyCompletion(current, completion, item.choice.name);
+      setText(next.text, next.caret);
+      if (keepsArgCompletion(next)) return;
       setCompletion(null);
       return;
     }
@@ -570,14 +710,28 @@ export function Composer(props: ComposerProps) {
       }
       const next = applyCompletion(current, completion, mentionOf(rel));
       setText(next.text, next.caret);
-    } else if (item.command.name === "mcp" && props.onOpenMcp) {
+    } else if (
+      item.command.name === "mcp" &&
+      props.onOpenMcp &&
+      !(descend && commandChoices(item.command).length > 0)
+    ) {
       replace(completion.from, completion.to, "");
       setCompletion(null);
       props.onOpenMcp();
       return;
+    } else if (
+      item.command.name === "skills" &&
+      props.onOpenSkills &&
+      !(descend && commandChoices(item.command).length > 0)
+    ) {
+      replace(completion.from, completion.to, "");
+      setCompletion(null);
+      props.onOpenSkills();
+      return;
     } else {
       const next = applyCompletion(current, completion, `/${item.command.name}`);
       setText(next.text, next.caret);
+      if (keepsArgCompletion(next)) return;
     }
     setCompletion(null);
   };
@@ -585,8 +739,9 @@ export function Composer(props: ComposerProps) {
   const [fileOver, setFileOver] = useState(false);
 
   /**
-   * Adds paths as `@` references (a file or a folder), each once. A path outside the project is
-   * attached when `attachOutside` (an OS drop in a local window), else skipped.
+   * Adds paths as `@` references (a file or a folder), each once. A path outside the workspace's
+   * projects is attached when `attachOutside` (an OS drop in a local window), else skipped with a
+   * notice.
    */
   const addPaths = useCallback(
     (paths: readonly string[], attachOutside = false) => {
@@ -594,11 +749,16 @@ export function Composer(props: ComposerProps) {
       const known = new Set(toPrompt(current).files);
       const files = current.files.filter((f) => known.has(f.path));
       const refs: FileRef[] = [];
+      let skipped = 0;
       for (const raw of paths) {
         if (!/^(\/|[A-Za-z]:[\\/])/.test(raw)) continue;
-        const rel = relativeTo([root, projectRoot], raw);
-        if (rel === null) {
-          if (!attachOutside || isRemoteWindow() || known.has(raw)) continue;
+        const ref = refOf(raw);
+        if (ref === null) {
+          if (!attachOutside || isRemoteWindow()) {
+            skipped++;
+            continue;
+          }
+          if (known.has(raw)) continue;
           known.add(raw);
           refs.push({
             path: raw,
@@ -607,18 +767,20 @@ export function Composer(props: ComposerProps) {
           });
           continue;
         }
-        const path = resolveTyped(root, rel);
-        if (known.has(path)) continue;
-        known.add(path);
-        refs.push({ path, rel });
+        if (known.has(ref.path)) continue;
+        known.add(ref.path);
+        // The Project view marks a folder with a trailing slash; its reference keeps it.
+        refs.push(/[\\/]$/.test(raw) && ref.rel !== "." ? { ...ref, rel: `${ref.rel}/` } : ref);
       }
+      if (skipped)
+        notifications().notify({ level: "info", title: tx("Only files of this window's projects can be referenced") });
       if (!refs.length) return;
       const mentions = refs.flatMap((r) => (r.attached ? [] : [mentionOf(r.rel)])).join(" ");
       const glue = current.text && !/\s$/.test(current.text) ? " " : "";
       const text = mentions ? `${current.text}${glue}${mentions} ` : current.text;
       updateComposer(id, { text, files: [...files, ...refs] });
     },
-    [id, root, projectRoot],
+    [id, refOf, tx],
   );
 
   const addImages = useCallback(
@@ -662,16 +824,16 @@ export function Composer(props: ComposerProps) {
    */
   const pastePath = (pasted: string, view: EditorView): boolean => {
     const paths = pastedPaths(pasted);
-    const found = paths?.map((p) => ({ ...p, rel: relativeTo([root, projectRoot], p.path) }));
+    const found = paths?.map((p) => ({ lines: p.lines, ref: refOf(p.path) }));
     // A mention ends at whitespace: a path with a space stays text.
-    if (!found || found.some((p) => !p.rel || p.rel === "." || /\s/.test(p.rel))) return false;
+    if (!found || found.some(({ ref }) => !ref || ref.rel === "." || /\s/.test(ref.rel))) return false;
     const { from, to } = view.state.selection.main;
     void Promise.all(
-      found.map(async (p) => {
-        const path = resolveTyped(root, p.rel!);
+      found.map(async ({ lines, ref }) => {
+        const { path, rel } = ref!;
         const kind = await call(commands.fsEntryKind(path));
         const dir = kind === "dir";
-        return { path, rel: dir ? `${p.rel}/` : p.rel!, lines: dir ? undefined : p.lines };
+        return { path, rel: dir ? `${rel}/` : rel, lines: dir ? undefined : lines };
       }),
     ).then(
       (refs) => {
@@ -687,23 +849,77 @@ export function Composer(props: ComposerProps) {
     return true;
   };
 
+  /**
+   * A pasted URL: over selected text (one line), a `[text](url)` link; a GitHub link to a file
+   * or folder of this repository, a reference to it once found (else the URL). Any other URL
+   * is pasted as text, and drawn as a link chip.
+   */
+  const pasteLink = (pasted: string, view: EditorView): boolean => {
+    const url = pastedUrl(pasted);
+    if (!url) return false;
+    const { from, to } = view.state.selection.main;
+    const selected = view.state.sliceDoc(from, to);
+    if (selected.trim() && !selected.includes("\n") && !pastedUrl(selected)) {
+      replace(from, to, markdownLink(selected.trim(), url));
+      return true;
+    }
+    const link = blobLink(url);
+    if (!link) return false;
+    void (async () => {
+      const remotes = await call(commands.vcsRemotes(root)).catch(() => []);
+      if (
+        !isRemoteOf(
+          remotes.flatMap((r) => (r.resolvedUrl ? [r.url, r.resolvedUrl] : [r.url])),
+          link,
+        )
+      )
+        return null;
+      // The ref may hold `/`: each split is tried, the shortest ref first.
+      const found = await Promise.all(
+        blobPathCandidates(link).map(async (rel) => {
+          const ref = refOf(resolveTyped(root, rel));
+          if (!ref || ref.rel === "." || /\s/.test(ref.rel)) return null;
+          const kind = await call(commands.fsEntryKind(ref.path)).catch(() => null);
+          if (kind === "dir") return { ...ref, rel: `${ref.rel}/`, lines: undefined };
+          return kind === "file" ? { ...ref, lines: link.lines } : null;
+        }),
+      );
+      return found.find((f) => f !== null) ?? null;
+    })().then(
+      (found) => {
+        if (!found) {
+          replace(from, to, url);
+          return;
+        }
+        const known = new Set(composerDraft(id).files.map((f) => f.path));
+        if (!known.has(found.path))
+          updateComposer(id, { files: [...composerDraft(id).files, { path: found.path, rel: found.rel }] });
+        const before = view.state.sliceDoc(Math.max(0, from - 1), from);
+        const glue = before && !/\s/.test(before) ? " " : "";
+        replace(from, to, `${glue}${mentionOf(found.rel, found.lines)} `);
+      },
+      () => replace(from, to, url),
+    );
+    return true;
+  };
+
   /** The project files `text` names at a line, as `@rel:line` (existing files only). */
   const projectPlaces = async (text: string): Promise<string[]> => {
     const found = await Promise.all(
       placesInText(text).map(async ({ path, line }) => {
         const absolute = /^(\/|[A-Za-z]:[\\/])/.test(path);
-        const rel = relativeTo([root, projectRoot], absolute ? path : resolveTyped(root, path.replace(/^\.\//, "")));
-        if (!rel || rel === "." || /\s/.test(rel)) return null;
-        const kind = await call(commands.fsEntryKind(resolveTyped(root, rel))).catch(() => null);
-        return kind === "file" ? { rel, line } : null;
+        const ref = refOf(absolute ? path : resolveTyped(root, path.replace(/^\.\//, "")));
+        if (!ref || ref.rel === "." || /\s/.test(ref.rel)) return null;
+        const kind = await call(commands.fsEntryKind(ref.path)).catch(() => null);
+        return kind === "file" ? { ...ref, line } : null;
       }),
     );
     const refs = found.filter((r) => r !== null);
     if (refs.length) {
       const known = new Set(composerDraft(id).files.map((f) => f.rel));
-      const added = [...new Set(refs.map((r) => r.rel))]
-        .filter((rel) => !known.has(rel))
-        .map((rel) => ({ path: resolveTyped(root, rel), rel }) satisfies FileRef);
+      const added = [...new Map(refs.map(({ path, rel }) => [rel, { path, rel }])).values()].filter(
+        (ref) => !known.has(ref.rel),
+      ) satisfies FileRef[];
       updateComposer(id, { files: [...composerDraft(id).files, ...added] });
     }
     return refs.map((r) => mentionOf(r.rel, { from: r.line, to: r.line }));
@@ -754,16 +970,16 @@ export function Composer(props: ComposerProps) {
       return true;
     }
     if (!pasted.replace(/\s+$/, "").includes("\n")) return false;
-    const rel = relativeTo([root, projectRoot], source.path);
-    if (!rel || rel === ".") {
+    const ref = refOf(source.path);
+    if (!ref || ref.rel === ".") {
       const ext = /\.([\w+-]+)$/.exec(source.path)?.[1] ?? "";
       block(ext);
       return true;
     }
-    updateComposer(id, { files: [...composerDraft(id).files, { path: resolveTyped(root, rel), rel }] });
+    updateComposer(id, { files: [...composerDraft(id).files, ref] });
     const before = view.state.sliceDoc(Math.max(0, from - 1), from);
     const glue = before && !/\s/.test(before) ? " " : "";
-    replace(from, to, `${glue}${mentionOf(rel, { from: source.from, to: source.to })} `);
+    replace(from, to, `${glue}${mentionOf(ref.rel, { from: source.from, to: source.to })} `);
     return true;
   };
 
@@ -793,7 +1009,7 @@ export function Composer(props: ComposerProps) {
       e.preventDefault();
       return true;
     }
-    if (plain && (pastePath(plain, view) || pasteLong(plain, view))) {
+    if (plain && (pasteLink(plain, view) || pastePath(plain, view) || pasteLong(plain, view))) {
       e.preventDefault();
       return true;
     }
@@ -814,6 +1030,8 @@ export function Composer(props: ComposerProps) {
     void import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
       getCurrentWebview()
         .onDragDropEvent((event) => {
+          // Project files dragged out of the window come back as an OS drop: not attachments.
+          if (isDraggingOut()) return;
           const p = event.payload;
           if (p.type === "enter" || p.type === "over") {
             setFileOver(inBox(p.position));
@@ -849,17 +1067,21 @@ export function Composer(props: ComposerProps) {
     };
   }, [addPaths, addImages]);
 
-  // Files and folders dragged from the Project view: the same `@` references.
+  // Files and folders dragged from the Project view, and file tabs dragged from the editor:
+  // the same `@` references.
   useEffect(() => {
     const el = boxRef.current;
     if (!el) return;
     return registerDropTarget(el, {
-      accepts: (type) => type === FILES_DRAG,
+      accepts: (type, data) => type === FILES_DRAG || (type === EDITOR_TAB_MIME && !!tabFilePath(data.payload)),
       over: () => setFileOver(true),
       leave: () => setFileOver(false),
       drop: (data) => {
         setFileOver(false);
-        addPaths(data.payload.split("\n").filter(Boolean));
+        if (data.type === EDITOR_TAB_MIME) {
+          const path = tabFilePath(data.payload);
+          if (path) addPaths([path]);
+        } else addPaths(data.payload.split("\n").filter(Boolean));
       },
     });
   }, [addPaths]);
@@ -897,7 +1119,8 @@ export function Composer(props: ComposerProps) {
         if (next !== null) setActive(next);
         return handled();
       }
-      if (e.key === "Enter" || e.key === "Tab") {
+      // In a `!` command line Enter runs the command; Tab completes, as in a shell.
+      if (e.key === "Tab" || (e.key === "Enter" && completion?.kind !== "shell")) {
         accept(items[activeIndex], e.key === "Tab");
         return handled();
       }
@@ -913,6 +1136,12 @@ export function Composer(props: ComposerProps) {
         setText("");
         setCompletion(null);
         props.onOpenMcp();
+        return handled();
+      }
+      if (props.onOpenSkills && view.state.doc.toString().trim() === "/skills") {
+        setText("");
+        setCompletion(null);
+        props.onOpenSkills();
         return handled();
       }
       if (!props.disabled) props.onSubmit(send === "now");
@@ -957,10 +1186,10 @@ export function Composer(props: ComposerProps) {
   const activePath = useEditorRegistry((s) => s.active?.ctx.path ?? null);
   const suggested = useMemo(() => {
     if (!activePath || isVirtualUri(activePath)) return null;
-    const rel = relativeTo([projectRoot, root], activePath);
+    const rel = refOf(activePath)?.rel;
     if (!rel || rel === "." || isMentioned(text, rel)) return null;
     return { path: activePath, rel };
-  }, [activePath, projectRoot, root, text]);
+  }, [activePath, refOf, text]);
 
   const ideContext = useAgents((s) => s.ideContext);
   useEffect(
@@ -969,7 +1198,7 @@ export function Composer(props: ComposerProps) {
         const active = useEditorRegistry.getState().active;
         const path = active?.ctx.path;
         if (!active || !path || isVirtualUri(path)) return null;
-        const rel = relativeTo([projectRoot, root], path);
+        const rel = refOf(path)?.rel;
         if (!rel || rel === ".") return null;
         const { doc, selection } = active.view.state;
         const { from, to } = selection.main;
@@ -980,7 +1209,7 @@ export function Composer(props: ComposerProps) {
         const last = end.from === to && end.number > first ? end.number - 1 : end.number;
         return { path, rel, lines: { from: first, to: last } };
       }),
-    [id, projectRoot, root],
+    [id, refOf],
   );
 
   const [addOpen, setAddOpen] = useState(false);
@@ -1031,11 +1260,15 @@ export function Composer(props: ComposerProps) {
                 ? `section:${item.source}`
                 : item.kind === "file"
                   ? item.path
-                  : item.kind === "context"
-                    ? `context:${item.source.id}`
-                    : item.kind === "symbol"
-                      ? `symbol:${item.path}:${item.symbol.range.start.line}:${item.symbol.name}`
-                      : `${item.command.source ?? "command"}:${item.command.name}`
+                  : item.kind === "shell"
+                    ? `shell:${item.history ? "history" : "path"}:${item.text}`
+                    : item.kind === "context"
+                      ? `context:${item.source.id}`
+                      : item.kind === "symbol"
+                        ? `symbol:${item.path}:${item.symbol.range.start.line}:${item.symbol.name}`
+                        : item.kind === "commandArg"
+                          ? `commandArg:${item.command}:${item.subcommand ?? ""}:${item.choice.name}`
+                          : `${item.command.source ?? "command"}:${item.command.name}`
             }
             isSection={isSection}
             renderSection={(item) => item.kind === "section" && tx(SECTION_TITLES[item.source])}
@@ -1065,8 +1298,43 @@ export function Composer(props: ComposerProps) {
                     </span>
                     <span className={styles.itemDetail}>
                       {item.symbol.container ? `${item.symbol.container} · ` : ""}
-                      {item.symbol.relPath}:{item.symbol.range.start.line + 1}
+                      {item.rel}:{item.symbol.range.start.line + 1}
                     </span>
+                  </>
+                );
+              if (item.kind === "shell") {
+                if (item.history)
+                  return (
+                    <>
+                      <Icon name="history" size={16} />
+                      <span className={styles.itemName}>{item.text}</span>
+                    </>
+                  );
+                const name = basename(item.text);
+                return (
+                  <>
+                    <Icon name={item.dir ? "folder" : fileIconName(name, item.text)} size={16} />
+                    <span className={styles.itemName}>
+                      {name}
+                      {item.dir && "/"}
+                    </span>
+                    <span className={styles.itemDetail}>
+                      {item.text.slice(0, item.text.length - name.length).replace(/\/$/, "")}
+                    </span>
+                  </>
+                );
+              }
+              if (item.kind === "commandArg")
+                return (
+                  <>
+                    <span className={styles.itemName}>
+                      <span className={styles.itemCommandPrefix}>
+                        /{item.command}
+                        {item.subcommand ? ` ${item.subcommand}` : ""}
+                      </span>{" "}
+                      {item.choice.name}
+                    </span>
+                    {item.choice.description && <span className={styles.itemDetail}>{item.choice.description}</span>}
                   </>
                 );
               if (item.kind === "command")
@@ -1096,12 +1364,23 @@ export function Composer(props: ComposerProps) {
               <kbd>↑</kbd>
               <kbd>↓</kbd> {tx("Navigate")}
             </span>
-            <span>
-              <kbd>↵</kbd> {tx(completion.kind === "file" ? "Reference" : "Insert")}
-            </span>
+            {completion.kind === "shell" ? (
+              <span>
+                <kbd>⇥</kbd> {tx("Insert")}
+              </span>
+            ) : (
+              <span>
+                <kbd>↵</kbd> {tx(completion.kind === "file" ? "Reference" : "Insert")}
+              </span>
+            )}
             {completion.kind === "file" && items.some((i) => i.kind === "file" && i.dir) && (
               <span>
                 <kbd>⇥</kbd> {tx("Enter Folder")}
+              </span>
+            )}
+            {showSubcommandHint && (
+              <span>
+                <kbd>⇥</kbd> {tx("Subcommands")}
               </span>
             )}
             <span>
@@ -1166,7 +1445,12 @@ export function Composer(props: ComposerProps) {
             </span>
           ))}
           {images.map((img, i) => (
-            <span key={i} className={styles.image} title={img.name ?? undefined}>
+            <span
+              // oxlint-disable-next-line react/no-array-index-key -- identical images can repeat; position is the identity
+              key={i}
+              className={styles.image}
+              title={img.name ?? undefined}
+            >
               <button type="button" className={styles.previewImage} onClick={() => setPreview(img)}>
                 <img src={imageSrc(img)} alt={img.name ?? tx("Image")} />
               </button>
@@ -1189,7 +1473,9 @@ export function Composer(props: ComposerProps) {
       )}
       <div ref={hostRef} className={styles.field} />
       <div className={styles.bar} onMouseDown={(e) => e.stopPropagation()}>
-        <div className={styles.toolbar}>{props.toolbar}</div>
+        <div className={styles.toolbar} data-composer-toolbar="">
+          {props.toolbar}
+        </div>
         <div className={styles.actions}>
           <IconButton
             ref={addAnchor}

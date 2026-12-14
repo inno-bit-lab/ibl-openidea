@@ -22,10 +22,15 @@ import {
   type DeploymentServerValid,
 } from "@/platform/remoteSettings";
 import { workflowSettings } from "@/platform/workflowSettings";
-import { notifications, projectViewSelection, toolWindowService } from "@/workbench/contributions";
+import {
+  changesViewSelection,
+  notifications,
+  projectViewSelection,
+  toolWindowService,
+} from "@/workbench/contributions";
 import { chooseItem } from "@/workbench/inputDialogs";
 import { confirm } from "@/workbench/messages";
-import { initialSyncChoices, resolveServer, serverLabel, summarizeReport, targetPaths } from "./model";
+import { defaultGroup, initialSyncChoices, resolveServer, serverLabel, summarizeReport, targetPaths } from "./model";
 import { withSsh } from "./ssh";
 import { REMOTE_HOST_WINDOW, patchSync, useDeployment } from "./store";
 import styles from "./Deployment.module.css";
@@ -37,12 +42,13 @@ const errorText = (e: unknown) => txTemplate(e instanceof Error ? e.message : St
 const projectRoot = () => useProject.getState().project?.root ?? null;
 const deployment = () => workflowSettings().deployment;
 
-/** The files an action works on (menu argument, project view selection or the editor's file). */
+/** The files an action works on (menu, Commit selection, Project view or the editor). */
 export function actionTargets(arg: unknown): string[] {
   const editorPath = getContext().editorPath;
   return targetPaths(arg, {
     part: useDeployment.getState().part,
     selection: projectViewSelection(),
+    changesSelection: changesViewSelection(),
     editorPath: typeof editorPath === "string" ? editorPath : null,
     projectRoot: projectRoot(),
   });
@@ -61,7 +67,7 @@ function notifyNoServers() {
 function notifyNoTargets() {
   notifications().notify({
     level: "info",
-    title: "Select files in the Project view or open a file in the editor",
+    title: "Select files in the Project view, Commit tool window, or open a file in the editor",
     group: GROUP,
     key: "deployment.noTarget",
   });
@@ -163,6 +169,7 @@ function ReportBody({ report }: { report: TransferReport }) {
       {shown.length > 0 && (
         <ul className={styles.reportErrors}>
           {shown.map((e, i) => (
+            // oxlint-disable-next-line react/no-array-index-key -- identical errors can repeat; position is the identity
             <li key={i}>
               <span className={styles.mono}>{root ? relativePath(root, e.path) : e.path}</span>: {txt(e.message)}
             </li>
@@ -305,6 +312,7 @@ export async function openSync(server: DeploymentServerValid, paths: string[]) {
       const entries = [];
       for (const path of coverage.paths) {
         if (useDeployment.getState().sync?.request !== request) break;
+        // oxlint-disable-next-line no-await-in-loop -- cancellation is rechecked before each compare and results are appended in path order.
         entries.push(...(await call(commands.deployCompare(path, server.id, request))));
       }
       return entries;
@@ -342,8 +350,10 @@ export async function runSync(steps: SyncStep[], mode: SyncRunMode = "all") {
       if (step.action !== "upload" || !root) continue;
       const path = `${root.replace(/\/$/, "")}/${step.path}`;
       if (!editorsFor(path).length) continue;
+      // oxlint-disable-next-line no-await-in-loop -- attach/save/release must stay paired per path; attached documents are shared editor state.
       const document = await attachDocument(path);
       try {
+        // oxlint-disable-next-line no-await-in-loop -- the document must be saved before release() in the finally block.
         await document.save();
       } finally {
         document.release();
@@ -361,6 +371,7 @@ export async function runSync(steps: SyncStep[], mode: SyncRunMode = "all") {
       for (const step of steps) {
         if (useDeployment.getState().sync?.request !== request) return;
         try {
+          // oxlint-disable-next-line no-await-in-loop -- refresh rechecks cancellation per step and updates checked/refreshed/error state in step order.
           const entries = await withSsh(deploymentSecretKey(server), () =>
             call(commands.deployCompare(`${root.replace(/\/$/, "")}/${step.path}`, server.id, request)),
           );
@@ -461,6 +472,40 @@ export function registerDeploymentActions(): () => void {
   const when = "projectOpen";
   return registerActions([
     {
+      id: "deployment.uploadLocalInto",
+      title: "Upload Local Files Into Remote Folder",
+      category: CATEGORY,
+      hidden: true,
+      run: async ({ arg }) => {
+        const value = arg as { server: string; paths: string[]; target: string } | undefined;
+        const server = value && resolveServer(deployment(), value.server);
+        if (server && value?.target && Array.isArray(value.paths))
+          await (await import("./remoteHost")).uploadLocalInto(server, value.paths, value.target);
+      },
+    },
+    {
+      id: "deployment.uploadFiles",
+      title: "Upload Files…",
+      category: CATEGORY,
+      hidden: true,
+      run: async ({ arg }) => {
+        const value = arg as { server: string; target: string } | undefined;
+        const server = value && resolveServer(deployment(), value.server);
+        if (server && value?.target) await (await import("./remoteHost")).chooseUploadFiles(server, value.target);
+      },
+    },
+    {
+      id: "deployment.uploadFolder",
+      title: "Upload Folder…",
+      category: CATEGORY,
+      hidden: true,
+      run: async ({ arg }) => {
+        const value = arg as { server: string; target: string } | undefined;
+        const server = value && resolveServer(deployment(), value.server);
+        if (server && value?.target) await (await import("./remoteHost")).chooseUploadFolder(server, value.target);
+      },
+    },
+    {
       id: "deployment.uploadToDefault",
       title: "Upload to Default Server",
       description: "Upload the selected files and folders to the default deployment server",
@@ -468,7 +513,16 @@ export function registerDeploymentActions(): () => void {
       icon: "export",
       when,
       keywords: ["deploy", "sftp", "upload", "remote"],
-      run: withTargets(async (paths) => transfer("upload", await defaultServer("Upload to", paths), paths)),
+      run: withTargets(async (paths) => {
+        // The default server group: each of its servers in turn, as Upload to… on the group does.
+        const group = defaultGroup(deployment());
+        if (group) {
+          // oxlint-disable-next-line no-await-in-loop -- group servers upload in turn, as Upload to… does; each transfer reports its own result.
+          for (const server of group.servers) await transfer("upload", server, paths);
+          return;
+        }
+        await transfer("upload", await defaultServer("Upload to", paths), paths);
+      }),
     },
     {
       id: "deployment.uploadTo",
@@ -479,6 +533,7 @@ export function registerDeploymentActions(): () => void {
       keywords: ["deploy", "sftp", "upload", "remote"],
       run: withTargets(async (paths) => {
         // A group uploads to each server in turn; each reports on its own, and a failure doesn't stop the rest.
+        // oxlint-disable-next-line no-await-in-loop -- chosen servers upload in turn so each reports independently; a failure must not stop the rest.
         for (const server of (await pickUploadTargets(paths)) ?? []) await transfer("upload", server, paths);
       }),
     },

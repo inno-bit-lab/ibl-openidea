@@ -5,6 +5,7 @@ use crate::process::Http;
 use crate::{InstallEvent, fetch_verified, sources};
 use ide_core::CancellationToken;
 use ide_core::{IdeError, IdeResult};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const RELEASES: &str = "https://github.com/inno-bit-lab/ibl-openidea/releases/download";
@@ -59,20 +60,46 @@ pub fn fetch(
             size: None,
             sha256: Some(sha256),
         };
-        let archive = fetch_verified(&http, &dl, &staging, cancel, emit)?;
+        // The remote server binary is not part of Tools › Download sources: it always comes
+        // from its own release.
+        let archive = fetch_verified(&Default::default(), &http, &dl, &staging, cancel, emit)?;
         let unpacked = staging.join("openidea-server");
         let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive)?);
         std::io::copy(&mut gz, &mut std::fs::File::create(&unpacked)?)?;
+        drop(gz);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&unpacked, std::fs::Permissions::from_mode(0o755))?;
         }
         std::fs::rename(&unpacked, &dest)?;
+        // The executable is the cache entry; keeping the archive only optimizes SSH uploads.
+        let _ = std::fs::rename(archive, dest.with_extension("gz"));
         Ok(dest.clone())
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// The cached release gzip, if it unpacks to the selected server binary.
+pub fn matching_archive(binary: &Path, expected: blake3::Hash) -> Option<Vec<u8>> {
+    let archive = binary.with_extension("gz");
+    let binary_size = binary.metadata().ok()?.len();
+    let meta = archive.metadata().ok()?;
+    if !meta.is_file() || meta.len() >= binary_size {
+        return None;
+    }
+    let mut packed = Vec::with_capacity(meta.len().try_into().ok()?);
+    std::fs::File::open(archive).ok()?.take(binary_size).read_to_end(&mut packed).ok()?;
+    if packed.len() as u64 >= binary_size {
+        return None;
+    }
+    // The receiver decodes every gzip member. Read one byte past the expected size
+    // so a correct-sized stream still has its trailer and any remaining input checked.
+    let gzip = flate2::read::MultiGzDecoder::new(packed.as_slice());
+    let mut hash = blake3::Hasher::new();
+    let decoded_size = std::io::copy(&mut gzip.take(binary_size.checked_add(1)?), &mut hash).ok()?;
+    (decoded_size == binary_size && hash.finalize() == expected).then_some(packed)
 }
 
 fn tempfile_dir(parent: &Path) -> IdeResult<PathBuf> {
@@ -95,6 +122,38 @@ mod tests {
         let p = cached_path(Path::new("/data"), "1.2.3", "linux", "aarch64");
         assert_eq!(p, Path::new("/data/server/1.2.3/linux-aarch64/openidea-server"));
         assert_eq!(RELEASES, "https://github.com/inno-bit-lab/ibl-openidea/releases/download");
+    }
+
+    #[test]
+    fn cached_archive_must_decode_to_the_selected_build() {
+        use std::io::Write as _;
+        let pack = |bytes: &[u8]| {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+            gzip.write_all(bytes).unwrap();
+            gzip.finish().unwrap()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("openidea-server");
+        let archive = binary.with_extension("gz");
+        let payload = [b'a'; 4096];
+        let expected = blake3::hash(&payload);
+        std::fs::write(&binary, payload).unwrap();
+        assert!(matching_archive(&binary, expected).is_none());
+
+        let gzip = pack(&payload);
+        std::fs::write(&archive, &gzip).unwrap();
+        assert_eq!(matching_archive(&binary, expected), Some(gzip.clone()));
+
+        let extra_member = pack(b"extra output");
+        for invalid in [
+            pack(&[b'b'; 4096]),
+            gzip[..gzip.len() - 1].to_vec(),
+            [gzip.as_slice(), &extra_member].concat(),
+            [gzip.as_slice(), b"trailing junk"].concat(),
+        ] {
+            std::fs::write(&archive, &invalid).unwrap();
+            assert!(matching_archive(&binary, expected).is_none());
+        }
     }
 
     #[test]

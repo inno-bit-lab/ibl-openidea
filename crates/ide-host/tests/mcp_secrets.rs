@@ -2,10 +2,11 @@
 //! credential store; `settings.toml` keeps only their names. A project's own servers keep
 //! their values in the project's file, where the project shares them.
 
+mod common;
+
 use ide_agent::{McpKeyValue, McpScope, McpServer, McpServerInput};
-use ide_core::NullSink;
 use ide_core::settings::McpTransport;
-use ide_host::{Host, HostConfig};
+use ide_host::Host;
 use ide_ssh::secrets::testing::{files_containing, use_memory_store};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,17 +14,7 @@ use std::sync::Arc;
 const VALUE: &str = "mcp-value-0f3c9a";
 
 fn host(dir: &Path) -> Arc<Host> {
-    Arc::new(Host::new(HostConfig {
-        config_dir: dir.join("config"),
-        data_dir: dir.join("data"),
-        local_data_dir: dir.join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
-        sink_for: Box::new(|_| Arc::new(NullSink)),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
-    }))
+    Arc::new(Host::new(common::host_config(dir)))
 }
 
 fn project(tmp: &tempfile::TempDir) -> PathBuf {
@@ -74,7 +65,7 @@ async fn user_server_values_stay_out_of_the_user_settings() {
     let host = host(tmp.path());
     open(&host, &root);
     for (name, scope) in [("user-server", McpScope::User), ("repo-server", McpScope::Workspace)] {
-        ide_host::ops::agent::mcp_save(&host, "main", input(name, scope)).unwrap();
+        ide_host::ops::agent::agent_mcp_save(&host, "main", input(name, scope)).unwrap();
     }
     host.close_project("main");
 
@@ -84,7 +75,7 @@ async fn user_server_values_stay_out_of_the_user_settings() {
 
     let host = self::host(tmp.path());
     open(&host, &root);
-    let servers = ide_host::ops::agent::mcp_list(&host, "main").unwrap();
+    let servers = ide_host::ops::agent::agent_mcp_list(&host, "main").unwrap();
     assert_eq!(header(&servers, "user::user-server"), format!("Bearer {VALUE}"));
     assert_eq!(header(&servers, "workspace::repo-server"), format!("Bearer {VALUE}"));
     host.close_project("main");
@@ -104,7 +95,7 @@ async fn values_in_user_settings_move_to_the_credential_store() {
     let host = host(tmp.path());
     assert_eq!(files_containing(tmp.path(), VALUE), Vec::<PathBuf>::new());
     open(&host, &root);
-    let servers = ide_host::ops::agent::mcp_list(&host, "main").unwrap();
+    let servers = ide_host::ops::agent::agent_mcp_list(&host, "main").unwrap();
     assert_eq!(header(&servers, "user::remote"), format!("Bearer {VALUE}"));
     let remote = servers.iter().find(|s| s.id == "user::remote").unwrap();
     assert!(remote.headers.iter().any(|h| h.name == "X-Saved" && h.value == "saved-earlier"), "{remote:?}");
@@ -120,12 +111,13 @@ async fn a_projects_own_values_stay_in_its_file() {
     std::fs::write(&file, SERVER_WITH_VALUE).unwrap();
     let host = host(tmp.path());
     open(&host, &root);
-    let servers = ide_host::ops::agent::mcp_list(&host, "main").unwrap();
+    let servers = ide_host::ops::agent::agent_mcp_list(&host, "main").unwrap();
     assert_eq!(header(&servers, "workspace::remote"), format!("Bearer {VALUE}"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), SERVER_WITH_VALUE, "reading leaves the project file alone");
 
     // Saving the servers keeps the project's values in the project's file for everyone else.
-    let servers = ide_host::ops::agent::mcp_set_enabled(&host, "main", "workspace::remote".into(), false).unwrap();
+    let servers =
+        ide_host::ops::agent::agent_mcp_set_enabled(&host, "main", "workspace::remote".into(), false).unwrap();
     assert_eq!(header(&servers, "workspace::remote"), format!("Bearer {VALUE}"));
     assert!(std::fs::read_to_string(&file).unwrap().contains(VALUE));
     assert_eq!(files_containing(&tmp.path().join("data"), VALUE), Vec::<PathBuf>::new());

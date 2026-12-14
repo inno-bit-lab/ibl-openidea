@@ -8,7 +8,7 @@ import clsx from "clsx";
 import { Text, type EditorState } from "@codemirror/state";
 import { Chunk } from "@codemirror/merge";
 import type { BlockHistory, BlockRevision, Commit, RequestId } from "@/bindings";
-import { activeEditor, editorsFor } from "@/editor/api";
+import { activeEditor, editorsFor, focusedCellEditor } from "@/editor/api";
 import { tx } from "@/platform/i18n";
 import { call, commands, isCancelled, nextRequestId } from "@/platform/ipc";
 import { Checkbox, Dialog, Icon, IconButton, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
@@ -354,11 +354,13 @@ export function localFromBlockHistory(
   workingText: string | null,
   range: { startLine: number; endLine: number },
 ): SelectionRevision | null {
-  const newest = history.revisions[0];
-  if (!history.headLines || !newest || workingText == null) return null;
+  // Upstream #6034: the block at HEAD (`head`); servers that predate it only give the newest
+  // row's block, which a merge leaves empty.
+  const head = history.head ?? history.revisions[0]?.after;
+  if (!history.headLines || head === undefined || workingText == null) return null;
   const [from, to] = history.headLines;
   return localRevision(
-    excerpt(newest.after),
+    excerpt(head),
     sliceLineRange(workingText, range.startLine, range.endLine),
     range,
     from + 1,
@@ -436,6 +438,9 @@ export function resolveSelectionTarget(arg?: unknown): SelectionHistoryTarget | 
       return { path: a.path, startLine: 1, endLine: 25 };
     }
   }
+  // Upstream #6228: a notebook cell has no line range in its file yet; ask for a file rather than
+  // showing the last text tab's selection.
+  if (focusedCellEditor()) return null;
   const ed = activeEditor();
   if (ed) return selectionFromEditor(ed.view.state, ed.ctx.path);
   const active = maybeEditorService()?.activePath();
@@ -518,13 +523,18 @@ async function trackSelection(
     if (c.historyPath && repo) curPath = repositoryPath(repo, c.historyPath);
     const commitPath = curPath;
     const parent = c.parents[0];
+    // Sequential on purpose: each commit's path depends on the renames found in the newer ones.
+    // oxlint-disable-next-line no-await-in-loop -- the fetches were started above; this awaits them in order
     const atCommit = await fetchFileAt(curPath, c.id);
+    // oxlint-disable-next-line no-await-in-loop -- same as above
     let atParent = parent ? await fetchFileAt(curPath, parent) : null;
     if (parent && atParent === null && atCommit !== null) {
+      // oxlint-disable-next-line no-await-in-loop -- a rename is only looked up when the parent lacks the file
       const files = await Promise.resolve(call(commands.vcsCommitFiles(repo, c.id))).catch(() => []);
       const oldPath = Array.isArray(files) ? resolveRenamedOldPath(curPath, files) : null;
       if (oldPath) {
         curPath = oldPath;
+        // oxlint-disable-next-line no-await-in-loop -- the older path is known only now
         atParent = await fetchFileAt(curPath, parent);
       }
     }

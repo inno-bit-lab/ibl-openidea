@@ -1,14 +1,13 @@
 /**
- * Model, effort, mode and approvals controls for a composer's bottom row. The model button
- * opens a searchable model list (pinned models first, context size above it); the effort is
- * its own picker beside it, one click away.
+ * Model and settings controls shared by the New Task and session composers.
  */
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import clsx from "clsx";
 import type { AgentConfigOption } from "@/bindings";
 import { useTx } from "@/platform/i18n";
 import { Icon, IconButton, Popup, Select, T, Toggle } from "@/ui";
 import { SelectListbox, type SelectOption } from "@/ui/Select";
+import { Spinner } from "@/ui/Spinner";
 import { isContextOption, mainOptions, modelConfigOptions, modeIcon } from "./composerModel";
 import { togglePinnedModel, useAgents } from "./store";
 import styles from "./Composer.module.css";
@@ -20,20 +19,31 @@ export function configPickerOptions(
   descriptions = true,
 ): SelectOption[] {
   if (option.category !== "model") {
-    return option.values.map((v) => ({ value: v.value, label: v.name, detail: v.description ?? undefined }));
+    return option.values.map((v) => agentValueOption(v));
   }
   const pinnedSet = new Set(pinned);
   const buildItem = (v: AgentConfigOption["values"][number]): { provider: string; opt: SelectOption } => {
     const slash = v.value.indexOf("/");
     const provider = slash >= 0 ? v.value.slice(0, slash) : "";
     const path = slash >= 0 ? v.value.slice(slash + 1) : "";
-    const label = path ? path.slice(path.lastIndexOf("/") + 1) : v.name || v.value;
+    // Prefer the agent-reported display name (e.g. "opencode/Beam Free" → "Beam Free"); agents
+    // that just echo the id keep the compact id tail. The raw id stays in the detail line.
+    const prefix = provider ? `${provider}/` : "";
+    const reported = v.name.startsWith(prefix) ? v.name.slice(prefix.length).trim() : v.name;
+    const label = path
+      ? reported && reported !== path
+        ? reported
+        : path.slice(path.lastIndexOf("/") + 1)
+      : v.name || v.value;
     const mult = v.usageMultiplier && !v.description?.startsWith(v.usageMultiplier) ? v.usageMultiplier : undefined;
     const parts = [path || undefined, mult, (descriptions && v.description) || undefined].filter(
       (p): p is string => !!p,
     );
     const detail = parts.length > 0 ? parts.join(" · ") : undefined;
-    return { provider, opt: { value: v.value, label, detail, keywords: provider } };
+    return {
+      provider,
+      opt: { value: v.value, label, verbatim: true, detail, verbatimDetail: true, keywords: provider },
+    };
   };
 
   const pinnedItems: SelectOption[] = [];
@@ -54,8 +64,16 @@ export function configPickerOptions(
     ...(pinnedItems.length > 0 ? [{ value: "__pinned__", label: "Pinned", section: true }, ...pinnedItems] : []),
     ...(pinnedItems.length > 0 && plain.length > 0 ? [{ value: "__models__", label: "Models", section: true }] : []),
     ...plain,
-    ...[...groups].flatMap(([provider, items]) => [{ value: provider, label: provider, section: true }, ...items]),
+    ...[...groups].flatMap(([provider, items]) => [
+      { value: provider, label: provider, verbatim: true, section: true },
+      ...items,
+    ]),
   ];
+}
+
+/** An agent-reported value: its name and description show as the agent wrote them in every UI language. */
+function agentValueOption(v: AgentConfigOption["values"][number]): SelectOption {
+  return { value: v.value, label: v.name, verbatim: true, detail: v.description ?? undefined, verbatimDetail: true };
 }
 
 /** The on and off values of a two-state permissions or fast option, or null when it has other values. */
@@ -67,14 +85,123 @@ function switchValues(option: AgentConfigOption): { on: string; off: string } | 
   return on && off ? { on, off } : null;
 }
 
+interface ModeApprovalSwitch {
+  on: string;
+  off: string;
+  /** Switch label inside the Mode popup footer (e.g. "Allow All", "Bypass approvals"). */
+  label: string;
+  /** The label is the agent's name for the "on" value, shown as written. */
+  verbatimLabel?: boolean;
+  /** Concise detail shown on the Mode chip when enabled (e.g. "Allow All", "Bypass"). */
+  chipLabel: string;
+}
+
+/** A two-state permissions or approval option tucked as a switch inside the Mode popup. */
+function modeApprovalSwitch(option: AgentConfigOption): ModeApprovalSwitch | null {
+  if (option.category === "permissions") {
+    const sw = switchValues(option);
+    return sw ? { ...sw, label: option.name, chipLabel: option.name } : null;
+  }
+  if (option.category === "approval" && option.values.length === 2) {
+    const on = option.values.find((v) => v.value.toLowerCase() === "bypass");
+    const off = option.values.find((v) => v !== on);
+    if (on && off) {
+      return {
+        on: on.value,
+        off: off.value,
+        label: on.name || option.name,
+        verbatimLabel: !!on.name,
+        chipLabel: "Bypass",
+      };
+    }
+  }
+  return null;
+}
+
+export interface OverflowInput {
+  available: number;
+  gap: number;
+  fixedWidths: readonly number[];
+  secondaryWidths: readonly number[];
+  detailWidth: number;
+  detailIndex: number;
+  menuWidth: number;
+}
+
+export interface OverflowLayout {
+  /** Hide secondary detail text inside chips (e.g. "Allow All" / "Bypass") before collapsing items. */
+  compactDetail: boolean;
+  /** Number of trailing secondary items moved into the overflow settings menu. */
+  collapsedCount: number;
+}
+
+/**
+ * Decides how many secondary pickers fit on a single toolbar row before spilling into the
+ * settings menu: first drops optional chip detail labels, then collapses trailing secondary
+ * items one by one from right to left.
+ */
+export function computeOverflowLayout({
+  available,
+  gap,
+  fixedWidths,
+  secondaryWidths,
+  detailWidth,
+  detailIndex,
+  menuWidth,
+}: OverflowInput): OverflowLayout {
+  if (available <= 0 || secondaryWidths.length === 0) {
+    return { compactDetail: false, collapsedCount: 0 };
+  }
+
+  const fixedCount = fixedWidths.length;
+  const fixedTotal = fixedWidths.reduce((sum, w) => sum + w, 0);
+
+  const widthFor = (kept: number, compactDetail: boolean): number => {
+    const hasMenu = kept < secondaryWidths.length;
+    const itemCount = fixedCount + kept + (hasMenu ? 1 : 0);
+    if (itemCount === 0) return 0;
+    let total = fixedTotal;
+    for (let i = 0; i < kept; i++) total += secondaryWidths[i]!;
+    if (compactDetail && detailWidth > 0 && detailIndex >= 0 && detailIndex < kept) {
+      total -= detailWidth;
+    }
+    if (hasMenu) total += menuWidth;
+    return total + gap * (itemCount - 1);
+  };
+
+  if (widthFor(secondaryWidths.length, false) <= available) {
+    return { compactDetail: false, collapsedCount: 0 };
+  }
+  if (detailWidth > 0 && detailIndex >= 0 && widthFor(secondaryWidths.length, true) <= available) {
+    return { compactDetail: true, collapsedCount: 0 };
+  }
+
+  for (let collapsed = 1; collapsed <= secondaryWidths.length; collapsed++) {
+    const kept = secondaryWidths.length - collapsed;
+    if (kept === 0) return { compactDetail: false, collapsedCount: collapsed };
+    if (widthFor(kept, false) <= available) {
+      return { compactDetail: false, collapsedCount: collapsed };
+    }
+    if (detailWidth > 0 && detailIndex >= 0 && detailIndex < kept && widthFor(kept, true) <= available) {
+      return { compactDetail: true, collapsedCount: collapsed };
+    }
+  }
+
+  return { compactDetail: false, collapsedCount: secondaryWidths.length };
+}
+
 const selected = (option: AgentConfigOption, value: string | null) =>
   option.values.find((v) => v.value === value) ?? null;
 
+type ChangeOption = (option: string, value: string) => void;
+
 interface ModelRefresh {
+  draft?: boolean;
   refreshing: boolean;
   loadingSettings?: boolean;
   retryAtMs: number | null;
   error: string | null;
+  onOpen?: () => void;
   onRefresh: () => void;
 }
 
@@ -87,15 +214,16 @@ export function ConfigPickers({
   config: readonly AgentConfigOption[];
   /** Chosen values that override `current`, by option id. */
   values?: Record<string, string>;
-  onChange: (option: string, value: string) => void;
-  /** Only New Task supplies catalog discovery; session pickers retain their own settings. */
+  onChange: ChangeOption;
   modelRefresh?: ModelRefresh;
 }) {
   const tx = useTx();
   const [open, setOpen] = useState(false);
+  const [overflow, setOverflow] = useState<OverflowLayout>({ compactDetail: false, collapsedCount: 0 });
   const anchor = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const options = mainOptions(config);
-  if (modelRefresh && !options.some((o) => o.category === "model"))
+  if (modelRefresh?.draft && !options.some((o) => o.category === "model"))
     options.unshift({
       id: "model",
       name: "Model",
@@ -110,60 +238,148 @@ export function ConfigPickers({
   const effort = config.find((o) => o.category === "thought_level" && o.values.length > 0);
   const modelConfigs = modelConfigOptions(config);
   const hasCostMeta = model?.values.some((v) => !!v.costCategory || !!v.usageMultiplier || !!v.pricing) ?? false;
-  const combinedModel = model && (modelRefresh || modelConfigs.length > 0 || hasCostMeta);
+  const combinedModel = !!model && (!!modelRefresh || modelConfigs.length > 0 || hasCostMeta || !!effort);
+  const tuckedEffort = combinedModel ? (effort ?? null) : null;
   const tuckedModelConfig = new Set(modelConfigs.map((o) => o.id));
   const mode = options.find((o) => o.category === "mode");
-  const allowAll = mode && options.find((o) => switchValues(o));
-  // Effort sits right after the model, as its own one-click picker.
+  const allowAll = mode && options.find((o) => !!modeApprovalSwitch(o));
   const inline = options.filter(
     (o) => o !== effort && o !== allowAll && !(combinedModel && tuckedModelConfig.has(o.id)),
   );
-  if (effort) inline.splice(model ? inline.indexOf(model) + 1 : 0, 0, effort);
-  // The compact menu holds everything but the model and effort buttons (and the model's own parameters).
+  if (effort && !tuckedEffort) inline.splice(model ? inline.indexOf(model) + 1 : 0, 0, effort);
+  const collapsible = inline.filter((o) => o.category !== "model" && o !== effort);
+  // The overflow menu holds everything except the model, effort, and model-specific parameters.
   const secondary = options.filter(
     (o) => o.category !== "model" && o !== effort && !(combinedModel && tuckedModelConfig.has(o.id)),
   );
+  const signature = [
+    ...inline.map((o) => `${o.id}:${valueOf(o) ?? ""}`),
+    ...(tuckedEffort ? [`${tuckedEffort.id}:${valueOf(tuckedEffort) ?? ""}`] : []),
+    ...modelConfigs.map((o) => `${o.id}:${valueOf(o) ?? ""}`),
+    allowAll ? `${allowAll.id}:${valueOf(allowAll) ?? ""}` : "",
+    modelRefresh?.loadingSettings ? "loading" : "",
+  ].join("|");
+
+  useLayoutEffect(() => {
+    const menuEl = menuRef.current;
+    const toolbar = menuEl?.closest<HTMLElement>("[data-composer-toolbar]");
+    if (!toolbar) return;
+
+    const measure = () => {
+      const style = getComputedStyle(toolbar);
+      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const available = toolbar.getBoundingClientRect().width - padX;
+      if (available <= 0) return;
+
+      toolbar.classList.add(styles.toolbarMeasuring!);
+      const gap = parseFloat(style.columnGap) || 0;
+      const fixedWidths: number[] = [];
+      const secondaryWidths: number[] = [];
+      let detailWidth = 0;
+      let detailIndex = -1;
+      let menuWidth = 0;
+
+      for (const child of Array.from(toolbar.children) as HTMLElement[]) {
+        if (child.hasAttribute("data-config-menu")) {
+          menuWidth = child.getBoundingClientRect().width;
+          continue;
+        }
+        if (child.hasAttribute("data-config-secondary")) {
+          const idx = secondaryWidths.length;
+          secondaryWidths.push(child.getBoundingClientRect().width);
+          const detail = child.querySelector<HTMLElement>("[data-chip-detail]");
+          if (detail) {
+            const chipGap = parseFloat(getComputedStyle(detail.parentElement!).columnGap) || 0;
+            detailWidth = detail.getBoundingClientRect().width + chipGap;
+            detailIndex = idx;
+          }
+          continue;
+        }
+        const w = child.getBoundingClientRect().width;
+        if (w > 0) fixedWidths.push(w);
+      }
+
+      toolbar.classList.remove(styles.toolbarMeasuring!);
+
+      const next = computeOverflowLayout({
+        available,
+        gap,
+        fixedWidths,
+        secondaryWidths,
+        detailWidth,
+        detailIndex,
+        menuWidth,
+      });
+      setOverflow((prev) => {
+        if (prev.compactDetail === next.compactDetail && prev.collapsedCount === next.collapsedCount) return prev;
+        if (prev.collapsedCount > 0 && next.collapsedCount === 0) setOpen(false);
+        return next;
+      });
+    };
+
+    measure();
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    ro?.observe(toolbar);
+    const mo = typeof MutationObserver === "undefined" ? null : new MutationObserver(measure);
+    mo?.observe(toolbar, { childList: true });
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [signature, tx]);
+
+  const collapsedCount = Math.min(overflow.collapsedCount, collapsible.length);
+  const modeIndex = mode ? collapsible.indexOf(mode) : -1;
+  const modeVisible = modeIndex >= 0 && modeIndex < collapsible.length - collapsedCount;
   const approval = secondary.find((o) => o.category === "approval" || o.category === "mode");
   const summary = secondary.map((o) => `${tx(o.name)}: ${selected(o, valueOf(o))?.name ?? tx("Default")}`).join(" · ");
   return (
     <>
-      {inline.map((o) => (
-        <span
-          key={o.id}
-          className={clsx(styles.configPicker, o.category !== "model" && o !== effort && styles.inlineSetting)}
-        >
-          {o === model && combinedModel ? (
-            <ModelPicker
-              model={o}
-              modelValue={valueOf(o)}
-              modelConfigs={modelConfigs}
-              valueOf={valueOf}
-              onChange={onChange}
-              modelRefresh={modelRefresh}
-            />
-          ) : o === mode && allowAll ? (
-            <ModePicker
-              mode={o}
-              modeValue={valueOf(o)}
-              allowAll={allowAll}
-              allowAllValue={valueOf(allowAll)}
-              onChange={onChange}
-            />
-          ) : (
-            <ConfigPicker option={o} value={valueOf(o)} onChange={onChange} />
-          )}
-          {o === model && modelRefresh?.loadingSettings && (
-            <span className={styles.pickerValue} role="status">
-              <T>Loading model settings…</T>
-            </span>
-          )}
-        </span>
-      ))}
+      {inline.map((o) => {
+        const secondaryIndex = collapsible.indexOf(o);
+        const isSecondary = secondaryIndex >= 0;
+        const collapsed = isSecondary && secondaryIndex >= collapsible.length - collapsedCount;
+        return (
+          <span
+            key={o.id}
+            data-config-secondary={isSecondary ? "" : undefined}
+            className={clsx(styles.configPicker, isSecondary && styles.inlineSetting, collapsed && styles.collapsed)}
+          >
+            {o === model && combinedModel ? (
+              <ModelPicker
+                model={o}
+                modelValue={valueOf(o)}
+                settings={(tuckedEffort ? [tuckedEffort, ...modelConfigs] : modelConfigs)
+                  .filter((opt) => opt.values.length > 0)
+                  .map((opt) => ({ ...opt, current: valueOf(opt) }))}
+                onChange={onChange}
+                modelRefresh={modelRefresh}
+              />
+            ) : o === mode && allowAll ? (
+              <ModePicker
+                mode={o}
+                modeValue={valueOf(o)}
+                allowAll={allowAll}
+                allowAllValue={valueOf(allowAll)}
+                compactDetail={overflow.compactDetail}
+                onChange={onChange}
+              />
+            ) : (
+              <ConfigPicker option={o} value={valueOf(o)} onChange={onChange} />
+            )}
+            {o === model && !combinedModel && modelRefresh?.loadingSettings && <LoadingSettingsChip />}
+          </span>
+        );
+      })}
       {secondary.length > 0 && (
-        <div className={styles.settingsMenu}>
+        <div
+          ref={menuRef}
+          data-config-menu=""
+          className={clsx(styles.settingsMenu, collapsedCount > 0 && styles.settingsMenuVisible)}
+        >
           <IconButton
             ref={anchor}
-            icon={approval ? modeIcon(valueOf(approval) ?? "") : "settings"}
+            icon={!modeVisible && approval ? modeIcon(valueOf(approval) ?? "") : "settings"}
             title={`${tx("Agent settings")}: ${summary}`}
             aria-label={tx("Agent settings")}
             aria-haspopup="dialog"
@@ -245,141 +461,227 @@ function ConfigPicker({
   );
 }
 
-/** The model button: a searchable model list, with context size and the model's own settings above it. */
+function settingName(option: AgentConfigOption) {
+  return option.category === "thought_level"
+    ? "Effort Level"
+    : isContextOption(option.id)
+      ? "Context Size"
+      : option.name;
+}
+
+function settingValue(option: AgentConfigOption) {
+  return selected(option, option.current) ?? option.values[0];
+}
+
+function settingsSummary(options: AgentConfigOption[], tx: ReturnType<typeof useTx>, includeInactiveSwitches = false) {
+  const format = (o: AgentConfigOption) => {
+    const current = settingValue(o);
+    const label = current?.name ?? tx("Default");
+    const sw = switchValues(o);
+    if (sw) {
+      const isOn = current?.value === sw.on;
+      if (!includeInactiveSwitches && !isOn && options.length > 1) return null;
+      return isOn ? tx(o.name) : `${tx(o.name)}: ${label}`;
+    }
+    return o.category === "thought_level" || o.category === "context_tier" || isContextOption(o.id)
+      ? label
+      : `${tx(o.name)}: ${label}`;
+  };
+  const parts = options.map(format).filter((p): p is string => p !== null);
+  if (parts.length > 0) return parts.join(" · ");
+  return options.map((o) => `${tx(o.name)}: ${settingValue(o)?.name ?? tx("Default")}`).join(" · ");
+}
+
 function ModelPicker({
   model,
   modelValue,
-  modelConfigs,
-  valueOf,
+  settings,
   onChange,
   modelRefresh,
 }: {
   model: AgentConfigOption;
   modelValue: string | null;
-  modelConfigs: AgentConfigOption[];
-  valueOf: (o: AgentConfigOption) => string | null;
-  onChange: (option: string, value: string) => void;
+  settings: AgentConfigOption[];
+  onChange: ChangeOption;
   modelRefresh?: ModelRefresh;
 }) {
   const tx = useTx();
-  const [open, setOpen] = useState(false);
+  // The model chip picks a model; the settings chip next to it holds the model's settings.
+  const [open, setOpen] = useState<"models" | "settings" | null>(null);
   const pinnedModels = useAgents((s) => s.pinnedModels);
-  const anchor = useRef<HTMLButtonElement>(null);
+  const anchor = useRef<HTMLSpanElement>(null);
   const selectedModel = selected(model, modelValue);
-  const unavailable = modelRefresh && modelValue !== null && !selectedModel;
-  const modelName = unavailable ? tx`${modelValue} (unavailable)` : (selectedModel?.name ?? tx("Default"));
-
-  const contextOption = modelConfigs.find((o) => isContextOption(o.id) && o.values.length > 0);
-  const contextValue = contextOption ? valueOf(contextOption) : null;
-  const contextLabel = contextOption ? (selected(contextOption, contextValue)?.name ?? null) : null;
-  const otherModelConfigs = modelConfigs.filter((o) => o !== contextOption);
-  const summary = [
-    contextLabel ? `${tx("Context Size")}: ${contextLabel}` : null,
-    ...otherModelConfigs.map((o) => {
-      const current = selected(o, valueOf(o));
-      return current ? `${tx(o.name)}: ${current.name}` : null;
-    }),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const unavailable = !!modelRefresh && modelValue !== null && !selectedModel;
+  const modelName = unavailable
+    ? tx`${modelValue} (unavailable)`
+    : (selectedModel?.name ?? (modelRefresh ? modelValue : null) ?? tx("Default"));
+  const shown = settings.filter((o) => o.values.length > 0);
+  const summary = settingsSummary(shown, tx);
+  const fullSummary = settingsSummary(shown, tx, true);
+  const toggle = (which: "models" | "settings") => {
+    if (open === which) return setOpen(null);
+    if (which === "models") modelRefresh?.onOpen?.();
+    setOpen(which);
+  };
 
   return (
-    <>
+    <span ref={anchor} className={styles.modelControl}>
       <button
-        ref={anchor}
         type="button"
         className={styles.chip}
         aria-label={tx(model.name)}
         aria-haspopup="dialog"
-        aria-expanded={open}
-        title={`${tx(model.name)}: ${modelName}${summary ? ` · ${summary}` : ""}`}
-        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open === "models"}
+        title={`${tx(model.name)}: ${modelName}`}
+        onClick={() => toggle("models")}
       >
         <span className={styles.chipValue}>{modelName}</span>
-        {contextLabel && <span className={styles.chipDetail}>{contextLabel}</span>}
-        <Icon name="chevron-down" size={14} className={styles.chipChevron} />
+        <Icon name="chevron-down" size={12} className={styles.chipChevron} />
       </button>
+      {!unavailable && modelRefresh?.loadingSettings ? (
+        <LoadingSettingsChip />
+      ) : (
+        summary &&
+        !unavailable && (
+          <button
+            type="button"
+            className={styles.chip}
+            aria-label={tx`Model settings: ${summary}`}
+            title={
+              fullSummary && fullSummary !== summary
+                ? `${tx`Configure ${modelName}…`} (${fullSummary})`
+                : tx`Configure ${modelName}…`
+            }
+            aria-haspopup="dialog"
+            aria-expanded={open === "settings"}
+            onClick={() => toggle("settings")}
+          >
+            <span className={styles.chipValue}>{summary}</span>
+            <Icon name="chevron-down" size={12} className={styles.chipChevron} />
+          </button>
+        )
+      )}
       <Popup
-        open={open}
+        open={!!open}
         anchor={anchor}
-        onClose={() => setOpen(false)}
-        aria-label={tx("Model")}
+        onClose={() => setOpen(null)}
+        aria-label={tx(open === "settings" ? "Model settings" : "Model")}
         className={styles.modelEffortPopup}
       >
-        {unavailable && (
-          <p className={styles.catalogError} role="alert">
-            <T>Choose another model before starting.</T>
-          </p>
-        )}
-        {(contextOption || otherModelConfigs.length > 0) && (
-          <div className={styles.quickSettings}>
-            {contextOption && (
-              <div className={styles.quickRow}>
-                <span className={styles.quickLabel}>
-                  <T>Context Size</T>
-                </span>
-                <SegmentedControl
-                  ariaLabel={tx("Context Size")}
-                  options={contextOption.values.map((v) => ({
-                    value: v.value,
-                    label: v.name,
-                    description: v.description ?? undefined,
-                  }))}
-                  value={contextValue ?? contextOption.values[0]!.value}
-                  onChange={(v) => onChange(contextOption.id, v)}
-                />
-              </div>
-            )}
-            {otherModelConfigs.map((o) => (
-              <div key={o.id} className={styles.quickRow}>
-                <span className={styles.quickLabel} title={o.description ?? undefined}>
-                  {tx(o.name)}
-                </span>
-                <ConfigPicker option={o} value={valueOf(o)} onChange={onChange} framed />
-              </div>
-            ))}
-          </div>
-        )}
-        {model.values.length > 0 || !modelRefresh ? (
-          <SelectListbox
-            aria-label={tx(model.name)}
-            value={modelValue}
-            options={configPickerOptions(model, pinnedModels, false)}
-            searchable
-            listClassName={styles.modelList}
-            onChoose={(v) => {
-              onChange(model.id, v);
-              setOpen(false);
-            }}
-            renderAction={(opt) => {
-              const raw = model.values.find((v) => v.value === opt.value);
-              if (!raw) return null;
-              const pinned = pinnedModels.includes(raw.value);
-              return (
-                <>
-                  <CostBadge category={raw.costCategory} />
-                  <button
-                    type="button"
-                    className={clsx(styles.modelRowConfigure, pinned && styles.pinnedButton)}
-                    aria-label={pinned ? tx("Unpin model") : tx("Pin model")}
-                    aria-pressed={pinned}
-                    title={pinned ? tx("Unpin model") : tx("Pin model")}
-                    onClick={() => togglePinnedModel(raw.value)}
-                  >
-                    <Icon name="pin" size={12} />
-                  </button>
-                </>
-              );
-            }}
-          />
+        {open === "settings" ? (
+          <ModelSettings settings={shown} onChange={onChange} onDone={() => setOpen(null)} />
         ) : (
-          <p className={styles.catalogNote} role="status">
-            {modelRefresh?.refreshing ? <T>Loading models…</T> : <T>No models reported by this agent.</T>}
-          </p>
+          <>
+            {unavailable && (
+              <p className={styles.catalogError} role="alert">
+                <T>Choose another model before starting.</T>
+              </p>
+            )}
+            {model.values.length > 0 || !modelRefresh ? (
+              <SelectListbox
+                aria-label={tx(model.name)}
+                value={modelValue}
+                options={configPickerOptions(model, pinnedModels, false)}
+                searchable
+                listClassName={styles.modelList}
+                onChoose={(v) => {
+                  onChange(model.id, v);
+                  setOpen(null);
+                }}
+                renderAction={(opt) => {
+                  const raw = model.values.find((v) => v.value === opt.value);
+                  if (!raw) return null;
+                  const pinned = pinnedModels.includes(raw.value);
+                  return (
+                    <>
+                      <CostBadge category={raw.costCategory} />
+                      <button
+                        type="button"
+                        className={clsx(styles.modelRowConfigure, pinned && styles.pinnedButton)}
+                        aria-label={pinned ? tx("Unpin model") : tx("Pin model")}
+                        aria-pressed={pinned}
+                        title={pinned ? tx("Unpin model") : tx("Pin model")}
+                        onClick={() => togglePinnedModel(raw.value)}
+                      >
+                        <Icon name="pin" size={12} />
+                      </button>
+                    </>
+                  );
+                }}
+              />
+            ) : (
+              <p className={styles.catalogNote} role="status">
+                {modelRefresh?.refreshing ? <T>Loading models…</T> : <T>No models reported by this agent.</T>}
+              </p>
+            )}
+            {modelRefresh && <ModelRefreshFooter key={modelRefresh.retryAtMs} {...modelRefresh} />}
+          </>
         )}
-        {modelRefresh && <ModelRefreshFooter key={modelRefresh.retryAtMs} {...modelRefresh} />}
       </Popup>
-    </>
+    </span>
+  );
+}
+
+/**
+ * The current model's settings (effort, context size, fast mode…), each a click away: on/off
+ * settings as a switch row, and choice settings consistently as a vertical list so every model
+ * shares the same layout, description display, and close behavior. A model with one setting
+ * closes on a choice.
+ */
+function ModelSettings({
+  settings,
+  onChange,
+  onDone,
+}: {
+  settings: AgentConfigOption[];
+  onChange: ChangeOption;
+  onDone: () => void;
+}) {
+  const tx = useTx();
+  const only = settings.length === 1;
+  return (
+    <div className={styles.quickSettings}>
+      {settings.map((o) => {
+        const label = tx(settingName(o));
+        if (switchValues(o)) {
+          return (
+            <div key={o.id} className={clsx(styles.quickRow, styles.quickToggleRow)}>
+              <span className={styles.quickLabel} title={o.description ?? undefined}>
+                {label}
+              </span>
+              <ConfigPicker option={o} value={o.current} onChange={onChange} framed />
+            </div>
+          );
+        }
+        const currentValue = settingValue(o)?.value ?? null;
+        return (
+          <div key={o.id} className={styles.quickRow}>
+            <span className={styles.quickLabel} title={o.description ?? undefined}>
+              {label}
+            </span>
+            <SelectListbox
+              aria-label={label}
+              value={currentValue}
+              options={o.values.map((v) => agentValueOption(v))}
+              onChoose={(v) => {
+                if (v !== currentValue) onChange(o.id, v);
+                if (only) onDone();
+              }}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Where the model's settings chip appears once they arrive. */
+function LoadingSettingsChip() {
+  const tx = useTx();
+  return (
+    <span className={clsx(styles.chip, styles.chipLoading)} title={tx("Loading model settings…")}>
+      <Spinner size={12} label={tx("Loading model settings…")} />
+    </span>
   );
 }
 
@@ -423,94 +725,42 @@ function CostBadge({ category }: { category: string | null | undefined }) {
     ) : null;
   if (!label) return null;
   return (
-    <span
-      className={clsx(
-        styles.costBadge,
-        (category === "free" || category === "low") && styles.costBadgeLow,
-        (category === "high" || category === "very_high") && styles.costBadgeHigh,
-      )}
-    >
+    <span className={clsx(styles.costBadge, (category === "high" || category === "very_high") && styles.costBadgeHigh)}>
       {label}
     </span>
   );
 }
 
-/** Accessible segmented pill selector (`role="radiogroup"`) with Left/Right arrow navigation. */
-function SegmentedControl({
-  ariaLabel,
-  options,
-  value,
-  onChange,
-}: {
-  ariaLabel: string;
-  options: readonly { value: string; label: string; description?: string }[];
-  value: string;
-  onChange: (value: string) => void;
-}) {
-  const groupRef = useRef<HTMLDivElement>(null);
-  const currentIndex = Math.max(
-    0,
-    options.findIndex((o) => o.value === value),
-  );
-
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    e.preventDefault();
-    const delta = e.key === "ArrowRight" ? 1 : -1;
-    const nextIndex = (currentIndex + delta + options.length) % options.length;
-    const next = options[nextIndex];
-    if (!next) return;
-    onChange(next.value);
-    const buttons = groupRef.current?.querySelectorAll<HTMLButtonElement>('button[role="radio"]');
-    buttons?.[nextIndex]?.focus();
-  };
-
-  return (
-    <div ref={groupRef} role="radiogroup" aria-label={ariaLabel} className={styles.segmented} onKeyDown={onKeyDown}>
-      {options.map((opt, idx) => {
-        const active = idx === currentIndex;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            role="radio"
-            aria-checked={active}
-            tabIndex={active ? 0 : -1}
-            title={opt.description}
-            className={clsx(styles.segment, active && styles.segmentActive)}
-            onClick={() => {
-              if (opt.value !== value) onChange(opt.value);
-            }}
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-/** The mode menu, with the agent's on/off permissions option (Allow All) as a switch under it. */
+/** The mode menu, with the agent's two-state permissions or approval option as a switch under it. */
 function ModePicker({
   mode,
   modeValue,
   allowAll,
   allowAllValue,
+  compactDetail = false,
   onChange,
 }: {
   mode: AgentConfigOption;
   modeValue: string | null;
   allowAll: AgentConfigOption;
   allowAllValue: string | null;
+  compactDetail?: boolean;
   onChange: (option: string, value: string) => void;
 }) {
   const tx = useTx();
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
-  const toggle = switchValues(allowAll)!;
+  const toggle = modeApprovalSwitch(allowAll)!;
+  const switchLabel = toggle.verbatimLabel ? toggle.label : tx(toggle.label);
   const current = selected(mode, modeValue);
   const on = allowAllValue === toggle.on;
-  const summary = `${tx(mode.name)}: ${current?.name ?? tx("Default")} · ${tx(allowAll.name)}: ${on ? tx("On") : tx("Off")}`;
+  const approvalText =
+    allowAll.category === "approval"
+      ? (selected(allowAll, allowAllValue)?.name ?? (on ? tx("On") : tx("Off")))
+      : on
+        ? tx("On")
+        : tx("Off");
+  const summary = `${tx(mode.name)}: ${current?.name ?? tx("Default")} · ${tx(allowAll.name)}: ${approvalText}`;
   return (
     <>
       <button
@@ -523,10 +773,14 @@ function ModePicker({
         title={summary}
         onClick={() => setOpen((v) => !v)}
       >
-        <Icon name={on ? "unlock" : modeIcon(current?.value ?? "")} size={14} />
+        <Icon name={on ? "unlock" : modeIcon(current?.value ?? "")} size={13} />
         <span className={styles.chipValue}>{current?.name ?? tx("Default")}</span>
-        {on && <span className={styles.chipDetail}>{tx(allowAll.name)}</span>}
-        <Icon name="chevron-down" size={14} className={styles.chipChevron} />
+        {on && (
+          <span className={clsx(styles.chipDetail, compactDetail && styles.compactDetail)} data-chip-detail="">
+            {tx(toggle.chipLabel)}
+          </span>
+        )}
+        <Icon name="chevron-down" size={12} className={styles.chipChevron} />
       </button>
       <Popup
         open={open}
@@ -556,10 +810,10 @@ function ModePicker({
           ))}
         </div>
         <div className={styles.modeFooter}>
-          <span title={allowAll.description ?? undefined}>{tx(allowAll.name)}</span>
+          <span title={allowAll.description ?? undefined}>{switchLabel}</span>
           <Toggle
             checked={on}
-            aria-label={tx(allowAll.name)}
+            aria-label={switchLabel}
             onChange={(checked) => onChange(allowAll.id, checked ? toggle.on : toggle.off)}
           />
         </div>

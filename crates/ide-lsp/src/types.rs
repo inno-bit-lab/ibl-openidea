@@ -247,6 +247,8 @@ pub enum InlayKind {
     Type,
     Parameter,
     Other,
+    /// What a closing bracket ends, at the end of its line (the Dart server's closing labels).
+    ClosingLabel,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -261,6 +263,8 @@ pub struct InlayHint {
     /// The label's parts when the server split it (empty for a plain label);
     /// their values concatenate to `label`.
     pub parts: Vec<InlayLabelPart>,
+    /// The edits that turn the hint into code (an annotation and any import it needs).
+    pub text_edits: Vec<TextEdit>,
 }
 
 /// One part of an inlay hint label, e.g. a type name that navigates to its declaration.
@@ -305,6 +309,27 @@ pub struct DocumentLink {
     pub tooltip: Option<String>,
 }
 
+/// A color a server found in a document (`textDocument/documentColor`); components are 0–1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentColor {
+    pub range: Range,
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub alpha: f32,
+    pub server: ServerId,
+}
+
+/// One way to write a picked color (`textDocument/colorPresentation`): `edits` replace the
+/// color's range (with `label` unless the server gave its own edit), then any extra edits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorPresentation {
+    pub label: String,
+    pub edits: Vec<TextEdit>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum HierarchyDirection {
@@ -329,6 +354,11 @@ pub struct HierarchyItem {
     pub selection_range: Range,
     /// Call sites, for call hierarchy.
     pub from_ranges: Vec<Range>,
+    /// The file of `from_ranges` when it is not the item's own: for an outgoing call, the
+    /// file of the prepared item that makes it (a path, or the URI of a virtual document).
+    #[serde(default)]
+    #[specta(optional)]
+    pub from_path: Option<ide_core::IpcPath>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -462,6 +492,16 @@ pub struct HierarchyMember {
     pub abstractable: bool,
 }
 
+/// The exception class a caret names: a reference to it, its declaration, or a throw of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ExceptionClassRef {
+    /// The binary name (`app.Outer$Failure`), as exception breakpoints take it.
+    pub qualified_name: String,
+    /// The simple name (`Failure`).
+    pub display_name: String,
+}
+
 /// The class at a position and what can move: pull-up destinations, or the subclasses
 /// members are pushed into.
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -575,6 +615,10 @@ pub struct ServerRefactored {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CallHierarchy {
+    /// The symbol the hierarchy is for: the first item the server prepared at the position.
+    #[serde(default)]
+    #[specta(optional)]
+    pub root: Option<HierarchyItem>,
     pub items: Vec<HierarchyItem>,
     pub incomplete: Option<ReferencesIncomplete>,
 }
@@ -609,4 +653,58 @@ pub struct ClassifiedReference {
     #[serde(default)]
     #[specta(optional)]
     pub text: Option<String>,
+}
+
+/// The arguments the Flutter Property Editor edits: those of the widget (or other) call at a
+/// position, as the Dart server's `dart/textDocument/editableArguments` reports them.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableArguments {
+    /// The widget's (or callee's) name.
+    pub name: Option<String>,
+    pub documentation: Option<String>,
+    pub arguments: Vec<EditableArgument>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditableArgument {
+    pub name: String,
+    pub documentation: Option<String>,
+    /// How to edit it: `string`, `int`, `double`, `bool` or `enum`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The literal value in the code (only while `has_argument`); an expression has `display_value`.
+    pub value: Option<ArgumentValue>,
+    #[serde(default)]
+    pub has_argument: bool,
+    pub default_value: Option<ArgumentValue>,
+    pub display_value: Option<String>,
+    // Absent from older Dart SDKs (`isDeprecated` came later): read as false rather than
+    // failing the whole list.
+    #[serde(default)]
+    pub is_required: bool,
+    #[serde(default)]
+    pub is_nullable: bool,
+    #[serde(default)]
+    pub is_deprecated: bool,
+    #[serde(default = "editable_by_default")]
+    pub is_editable: bool,
+    pub not_editable_reason: Option<String>,
+    /// An enum's values, as `EnumName.value`.
+    pub options: Option<Vec<String>>,
+}
+
+fn editable_by_default() -> bool {
+    true
+}
+
+/// A literal argument value. Ints stay ints: the server rejects `1.0` for an `int` parameter.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(untagged)]
+pub enum ArgumentValue {
+    Bool(bool),
+    Int(i64),
+    Double(f64),
+    Text(String),
 }

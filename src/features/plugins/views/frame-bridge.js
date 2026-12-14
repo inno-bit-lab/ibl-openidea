@@ -12,15 +12,28 @@
  *
  * Editor panels (`[[contributes.editorPanels]]`) load their page with
  * `?openidea=editor-panel`; only there is `openidea.editor`. The workbench answers
- * its requests only from the frames of editor panels.
+ * its requests only from the frames of editor panels. Overlays
+ * (`[[contributes.overlays]]`) load theirs with `?openidea=overlay` and get
+ * `openidea.overlay` the same way, and dialogs (`[[contributes.dialogs]]`,
+ * `?openidea=dialog`) `openidea.dialog`.
  */
 (initialTheme) => {
   const TAG = "openidea-view";
   const listeners = [];
   const themeListeners = [];
   const documentListeners = [];
-  const editorListeners = { target: [], viewport: [], highlights: [] };
+  const editorListeners = {
+    target: [],
+    viewport: [],
+    highlights: [],
+    problems: [],
+    layout: [],
+    selections: [],
+    changes: [],
+  };
   const editorPanel = /(?:^|[?&])openidea=editor-panel(?:&|$)/.test(location.search.slice(1));
+  const overlayFrame = /(?:^|[?&])openidea=overlay(?:&|$)/.test(location.search.slice(1));
+  const dialogFrame = /(?:^|[?&])openidea=dialog(?:&|$)/.test(location.search.slice(1));
   const pending = new Map();
   const root = document.documentElement;
   let theme = null;
@@ -43,6 +56,9 @@
     for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
     applied = Object.keys(vars);
     root.dataset.theme = t.dark ? "dark" : "light";
+    // Chromium (WebView2) paints an opaque backdrop behind a frame whose color-scheme differs from the
+    // workbench's, so web view pages (no BASE_STYLE) would turn white under a dark theme.
+    root.style.colorScheme = t.dark ? "dark" : "light";
     theme = Object.freeze({ dark: !!t.dark, vars: Object.freeze(vars) });
     for (const l of themeListeners) safely(l, theme);
   };
@@ -72,13 +88,21 @@
     root.style.zoom = next === 100 ? "" : (next / 100).toFixed(2);
   };
 
+  // Report frame activation to the host so focus tracking and focus-scope highlighting
+  // stay in sync even when switching directly into or between sandboxed plugin frames.
+  const notifyFocus = () => window.parent.postMessage({ tag: TAG, focus: true }, "*");
+  window.addEventListener("focus", notifyFocus);
+  window.addEventListener("pointerdown", notifyFocus, true);
+
   // IDE shortcuts (Save, Close, Find Action…) pressed while the page has focus:
   // the ones the page left alone go to the workbench. Editing keys stay here.
   const EDITING_KEYS = new Set(["a", "c", "v", "x", "z", "y"]);
   window.addEventListener("keydown", (e) => {
     const fn = /^F\d{1,2}$/.test(e.key);
     const mod = (e.metaKey || e.ctrlKey || e.altKey) && !EDITING_KEYS.has(e.key.toLowerCase());
-    if (e.isComposing || (!fn && !mod)) return;
+    // In a dialog, Escape the page leaves alone closes it, as in the IDE's own dialogs.
+    const esc = dialogFrame && e.key === "Escape";
+    if (e.isComposing || (!fn && !mod && !esc)) return;
     // After every handler of the page has seen it.
     setTimeout(() => {
       if (e.defaultPrevented) return;
@@ -99,7 +123,7 @@
     } else if (m.document) {
       for (const l of documentListeners) safely(l, m.document);
     } else if (editorPanel && typeof m.editor === "string") {
-      // Only the three lists: not `constructor` and the like.
+      // Only those lists: not `constructor` and the like.
       const list = editorListeners[m.editor];
       if (Array.isArray(list)) for (const l of list) safely(l, m.value);
     } else if (typeof m.text === "string") {
@@ -112,6 +136,8 @@
     get: () => call("document.get"),
     /** The bytes of the file the custom editor shows (read-only, so the disk is current). */
     bytes: () => call("document.bytes"),
+    size: () => call("document.size"),
+    readRange: (offset, length) => call("document.readRange", { offset, length }),
     /** Called with `{ version, text }` when the document changes other than through this frame. */
     onChange: (fn) => {
       if (typeof fn === "function") documentListeners.push(fn);
@@ -131,9 +157,9 @@
   };
   /** The text editor of the editor group the panel is in. */
   const editorApi = Object.freeze({
-    /** `{ path, language, version, lineCount }` of the group's file, or null. */
+    /** `{ path, language, version, lineCount, tabSize }` of the group's file, or null. */
     get: () => call("editor.get"),
-    /** Called with the new `get()` value when the group shows another file, or none. */
+    /** Called with the new `get()` value when the group shows another file, or none, or the file's tab size changes. */
     onTarget: listen(editorListeners.target),
     /** The group's document, read-only (`edit` / `replace` reject). */
     document: documentApi,
@@ -149,6 +175,32 @@
     highlights: (fromLine, toLine) => call("editor.highlights", { fromLine: Number(fromLine), toLine: Number(toLine) }),
     /** Called with `{ fromLine, toLine }` when those lines' colours may have changed. */
     onHighlights: listen(editorListeners.highlights),
+    /** The marker bar's problems: `[{ line, lastLine, severity }]`, severity `error`, `warning` or `weakWarning`. */
+    problems: () => call("editor.problems"),
+    /** Called with `problems()` when a problem appears or goes away, or its lines move, at most once a frame. */
+    onProblems: listen(editorListeners.problems),
+    /** The folded ranges: `[{ fromLine, toLine }]`, the line that stays visible and the last one hidden. */
+    folded: () => call("editor.folded"),
+    /** Visual rows of lines `fromLine` up to `toLine` (exclusive), at most 2000; 0 for folded-away lines. Null without soft wrap. */
+    wrapped: (fromLine, toLine) => call("editor.wrapped", { fromLine: Number(fromLine), toLine: Number(toLine) }),
+    /** Called with `{ folded, softWrap }` when folds change, soft wrap turns on or off, or wrapped rows may have changed, at most once a frame. */
+    onLayout: listen(editorListeners.layout),
+    /** The caret and selections: `[{ anchor: { line, column }, head: { line, column } }]`, the main one first; a caret has `anchor` equal to `head`. */
+    selections: () => call("editor.selections"),
+    /** Called with `selections()` when the caret moves, a selection changes, or the group shows another file, at most once a frame. */
+    onSelections: listen(editorListeners.selections),
+    /** The VCS changes beside the line numbers: `[{ line, lastLine, kind }]`, kind `added`, `modified` or `deleted` (`lastLine` equals `line`, the line below the deleted text). */
+    changes: () => call("editor.changes"),
+    /** Called with `changes()` when the changes are recomputed or edits move them, or the group shows another file, at most once a frame. */
+    onChanges: listen(editorListeners.changes),
+  });
+
+  /** Where the overlay floats over the window. */
+  const overlayApi = Object.freeze({
+    /** `{ anchor, width, height }`: one of nine anchors (`top-left` … `bottom-right`) and the size in pixels. */
+    get: () => call("overlay.get"),
+    /** Moves or resizes the overlay (any of `anchor`, `width`, `height`; sizes 40–800, within the window); resolves with `get()`. */
+    place: ({ anchor, width, height } = {}) => call("overlay.place", { anchor, width, height }),
   });
 
   window.openidea = Object.freeze({
@@ -177,5 +229,7 @@
     /** Asks the user for a file; resolves with `{ name, data }` (bytes), or null when cancelled. */
     openFile: ({ filters } = {}) => call("openFile", { filters }),
     ...(editorPanel ? { editor: editorApi } : {}),
+    ...(overlayFrame ? { overlay: overlayApi } : {}),
+    ...(dialogFrame ? { dialog: Object.freeze({ close: () => call("dialog.close") }) } : {}),
   });
 };

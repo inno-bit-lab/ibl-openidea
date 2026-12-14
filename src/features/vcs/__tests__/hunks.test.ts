@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import type { LineHunk } from "@/bindings";
 import { applyRollback, hunkAtLine, hunkKeys, hunksOverlapping, nextHunk, prevHunk, rollbackEdit } from "../hunks";
@@ -132,6 +132,38 @@ describe("change lane clicks", () => {
     setHunkPopupHooks(null);
     parent.remove();
   });
+
+  it("opens a deletion from the hit area above its line", async () => {
+    const { EditorView } = await import("@codemirror/view");
+    const { changeLane } = await import("@/editor/core/cm/lanes");
+    const { changeMarkers, setHunkPopupHooks } = await import("../gutter");
+    const opened: string[] = [];
+    setHunkPopupHooks({ open: (_v, hunk) => opened.push(hunk.kind), docChanged: () => {} });
+    const parent = document.createElement("div");
+    document.body.appendChild(parent);
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: "a\nc\n",
+        extensions: [changeLane, changeMarkers({ path: "/p/f.txt" } as Parameters<typeof changeMarkers>[0])],
+      }),
+    });
+    view.dispatch({ effects: setHunksEffect.of([h("deleted", 1, 0, 1, 1, "b\n")]) });
+    const lane = view.dom.querySelector<HTMLElement>(".cm-openidea-lane")!;
+    vi.spyOn(lane, "getBoundingClientRect").mockReturnValue({ left: 100, right: 104, top: 0, bottom: 100 } as DOMRect);
+    const marker = view.dom.querySelector<HTMLElement>(".cm-openidea-laneDeleted")!;
+    vi.spyOn(marker, "getBoundingClientRect").mockReturnValue({ left: 96, top: 14, width: 12, height: 12 } as DOMRect);
+    const previous = view.lineBlockAt(view.state.doc.line(1).from);
+    const deleted = view.lineBlockAt(view.state.doc.line(2).from);
+    vi.spyOn(view, "lineBlockAtHeight").mockImplementation((height) => (height < 20 ? previous : deleted));
+    marker.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, clientX: 96, clientY: 17 }),
+    );
+    expect(opened).toEqual(["deleted"]);
+    view.destroy();
+    setHunkPopupHooks(null);
+    parent.remove();
+  });
 });
 
 describe("change markers in folds", () => {
@@ -155,6 +187,29 @@ describe("change markers in folds", () => {
     state = state.update({ effects: foldEffect.of({ from: state.doc.line(1).to, to: state.doc.line(4).to }) }).state;
     expect(at(state)).toEqual([state.doc.line(1).from]);
     expect(hunkAtPos(state, state.doc.line(1).from)?.kind).toBe("deleted");
+  });
+});
+
+describe("change marker settings", () => {
+  it("hides the gutter bars and the scrollbar marks as Editor › General › Gutter says", async () => {
+    const { changeMarkerDisplay, gutterLaneMarkers, scrollbarMarks } = await import("@/editor/api");
+    const { changeMarkers } = await import("../gutter");
+    const shown = (display?: { gutter: boolean; scrollbar: boolean }) => {
+      const state = EditorState.create({
+        doc: "a\nB\nc\n",
+        extensions: [
+          changeMarkers({ path: "/p/f.txt" } as Parameters<typeof changeMarkers>[0]),
+          display ? changeMarkerDisplay.of(display) : [],
+        ],
+      }).update({ effects: setHunksEffect.of([h("modified", 1, 1, 1, 1, "b\n")]) }).state;
+      return {
+        gutter: state.facet(gutterLaneMarkers).reduce((n, set) => n + set.size, 0),
+        scrollbar: state.facet(scrollbarMarks).length,
+      };
+    };
+    expect(shown()).toEqual({ gutter: 1, scrollbar: 1 });
+    expect(shown({ gutter: true, scrollbar: false })).toEqual({ gutter: 1, scrollbar: 0 });
+    expect(shown({ gutter: false, scrollbar: false })).toEqual({ gutter: 0, scrollbar: 0 });
   });
 });
 

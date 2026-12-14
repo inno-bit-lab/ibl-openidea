@@ -35,7 +35,8 @@ export function useDetected(kind: SdkKind): { list: Sdk[]; loading: boolean; err
   useEffect(() => {
     void detectSdks(kind);
   }, [kind]);
-  return { list: list ?? [], loading: loading || !list, error, refresh: () => void detectSdks(kind, true) };
+  // A failed detection is over too: it shows no choices instead of loading forever.
+  return { list: list ?? [], loading: loading || (!list && !error), error, refresh: () => void detectSdks(kind, true) };
 }
 
 export interface SdkFieldProps {
@@ -97,7 +98,7 @@ export function SdkField({
       const tooOld = major !== null && !!minJava && major < minJava;
       const detail = tooOld ? tx`too old, needs JDK ${minJava}+ · ${tildify(sdk.path)}` : tildify(sdk.path);
       if (out.some((option) => option.value === sdk.path)) continue;
-      out.push({ value: sdk.path, label: sdk.name, detail, icon: optionIcon?.(sdk) });
+      out.push({ value: sdk.path, verbatim: true, label: sdk.name, detail, icon: optionIcon?.(sdk) });
     }
     if (value && !out.some((o) => o.value === value)) {
       out.push(

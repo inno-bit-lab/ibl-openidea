@@ -7,54 +7,61 @@ import { useProject } from "@/platform/project";
 import { useRunTargets } from "@/platform/pluginRunTargets";
 import { tx } from "@/platform/i18n";
 import { useEffect, useId, useMemo, useState } from "react";
-import { call, commands, type Sdk } from "@/platform/ipc";
+import { call, commands, type FlutterVersion, type Sdk } from "@/platform/ipc";
 import { IconButton, Input, type SelectOption, T } from "@/ui";
 import { JAVA_LANGUAGE_LEVELS, PHP_LANGUAGE_LEVELS } from "@/platform/languageSettings";
 import { GlobListEditor, Row, Section, Select, Toggle } from "../components/Form";
 import { choosePath } from "@/platform/choosePath";
 import { usePageContext, useSetting } from "../components/context";
 import { SdkField, tildify, useDetected, useJdtlsJdk } from "./components";
+import { isMavenThreadCount } from "./mavenThreads";
 import styles from "./Sdk.module.css";
 
-function PathInput({
-  k,
-  label,
-  placeholder,
-  hint,
-  title,
-  file,
-}: {
+interface PathFieldProps {
   k: string;
-  label: string;
   placeholder: string;
-  hint?: string;
   title: string;
+  id?: string;
+  "aria-label"?: string;
   /** Browse for a file instead of a directory. */
   file?: boolean;
-}) {
+}
+
+function PathField({ k, placeholder, title, id, file, ...aria }: PathFieldProps) {
   const [value, set] = useSetting<string>(k);
+  return (
+    <span className={styles.pathRow}>
+      <Input
+        id={id}
+        mono
+        className={styles.pathInput}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => set(e.target.value.trim())}
+        aria-label={aria["aria-label"]}
+      />
+      <IconButton
+        icon="folder-open"
+        size="small"
+        title="Browse…"
+        onClick={async () => {
+          const p = await choosePath({ directory: !file, title, defaultPath: value || undefined });
+          if (p) set(p);
+        }}
+      />
+    </span>
+  );
+}
+
+function PathInput({
+  label,
+  hint,
+  ...field
+}: Omit<PathFieldProps, "id" | "aria-label"> & { label: string; hint?: string }) {
   const id = useId();
   return (
     <Row label={label} htmlFor={id} hint={hint}>
-      <span className={styles.pathRow}>
-        <Input
-          id={id}
-          mono
-          className={styles.pathInput}
-          value={value}
-          placeholder={placeholder}
-          onChange={(e) => set(e.target.value.trim())}
-        />
-        <IconButton
-          icon="folder-open"
-          size="small"
-          title="Browse…"
-          onClick={async () => {
-            const p = await choosePath({ directory: !file, title, defaultPath: value || undefined });
-            if (p) set(p);
-          }}
-        />
-      </span>
+      <PathField {...field} id={id} />
     </Row>
   );
 }
@@ -111,6 +118,7 @@ export function NodePage() {
         const found = list.find((s) => s.name === name);
         return {
           value: name,
+          verbatim: true,
           label: name,
           detail: found ? `${found.version ?? ""} ${tildify(found.path)}`.trim() : "not found",
         };
@@ -221,6 +229,7 @@ export function PhpPage() {
             emptyText="No include paths"
             itemLabel="Include path"
             aria-label="Include paths"
+            browse={{ directory: true, title: "Choose Include Path" }}
           />
         </Row>
         <Row
@@ -364,6 +373,7 @@ export function RustPage() {
 // Go
 
 export function GoPage() {
+  const [gofumpt, setGofumpt] = useSetting<boolean>("languages.go.gofumpt");
   const { list } = useDetected("go");
   const defaultGopath = list.find((s) => s.extra)?.extra;
   return (
@@ -387,6 +397,14 @@ export function GoPage() {
           label="Project GOPATH"
           placeholder={defaultGopath ? tildify(defaultGopath) : "go env GOPATH"}
           title="Select GOPATH"
+        />
+      </Section>
+      <Section title="Formatting">
+        <Toggle
+          label="Format with gofumpt"
+          checked={gofumpt}
+          onChange={setGofumpt}
+          hint="gopls applies gofumpt's stricter rules on top of gofmt when reformatting."
         />
       </Section>
     </div>
@@ -488,9 +506,19 @@ export function JavaPage() {
 export function GradlePage() {
   const [distribution, setDistribution] = useSetting<string>("languages.java.gradle.distribution");
   const [runUsing, setRunUsing] = useSetting<string>("languages.java.gradle.runUsing");
+  const local = distribution === "local";
   return (
-    <div className={styles.page}>
+    <div className={styles.gradleSettings}>
       <Section>
+        <PathInput
+          k="languages.java.gradle.userHome"
+          label="Gradle user home"
+          placeholder="~/.gradle"
+          title="Select Gradle User Home Directory"
+          hint="Sets GRADLE_USER_HOME. Empty uses Gradle's default."
+        />
+      </Section>
+      <Section title="Build and Run">
         <Row
           label="Build and run using"
           hint="Gradle runs a main class as a JavaExec task on its source set's runtime classpath (Gradle's resource processing included). OpenIDEA launches it on the Java language server's classpath."
@@ -505,6 +533,36 @@ export function GradlePage() {
             ]}
           />
         </Row>
+      </Section>
+      <Section title="Gradle runtime">
+        <Row
+          label="Distribution"
+          hint={
+            local
+              ? "Uses bin/gradle (bin/gradle.bat on Windows) instead of the wrapper or pinned toolchain."
+              : "Uses the Gradle wrapper when present, otherwise the project-pinned mise/asdf Gradle, then Gradle on PATH."
+          }
+        >
+          <div className={styles.gradleDistribution}>
+            <Select
+              value={distribution}
+              onChange={setDistribution}
+              aria-label="Distribution"
+              options={[
+                { value: "wrapper", label: "Gradle wrapper" },
+                { value: "local", label: "Local installation" },
+              ]}
+            />
+            {local && (
+              <PathField
+                k="languages.java.gradle.home"
+                aria-label="Gradle home"
+                placeholder="Gradle installation directory"
+                title="Select Gradle Home Directory"
+              />
+            )}
+          </div>
+        </Row>
         <SdkRow
           k="languages.java.gradle.jvm"
           label="Gradle JVM"
@@ -515,36 +573,6 @@ export function GradlePage() {
           aria-label="Gradle JVM"
           hint="JDK used for Gradle sync, tasks, run configurations and tests. An explicit JAVA_HOME in a run configuration takes precedence."
         />
-        <Row
-          label="Distribution"
-          hint="Uses the Gradle wrapper when present, otherwise the project-pinned mise/asdf Gradle, then Gradle on PATH."
-        >
-          <Select
-            value={distribution}
-            onChange={setDistribution}
-            aria-label="Distribution"
-            options={[
-              { value: "wrapper", label: "Gradle wrapper" },
-              { value: "local", label: "Local installation" },
-            ]}
-          />
-        </Row>
-        {distribution === "local" && (
-          <PathInput
-            k="languages.java.gradle.home"
-            label="Gradle home"
-            placeholder="Gradle installation directory"
-            title="Select Gradle Home Directory"
-            hint="Uses bin/gradle (bin/gradle.bat on Windows) instead of the wrapper or pinned toolchain."
-          />
-        )}
-        <PathInput
-          k="languages.java.gradle.userHome"
-          label="Gradle user home"
-          placeholder="~/.gradle"
-          title="Select Gradle User Home Directory"
-          hint="Sets GRADLE_USER_HOME. Empty uses Gradle's default."
-        />
       </Section>
     </div>
   );
@@ -552,29 +580,52 @@ export function GradlePage() {
 
 export function MavenPage() {
   const [delegateBuild, setDelegateBuild] = useSetting<boolean>("languages.java.maven.delegateBuild");
+  const [runTestsUsing, setRunTestsUsing] = useSetting<string>("languages.java.maven.runTestsUsing");
   const [daemon, setDaemon] = useSetting<boolean>("languages.java.maven.daemon");
+  const [downloadSources, setDownloadSources] = useSetting<boolean>("languages.java.maven.downloadSources");
+  const [updateSnapshots, setUpdateSnapshots] = useSetting<boolean>("languages.java.maven.updateSnapshots");
   const [threads, setThreads] = useSetting<string>("languages.java.maven.threads");
+  const threadsInvalid = !!threads?.trim() && !isMavenThreadCount(threads);
   const [activeProfiles, setActiveProfiles] = useSetting<string>("languages.java.maven.activeProfiles");
   const id = useId();
   return (
-    <div className={styles.page}>
+    <div className={styles.mavenSettings}>
       <Section>
         <Toggle
-          label="Delegate IDE build/run actions to Maven"
-          checked={delegateBuild}
-          onChange={setDelegateBuild}
-          hint="Run and Debug build Maven modules with Maven (the project's javac) instead of the Java language server. Editor problems still come from the language server."
+          label="Always update snapshots"
+          checked={updateSnapshots}
+          onChange={setUpdateSnapshots}
+          hint="Checks remote repositories for newer SNAPSHOT dependencies on every sync, build and run (-U)."
         />
-        <SdkRow
-          k="languages.java.maven.runnerJre"
-          label="JRE"
-          kind="jdk"
-          emptyLabel="Use Project JDK"
-          directory
-          browseTitle="Select JDK Home Directory"
-          aria-label="JRE"
-          hint="JDK used for Maven sync, builds, goals and tests. An explicit JAVA_HOME in a run configuration takes precedence."
-        />
+        <Row
+          label="Thread count"
+          htmlFor={id}
+          hint={
+            threadsInvalid ? (
+              <span className={styles.error} role="alert">
+                <T>
+                  Not a thread count Maven accepts, so builds run serially. Use a number (4) or a core multiplier (2C,
+                  2.5C).
+                </T>
+              </span>
+            ) : (
+              "Passed as -T to Maven builds and run configurations: a thread count (4) or a core multiplier (2C, 2.5C) for parallel builds of multi-module projects. Empty runs Maven serially."
+            )
+          }
+        >
+          <Input
+            id={id}
+            mono
+            invalid={threadsInvalid}
+            className={styles.mavenThreads}
+            value={threads}
+            placeholder="4, 2C"
+            onChange={(e) => setThreads(e.target.value.trim())}
+            aria-label="Thread count"
+          />
+        </Row>
+      </Section>
+      <Section title="Environment" stackFields>
         <SdkRow
           k="languages.java.maven.home"
           label="Maven home path"
@@ -595,6 +646,13 @@ export function MavenPage() {
           hint="Passed as -s (mirrors, servers, proxies)."
         />
         <PathInput
+          k="languages.java.maven.localRepository"
+          label="Local repository"
+          placeholder="From settings.xml, else ~/.m2/repository"
+          title="Select Local Repository"
+          hint="Passed as -Dmaven.repo.local."
+        />
+        <PathInput
           k="languages.java.maven.toolchains"
           label="Toolchains file"
           placeholder="~/.m2/toolchains.xml"
@@ -602,12 +660,45 @@ export function MavenPage() {
           file
           hint="Passed as -t; selects the JDKs Maven compiles with."
         />
-        <PathInput
-          k="languages.java.maven.localRepository"
-          label="Local repository"
-          placeholder="From settings.xml, else ~/.m2/repository"
-          title="Select Local Repository"
-          hint="Passed as -Dmaven.repo.local."
+      </Section>
+      <Section title="Importing">
+        <Toggle
+          label="Automatically download sources"
+          checked={downloadSources}
+          onChange={setDownloadSources}
+          hint="The Java language server downloads the sources of all dependencies when it imports the project. When off, a library class opens decompiled and its Download Sources banner fetches the sources of that library only."
+        />
+      </Section>
+      <Section title="Runner" stackFields>
+        <Toggle
+          label="Delegate IDE build/run actions to Maven"
+          checked={delegateBuild}
+          onChange={setDelegateBuild}
+          hint="Run and Debug build Maven modules with Maven (the project's javac) instead of the Java language server. Editor problems still come from the language server."
+        />
+        <Row
+          label="Run tests using"
+          hint="OpenIDEA runs a JUnit 4 or JUnit 5 test from the gutter on the Java language server's test classpath, without starting Maven, with the POM's Surefire configuration (argLine, system properties, environment variables, working directory). Maven runs it through Surefire, with filtered test resources."
+        >
+          <Select
+            value={runTestsUsing || "ide"}
+            onChange={setRunTestsUsing}
+            aria-label="Run tests using"
+            options={[
+              { value: "ide", label: "OpenIDEA" },
+              { value: "maven", label: "Maven" },
+            ]}
+          />
+        </Row>
+        <SdkRow
+          k="languages.java.maven.runnerJre"
+          label="JRE"
+          kind="jdk"
+          emptyLabel="Use Project JDK"
+          directory
+          browseTitle="Select JDK Home Directory"
+          aria-label="JRE"
+          hint="JDK used for Maven sync, builds, goals and tests. An explicit JAVA_HOME in a run configuration takes precedence."
         />
         <Row
           label="Active profiles"
@@ -624,23 +715,8 @@ export function MavenPage() {
             aria-label="Active profiles"
           />
         </Row>
-        <Row
-          label="Thread count"
-          htmlFor={id}
-          hint="Passed as -T to Maven builds and run configurations: a thread count (4) or a core multiplier (2C, 2.5C) for parallel builds of multi-module projects. Empty runs Maven serially."
-        >
-          <span className={styles.pathRow}>
-            <Input
-              id={id}
-              mono
-              className={styles.pathInput}
-              value={threads}
-              placeholder="4, 2C"
-              onChange={(e) => setThreads(e.target.value.trim())}
-              aria-label="Thread count"
-            />
-          </span>
-        </Row>
+      </Section>
+      <Section>
         <Toggle
           label="Use Maven Daemon (mvnd)"
           checked={daemon}
@@ -720,6 +796,74 @@ export function TypeScriptPage() {
             options={memoryOptions}
             onChange={(v) => setMemory(Number(v))}
             aria-label="tsserver memory limit"
+          />
+        </Row>
+      </Section>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Flutter
+
+const FLUTTER_SDK_HINT =
+  "The Flutter SDK used by the Dart language server, debugger, run configurations, pub commands, the device list and Build. Empty uses flutter and dart on PATH.";
+
+/** `flutter --version --machine` of the chosen SDK (or the one on PATH), or why there is none. */
+function FlutterSdkStatus({ sdk }: { sdk: string }) {
+  const [state, setState] = useState<{ sdk: string; version: FlutterVersion | null } | null>(null);
+  useEffect(() => {
+    let live = true;
+    call(commands.sdkFlutterAt(sdk))
+      .then((version) => live && setState({ sdk, version }))
+      .catch(() => live && setState({ sdk, version: null }));
+    return () => {
+      live = false;
+    };
+  }, [sdk]);
+  if (state?.sdk !== sdk) return <div>{tx("Checking the Flutter SDK…")}</div>;
+  const { version } = state;
+  const root = tildify(version?.root ?? "");
+  if (!version)
+    return (
+      <div className={styles.error} role="alert">
+        {sdk ? tx("Not a Flutter SDK: this folder has no bin/flutter.") : tx("flutter was not found on PATH.")}
+      </div>
+    );
+  if (!version.frameworkVersion)
+    return (
+      <div className={styles.error} role="alert">
+        {tx`flutter --version did not answer in ${root}.`}
+      </div>
+    );
+  const { frameworkVersion: framework, channel, dartSdkVersion: dart } = version;
+  const parts = [tx`Flutter ${framework}`, channel && tx`channel ${channel}`, dart && tx`Dart ${dart}`, root];
+  return <div>{parts.filter(Boolean).join(" · ")}</div>;
+}
+
+export function FlutterPage() {
+  const [sdk, setSdk] = useSetting<string>("languages.flutter.sdk");
+  return (
+    <div className={styles.page}>
+      <Section>
+        <Row
+          label="Flutter SDK path"
+          hint={
+            <>
+              <FlutterSdkStatus sdk={sdk ?? ""} />
+              <T>{FLUTTER_SDK_HINT}</T>
+            </>
+          }
+        >
+          <SdkField
+            kind="flutter"
+            value={sdk ?? ""}
+            onChange={setSdk}
+            emptyLabel="Auto"
+            emptyDetail="flutter on PATH"
+            directory
+            browseTitle="Select Flutter SDK Directory"
+            aria-label="Flutter SDK path"
           />
         </Row>
       </Section>

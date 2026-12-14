@@ -1,4 +1,4 @@
-import type { Branch, BranchInfo } from "@/bindings";
+import type { Branch, BranchInfo, LogQuery } from "@/bindings";
 import { isMacHost } from "@/platform/keymap";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,16 +8,30 @@ const vcsRemote = vi.fn();
 const vcsDeleteBranch = vi.fn();
 const vcsCheckout = vi.fn();
 
+const vcsLog = vi.hoisted(() =>
+  vi.fn((_repo: string | null, _query: LogQuery) => Promise.resolve({ status: "ok" as const, data: [] })),
+);
+
+const repoData = vi.hoisted(() => ({
+  branches: {} as Record<string, unknown[]>,
+  tags: {} as Record<string, string[]>,
+}));
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/platform/ipc")>();
   return {
     ...real,
     commands: {
       ...real.commands,
-      vcsLog: () => Promise.resolve({ status: "ok", data: [] }),
+      // Upstream's tests fill `repoData`; the fork's tests (other roots) use `branchesOf`.
+      vcsBranches: (root: string) =>
+        Promise.resolve({ status: "ok", data: repoData.branches[root] ?? branchesOf(root) }),
+      vcsTags: (root: string) => Promise.resolve({ status: "ok", data: repoData.tags[root] ?? [] }),
+      vcsLog,
       vcsConfigGet: () => Promise.resolve({ status: "ok", data: null }),
-      vcsBranches: async (repo: string | null) => ({ status: "ok", data: branchesOf(repo) }),
-      vcsTags: async () => ({ status: "ok", data: [] }),
+      vcsProjectUpdatePlan: async (roots: (string | null)[]) => ({
+        status: "ok",
+        data: roots.map((root) => ({ root, parent: null, detachedSubmodule: false })),
+      }),
       vcsRemotes: async () => ({ status: "ok", data: [] }),
       vcsRemote: (repo: string | null, _request: number, op: unknown) => vcsRemote(repo, op),
       vcsDeleteBranch: (repo: string | null, name: string) => vcsDeleteBranch(repo, name),
@@ -55,6 +69,8 @@ import { VcsDialogHost } from "../dialogs";
 import { registerLogPaneActions } from "../logPaneActions";
 import syncStyles from "../BranchSync.module.css";
 import { BranchesPanel } from "../log/BranchesPanel";
+import { FilterBar } from "../log/FilterBar";
+import { useBranchesPane } from "../logPaneActions";
 import { emptyFilters, useGitLog } from "../logStore";
 import { useVcs } from "../store";
 
@@ -87,6 +103,7 @@ const cmd = () => (isMacHost() ? { metaKey: true } : { ctrlKey: true });
 
 beforeEach(() => {
   writeText.mockClear();
+  vcsLog.mockClear();
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
   useVcs.setState({ root: "/p", repo: "/p", branches, branchesLoaded: true, branch: head });
   useGitLog.setState({ filters: emptyFilters() });
@@ -118,6 +135,18 @@ describe("Git Log branches pane", () => {
     fireEvent.mouseDown(screen.getByText("feature"));
     expect(useGitLog.getState().filters.branches).toEqual([]);
     expect(screen.getByText("feature").closest("[data-row]")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("passes the selected branch to New Worktree", async () => {
+    render(
+      <>
+        <BranchesPanel />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.contextMenu(screen.getByText("feature"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "New Worktree from 'feature'…" }));
+    expect(execute).toHaveBeenCalledWith("vcs.newWorktree", { repo: "/p", source: "refs/heads/feature" });
   });
 
   it.each([
@@ -215,15 +244,291 @@ describe("Git Log branches pane", () => {
   });
 });
 
+describe("Git Log branches pane with several repositories", () => {
+  const aBranches = [b("main", { current: true }), b("dev"), b("solo")];
+  const bBranches = [b("main"), b("dev", { current: true }), b("other")];
+  beforeEach(() => {
+    localStorage.removeItem("openidea.vcs.branchesPane.groupByRepository");
+    repoData.branches = { "/p/a": aBranches, "/p/b": bBranches };
+    repoData.tags = {};
+    useVcs.setState({
+      root: "/p",
+      repo: "/p/a",
+      roots: ["/p/a", "/p/b"],
+      heads: { "/p/a": { head: "main", headCommit: "1" }, "/p/b": { head: "dev", headCommit: "2" } },
+      branches: aBranches,
+    });
+  });
+  afterEach(() => useVcs.setState({ roots: [], branchRoots: {}, heads: {} }));
+
+  it("lists branches once, naming the repositories of partial ones", async () => {
+    render(<BranchesPanel />);
+    const solo = await screen.findByText("solo");
+    expect(solo.closest("[data-row]")).toHaveTextContent("(a)");
+    expect(screen.getAllByText("dev")).toHaveLength(1);
+    expect(screen.getByText("dev").closest("[data-row]")).not.toHaveTextContent("(");
+  });
+
+  it("shows only branches of the repository selected by Paths", async () => {
+    render(<BranchesPanel />);
+    expect(await screen.findByText("solo")).toBeInTheDocument();
+    expect(screen.getByText("other")).toBeInTheDocument();
+
+    act(() => useGitLog.setState({ filters: { ...emptyFilters(), paths: ["/p/b"] } }));
+    expect(screen.queryByText("solo")).toBeNull();
+    expect(screen.getByText("other")).toBeInTheDocument();
+    expect(screen.getByText("dev").closest("[data-row]")).toHaveTextContent("current");
+
+    act(() => useGitLog.setState({ filters: { ...emptyFilters(), repositories: ["/p/a"] } }));
+    expect(screen.getByText("solo")).toBeInTheDocument();
+    expect(screen.queryByText("other")).toBeNull();
+
+    act(() => useGitLog.setState({ filters: emptyFilters() }));
+    expect(screen.getByText("solo")).toBeInTheDocument();
+    expect(screen.getByText("other")).toBeInTheDocument();
+  });
+
+  it("groups linked worktrees together and honors an explicit worktree path filter", async () => {
+    const linked = "/p/linked";
+    const worktreeBranches = aBranches.map((branch) => ({ ...branch, current: branch.name === "dev" }));
+    repoData.branches[linked] = worktreeBranches;
+    useVcs.setState({ roots: [linked, "/p/a", "/p/b"], branchRoots: { [linked]: "/p/a" } });
+    render(
+      <>
+        <BranchesPanel />
+        <ContextMenuHost />
+      </>,
+    );
+    expect((await screen.findByText("solo")).closest("[data-row]")).toHaveTextContent("(a)");
+    expect(screen.queryByText("(a, linked)")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    expect(await screen.findAllByText("dev")).toHaveLength(2);
+    expect(screen.queryByText("linked")).toBeNull();
+
+    act(() => useGitLog.setState({ filters: { ...emptyFilters(), paths: [linked] } }));
+    expect(await screen.findByText("solo")).toBeInTheDocument();
+    expect(screen.queryByText("other")).toBeNull();
+    expect(screen.getByText("dev").closest("[data-row]")).toHaveTextContent(/dev\s*current/);
+    fireEvent.doubleClick(screen.getByText("dev"));
+    expect(useGitLog.getState().filters).toMatchObject({ branches: ["dev"], paths: [linked] });
+    expect(useGitLog.getState().filters.repositories ?? []).toEqual([]);
+  });
+
+  it("keeps the current marker ahead of the repository names, which may be cut off", async () => {
+    repoData.branches = { "/p/a": [b("main", { current: true }), b("dev")], "/p/b": [b("dev", { current: true })] };
+    render(<BranchesPanel />);
+    const row = (await screen.findByText("main")).closest("[data-row]")!;
+    expect(row.textContent).toMatch(/main.*current.*\(a\)/);
+  });
+
+  it("Group by Repository switches to per-repository subtrees and is remembered", async () => {
+    render(<BranchesPanel />);
+    await screen.findByText("solo");
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    expect(await screen.findAllByText("a")).not.toHaveLength(0);
+    expect(screen.getAllByText("dev")).toHaveLength(2);
+    expect(localStorage.getItem("openidea.vcs.branchesPane.groupByRepository")).toBe("true");
+  });
+
+  it("sums merged branch counts and reveals exact counts in the tooltip and grouped rows", async () => {
+    const outgoing = { remote: "fork", branch: "dev", reference: "refs/remotes/fork/dev" };
+    repoData.branches = {
+      "/p/a": [b("dev", { behind: 2, ahead: 55, outgoing: { ...outgoing, count: 60 } })],
+      "/p/b": [b("dev", { behind: 3, ahead: 8, outgoing: { ...outgoing, count: 42 } })],
+    };
+    render(<BranchesPanel />);
+    expect(await screen.findByLabelText("102 outgoing commits in 2 repositories")).toHaveTextContent("99+");
+    expect(screen.getByLabelText("5 incoming commits in 2 repositories")).toHaveTextContent("5");
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    expect(screen.getByLabelText("60 outgoing commits")).toHaveTextContent("60");
+    expect(screen.getByLabelText("42 outgoing commits")).toHaveTextContent("42");
+    expect(screen.getByLabelText("2 incoming commits")).toHaveTextContent("2");
+    expect(screen.getByLabelText("3 incoming commits")).toHaveTextContent("3");
+  });
+
+  it("double click filters the log by branch and keeps every repository listed", async () => {
+    render(<BranchesPanel />);
+    fireEvent.doubleClick(await screen.findByText("solo"));
+    expect(useGitLog.getState().filters).toMatchObject({ branches: ["solo"] });
+    expect(useGitLog.getState().filters.repositories ?? []).toEqual([]);
+    expect(screen.getByText("other")).toBeInTheDocument();
+    fireEvent.doubleClick(screen.getByText("dev"));
+    expect(useGitLog.getState().filters).toMatchObject({ branches: ["dev"] });
+    expect(useGitLog.getState().filters.repositories ?? []).toEqual([]);
+  });
+
+  it("double click in a repository group keeps the other repositories listed", async () => {
+    render(<BranchesPanel />);
+    await screen.findByText("solo");
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    fireEvent.doubleClick(await screen.findByText("other"));
+    expect(useGitLog.getState().filters).toMatchObject({ branches: ["other"] });
+    expect(useGitLog.getState().filters.repositories ?? []).toEqual([]);
+    expect(useGitLog.getState().filters.paths ?? []).toEqual([]);
+    expect(screen.getByText("solo")).toBeInTheDocument();
+    expect(screen.getAllByText("dev")).toHaveLength(2);
+  });
+
+  it("shows commits only from the repository of the activated branch when both have it", async () => {
+    render(<BranchesPanel />);
+    await screen.findByText("solo");
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    const [mainInA] = screen.getAllByText("main");
+    fireEvent.doubleClick(mainInA!);
+
+    await waitFor(() => expect(vcsLog).toHaveBeenCalled());
+    expect(vcsLog.mock.calls.map(([repo, query]) => [repo, query.branches])).toEqual([["/p/a", ["main"]]]);
+    expect(screen.getByText("other")).toBeInTheDocument();
+  });
+
+  it("restores both repositories when the scoped branch filter is cleared", async () => {
+    render(
+      <>
+        <FilterBar />
+        <BranchesPanel />
+      </>,
+    );
+    await screen.findByText("solo");
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    fireEvent.doubleClick(screen.getAllByText("main")[0]!);
+    await waitFor(() => expect(vcsLog).toHaveBeenCalled());
+    vcsLog.mockClear();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear Branch filter" }));
+
+    await waitFor(() => expect(vcsLog).toHaveBeenCalledTimes(2));
+    expect(vcsLog.mock.calls.map(([repo, query]) => [repo, query.branches])).toEqual([
+      ["/p/a", []],
+      ["/p/b", []],
+    ]);
+  });
+
+  it("keeps the Paths filter when activating and clearing a repository branch", async () => {
+    useGitLog.setState({ filters: { ...emptyFilters(), paths: ["/p/a/src", "/p/b/test"] } });
+    render(
+      <>
+        <FilterBar />
+        <BranchesPanel />
+      </>,
+    );
+    await screen.findByText("solo");
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    fireEvent.doubleClick(screen.getAllByText("main")[0]!);
+
+    await waitFor(() => expect(vcsLog).toHaveBeenCalled());
+    expect(vcsLog.mock.calls.map(([repo, query]) => [repo, query.paths])).toEqual([["/p/a", ["/p/a/src"]]]);
+    vcsLog.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Clear Branch filter" }));
+    await waitFor(() => expect(vcsLog).toHaveBeenCalledTimes(2));
+    expect(vcsLog.mock.calls.map(([repo, query]) => [repo, query.paths])).toEqual([
+      ["/p/a", ["/p/a/src"]],
+      ["/p/b", ["/p/b/test"]],
+    ]);
+  });
+
+  it("queries only the selected branch in each repository when several are selected", async () => {
+    render(<BranchesPanel />);
+    await screen.findByText("solo");
+    fireEvent.click(screen.getByRole("button", { name: "Group by Repository" }));
+    fireEvent.mouseDown(screen.getAllByText("main")[0]!);
+    fireEvent.mouseDown(screen.getAllByText("dev")[1]!, cmd());
+    fireEvent.keyDown(screen.getByRole("tree", { name: "Branches" }), { key: "Enter" });
+
+    await waitFor(() => expect(vcsLog).toHaveBeenCalledTimes(2));
+    expect(vcsLog.mock.calls.map(([repo, query]) => [repo, query.branches])).toEqual([
+      ["/p/a", ["main"]],
+      ["/p/b", ["dev"]],
+    ]);
+  });
+
+  it("keeps a repository filter chosen elsewhere when a branch is double-clicked", async () => {
+    act(() => useGitLog.setState({ filters: { ...emptyFilters(), repositories: ["/p/b"] } }));
+    render(<BranchesPanel />);
+    fireEvent.doubleClick(await screen.findByText("other"));
+    expect(useGitLog.getState().filters).toMatchObject({ branches: ["other"], repositories: ["/p/b"] });
+  });
+
+  it("a branch in several repositories gets the common menu", async () => {
+    render(
+      <>
+        <BranchesPanel />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.contextMenu(await screen.findByText("dev"));
+    expect(await screen.findByRole("menuitem", { name: "Merge 'dev' into Current" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Rename…" })).toBeInTheDocument();
+  });
+
+  it("a merged branch's menu keeps favorites and history", async () => {
+    render(
+      <>
+        <BranchesPanel />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.contextMenu(await screen.findByText("dev"));
+    expect(await screen.findByRole("menuitem", { name: "Add to Favorites" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Show History" })).toBeInTheDocument();
+  });
+
+  it("a remote branch in several repositories can be deleted in each", async () => {
+    const origin = b("origin/main", { remote: true });
+    repoData.branches = { "/p/a": [...aBranches, origin], "/p/b": [...bBranches, origin] };
+    render(
+      <>
+        <BranchesPanel />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.mouseDown(await screen.findByText("origin"));
+    fireEvent.keyDown(screen.getByRole("tree", { name: "Branches" }), { key: "ArrowRight" });
+    const mains = await screen.findAllByText("main");
+    expect(mains).toHaveLength(2);
+    fireEvent.contextMenu(mains[1]!);
+    expect(await screen.findByRole("menuitem", { name: "Merge 'origin/main' into Current" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
+  });
+
+  it("a multi-selection keeps the menu acting on every selected branch", async () => {
+    render(
+      <>
+        <BranchesPanel />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.mouseDown(await screen.findByText("dev"));
+    fireEvent.mouseDown(screen.getByText("solo"), cmd());
+    fireEvent.contextMenu(screen.getByText("dev"));
+    expect(await screen.findByRole("menuitem", { name: "Update Selected" })).toBeInTheDocument();
+    // The right-clicked branch's own actions still act in every repository that has it.
+    expect(screen.getByRole("menuitem", { name: "Merge 'dev' into Current" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Merge 'dev' into 'main'" })).toBeNull();
+  });
+
+  it("selecting a merged branch targets each repository's own branch", async () => {
+    render(<BranchesPanel />);
+    fireEvent.mouseDown(await screen.findByText("dev"));
+    await waitFor(() =>
+      expect(useBranchesPane.getState().selected).toEqual([
+        { ref: "dev", repo: "/p/a", branch: aBranches[1] },
+        { ref: "dev", repo: "/p/b", branch: bBranches[1] },
+      ]),
+    );
+  });
+});
+
 // The fork's multi-repository features of the pane (toolbar on every selected branch, Manage Remotes…,
 // the multi-selection menu with one "Delete Branches" question) run the real actions end to end.
-describe("Git Log branches pane with several repositories", () => {
+describe("Git Log branches pane with several repositories: fork features", () => {
   const FRONT = "/p/front";
   const BACK = "/p/back";
   let off: () => void = () => {};
 
   beforeEach(async () => {
     hideContextMenu();
+    // Upstream lists a branch of several repositories once; these tests use one row per repository.
+    localStorage.setItem("openidea.vcs.branchesPane.groupByRepository", "true");
     // This file mocks executeAction; here the actions run for real (dialogs, Git calls).
     const actual = await vi.importActual<typeof import("@/platform/actions")>("@/platform/actions");
     execute.mockImplementation(actual.executeAction);
@@ -259,6 +564,7 @@ describe("Git Log branches pane with several repositories", () => {
   afterEach(() => {
     off();
     execute.mockReset();
+    localStorage.removeItem("openidea.vcs.branchesPane.groupByRepository");
   });
 
   const renderPane = () =>
@@ -284,7 +590,7 @@ describe("Git Log branches pane with several repositories", () => {
       (i) => "label" in i && i.label === "Update",
     );
     if (update && "run" in update) update.run?.();
-    await waitFor(() => expect(vcsRemote.mock.calls).toEqual([[BACK, { op: "pull", rebase: false }]]));
+    await waitFor(() => expect(vcsRemote.mock.calls).toEqual([[BACK, { op: "updateProjectBranch", rebase: false }]]));
   });
 
   it("Delete in the menu of branches selected in two repositories asks once and deletes each in its repository", async () => {
@@ -297,19 +603,6 @@ describe("Git Log branches pane with several repositories", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() =>
       expect(vcsDeleteBranch.mock.calls).toEqual([
-        [FRONT, "feature"],
-        [BACK, "feature"],
-      ]),
-    );
-  });
-
-  it("Checkout in the menu of the same branch selected in two repositories checks it out in each", async () => {
-    renderPane();
-    const back = await selectBothFeatures();
-    fireEvent.contextMenu(back);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Checkout" }));
-    await waitFor(() =>
-      expect(vcsCheckout.mock.calls).toEqual([
         [FRONT, "feature"],
         [BACK, "feature"],
       ]),

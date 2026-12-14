@@ -13,13 +13,34 @@ use std::sync::Arc;
 
 /// What a built-in MCP tool asks the project window for. `AgentRun` runs `command` (a shell
 /// line) in the Run tool window's agent tab `name`, on pipes, answered once the process
-/// started or failed to.
+/// started or failed to. `RunConfiguration` starts a run configuration (a serialized
+/// `RunConfig`, its before launch tasks already done) in the Run tool window as the user's
+/// Run would, answered the same way.
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum McpUiRequest {
-    Confirm { client: String, tool: String, subject: String, project: String, detail: Option<String> },
-    OpenFile { path: crate::IpcPath, line: Option<u32>, column: Option<u32> },
-    AgentRun { name: String, command: String, cwd: crate::IpcPath, env: BTreeMap<String, String> },
+    Confirm {
+        client: String,
+        tool: String,
+        subject: String,
+        project: String,
+        detail: Option<String>,
+    },
+    OpenFile {
+        path: crate::IpcPath,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+    AgentRun {
+        name: String,
+        command: String,
+        cwd: crate::IpcPath,
+        env: BTreeMap<String, String>,
+    },
+    RunConfiguration {
+        #[specta(type = specta_typescript::Unknown)]
+        config: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -27,6 +48,10 @@ pub enum McpUiRequest {
 pub enum IdeEvent {
     /// Project data source settings changed; reload the Database tree.
     DbSourcesChanged,
+    /// A Python run saved a matplotlib figure for the Plots tool window (a PNG file).
+    PlotAdded {
+        path: String,
+    },
     McpRequest {
         id: u32,
         request: McpUiRequest,
@@ -36,16 +61,29 @@ pub enum IdeEvent {
     },
     /// Project window membership or selection changed.
     WindowGroupsChanged,
+    /// A project was loaded or unloaded for the MCP server without a window of its own.
+    McpBackgroundProjectsChanged,
     /// A window entered or left full screen, itself or as a member of a full-screen window group.
     WindowFullscreenChanged,
-    /// This remote window's connection to its host ended on its own (network loss, the host or
-    /// its server went away); the window's project is unreachable until it reconnects.
+    /// This remote window's connection ended or another window took over the session.
     RemoteConnectionLost {
         host: String,
+        #[serde(default)]
+        taken_over: bool,
     },
     ProjectTrustChanged {
         root: crate::IpcPath,
         trusted: bool,
+    },
+    /// The project's direnv environment (`.envrc`) could not be loaded, or a file it is read
+    /// from changed and it can be reloaded.
+    Direnv {
+        root: crate::IpcPath,
+        status: DirenvStatus,
+    },
+    /// The project's `flutter daemon` changed state, or a device came or went.
+    FlutterDevices {
+        list: FlutterDeviceList,
     },
     /// Files or directories changed on disk (after debouncing, ignore rules applied).
     FsChanged {
@@ -77,11 +115,21 @@ pub enum IdeEvent {
     DocDirty {
         doc: DocId,
         dirty: bool,
+        /// Text version when this transition occurred, including when it was saved.
+        version: u32,
+    },
+    /// An open document's file changed on disk while the buffer had unsaved changes. The buffer
+    /// keeps them (autosave leaves the file alone); the UI offers to load the disk version.
+    DocDiskConflict {
+        doc: DocId,
+        path: String,
     },
     /// A complete workspace edit can be undone as one operation.
     WorkspaceEditApplied {
         id: u32,
         paths: Vec<crate::IpcPath>,
+        /// Files the edit renamed, as the edit named them: editors open on them follow.
+        moves: Vec<crate::FileMove>,
         /// Made by an agent through the MCP server's tools: undoable like a refactoring, but
         /// not announced as one.
         by_agent: bool,
@@ -146,6 +194,19 @@ pub enum IdeEvent {
     LspRefresh {
         server: ServerId,
         kind: LspRefreshKind,
+    },
+    /// A language server asked the user to choose an action, e.g. Dart's
+    /// "Renamed field will be invisible in …" warning during a rename. Answered
+    /// with `lsp_message_request_answer`; the server cancels if we reply null.
+    LspMessageRequest {
+        id: u32,
+        server: String,
+        message: String,
+        actions: Vec<String>,
+    },
+    /// The request was answered or timed out; every window drops its dialog.
+    LspMessageRequestDone {
+        id: u32,
     },
     TerminalExited {
         terminal: TerminalId,
@@ -215,6 +276,78 @@ pub enum AskpassKind {
     Confirm,
 }
 
+/// A target `flutter run -d <id>` can name, or an Android device adb sees but Flutter can't use yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FlutterDevice {
+    pub id: String,
+    pub name: String,
+    /// `android`, `ios`, `macos`, `web`, …
+    pub platform_type: Option<String>,
+    /// `mobile`, `desktop` or `web`.
+    pub category: Option<String>,
+    pub emulator: bool,
+    /// The adb state keeping it from being used (`unauthorized`, `offline`, …).
+    pub unavailable: Option<String>,
+    /// The [`FlutterEmulator`] it runs on: an AVD name, or `apple_ios_simulator`.
+    #[serde(default)]
+    #[specta(optional)]
+    pub emulator_id: Option<String>,
+}
+
+/// An Android emulator (AVD) or the iOS Simulator that `flutter emulators --launch` can start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FlutterEmulator {
+    pub id: String,
+    pub name: String,
+    /// `android` or `ios`.
+    pub platform_type: Option<String>,
+}
+
+/// See [`FlutterDeviceList`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum FlutterDaemonStatus {
+    #[default]
+    Stopped,
+    /// Started; the first device discovery has not finished.
+    Starting,
+    Ready,
+    /// No `flutter` executable on the search path.
+    NotInstalled,
+    /// The daemon could not start or exited: what it printed last. It is not restarted on its own.
+    Failed {
+        message: String,
+    },
+}
+
+/// The project's Flutter devices, best default first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FlutterDeviceList {
+    pub status: FlutterDaemonStatus,
+    pub devices: Vec<FlutterDevice>,
+    /// The emulators that no listed device runs on.
+    #[serde(default)]
+    #[specta(optional)]
+    pub emulators: Vec<FlutterEmulator>,
+}
+
+/// See [`IdeEvent::Direnv`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum DirenvStatus {
+    /// `direnv` is not installed (on the search path).
+    NotInstalled,
+    /// direnv refuses the `.envrc` until the user approves it with `direnv allow`.
+    Blocked,
+    /// `direnv export` failed or took too long: what it printed last.
+    Failed { message: String },
+    /// `.envrc`, `flake.nix` or `flake.lock` (a file name in the project root) changed.
+    Changed { file: String },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum ServerStatus {
@@ -235,6 +368,10 @@ pub enum LspRefreshKind {
     InlayHints,
     SemanticTokens,
     CodeLens,
+    /// An import or classpath update may have changed inheritance search results.
+    Inheritance,
+    /// The Dart server published a document's Flutter outline.
+    FlutterOutline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -289,6 +426,21 @@ pub enum DebugEvent {
     HotCodeReplace {
         change_type: String,
         message: String,
+    },
+    /// `flutter debug_adapter`'s `flutter.appStarted` event (launch and attach): the session is
+    /// a Flutter app that can take a hot reload now. The plain Dart adapter never sends it.
+    FlutterAppStarted,
+    /// The VM Service of a Flutter session's app, which DevTools connects to.
+    FlutterVmService {
+        uri: String,
+        /// The Flutter device the app runs on.
+        device: Option<String>,
+    },
+    /// Flutter's inspector selected a widget: its source, 0-based.
+    FlutterNavigate {
+        path: crate::IpcPath,
+        line: u32,
+        column: u32,
     },
     /// The session's capabilities changed after it started: fetch them again.
     Capabilities,

@@ -8,20 +8,25 @@ describe("agent chat settings", () => {
       showWorkTime: true,
       showUsageLimits: true,
       showCost: false,
-      foldTurns: true,
       smoothText: true,
       fitWindowWidth: false,
-      playfulStatus: false,
-      playfulAfterSeconds: 0,
-      playfulWords: {},
       thinking: "auto",
       toolCalls: "grouped",
       expandToolOutput: false,
       sendWith: "enter",
       whileRunning: "queue",
       newTaskApprovals: "bypass",
+      chatUseUiFont: true,
+      chatFontFamily: "Inter",
+      chatFontFallback: "",
+      chatFontSize: 13,
+      codeUseDefaultFont: true,
+      codeFontFamily: "JetBrains Mono",
+      codeFontFallback: "",
+      codeFontSize: 13,
       defaults: {},
       mcpServers: {},
+      skills: {},
     });
     const stored = validateSettings({
       agents: { showUsageLimits: false, showCost: true, showWorkTime: "no", fitWindowWidth: true },
@@ -34,6 +39,11 @@ describe("agent chat settings", () => {
       fitWindowWidth: true,
     });
     expect(validateSettings({ agents: { fitWindowWidth: "yes" } }).agents.fitWindowWidth).toBe(false);
+    const fonts = validateSettings({
+      agents: { chatUseUiFont: false, chatFontFamily: "Maple Mono NF CN", chatFontSize: 16, codeFontSize: 999 },
+    }).agents;
+    expect(fonts).toMatchObject({ chatUseUiFont: false, chatFontFamily: "Maple Mono NF CN", chatFontSize: 16 });
+    expect(fonts.codeFontSize).toBe(72);
   });
 
   it("keeps valid chat choices and per-agent defaults", () => {
@@ -54,21 +64,5 @@ describe("agent chat settings", () => {
       defaults: { claude: { model: "opus" }, codex: {} },
     });
     expect(validateSettings({ agents: { newTaskApprovals: "never" } }).agents.newTaskApprovals).toBe("bypass");
-  });
-
-  it("keeps the user's playful words by activity, an emptied list included", () => {
-    const stored = validateSettings({
-      agents: { playfulWords: { reading: ["Squinting…", " ", 3], working: [], editing: "nope" } },
-    }).agents;
-    expect(stored.playfulWords).toEqual({ reading: ["Squinting…"], working: [] });
-  });
-
-  it("keeps the playful quiet time in whole seconds within its range", () => {
-    const after = (v: unknown) => validateSettings({ agents: { playfulAfterSeconds: v } }).agents.playfulAfterSeconds;
-    expect(after(0)).toBe(0);
-    expect(after(2.6)).toBe(3);
-    expect(after(-5)).toBe(0);
-    expect(after(100_000)).toBe(600);
-    expect(after("soon")).toBe(0);
   });
 });

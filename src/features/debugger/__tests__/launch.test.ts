@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunConfig } from "@/platform/ipc";
 import { usePlatform } from "@/platform/platformInfo";
+import { useFlutterDevices } from "@/workbench/flutterDevices";
+import { isJinjaTemplate } from "../breakpoints/languages";
 import { debugUnsupportedReason, launchConfigFor, withEnvFiles } from "../launch";
 
 const ipc = vi.hoisted(() => {
@@ -36,6 +38,92 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 afterEach(() => usePlatform.setState(originalPlatform));
+
+describe("Flutter device", () => {
+  const device = { platformType: null, category: "desktop", emulator: false, unavailable: null };
+  const flutter = (p: Partial<RunConfig> = {}) =>
+    rc({ kind: "flutter", command: "flutter", args: ["run", "-t", "lib/main.dart"], debugAdapter: "dart", ...p });
+
+  beforeEach(() =>
+    useFlutterDevices.setState({
+      preferred: "macos",
+      list: {
+        status: { kind: "ready" },
+        devices: [
+          { ...device, id: "chrome", name: "Chrome" },
+          { ...device, id: "macos", name: "macOS" },
+        ],
+      },
+    }),
+  );
+  afterEach(() => useFlutterDevices.setState({ preferred: null, list: null }));
+
+  it("debugs on the toolbar's device, through the backend's Flutter check", () => {
+    const launch = launchConfigFor(flutter({ args: ["run", "-t", "lib/app.dart", "--flavor", "dev"] }), "/p");
+    expect(launch?.program).toBe("/p/lib/app.dart");
+    expect(extra(launch)).toEqual({ toolArgs: ["--flavor", "dev"], __flutterDevice: "macos" });
+  });
+
+  it("takes the entry point from the target option, not from any argument ending in .dart", () => {
+    const debug = (...args: string[]) => launchConfigFor(flutter({ args: ["run", ...args] }), "/p");
+    expect(debug("--target=lib/app.dart")?.program).toBe("/p/lib/app.dart");
+    expect(debug("--target", "lib/app.dart")?.program).toBe("/p/lib/app.dart");
+    const define = debug("-t", "lib/main.dart", "--dart-define=CFG=dev.dart");
+    expect(define?.program).toBe("/p/lib/main.dart");
+    expect(extra(define).toolArgs).toEqual(["--dart-define=CFG=dev.dart"]);
+    expect(debug("--dart-define=CFG=dev.dart")?.program).toBe("/p/lib/main.dart");
+  });
+
+  it("keeps a file-scoped Dart configuration's last .dart argument as its entry point", () => {
+    const file = rc({ kind: "dart", command: "dart", args: ["run", "bin/tool.dart"], debugAdapter: "dart" });
+    expect(launchConfigFor(file, "/p")?.program).toBe("/p/bin/tool.dart");
+  });
+
+  it("reads the pinned device from every spelling of the option", () => {
+    const pinned = flutter({ args: ["run", "--device-id=chrome"] });
+    expect(extra(launchConfigFor(pinned, "/p"))).toEqual({ __flutterDevice: "chrome" });
+  });
+
+  it("prefers the device the configuration pins", () => {
+    const pinned = flutter({ args: ["run", "-t", "lib/main.dart", "-d", "chrome"] });
+    expect(extra(launchConfigFor(pinned, "/p"))).toEqual({ __flutterDevice: "chrome" });
+  });
+
+  it("falls back to a connected device when the chosen one is gone", () => {
+    useFlutterDevices.setState({ preferred: "R5C" });
+    expect(extra(launchConfigFor(flutter(), "/p")).__flutterDevice).toBe("chrome");
+  });
+
+  it("attaches on the pinned device, else the toolbar's", () => {
+    const attach = (params: Record<string, string>) =>
+      extra(launchConfigFor(rc({ debugAdapter: "dart", params: { request: "attach", ...params } }), "/p"));
+    expect(attach({}).toolArgs).toEqual(["-d", "macos"]);
+    expect(attach({ device: "chrome" }).toolArgs).toEqual(["-d", "chrome"]);
+  });
+
+  it("debugs the build mode and flavor of the command line", () => {
+    const launch = launchConfigFor(
+      flutter({ args: ["run", "-t", "lib/main.dart", "--profile", "--flavor=dev"] }),
+      "/p",
+    );
+    expect(extra(launch).toolArgs).toEqual(["--profile", "--flavor=dev"]);
+  });
+
+  it("attaches a Flutter configuration with its entry point and attach args", () => {
+    const config = flutter({
+      args: ["run", "-t", "lib/dev.dart", "--flavor=dev"],
+      params: { entry: "lib/dev.dart", flavor: "dev", attachArgs: "--debug-port 9000", request: "attach" },
+    });
+    const launch = launchConfigFor(config, "/p");
+    expect(launch).toMatchObject({ request: "attach", program: "/p/lib/dev.dart" });
+    expect(extra(launch)).toEqual({ __flutter: true, toolArgs: ["-d", "macos", "--debug-port", "9000"] });
+  });
+
+  it("leaves the choice to flutter without a device list", () => {
+    useFlutterDevices.setState({ list: null });
+    expect(launchConfigFor(flutter(), "/p")?.extraJson).toBeNull();
+  });
+});
 
 describe("run config → launch config", () => {
   it("returns null without an adapter", () => {
@@ -143,6 +231,37 @@ describe("run config → launch config", () => {
     expect(extra(globalPytest).python).toBe("python3");
   });
 
+  it("debugpy: Jinja2 templates for Flask, or when a template has a breakpoint (#6371)", () => {
+    const debug = (command: string, args: string[], templates = { django: false, jinja: false }) =>
+      extra(launchConfigFor(rc({ kind: "python", command, args, debugAdapter: "debugpy" }), "/p", null, templates));
+    expect(debug("uv", ["run", "flask", "--app", "app", "run"])).toMatchObject({ module: "flask", jinja: true });
+    expect(debug("python3", ["-m", "flask", "run"]).jinja).toBe(true);
+    expect(debug("python3", ["app.py"]).jinja).toBeUndefined();
+    const jinja = { django: false, jinja: true };
+    expect(debug("python3", ["app.py"], jinja).jinja).toBe(true);
+    // Django renders its own templates: `jinja` would make debugpy read them as Jinja2.
+    expect(debug("python3", ["manage.py", "runserver"], jinja)).toMatchObject({ django: true });
+    expect(debug("python3", ["manage.py", "runserver"], jinja).jinja).toBeUndefined();
+    expect(debug("uv", ["run", "django-admin", "runserver"], jinja).jinja).toBeUndefined();
+    // A Django Template's breakpoint: `django` however the server starts.
+    const asgi = debug("uv", ["run", "uvicorn", "mysite.asgi:application"], { django: true, jinja: false });
+    expect(asgi).toMatchObject({ module: "uvicorn", django: true });
+    expect(asgi.jinja).toBeUndefined();
+  });
+
+  it("Jinja2 templates: their extensions anywhere, markup or text in a templates folder", () => {
+    for (const p of [
+      "/p/mail/welcome.j2",
+      "/p/x/page.JINJA",
+      "/p/a.jinja2",
+      "/p/templates/base.html",
+      "/p/app/templates/x/y.txt",
+    ])
+      expect(isJinjaTemplate(p), p).toBe(true);
+    for (const p of ["/p/static/index.html", "/p/templates.py", "/p/templates/style.css", "/p/app.py"])
+      expect(isJinjaTemplate(p), p).toBe(false);
+  });
+
   it("debugpy: uv / poetry run the debuggee in the project's environment", () => {
     const debug = (command: string, args: string[]) =>
       launchConfigFor(rc({ kind: "python", command, args, debugAdapter: "debugpy" }), "/p")!;
@@ -162,6 +281,28 @@ describe("run config → launch config", () => {
 
     const django = debug("pdm", ["run", "python", "manage.py", "runserver"]);
     expect(extra(django)).toMatchObject({ django: true, python: ["pdm", "run", "python"] });
+    // Django templates' breakpoints need `django: true` however Django is started (#6370).
+    expect(extra(debug("uv", ["run", "python", "-m", "django", "runserver"]))).toMatchObject({
+      module: "django",
+      django: true,
+    });
+    const admin = debug("uv", ["run", "django-admin", "runserver"]);
+    expect(extra(admin)).toMatchObject({ module: "django", django: true });
+    expect(admin.args).toEqual(["runserver"]);
+    expect(extra(debug("python3", ["-m", "app"])).django).toBeUndefined();
+
+    // The manager's own options stay with it; `uv run app.py` / `-m app` start Python directly (#5874).
+    const withOptions = debug("uv", ["run", "--with", "rich", "--no-sync", "main.py", "-v"]);
+    expect(withOptions.program).toBe("/p/main.py");
+    expect(withOptions.args).toEqual(["-v"]);
+    expect(extra(withOptions)).toMatchObject({ python: ["uv", "run", "--with", "rich", "--no-sync", "python"] });
+    expect(extra(withOptions).module).toBeUndefined();
+    const member = debug("uv", ["run", "--project", "member", "--module", "app", "x"]);
+    expect(extra(member)).toMatchObject({ module: "app", python: ["uv", "run", "--project", "member", "python"] });
+    expect(member.args).toEqual(["x"]);
+    const toolWithOptions = debug("uv", ["run", "--frozen", "pytest", "-x"]);
+    expect(extra(toolWithOptions)).toMatchObject({ module: "pytest", python: ["uv", "run", "--frozen", "python"] });
+    expect(toolWithOptions.args).toEqual(["-x"]);
   });
 
   it("debugpy: Windows falls back to python, not the python3 Store alias", () => {
@@ -174,6 +315,24 @@ describe("run config → launch config", () => {
       "/p",
     )!;
     expect(extra(uv)).toMatchObject({ python: ["uv", "run", "python"], debugLauncherPython: "python" });
+  });
+
+  it("debugpy: a Windows venv interpreter or tool path debugs with that interpreter", () => {
+    usePlatform.setState({ os: "windows" });
+    const venv = "C:\\work\\app\\.venv\\Scripts\\";
+    const script = launchConfigFor(
+      rc({ kind: "python", command: `${venv}python.exe`, args: ["main.py"], debugAdapter: "debugpy" }),
+      "C:/work/app",
+    )!;
+    expect(extra(script).python).toBe(`${venv}python.exe`);
+    expect(extra(script).module).toBeUndefined();
+    expect(script.program).toBe("C:/work/app/main.py");
+
+    const pytest = launchConfigFor(
+      rc({ kind: "pytest", command: `${venv}pytest.exe`, args: ["-x"], debugAdapter: "debugpy" }),
+      "C:/work/app",
+    )!;
+    expect(extra(pytest)).toMatchObject({ module: "pytest", python: `${venv}python.exe` });
   });
 
   it("js-debug: npm scripts run through the package manager, node scripts directly", () => {

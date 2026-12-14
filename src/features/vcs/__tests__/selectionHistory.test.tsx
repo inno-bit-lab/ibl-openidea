@@ -63,7 +63,12 @@ vi.mock("../DiffEditor", async (importOriginal) => {
   };
 });
 
-import { SelectionHistoryDialog, mergeBlockHistory, resolveSelectionTarget } from "../SelectionHistory";
+import {
+  SelectionHistoryDialog,
+  localFromBlockHistory,
+  mergeBlockHistory,
+  resolveSelectionTarget,
+} from "../SelectionHistory";
 import { useVcs } from "../store";
 
 const ok = (data: unknown) => Promise.resolve({ status: "ok", data });
@@ -322,5 +327,22 @@ describe("History for Selection without the backend", () => {
 describe("mergeBlockHistory", () => {
   it("lists nothing when no selected line is committed", () => {
     expect(mergeBlockHistory({ headLines: null, revisions: [] }, [], [], "/p")).toEqual([]);
+  });
+});
+
+describe("localFromBlockHistory", () => {
+  // Upstream #6034: `git log -L` prints no patch for a merge, so the newest row can have empty sides.
+  it("compares with HEAD's block, not the newest row, when that row is a merge without a diff", () => {
+    const merge = revision("m", "Merge branch 'side'", "b.txt", "", "", [2, 2]);
+    const history: BlockHistory = { headLines: [1, 2], head: "TWO\nTHREE\n", revisions: [merge] };
+    const range = { startLine: 2, endLine: 3 };
+    expect(localFromBlockHistory(history, "one\nTWO\nTHREE\n", range)).toBeNull();
+    expect(localFromBlockHistory(history, "one\nTWO\nTHREE!\n", range)).toMatchObject({
+      local: true,
+      beforeText: "TWO\nTHREE",
+      afterText: "TWO\nTHREE!",
+      parentStartLine: 2,
+      parentEndLine: 3,
+    });
   });
 });

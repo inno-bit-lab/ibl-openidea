@@ -126,6 +126,26 @@ pub fn move_tab_to_new_window(window: &WebviewWindow) -> tauri::Result<()> {
     })
 }
 
+/// Hides `windows` together in a single main-thread turn so a closing window or tab group
+/// disappears at once instead of flipping through remaining tabs while webviews tear down.
+/// Native fullscreen windows are left for AppKit's own Space close transition.
+pub fn hide_windows(windows: Vec<WebviewWindow>) {
+    if windows.is_empty() {
+        return;
+    }
+    let first = windows[0].clone();
+    let _ = on_main(&first, move || {
+        for window in &windows {
+            if window.is_fullscreen().unwrap_or(false) {
+                continue;
+            }
+            if let Some(native) = native(window) {
+                native.orderOut(None);
+            }
+        }
+    });
+}
+
 fn has_tab_bar(view: &objc2_app_kit::NSView) -> bool {
     let class = view.class().name().to_string_lossy();
     class.contains("TabBar") || view.subviews().iter().any(|v| has_tab_bar(&v))
@@ -179,29 +199,6 @@ unsafe extern "C-unwind" fn should_terminate(_this: *mut AnyObject, _selector: S
 }
 
 static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
-
-/// Escape the page leaves unhandled reaches the window as `cancelOperation:`, on which NSWindow
-/// leaves full screen, so pressing Escape once more after closing a popup left full screen. The
-/// IDE's windows answer it with nothing; View › Appearance › Toggle Full Screen (⌃⌘F) leaves it.
-pub fn keep_full_screen_on_escape() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe {
-        let Some(class) = AnyClass::get(c"TaoWindow") else {
-            tracing::warn!("no TaoWindow class: Escape leaves full screen");
-            return;
-        };
-        let imp: Imp = std::mem::transmute(ignore_cancel_operation as CancelOperation);
-        let class = class as *const AnyClass as *mut AnyClass;
-        let added = objc2::ffi::class_addMethod(class, objc2::sel!(cancelOperation:), imp, c"v@:@".as_ptr());
-        if !added.as_bool() {
-            tracing::warn!("could not handle cancelOperation:");
-        }
-    });
-}
-
-type CancelOperation = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
-
-unsafe extern "C-unwind" fn ignore_cancel_operation(_this: *mut AnyObject, _selector: Sel, _sender: *mut AnyObject) {}
 
 /// Whether AppKit is handling a key press right now. A menu item performed at this point
 /// was chosen by its key equivalent: a click, arrow keys plus Return and accessibility

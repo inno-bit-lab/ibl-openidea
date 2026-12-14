@@ -1,16 +1,18 @@
 //! Agents tool window: coding agent tasks of the project (over ACP). In a remote
 //! window they run on the host, next to the project they work on.
-use super::{Channel, Emit};
+use super::{Channel, blocking, blocking_value};
 use crate::Host;
 use crate::agent_secrets::{AgentSecrets, Kept};
-use crate::rpc::Dispatcher;
 use ide_agent::registry::{AgentRegistry, RegistryPaths};
 use ide_agent::{
-    AcpImportOutcome, AgentAcceptOutcome, AgentChange, AgentChanges, AgentChangesView, AgentCommand, AgentConfigChoice,
-    AgentEntry, AgentEvent, AgentModelCatalog, AgentProbe, AgentPrompt, AgentProvider, AgentQueued, AgentTask,
-    CustomAgentInput, ExternalSession, McpExternalSource, McpImportSelection, McpProbeResult, McpScope, McpServer,
-    McpServerInput, McpTransport, NewAgentTask,
+    AcpImportOutcome, AgentAcceptOutcome, AgentChange, AgentChanges, AgentChangesView, AgentCliOffer,
+    AgentCliUpdateResult, AgentCommand, AgentConfigChoice, AgentContextUsage, AgentEntry, AgentEvent, AgentLoginEvent,
+    AgentModelCatalog, AgentProbe, AgentPrompt, AgentProvider, AgentQueued, AgentSkillMode, AgentSkillPolicy,
+    AgentSkillState, AgentTask, CopilotAuthStatus, CustomAgentInput, ExternalSession, InstallRemoteSkillRequest,
+    LoginLaunch, McpExternalSource, McpImportSelection, McpProbeResult, McpScope, McpServer, McpServerInput,
+    McpTransport, NewAgentTask, RemoteSkillBrowseResult, RemoteSkillPreview, SkillsPolicy,
 };
+use ide_command::command;
 use ide_core::error::ErrorKind;
 use ide_core::{IdeError, IdeEvent, IdeResult, IpcPath, RequestId, SharedSink, TaskId};
 use ide_tools::InstallEvent;
@@ -20,37 +22,82 @@ use std::sync::{LazyLock, Mutex};
 /// First use may download an adapter; completion itself always runs read-only.
 const COMPLETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Streams the project's agent events to this window; returns every task.
-pub fn subscribe(host: &Host, window: &str, on_event: Emit<AgentEvent>) -> IdeResult<Vec<AgentTask>> {
-    Ok(host.project(window)?.agents.subscribe(on_event))
+/// Streams the project's agent events to `subscriber`, one of the project's windows (a remote
+/// host sees them all as one `window`); returns every task.
+#[command(trust = always)]
+pub fn agent_subscribe(
+    host: &Host,
+    window: &str,
+    on_event: Channel<AgentEvent>,
+    subscriber: String,
+) -> IdeResult<Vec<AgentTask>> {
+    Ok(host.project(window)?.agents.subscribe_as(
+        &subscriber,
+        std::sync::Arc::new(move |e| {
+            let _ = on_event.send(e);
+        }),
+    ))
 }
 
-pub fn providers(host: &Host, window: &str) -> IdeResult<Vec<AgentProvider>> {
-    let mut providers = match host.project(window) {
-        Ok(project) => project.agents.providers(),
-        Err(_) => ide_agent::providers_from(&host.config_dir.join("agents"), &host.data_dir.join("agents/models.json")),
-    };
-    ide_agent::registry::mark_updates(&registry_paths(host), &mut providers);
-    Ok(providers)
+/// Stops the events of a window that closed.
+#[command(trust = always)]
+pub fn agent_unsubscribe(host: &Host, window: &str, subscriber: String) -> IdeResult<()> {
+    host.project(window)?.agents.unsubscribe(&subscriber);
+    Ok(())
 }
 
-/// Stores additional arguments independently of native or registry agent definitions.
-pub fn set_args(host: &Host, window: &str, provider: String, args: Vec<String>) -> IdeResult<Vec<AgentProvider>> {
-    let mut providers = match host.project(window) {
-        Ok(project) => project.agents.set_custom_args(&provider, &args)?,
-        Err(_) => ide_agent::set_custom_args_in(
-            &host.config_dir.join("agents"),
-            &host.data_dir.join("agents/models.json"),
-            &provider,
-            &args,
-        )?,
-    };
-    ide_agent::registry::mark_updates(&registry_paths(host), &mut providers);
-    Ok(providers)
+/// Reads the ACP registry's install state for every provider from disk, so it runs on the
+/// blocking pool.
+///
+/// Fork (Restricted Mode classification, 2026-10-31-sync-v0.3.1-mt6-trust.md section 3.2): it
+/// reads the user's agent profile only, so it answers in Restricted Mode too and, with no
+/// project (the Welcome screen), from the profile directories directly.
+#[command(trust = always)]
+pub async fn agent_providers(host: &Host, window: &str) -> IdeResult<Vec<AgentProvider>> {
+    let agents = host.project(window).ok().map(|project| project.agents.clone());
+    let custom_dir = host.config_dir.join("agents");
+    let models_file = host.data_dir.join("agents/models.json");
+    let paths = registry_paths(host);
+    host.blocking(move || {
+        let mut providers = match agents {
+            Some(agents) => agents.providers(),
+            None => ide_agent::providers_from(&custom_dir, &models_file),
+        };
+        ide_agent::registry::mark_updates(&paths, &mut providers);
+        Ok(providers)
+    })
+    .await
 }
 
-/// Answers one question in a throwaway session; no task is created.
-pub async fn complete(
+/// Stores additional CLI arguments for `provider` independently of native or registry agent
+/// definitions (fork: agent presets and custom args); works from the Welcome screen too. Writes
+/// the profile and reads the agent registries: off the main thread.
+#[command(trust = always)]
+pub async fn agent_set_args(
+    host: &Host,
+    window: &str,
+    provider: String,
+    args: Vec<String>,
+) -> IdeResult<Vec<AgentProvider>> {
+    let agents = host.project(window).ok().map(|project| project.agents.clone());
+    let custom_dir = host.config_dir.join("agents");
+    let models_file = host.data_dir.join("agents/models.json");
+    let paths = registry_paths(host);
+    host.blocking(move || {
+        let mut providers = match agents {
+            Some(agents) => agents.set_custom_args(&provider, &args)?,
+            None => ide_agent::set_custom_args_in(&custom_dir, &models_file, &provider, &args)?,
+        };
+        ide_agent::registry::mark_updates(&paths, &mut providers);
+        Ok(providers)
+    })
+    .await
+}
+
+/// Answers one question in a read-only throwaway agent session; no task is created
+/// (fork: commit message Suggest).
+#[command(trust = trusted)]
+pub async fn agent_complete(
     host: &Host,
     window: &str,
     provider: String,
@@ -61,27 +108,60 @@ pub async fn complete(
     host.project(window)?.agents.complete(&provider, &prompt, &config, COMPLETE_TIMEOUT).await
 }
 
-/// Refreshes the selected agent's model catalog without sending a prompt.
-pub fn refresh_models(
+/// Hermes Agent profiles on this machine (`default` first); empty without Hermes.
+#[command(trust = trusted)]
+pub async fn agent_hermes_profiles(host: &Host, window: &str) -> IdeResult<Vec<ide_agent::hermes::HermesProfile>> {
+    host.require_trust(window)?;
+    let root = ide_agent::hermes::root(dirs::home_dir().as_deref());
+    blocking_value(move || root.map(|r| ide_agent::hermes::labeled_profiles(&r)).unwrap_or_default()).await
+}
+
+/// Refreshes the model catalog; force bypasses freshness, not the cooldown.
+#[command(trust = trusted)]
+pub fn agent_refresh_models(
     host: &Host,
     window: &str,
     provider: String,
     force: bool,
     model: Option<String>,
 ) -> IdeResult<AgentModelCatalog> {
+    // Refreshes the selected agent's model catalog without sending a prompt.
     host.require_trust(window)?;
     host.project(window)?.agents.refresh_models(&provider, force, model.as_deref())
 }
 
+/// Probes Copilot's model catalog for a staged GitHub account without persisting until Apply.
+#[command(trust = trusted)]
+pub async fn agent_preview_copilot_models(
+    host: &Host,
+    window: &str,
+    account: String,
+    model: Option<String>,
+) -> IdeResult<AgentModelCatalog> {
+    host.require_trust(window)?;
+    let agents = host.project(window)?.agents.clone();
+    agents.preview_copilot_models(&account, model.as_deref()).await
+}
+
 /// Overrides built-in agent `id`'s command with `command` (its agent file keeps the
 /// built-in's driver and arguments), or returns it to auto-detection with `None`.
-pub fn set_command(host: &Host, window: &str, id: String, command: Option<String>) -> IdeResult<()> {
+#[command(trust = trusted)]
+pub fn agent_set_command(host: &Host, window: &str, id: String, command: Option<String>) -> IdeResult<()> {
     host.require_trust(window)?;
     host.project(window)?.agents.set_builtin_command(&id, command)
 }
 
-/// Environment variables built-in agent `id` starts with; empty clears them.
-pub fn set_env(
+/// Sets additional launch arguments for a built-in ACP agent; an empty list resets them.
+#[command(trust = trusted)]
+pub fn agent_set_additional_args(host: &Host, window: &str, id: String, args: Vec<String>) -> IdeResult<()> {
+    host.require_trust(window)?;
+    host.project(window)?.agents.set_builtin_additional_args(&id, args)
+}
+
+/// Environment variables built-in agent `id` starts with (saved in its agent file);
+/// an empty map clears them.
+#[command(trust = trusted)]
+pub fn agent_set_env(
     host: &Host,
     window: &str,
     id: String,
@@ -89,6 +169,141 @@ pub fn set_env(
 ) -> IdeResult<()> {
     host.require_trust(window)?;
     host.project(window)?.agents.set_builtin_env(&id, env)
+}
+
+/// Default Copilot CLI sign-in status alongside authenticated `github.com` accounts in `gh`.
+#[command(trust = outside_restricted)]
+pub async fn agent_copilot_auth_status(host: &Host, window: &str) -> IdeResult<CopilotAuthStatus> {
+    host.require_trust_if_project(window)?;
+    match host.project(window) {
+        Ok(project) => Ok(project.agents.copilot_auth_status().await),
+        Err(_) => {
+            let custom_dir = host.config_dir.join("agents");
+            let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+            Ok(ide_agent::copilot_auth_status_with(Some(&custom_dir), None, &cwd).await)
+        }
+    }
+}
+
+const REMOTE_SESSION_ENV_VARS: [&str; 5] =
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CODESPACES", "REMOTE_CONTAINERS"];
+
+fn prepare_login_launch_env(
+    is_remote: bool,
+    target_is_gh: bool,
+    env: &mut std::collections::BTreeMap<String, String>,
+    host_has: impl Fn(&str) -> bool,
+) {
+    if !is_remote {
+        return;
+    }
+    let has_non_empty = |env: &std::collections::BTreeMap<String, String>, key: &str| {
+        env.get(key).is_some_and(|v| !v.is_empty()) || host_has(key)
+    };
+    // `openidea-server` spawns sign-in commands in a real PTY even inside WSL, dev containers,
+    // and `--web`, where `SSH_*` variables are absent; mark the session remote so CLIs such as
+    // `copilot login` choose OAuth device-code sign-in over a remote-only loopback server.
+    if !REMOTE_SESSION_ENV_VARS.iter().any(|key| has_non_empty(env, key)) {
+        env.insert("REMOTE_CONTAINERS".into(), "1".into());
+    }
+    if target_is_gh && !has_non_empty(env, "GH_BROWSER") && !has_non_empty(env, "BROWSER") {
+        env.insert("GH_BROWSER".into(), "true".into());
+    }
+}
+
+fn apply_remote_login_env(host: &Host, cwd: &std::path::Path, target_is_gh: bool, launch: &mut LoginLaunch) {
+    let cwd = if cwd.is_dir() { cwd.to_path_buf() } else { dirs::home_dir().unwrap_or_else(std::env::temp_dir) };
+    prepare_login_launch_env(host.environment.is_remote(), target_is_gh, &mut launch.env, |key| {
+        ide_core::process::host_var_os_in(&cwd, key).is_some_and(|v| !v.is_empty())
+    });
+}
+
+fn spawn_login_pty(
+    host: &Host,
+    window: &str,
+    cwd: std::path::PathBuf,
+    launch: LoginLaunch,
+    cols: u16,
+    rows: u16,
+    on_event: Channel<AgentLoginEvent>,
+) -> IdeResult<ide_terminal::TerminalInfo> {
+    crate::ops::term::apply_output_rate(host, window);
+    let cwd = if cwd.is_dir() { cwd } else { dirs::home_dir().unwrap_or_else(std::env::temp_dir) };
+    let options = ide_terminal::TerminalOptions {
+        cwd: cwd.into(),
+        shell: Some(launch.program.to_string_lossy().into_owned()),
+        args: launch.args,
+        env: launch.env,
+        cols: if cols == 0 { 80 } else { cols },
+        rows: if rows == 0 { 20 } else { rows },
+        shell_integration: false,
+    };
+    let exit_channel = on_event.clone();
+    host.terminals.spawn_program(
+        options,
+        format!("agent-login:{window}"),
+        host.window_sink(window),
+        Box::new(move |data| {
+            let _ = on_event.send(AgentLoginEvent::Output { data });
+        }),
+        Some(std::sync::Arc::new(move |code| {
+            let _ = exit_channel.send(AgentLoginEvent::Exited { code });
+        })),
+    )
+}
+
+/// Starts agent `id`'s interactive sign-in flow in an IDE-managed PTY and streams its output and exit code.
+#[command(trust = outside_restricted)]
+pub async fn agent_login_spawn(
+    host: &Host,
+    window: &str,
+    id: String,
+    cols: u16,
+    rows: u16,
+    on_event: Channel<AgentLoginEvent>,
+) -> IdeResult<ide_terminal::TerminalInfo> {
+    host.require_trust_if_project(window)?;
+    let (cwd, mut launch) = match host.project(window) {
+        Ok(project) => {
+            let root = project.root.clone();
+            let agents = project.agents.clone();
+            let launch = host.blocking(move || agents.login_launch(&id)).await?;
+            (root, launch)
+        }
+        Err(_) => {
+            let custom_dir = host.config_dir.join("agents");
+            let cwd = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+            let cwd_for_lookup = cwd.clone();
+            let launch = host
+                .blocking(move || {
+                    ide_agent::login_launch_without_project(Some(&custom_dir), None, &cwd_for_lookup, &id)
+                })
+                .await?;
+            (cwd, launch)
+        }
+    };
+    apply_remote_login_env(host, &cwd, false, &mut launch);
+    spawn_login_pty(host, window, cwd, launch, cols, rows, on_event)
+}
+
+/// Starts `gh auth login --hostname github.com` in an IDE-managed PTY (with ambient token
+/// variables cleared) and streams its output and exit code.
+#[command(trust = outside_restricted)]
+pub async fn agent_gh_login_spawn(
+    host: &Host,
+    window: &str,
+    cols: u16,
+    rows: u16,
+    on_event: Channel<AgentLoginEvent>,
+) -> IdeResult<ide_terminal::TerminalInfo> {
+    host.require_trust_if_project(window)?;
+    let cwd = host
+        .project(window)
+        .map(|p| p.root.clone())
+        .unwrap_or_else(|_| dirs::home_dir().unwrap_or_else(std::env::temp_dir));
+    let mut launch = host.blocking(ide_agent::gh_login_launch).await?;
+    apply_remote_login_env(host, &cwd, true, &mut launch);
+    spawn_login_pty(host, window, cwd, launch, cols, rows, on_event)
 }
 
 /// Saves a new custom ACP agent through its agent file.
@@ -114,19 +329,15 @@ pub(crate) fn registry_paths(host: &Host) -> RegistryPaths {
     RegistryPaths::new(&host.config_dir, &host.local_data_dir)
 }
 
-fn join_err(e: impl std::fmt::Display) -> IdeError {
-    IdeError::internal(e.to_string())
-}
-
 /// Agents of the ACP Registry this machine can run, with what is installed; the list
 /// saved earlier when the registry is unreachable. Cancel with `cancel_request(request)`.
-pub async fn registry_list(host: &Host, _window: &str, request: RequestId) -> IdeResult<AgentRegistry> {
+#[command(trust = always)]
+pub async fn agent_registry_list(host: &Host, request: RequestId) -> IdeResult<AgentRegistry> {
     let paths = registry_paths(host);
     let cancel = host.begin_request(request);
-    let result =
-        tokio::task::spawn_blocking(move || ide_agent::registry::list(&paths, &cancel)).await.map_err(join_err);
+    let result = blocking(move || ide_agent::registry::list(&paths, &cancel)).await;
     host.end_request(request);
-    let mut registry = result??;
+    let mut registry = result?;
     let installing = installing();
     for agent in &mut registry.agents {
         agent.installing = installing.contains(&agent.id);
@@ -162,16 +373,17 @@ impl Drop for Installing {
 }
 
 /// Installs the registry's current version of agent `id` (also to update it), streaming
-/// progress through `on_event`; the agent then shows in `agent_providers`. Cancel with
-/// `cancel_request(request)`.
-pub async fn registry_install(
+/// progress through `on_event`. Cancel with `cancel_request(request)`.
+#[command(trust = always)]
+pub async fn agent_registry_install(
     host: &Host,
-    _window: &str,
     id: String,
     request: RequestId,
     on_event: Channel<InstallEvent>,
 ) -> IdeResult<()> {
+    // The agent then shows in `agent_providers`.
     let paths = registry_paths(host);
+    let public_npm_fallback = !host.configured_registries_only();
     let installing = Installing::begin(&id)?;
     let cancel = host.begin_request(request);
     // Also a background task of every project window, so it stays visible and can be
@@ -191,14 +403,14 @@ pub async fn registry_install(
             });
         }
     };
-    let result = tokio::task::spawn_blocking(move || {
+    let result = blocking(move || {
         let _installing = installing;
         let _cancel = ide_core::task::on_cancel(task, {
             let cancel = cancel.clone();
             move || cancel.cancel()
         });
         report(None, None, false);
-        let result = ide_agent::registry::install(&paths, &id, &cancel, &|e| {
+        let result = ide_agent::registry::install(&paths, &id, public_npm_fallback, &cancel, &|e| {
             match &e {
                 InstallEvent::Line { text } => report(Some(text.clone()), None, false),
                 InstallEvent::Progress { fraction, message } => {
@@ -210,10 +422,9 @@ pub async fn registry_install(
         report(None, Some(1.0), true);
         result
     })
-    .await
-    .map_err(join_err);
+    .await;
     host.end_request(request);
-    result??;
+    result?;
     for project in host.projects() {
         project.agents.reload_providers();
     }
@@ -221,9 +432,10 @@ pub async fn registry_install(
 }
 
 /// Removes a registry agent: its agent file and installed files.
-pub async fn registry_remove(host: &Host, _window: &str, id: String) -> IdeResult<()> {
+#[command(trust = always)]
+pub async fn agent_registry_remove(host: &Host, id: String) -> IdeResult<()> {
     let paths = registry_paths(host);
-    tokio::task::spawn_blocking(move || ide_agent::registry::remove(&paths, &id)).await.map_err(join_err)??;
+    blocking(move || ide_agent::registry::remove(&paths, &id)).await?;
     for project in host.projects() {
         project.agents.reload_providers();
     }
@@ -232,7 +444,8 @@ pub async fn registry_remove(host: &Host, _window: &str, id: String) -> IdeResul
 
 /// Slash commands to complete for `provider` in `task`'s directory, or in the project
 /// before a task exists (skills and custom commands on disk included).
-pub async fn commands(
+#[command(trust = always)]
+pub async fn agent_commands(
     host: &Host,
     window: &str,
     provider: String,
@@ -241,27 +454,60 @@ pub async fn commands(
     host.project(window)?.agents.commands(&provider, task.as_deref()).await
 }
 
-/// Entries of `task`'s conversation, or of its subagent `subagent`'s.
-pub fn entries(host: &Host, window: &str, task: String, subagent: Option<String>) -> IdeResult<Vec<AgentEntry>> {
-    host.project(window)?.agents.entries(&task, subagent)
+/// Entries of `task`'s conversation, or of its subagent `subagent`'s. On the blocking pool:
+/// the first read of a saved conversation parses its task file, and a long one is cloned
+/// and serialised.
+#[command(trust = always)]
+pub async fn agent_entries(
+    host: &Host,
+    window: &str,
+    task: String,
+    subagent: Option<String>,
+) -> IdeResult<Vec<AgentEntry>> {
+    let agents = host.project(window)?.agents.clone();
+    host.blocking(move || agents.entries(&task, subagent)).await
 }
 
-/// Sessions of the project on this machine that no task holds yet, newest first. Reads
-/// transcripts from disk on the blocking pool.
-pub async fn external_sessions(host: &Host, window: &str) -> IdeResult<Vec<ExternalSession>> {
+/// Sessions of the project on this machine that no task holds yet, newest first.
+#[command(trust = trusted)]
+pub async fn agent_external_sessions(host: &Host, window: &str) -> IdeResult<Vec<ExternalSession>> {
+    // Reads transcripts from disk on the blocking pool.
     let agents = host.project(window)?.agents.clone();
-    tokio::task::spawn_blocking(move || agents.external_sessions()).await.map_err(join_err)
+    blocking_value(move || agents.external_sessions()).await
 }
 
 /// Imports an external session as a task: its first turn loads and replays it.
-pub async fn import_session(host: &Host, window: &str, provider: String, session_id: String) -> IdeResult<AgentTask> {
+#[command(trust = trusted)]
+pub async fn agent_import_session(
+    host: &Host,
+    window: &str,
+    provider: String,
+    session_id: String,
+) -> IdeResult<AgentTask> {
     host.require_trust(window)?;
     let agents = host.project(window)?.agents.clone();
-    tokio::task::spawn_blocking(move || agents.import_session(&provider, &session_id)).await.map_err(join_err)?
+    blocking(move || agents.import_session(&provider, &session_id)).await
 }
 
-pub async fn create(host: &Host, window: &str, mut request: NewAgentTask) -> IdeResult<AgentTask> {
+/// Forks a recorded external session into a new task: its first turn continues the recording
+/// as the agent's own fork, under an id the host chooses. `cwd` must be where it was recorded.
+#[command(trust = trusted)]
+pub async fn agent_fork_session(
+    host: &Host,
+    window: &str,
+    provider: String,
+    session_id: String,
+    cwd: String,
+) -> IdeResult<AgentTask> {
     host.require_trust(window)?;
+    let agents = host.project(window)?.agents.clone();
+    blocking(move || agents.fork_session(&provider, &session_id, std::path::Path::new(&cwd))).await
+}
+
+#[command(trust = trusted)]
+pub async fn agent_create(host: &Host, window: &str, request: NewAgentTask) -> IdeResult<AgentTask> {
+    host.require_trust(window)?;
+    let mut request = request;
     let project = host.project(window)?;
     let root = project.root.clone();
     let requested = request.project_root.take();
@@ -272,98 +518,228 @@ pub async fn create(host: &Host, window: &str, mut request: NewAgentTask) -> Ide
 }
 
 /// Sends a message; while the agent works it is queued, or with `now` it interrupts the turn.
-pub async fn prompt(host: &Host, window: &str, task: String, prompt: AgentPrompt, now: bool) -> IdeResult<()> {
+#[command(trust = trusted)]
+pub async fn agent_prompt(host: &Host, window: &str, task: String, prompt: AgentPrompt, now: bool) -> IdeResult<()> {
     host.require_trust(window)?;
     host.project(window)?.agents.prompt(&task, prompt, now).await
 }
 
+/// Runs a `!` line of the composer in the task's folder with the user's shell, without
+/// starting a turn; its output goes to the agent with the next message.
+#[command(trust = trusted)]
+pub async fn agent_shell(
+    host: &Host,
+    window: &str,
+    task: String,
+    command: String,
+    request: RequestId,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let agents = host.project(window)?.agents.clone();
+    let cancel = host.begin_request(request);
+    let result = agents.run_shell(&task, &command, cancel).await;
+    host.end_request(request);
+    result
+}
+
+/// Answers a non-blocking question, without cancelling the current turn.
+#[command(trust = trusted)]
+pub async fn agent_answer_question(
+    host: &Host,
+    window: &str,
+    task: String,
+    question: String,
+    answer: Option<String>,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    host.project(window)?.agents.answer_question(&task, &question, answer).await
+}
+
 /// Drops a queued message and returns it (to edit it).
-pub fn unqueue(host: &Host, window: &str, task: String, queued: String) -> IdeResult<AgentQueued> {
+#[command(trust = always)]
+pub fn agent_unqueue(host: &Host, window: &str, task: String, queued: String) -> IdeResult<AgentQueued> {
     host.project(window)?.agents.unqueue(&task, &queued)
 }
 
 /// Sends a queued message now, interrupting the current turn.
-pub fn send_queued_now(host: &Host, window: &str, task: String, queued: String) -> IdeResult<()> {
+#[command(trust = trusted)]
+pub async fn agent_send_queued_now(host: &Host, window: &str, task: String, queued: String) -> IdeResult<()> {
     host.require_trust(window)?;
-    host.project(window)?.agents.send_queued_now(&task, &queued)
+    host.project(window)?.agents.send_queued_now(&task, &queued).await
 }
 
 /// Changes a session setting (model, mode, thinking effort…).
-pub async fn set_config(host: &Host, window: &str, task: String, option: String, value: String) -> IdeResult<()> {
+#[command(trust = trusted)]
+pub async fn agent_set_config(host: &Host, window: &str, task: String, option: String, value: String) -> IdeResult<()> {
     host.require_trust(window)?;
     host.project(window)?.agents.set_config(&task, &option, value).await
 }
 
 /// Copies the task's conversation into a new task, up to its first `turns` turns (all when `None`).
-pub async fn fork(host: &Host, window: &str, task: String, turns: Option<u32>) -> IdeResult<AgentTask> {
+#[command(trust = trusted)]
+pub async fn agent_fork(host: &Host, window: &str, task: String, turns: Option<u32>) -> IdeResult<AgentTask> {
     host.require_trust(window)?;
     host.project(window)?.agents.fork(&task, turns).await
 }
 
 /// Drops the task's turns after its first `turns`; returns the message of the first dropped one.
-pub async fn rollback(host: &Host, window: &str, task: String, turns: u32) -> IdeResult<Option<AgentPrompt>> {
+/// With `files`, the files those turns changed go back as they were before them.
+#[command(trust = trusted)]
+pub async fn agent_rollback(
+    host: &Host,
+    window: &str,
+    task: String,
+    turns: u32,
+    files: bool,
+) -> IdeResult<Option<AgentPrompt>> {
     host.require_trust(window)?;
-    host.project(window)?.agents.rollback(&task, turns).await
+    host.project(window)?.agents.rollback(&task, turns, files).await
 }
 
-/// What the agent reports about itself when it starts, without opening a session.
-pub async fn probe(host: &Host, window: &str, provider: String, refresh: bool) -> IdeResult<AgentProbe> {
+/// Checks the selected installation without modifying it.
+#[command(trust = trusted)]
+pub async fn agent_cli_update_check(
+    host: &Host,
+    window: &str,
+    provider: String,
+    request: RequestId,
+) -> IdeResult<AgentCliUpdateResult> {
+    cli_update(host, window, provider, None, request).await
+}
+
+/// Installs the exact version offered if the selected installation still matches.
+#[command(trust = trusted)]
+pub async fn agent_cli_update(
+    host: &Host,
+    window: &str,
+    provider: String,
+    offer: AgentCliOffer,
+    request: RequestId,
+) -> IdeResult<AgentCliUpdateResult> {
+    cli_update(host, window, provider, Some(offer), request).await
+}
+
+async fn cli_update(
+    host: &Host,
+    window: &str,
+    provider: String,
+    offer: Option<AgentCliOffer>,
+    request: RequestId,
+) -> IdeResult<AgentCliUpdateResult> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let installing = offer.as_ref().map(|_| Installing::begin(&provider)).transpose()?;
+    let cancel = host.begin_project_request(window, request);
+    let result = blocking(move || {
+        let _installing = installing;
+        project.agents.cli_update(&provider, offer.as_ref(), &cancel)
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+/// What the agent reports about itself when it starts (no session: no MCP servers, hooks
+/// or sign-in run). Remembered until `refresh`.
+#[command(trust = trusted)]
+pub async fn agent_probe(host: &Host, window: &str, provider: String, refresh: bool) -> IdeResult<AgentProbe> {
     host.require_trust(window)?;
     host.project(window)?.agents.probe(&provider, refresh).await
 }
 
+/// Reads the running session's context categories without sending a prompt.
+#[command(trust = trusted)]
+pub async fn agent_context_usage(host: &Host, window: &str, task: String) -> IdeResult<AgentContextUsage> {
+    host.require_trust(window)?;
+    host.project(window)?.agents.context_usage(&task).await
+}
+
 /// Stops the task's current turn, or with `subagent` only that subagent's work.
-pub fn cancel(host: &Host, window: &str, task: String, subagent: Option<String>) -> IdeResult<()> {
+#[command(trust = always)]
+pub fn agent_cancel(host: &Host, window: &str, task: String, subagent: Option<String>) -> IdeResult<()> {
     host.project(window)?.agents.cancel(&task, subagent)
 }
 
 /// Stops one of the task's background tasks.
-pub async fn stop_background(host: &Host, window: &str, task: String, background: String) -> IdeResult<()> {
+#[command(trust = always)]
+pub async fn agent_stop_background(host: &Host, window: &str, task: String, background: String) -> IdeResult<()> {
     host.project(window)?.agents.stop_background(&task, &background).await
 }
 
-/// Answers a permission request; `option: None` cancels it.
-pub fn respond(host: &Host, window: &str, task: String, permission: u32, option: Option<String>) -> IdeResult<()> {
+/// Answers a permission request; `option: null` cancels it.
+#[command(trust = trusted)]
+pub fn agent_respond(
+    host: &Host,
+    window: &str,
+    task: String,
+    permission: u32,
+    option: Option<String>,
+) -> IdeResult<()> {
     host.require_trust(window)?;
     host.project(window)?.agents.respond(&task, permission, option)
 }
 
-pub fn archive(host: &Host, window: &str, task: String) -> IdeResult<()> {
+#[command(trust = always)]
+pub fn agent_archive(host: &Host, window: &str, task: String) -> IdeResult<()> {
     host.project(window)?.agents.archive(&task)
 }
 
-pub fn unarchive(host: &Host, window: &str, task: String) -> IdeResult<()> {
+#[command(trust = always)]
+pub fn agent_unarchive(host: &Host, window: &str, task: String) -> IdeResult<()> {
     host.project(window)?.agents.unarchive(&task)
 }
 
-pub fn rename(host: &Host, window: &str, task: String, title: String) -> IdeResult<()> {
+#[command(trust = trusted)]
+pub fn agent_rename(host: &Host, window: &str, task: String, title: String) -> IdeResult<()> {
     host.project(window)?.agents.rename(&task, &title)
 }
 
-pub async fn delete(host: &Host, window: &str, task: String, remove_worktree: bool) -> IdeResult<()> {
+#[command(trust = trusted)]
+pub async fn agent_delete(host: &Host, window: &str, task: String, remove_worktree: bool) -> IdeResult<()> {
     host.require_trust(window)?;
     host.project(window)?.agents.delete(&task, remove_worktree).await
 }
 
-pub async fn changes(host: &Host, window: &str, task: String) -> IdeResult<Vec<AgentChange>> {
+/// The task's changed files as `view` compares them (without: since it started).
+#[command(trust = trusted)]
+pub async fn agent_changes(
+    host: &Host,
+    window: &str,
+    task: String,
+    view: Option<AgentChangesView>,
+) -> IdeResult<Vec<AgentChange>> {
     host.require_trust(window)?;
-    host.project(window)?.agents.changes(&task).await
+    let agents = &host.project(window)?.agents;
+    match view.unwrap_or_default() {
+        AgentChangesView::SinceStart => agents.changes(&task).await,
+        AgentChangesView::Group => Ok(agents.grouped_changes(&task).await?.uncommitted),
+        AgentChangesView::LastTurn => agents.turn_changes(&task).await,
+    }
 }
 
 /// The task's uncommitted changes and the commits made since it started.
-pub async fn grouped_changes(host: &Host, window: &str, task: String) -> IdeResult<AgentChanges> {
+#[command(trust = trusted)]
+pub async fn agent_grouped_changes(host: &Host, window: &str, task: String) -> IdeResult<AgentChanges> {
     host.require_trust(window)?;
     host.project(window)?.agents.grouped_changes(&task).await
 }
 
-/// Content of `path` when the task started (left side of its diff).
-pub async fn base_text(host: &Host, window: &str, task: String, path: IpcPath) -> IdeResult<Option<String>> {
+/// Content of `path` as `view` compares it (without: when the task started), the left side of its diff.
+#[command(trust = trusted)]
+pub async fn agent_base_text(
+    host: &Host,
+    window: &str,
+    task: String,
+    path: IpcPath,
+    view: Option<AgentChangesView>,
+) -> IdeResult<Option<String>> {
     host.require_trust(window)?;
-    host.project(window)?.agents.base_text(&task, path.into_path_buf()).await
+    host.project(window)?.agents.base_text(&task, path.into_path_buf(), view.unwrap_or_default()).await
 }
 
 /// Rollback: the task's changed files among `paths` (all without) back as `view` compares them.
-pub async fn rollback_changes(
+#[command(trust = trusted)]
+pub async fn agent_rollback_changes(
     host: &Host,
     window: &str,
     task: String,
@@ -376,7 +752,8 @@ pub async fn rollback_changes(
 
 /// Accept: copies a worktree task's changed files among `paths` (all without) into the
 /// local checkout, uncommitted; files the checkout changed itself are left alone and reported.
-pub async fn accept_changes(
+#[command(trust = trusted)]
+pub async fn agent_accept_changes(
     host: &Host,
     window: &str,
     task: String,
@@ -489,6 +866,7 @@ fn persist_mcp_map(
             host.global_settings.set(ide_workspace::settings::SettingsScope::Global, "agents.mcpServers", value)?;
             for p in host.projects() {
                 p.settings.reload();
+                p.agents.notify_mcp_servers_changed();
                 p.sink.emit(event.clone());
                 if kept == Kept::LocalFile {
                     host.agent_secrets.notify_kept_locally(&p.sink);
@@ -498,6 +876,7 @@ fn persist_mcp_map(
         McpScope::Workspace => {
             let p = project.ok_or_else(|| IdeError::invalid("Open a project to configure workspace MCP servers"))?;
             p.settings.set(ide_workspace::settings::SettingsScope::Project, "agents.mcpServers", value)?;
+            p.agents.notify_mcp_servers_changed();
             p.sink.emit(event);
         }
     }
@@ -565,20 +944,31 @@ pub(crate) fn session_mcp_servers(
     use ide_workspace::settings::SettingsScope;
     let mut user = settings.layer(SettingsScope::Global).agents.mcp_servers;
     fill_mcp_values(secrets, &mut user);
-    let mut workspace = settings.layer(SettingsScope::Project).agents.mcp_servers;
-    workspace.retain(|name, srv| approvals.approved(root, name, srv));
-    ide_agent::mcp::servers_from_settings(&user, &workspace)
+    let raw_workspace = settings.layer(SettingsScope::Project).agents.mcp_servers;
+    let workspace = approvals.apply(root, raw_workspace.clone());
+    let mut out = ide_agent::mcp::servers_from_settings(&user, &workspace);
+    for srv in &mut out {
+        if srv.scope == McpScope::Workspace
+            && let Some(raw) = raw_workspace.get(&srv.name)
+        {
+            srv.unapproved = !approvals.approved(root, &srv.name, raw);
+        }
+    }
+    out
 }
 
-/// Lists configured MCP servers across User (`settings.toml`) and Workspace (`.openidea/settings.toml`) scopes.
-pub fn mcp_list(host: &Host, window: &str) -> IdeResult<Vec<McpServer>> {
+/// Lists configured and discovered MCP servers across User, Workspace, Plugin, and Built-In scopes.
+#[command(trust = always)]
+pub fn agent_mcp_list(host: &Host, window: &str) -> IdeResult<Vec<McpServer>> {
+    // Configured servers of the User (`settings.toml`) and Workspace (`.openidea/settings.toml`) scopes.
     let (user, workspace, project) = mcp_maps(host, window);
     Ok(listed(host, project.as_ref(), &user, workspace))
 }
 
-/// Creates or updates a User or Workspace MCP server and returns the updated list. A Workspace
-/// server saved here is one the user turned on.
-pub fn mcp_save(host: &Host, window: &str, input: McpServerInput) -> IdeResult<Vec<McpServer>> {
+/// Creates or updates a User or Workspace MCP server and returns the updated list.
+#[command(trust = always)]
+pub fn agent_mcp_save(host: &Host, window: &str, input: McpServerInput) -> IdeResult<Vec<McpServer>> {
+    // A Workspace server saved here is one the user turned on.
     let approve: Vec<String> =
         (input.scope == McpScope::Workspace).then(|| input.name.trim().to_owned()).into_iter().collect();
     update_mcp_maps(host, window, &approve, |user, workspace, project_root| {
@@ -587,8 +977,9 @@ pub fn mcp_save(host: &Host, window: &str, input: McpServerInput) -> IdeResult<V
 }
 
 /// Parses and saves one or more MCP servers from a pasted JSON snippet (`{"mcpServers": {...}}` or
-/// single server object). Workspace servers explicitly saved here by the user are approved.
-pub fn mcp_save_json(
+/// single server object).
+#[command(trust = always)]
+pub fn agent_mcp_save_json(
     host: &Host,
     window: &str,
     scope: McpScope,
@@ -596,6 +987,7 @@ pub fn mcp_save_json(
     fallback_name: Option<String>,
     agents: Vec<String>,
 ) -> IdeResult<Vec<McpServer>> {
+    // Workspace servers explicitly saved here by the user are approved.
     update_mcp_maps(host, window, &[], |user, workspace, project_root| {
         let saved = ide_agent::mcp::apply_save_json(
             user,
@@ -611,7 +1003,8 @@ pub fn mcp_save_json(
 }
 
 /// Enables or disables an MCP server and returns the updated list.
-pub fn mcp_set_enabled(host: &Host, window: &str, id: String, enabled: bool) -> IdeResult<Vec<McpServer>> {
+#[command(trust = always)]
+pub fn agent_mcp_set_enabled(host: &Host, window: &str, id: String, enabled: bool) -> IdeResult<Vec<McpServer>> {
     let approve: Vec<String> = ide_agent::mcp::parse_server_id(&id)
         .filter(|(scope, _)| enabled && *scope == McpScope::Workspace)
         .map(|(_, name)| name.to_owned())
@@ -623,15 +1016,17 @@ pub fn mcp_set_enabled(host: &Host, window: &str, id: String, enabled: bool) -> 
 }
 
 /// Removes a User or Workspace MCP server and returns the updated list.
-pub fn mcp_remove(host: &Host, window: &str, id: String) -> IdeResult<Vec<McpServer>> {
+#[command(trust = always)]
+pub fn agent_mcp_remove(host: &Host, window: &str, id: String) -> IdeResult<Vec<McpServer>> {
     update_mcp_maps(host, window, &[], |user, workspace, _| {
         ide_agent::mcp::apply_remove(user, workspace, &id).map(|_| Vec::new())
     })
 }
 
-/// Copies MCP servers from `.mcp.json` and `.vscode/mcp.json` into the workspace settings once;
-/// they stay off until the user turns them on.
-pub fn mcp_import(host: &Host, window: &str) -> IdeResult<Vec<McpServer>> {
+/// Copies MCP servers from `.mcp.json` and `.vscode/mcp.json` into the workspace settings once.
+#[command(trust = always)]
+pub fn agent_mcp_import(host: &Host, window: &str) -> IdeResult<Vec<McpServer>> {
+    // They stay off until the user turns them on.
     update_mcp_maps(host, window, &[], |_, workspace, project_root| {
         let root = project_root.ok_or_else(|| "Open a project to import workspace MCP servers".to_string())?;
         ide_agent::mcp::apply_import(workspace, root);
@@ -640,25 +1035,23 @@ pub fn mcp_import(host: &Host, window: &str) -> IdeResult<Vec<McpServer>> {
 }
 
 /// Discovers external MCP configuration files on disk (CLI user configs + workspace `.mcp.json`).
-pub async fn mcp_discover_sources(host: &Host, window: &str) -> IdeResult<Vec<McpExternalSource>> {
+#[command(trust = always)]
+pub async fn agent_mcp_discover_sources(host: &Host, window: &str) -> IdeResult<Vec<McpExternalSource>> {
     let project_root = host.project(window).ok().filter(|p| !p.light).map(|p| p.root.clone());
     let home = dirs::home_dir();
-    tokio::task::spawn_blocking(move || {
-        ide_agent::mcp::discover_external_sources(home.as_deref(), project_root.as_deref())
-    })
-    .await
-    .map_err(|e| IdeError::internal(e.to_string()))
+    blocking_value(move || ide_agent::mcp::discover_external_sources(home.as_deref(), project_root.as_deref())).await
 }
 
 /// Imports selected servers from discovered external MCP configuration files into User or Workspace scope.
-/// Imported Workspace entries remain unapproved (disabled) until the user explicitly enables them.
-pub async fn mcp_import_selected(
+#[command(trust = always)]
+pub async fn agent_mcp_import_selected(
     host: &Host,
     window: &str,
     scope: McpScope,
     selections: Vec<McpImportSelection>,
     overwrite: bool,
 ) -> IdeResult<Vec<McpServer>> {
+    // Imported Workspace entries remain unapproved (disabled) until the user explicitly enables them.
     let home = dirs::home_dir();
     update_mcp_maps(host, window, &[], move |user, workspace, project_root| {
         ide_agent::mcp::apply_import_selected(
@@ -675,7 +1068,8 @@ pub async fn mcp_import_selected(
 }
 
 /// Tests an MCP server by connecting (`initialize`) and listing its tools (`tools/list`).
-pub async fn mcp_test(host: &Host, window: &str, id: String) -> IdeResult<McpProbeResult> {
+#[command(trust = trusted)]
+pub async fn agent_mcp_test(host: &Host, window: &str, id: String) -> IdeResult<McpProbeResult> {
     host.require_trust(window)?;
     let (user, workspace, project) = mcp_maps(host, window);
     let (scope, name) = ide_agent::mcp::parse_server_id(&id)
@@ -855,8 +1249,9 @@ fn parse_mcp_http_response(body: &str) -> Result<serde_json::Value, String> {
     Err("Unexpected non-JSON MCP response".into())
 }
 
-/// Updates per-session MCP server enable/disable overrides on task `task`.
-pub fn set_mcp_overrides(
+/// Updates per-session MCP server enable/disable overrides on `task`.
+#[command(trust = always)]
+pub fn agent_set_mcp_overrides(
     host: &Host,
     window: &str,
     task: String,
@@ -865,87 +1260,286 @@ pub fn set_mcp_overrides(
     host.project(window)?.agents.set_mcp_overrides(&task, overrides)
 }
 
-/// Commands of this module the remote server answers.
-pub(crate) fn register(d: &mut Dispatcher) {
-    d.add("agent_subscribe", |c| async move { subscribe(&c.host, &c.window, c.channel("onEvent")?) });
-    d.add("agent_providers", |c| async move { providers(&c.host, &c.window) });
-    d.add("agent_set_args", |c| async move { set_args(&c.host, &c.window, c.arg("provider")?, c.arg("args")?) });
-    d.add("agent_complete", |c| async move {
-        complete(&c.host, &c.window, c.arg("provider")?, c.arg("prompt")?, c.arg("config")?).await
-    });
-    d.add("agent_refresh_models", |c| async move {
-        refresh_models(&c.host, &c.window, c.arg("provider")?, c.arg("force")?, c.arg("model")?)
-    });
-    d.add("agent_set_command", |c| async move { set_command(&c.host, &c.window, c.arg("id")?, c.arg("command")?) });
-    d.add("agent_set_env", |c| async move { set_env(&c.host, &c.window, c.arg("id")?, c.arg("env")?) });
-    d.add("agent_registry_list", |c| async move { registry_list(&c.host, &c.window, c.arg("request")?).await });
-    d.add("agent_registry_install", |c| async move {
-        registry_install(&c.host, &c.window, c.arg("id")?, c.arg("request")?, c.sender("onEvent")?).await
-    });
-    d.add("agent_registry_remove", |c| async move { registry_remove(&c.host, &c.window, c.arg("id")?).await });
-    d.add("agent_mcp_list", |c| async move { mcp_list(&c.host, &c.window) });
-    d.add("agent_mcp_save", |c| async move { mcp_save(&c.host, &c.window, c.arg("input")?) });
-    d.add("agent_mcp_save_json", |c| async move {
-        mcp_save_json(&c.host, &c.window, c.arg("scope")?, c.arg("rawJson")?, c.arg("fallbackName")?, c.arg("agents")?)
-    });
-    d.add(
-        "agent_mcp_set_enabled",
-        |c| async move { mcp_set_enabled(&c.host, &c.window, c.arg("id")?, c.arg("enabled")?) },
-    );
-    d.add("agent_mcp_remove", |c| async move { mcp_remove(&c.host, &c.window, c.arg("id")?) });
-    d.add("agent_mcp_import", |c| async move { mcp_import(&c.host, &c.window) });
-    d.add("agent_mcp_discover_sources", |c| async move { mcp_discover_sources(&c.host, &c.window).await });
-    d.add("agent_mcp_import_selected", |c| async move {
-        mcp_import_selected(&c.host, &c.window, c.arg("scope")?, c.arg("selections")?, c.arg("overwrite")?).await
-    });
-    d.add("agent_mcp_test", |c| async move { mcp_test(&c.host, &c.window, c.arg("id")?).await });
-    d.add("agent_set_mcp_overrides", |c| async move {
-        set_mcp_overrides(&c.host, &c.window, c.arg("task")?, c.arg("overrides")?)
-    });
-    d.add("agent_commands", |c| async move { commands(&c.host, &c.window, c.arg("provider")?, c.arg("task")?).await });
-    d.add("agent_entries", |c| async move { entries(&c.host, &c.window, c.arg("task")?, c.arg("subagent")?) });
-    d.add("agent_create", |c| async move { create(&c.host, &c.window, c.arg("request")?).await });
-    d.add("agent_external_sessions", |c| async move { external_sessions(&c.host, &c.window).await });
-    d.add("agent_import_session", |c| async move {
-        import_session(&c.host, &c.window, c.arg("provider")?, c.arg("sessionId")?).await
-    });
-    d.add("agent_prompt", |c| async move {
-        prompt(&c.host, &c.window, c.arg("task")?, c.arg("prompt")?, c.arg("now")?).await
-    });
-    d.add("agent_unqueue", |c| async move { unqueue(&c.host, &c.window, c.arg("task")?, c.arg("queued")?) });
-    d.add(
-        "agent_send_queued_now",
-        |c| async move { send_queued_now(&c.host, &c.window, c.arg("task")?, c.arg("queued")?) },
-    );
-    d.add("agent_set_config", |c| async move {
-        set_config(&c.host, &c.window, c.arg("task")?, c.arg("option")?, c.arg("value")?).await
-    });
-    d.add("agent_fork", |c| async move { fork(&c.host, &c.window, c.arg("task")?, c.arg("turns")?).await });
-    d.add("agent_rollback", |c| async move { rollback(&c.host, &c.window, c.arg("task")?, c.arg("turns")?).await });
-    d.add("agent_probe", |c| async move { probe(&c.host, &c.window, c.arg("provider")?, c.arg("refresh")?).await });
-    d.add("agent_cancel", |c| async move { cancel(&c.host, &c.window, c.arg("task")?, c.arg("subagent")?) });
-    d.add("agent_stop_background", |call| async move {
-        stop_background(&call.host, &call.window, call.arg("task")?, call.arg("background")?).await
-    });
-    d.add("agent_respond", |c| async move {
-        respond(&c.host, &c.window, c.arg("task")?, c.arg("permission")?, c.arg("option")?)
-    });
-    d.add("agent_unarchive", |c| async move { unarchive(&c.host, &c.window, c.arg("task")?) });
-    d.add("agent_rename", |c| async move { rename(&c.host, &c.window, c.arg("task")?, c.arg("title")?) });
-    d.add("agent_archive", |c| async move { archive(&c.host, &c.window, c.arg("task")?) });
-    d.add(
-        "agent_delete",
-        |c| async move { delete(&c.host, &c.window, c.arg("task")?, c.arg("removeWorktree")?).await },
-    );
-    d.add("agent_changes", |c| async move { changes(&c.host, &c.window, c.arg("task")?).await });
-    d.add("agent_grouped_changes", |c| async move { grouped_changes(&c.host, &c.window, c.arg("task")?).await });
-    d.add("agent_base_text", |c| async move { base_text(&c.host, &c.window, c.arg("task")?, c.arg("path")?).await });
-    d.add("agent_rollback_changes", |c| async move {
-        rollback_changes(&c.host, &c.window, c.arg("task")?, c.arg("paths")?, c.arg("view")?).await
-    });
-    d.add("agent_accept_changes", |c| async move {
-        accept_changes(&c.host, &c.window, c.arg("task")?, c.arg("paths")?).await
-    });
+/// Updates per-session skill modes on `task`.
+#[command(trust = always)]
+pub fn agent_set_skill_overrides(
+    host: &Host,
+    window: &str,
+    task: String,
+    overrides: std::collections::BTreeMap<String, AgentSkillMode>,
+) -> IdeResult<AgentTask> {
+    host.project(window)?.agents.set_skill_overrides(&task, overrides)
+}
+
+/// Every skill discovered in the project, the user's folders and enabled plugins, with
+/// the mode a session runs it with (without any session's own overrides).
+#[command(trust = always)]
+pub async fn agent_skills_list(host: &Host, window: &str) -> IdeResult<Vec<AgentSkillState>> {
+    let project = host.project(window).ok().filter(|p| !p.light);
+    let policy = host_skills_policy(host, project.as_deref());
+    let home = dirs::home_dir();
+    blocking(move || {
+        Ok(ide_agent::skills::resolve(
+            ide_agent::skills::discover_skills_with_plugins(
+                &policy.workspace_roots,
+                home.as_deref(),
+                &policy.plugin_dirs,
+            ),
+            None,
+            &policy.workspace,
+            &policy.user,
+            policy.workspace_trusted,
+        ))
+    })
+    .await
+}
+
+/// Sets how `name` may run in `scope`, in the settings file of that scope, and returns the
+/// updated list. `SKILL.md` files are never touched; the default `auto` removes the entry.
+#[command(trust = always)]
+pub fn agent_skills_set_mode(
+    host: &Host,
+    window: &str,
+    name: String,
+    scope: McpScope,
+    mode: AgentSkillMode,
+) -> IdeResult<Vec<AgentSkillState>> {
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return Err(IdeError::invalid("a skill needs a name"));
+    }
+    let project = host.project(window).ok().filter(|p| !p.light);
+    let (mut user, mut workspace) = skills_maps(host, project.as_ref());
+    match scope {
+        McpScope::User => {
+            let changed = if mode == AgentSkillMode::Auto {
+                user.remove(&name).is_some()
+            } else {
+                user.insert(name, AgentSkillPolicy { mode }).map(|p| p.mode) != Some(mode)
+            };
+            if changed {
+                persist_skills_map(host, None, scope, &user)?;
+            }
+        }
+        McpScope::Workspace => {
+            let map =
+                workspace.as_mut().ok_or_else(|| IdeError::invalid("Open a project to configure workspace skills"))?;
+            let changed = if mode == AgentSkillMode::Auto {
+                map.remove(&name).is_some()
+            } else {
+                map.insert(name, AgentSkillPolicy { mode }).map(|p| p.mode) != Some(mode)
+            };
+            if changed {
+                let map = map.clone();
+                persist_skills_map(host, project.as_ref(), scope, &map)?;
+            }
+        }
+    }
+    let policy = host_skills_policy(host, project.as_deref());
+    let home = dirs::home_dir();
+    Ok(ide_agent::skills::resolve(
+        ide_agent::skills::discover_skills_with_plugins(&policy.workspace_roots, home.as_deref(), &policy.plugin_dirs),
+        None,
+        &policy.workspace,
+        &policy.user,
+        policy.workspace_trusted,
+    ))
+}
+
+/// Resolves a GitHub `owner/repo[/path][@ref]` source and lists the `SKILL.md` skills in it.
+#[command(trust = always)]
+pub async fn agent_skills_browse(
+    host: &Host,
+    source: String,
+    request: RequestId,
+) -> IdeResult<RemoteSkillBrowseResult> {
+    let cancel = host.begin_request(request);
+    let search_path = ide_core::tool_path::search_path();
+    let res = blocking(move || {
+        let fetcher = ide_agent::skill_installer::GitHubHttpFetcher::new(&search_path)?;
+        ide_agent::skill_installer::browse_skills(&fetcher, &source, &cancel)
+    })
+    .await;
+    host.end_request(request);
+    res
+}
+
+/// Fetches one skill's `SKILL.md`, file list, and static security scan warnings before installation.
+#[command(trust = always)]
+pub async fn agent_skills_preview(
+    host: &Host,
+    window: &str,
+    owner: String,
+    repo: String,
+    git_ref: String,
+    subpath: String,
+    request: RequestId,
+) -> IdeResult<RemoteSkillPreview> {
+    let cancel = host.begin_request(request);
+    let ws_root = host.project(window).ok().filter(|p| !p.light).map(|p| p.root.clone());
+    let home = dirs::home_dir();
+    let search_path = ide_core::tool_path::search_path();
+    let res = blocking(move || {
+        let fetcher = ide_agent::skill_installer::GitHubHttpFetcher::new(&search_path)?;
+        ide_agent::skill_installer::preview_skill(
+            &fetcher,
+            ide_agent::skill_installer::RepoRef { owner: &owner, repo: &repo, git_ref: &git_ref },
+            &subpath,
+            home.as_deref(),
+            ws_root.as_deref(),
+            &cancel,
+        )
+    })
+    .await;
+    host.end_request(request);
+    res
+}
+
+/// Installs the selected skill subtree into `~/.agents/skills` (User) or `<workspace>/.agents/skills` (Workspace).
+#[command(trust = always)]
+pub async fn agent_skills_install(
+    host: &Host,
+    window: &str,
+    input: InstallRemoteSkillRequest,
+    request: RequestId,
+) -> IdeResult<Vec<AgentSkillState>> {
+    let project = host.project(window).ok().filter(|p| !p.light);
+    if input.scope == McpScope::Workspace {
+        host.require_trust(window)?;
+    }
+    let ws_root = project.as_ref().map(|p| p.root.clone());
+    let home = dirs::home_dir();
+    let cancel = host.begin_request(request);
+    let search_path = ide_core::tool_path::search_path();
+    let install_home = home.clone();
+    let install_ws = ws_root.clone();
+    let res = blocking(move || {
+        let fetcher = ide_agent::skill_installer::GitHubHttpFetcher::new(&search_path)?;
+        ide_agent::skill_installer::install_skill(
+            &fetcher,
+            &input,
+            install_home.as_deref(),
+            install_ws.as_deref(),
+            &cancel,
+        )
+    })
+    .await;
+    host.end_request(request);
+    res?;
+
+    let event = IdeEvent::SettingsChanged { key: "agents.skills".into() };
+    for p in host.projects() {
+        p.agents.notify_mcp_servers_changed();
+        p.sink.emit(event.clone());
+    }
+
+    let policy = host_skills_policy(host, project.as_deref());
+    blocking(move || {
+        Ok(ide_agent::skills::resolve(
+            ide_agent::skills::discover_skills_with_plugins(
+                &policy.workspace_roots,
+                home.as_deref(),
+                &policy.plugin_dirs,
+            ),
+            None,
+            &policy.workspace,
+            &policy.user,
+            policy.workspace_trusted,
+        ))
+    })
+    .await
+}
+
+/// The user's and the workspace's skill policies (`[agents.skills.<name>]`).
+fn skills_maps(
+    host: &Host,
+    project: Option<&std::sync::Arc<crate::Project>>,
+) -> (std::collections::BTreeMap<String, AgentSkillPolicy>, Option<std::collections::BTreeMap<String, AgentSkillPolicy>>)
+{
+    let user = host.global_settings.effective().agents.skills.clone();
+    let workspace =
+        project.map(|p| p.settings.layer(ide_workspace::settings::SettingsScope::Project).agents.skills.clone());
+    (user, workspace)
+}
+
+/// Saves `map` into its scope's settings and tells the windows.
+fn persist_skills_map(
+    host: &Host,
+    project: Option<&std::sync::Arc<crate::Project>>,
+    scope: McpScope,
+    map: &std::collections::BTreeMap<String, AgentSkillPolicy>,
+) -> IdeResult<()> {
+    let value = if map.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::to_value(map).map_err(|e| IdeError::invalid(e.to_string()))?
+    };
+    let event = IdeEvent::SettingsChanged { key: "agents.skills".into() };
+    match scope {
+        McpScope::User => {
+            host.global_settings.set(ide_workspace::settings::SettingsScope::Global, "agents.skills", value)?;
+            for p in host.projects() {
+                p.settings.reload();
+                p.agents.notify_mcp_servers_changed();
+                p.sink.emit(event.clone());
+            }
+        }
+        McpScope::Workspace => {
+            let p = project.ok_or_else(|| IdeError::invalid("Open a project to configure workspace skills"))?;
+            p.settings.set(ide_workspace::settings::SettingsScope::Project, "agents.skills", value)?;
+            p.agents.notify_mcp_servers_changed();
+            p.sink.emit(event);
+        }
+    }
+    Ok(())
+}
+
+/// Workspace folders to scan for skills: the project root plus any multi-repo workspace members.
+pub(crate) fn workspace_skill_roots(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut roots = vec![root.to_path_buf()];
+    if let Ok(Some(ws)) = ide_workspace::workspace::Workspace::load(root) {
+        for member in ws.projects {
+            if member.exists() && !roots.contains(&member) {
+                roots.push(member);
+            }
+        }
+    }
+    roots
+}
+
+/// The skill policies a session of `project` (or global Settings without a project) resolves against.
+fn host_skills_policy(host: &Host, project: Option<&crate::Project>) -> SkillsPolicy {
+    match project {
+        Some(project) => {
+            let workspace_trusted = project.trusted.load(std::sync::atomic::Ordering::Acquire);
+            let plugin_dirs = host
+                .plugin_host()
+                .map(|plugins| plugins.skill_dirs(Some(&project.root), workspace_trusted))
+                .unwrap_or_default();
+            SkillsPolicy {
+                user: project.settings.layer(ide_workspace::settings::SettingsScope::Global).agents.skills.clone(),
+                workspace: project
+                    .settings
+                    .layer(ide_workspace::settings::SettingsScope::Project)
+                    .agents
+                    .skills
+                    .clone(),
+                workspace_trusted,
+                workspace_roots: workspace_skill_roots(&project.root),
+                plugin_dirs,
+            }
+        }
+        None => {
+            let plugin_dirs = host.plugin_host().map(|plugins| plugins.skill_dirs(None, true)).unwrap_or_default();
+            SkillsPolicy {
+                user: host.global_settings.effective().agents.skills.clone(),
+                workspace: Default::default(),
+                workspace_trusted: true,
+                workspace_roots: Vec::new(),
+                plugin_dirs,
+            }
+        }
+    }
 }
 
 fn validate_project_root(root: &std::path::Path, requested: Option<&std::path::Path>) -> IdeResult<std::path::PathBuf> {
@@ -1006,7 +1600,7 @@ mod tests {
             .unwrap();
         std::fs::write(host.data_dir.join("agents/models.json"),r#"{"codex":{"config":[{"id":"model","name":"Model","category":"model","current":"cached-model","values":[{"value":"cached-model","name":"Cached model"}],"via":"option"}]}}"#).unwrap();
         assert!(host.project("welcome").is_err());
-        let list = providers(&host, "welcome").unwrap();
+        let list = agent_providers(&host, "welcome").await.unwrap();
         let codex = list.iter().find(|provider| provider.id == "codex").unwrap();
         assert!(codex.command.starts_with("codex app-server"));
         assert!(codex.extra_args.is_empty());
@@ -1020,7 +1614,7 @@ mod tests {
             registry.source,
             ide_agent::AgentSource::Registry { version: "1.0.0".into(), update: Some("2.0.0".into()) }
         );
-        assert_eq!(providers(&host, "welcome").unwrap().len(), list.len());
+        assert_eq!(agent_providers(&host, "welcome").await.unwrap().len(), list.len());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1028,7 +1622,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let host = profile_host(tmp.path());
         assert!(host.project("welcome").is_err());
-        let list = set_args(&host, "welcome", "codex".into(), vec!["--fixture-extra".into()]).unwrap();
+        let list = agent_set_args(&host, "welcome", "codex".into(), vec!["--fixture-extra".into()]).await.unwrap();
         assert_eq!(list.iter().find(|provider| provider.id == "codex").unwrap().extra_args, ["--fixture-extra"]);
         assert!(!host.config_dir.join("agents/codex.toml").exists());
         let root = tmp.path().join("project");
@@ -1036,9 +1630,10 @@ mod tests {
         let project = host.open_project("main", &root).unwrap();
         let codex = project.agents.providers().into_iter().find(|provider| provider.id == "codex").unwrap();
         assert_eq!(codex.extra_args, ["--fixture-extra"]);
-        set_args(&host, "main", "codex".into(), Vec::new()).unwrap();
+        agent_set_args(&host, "main", "codex".into(), Vec::new()).await.unwrap();
         assert!(
-            providers(&host, "welcome")
+            agent_providers(&host, "welcome")
+                .await
                 .unwrap()
                 .into_iter()
                 .find(|provider| provider.id == "codex")
@@ -1049,7 +1644,7 @@ mod tests {
         let store = host.config_dir.join("agents/extra-args.json");
         assert!(!store.exists());
         std::fs::write(&store, "{ malformed store").unwrap();
-        assert!(set_args(&host, "welcome", "codex".into(), Vec::new()).is_err());
+        assert!(agent_set_args(&host, "welcome", "codex".into(), Vec::new()).await.is_err());
         assert_eq!(std::fs::read_to_string(store).unwrap(), "{ malformed store");
     }
 
@@ -1139,4 +1734,94 @@ mod tests {
         assert!(reloaded.approved(&root, "extra", &extra));
         assert!(!reloaded.approved(&tmp.path().join("other"), "extra", &extra));
     }
+
+    #[test]
+    fn prepare_login_launch_env_marks_remote_sessions_for_device_code_auth() {
+        let mut desktop_env = std::collections::BTreeMap::new();
+        prepare_login_launch_env(false, true, &mut desktop_env, |_| false);
+        assert!(desktop_env.is_empty());
+
+        let mut remote_agent_env = std::collections::BTreeMap::new();
+        prepare_login_launch_env(true, false, &mut remote_agent_env, |_| false);
+        assert_eq!(remote_agent_env.get("REMOTE_CONTAINERS").map(String::as_str), Some("1"));
+        assert!(!remote_agent_env.contains_key("GH_BROWSER"));
+
+        let mut remote_gh_env = std::collections::BTreeMap::new();
+        prepare_login_launch_env(true, true, &mut remote_gh_env, |_| false);
+        assert_eq!(remote_gh_env.get("REMOTE_CONTAINERS").map(String::as_str), Some("1"));
+        assert_eq!(remote_gh_env.get("GH_BROWSER").map(String::as_str), Some("true"));
+
+        // Preserves existing SSH/remote indicators and explicit browser settings.
+        let mut ssh_env = std::collections::BTreeMap::new();
+        prepare_login_launch_env(true, true, &mut ssh_env, |k| matches!(k, "SSH_CONNECTION" | "BROWSER"));
+        assert!(!ssh_env.contains_key("REMOTE_CONTAINERS"));
+        assert!(!ssh_env.contains_key("GH_BROWSER"));
+    }
 }
+
+ide_command::domain!(
+    agent:
+    agent_accept_changes,
+    agent_answer_question,
+    agent_archive,
+    agent_base_text,
+    agent_cancel,
+    agent_context_usage,
+    agent_changes,
+    agent_cli_update,
+    agent_cli_update_check,
+    agent_commands,
+    agent_complete,
+    agent_copilot_auth_status,
+    agent_create,
+    agent_delete,
+    agent_entries,
+    agent_external_sessions,
+    agent_fork,
+    agent_fork_session,
+    agent_gh_login_spawn,
+    agent_grouped_changes,
+    agent_hermes_profiles,
+    agent_import_session,
+    agent_login_spawn,
+    agent_mcp_discover_sources,
+    agent_mcp_import,
+    agent_mcp_import_selected,
+    agent_mcp_list,
+    agent_mcp_remove,
+    agent_mcp_save,
+    agent_mcp_save_json,
+    agent_mcp_set_enabled,
+    agent_mcp_test,
+    agent_preview_copilot_models,
+    agent_probe,
+    agent_prompt,
+    agent_providers,
+    agent_refresh_models,
+    agent_registry_install,
+    agent_registry_list,
+    agent_registry_remove,
+    agent_rename,
+    agent_respond,
+    agent_rollback,
+    agent_rollback_changes,
+    agent_send_queued_now,
+    agent_set_additional_args,
+    agent_set_args,
+    agent_set_command,
+    agent_shell,
+    agent_set_config,
+    agent_set_env,
+    agent_set_mcp_overrides,
+    agent_set_skill_overrides,
+    agent_skills_browse,
+    agent_skills_install,
+    agent_skills_list,
+    agent_skills_preview,
+    agent_skills_set_mode,
+    agent_stop_background,
+    agent_subscribe,
+    agent_unarchive,
+    agent_unqueue,
+    agent_unsubscribe,
+);

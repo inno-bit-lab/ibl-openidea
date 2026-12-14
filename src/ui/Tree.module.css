@@ -13,6 +13,12 @@
   outline: none;
   padding: 0 var(--tree-inset, 6px);
 }
+/* The thumb is translucent, so rows, including rows wider than the tree, must end where it is
+   painted: the 10px track minus the thumb's 2px border (Scrollbar.module.css). */
+.tree[data-scrollbar-shown] {
+  padding-right: 8px;
+  clip-path: inset(0 8px 0 0);
+}
 .tree::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -167,6 +173,17 @@
   color: var(--fg-muted);
   font-size: var(--fs-ui);
   pointer-events: none;
+}
+.speedAbove {
+  top: auto;
+  bottom: 100%;
+  left: var(--space-1);
+  height: var(--h-field);
+  max-width: calc(100% - 2 * var(--space-1));
+  padding-inline: var(--space-2);
+}
+.speedAbove .caret {
+  margin-inline: calc(-1 * var(--space-1)) 0;
 }
 /* The field variant sits on the 32px toolbar row above the tree, covering its first buttons. */
 .speedField {

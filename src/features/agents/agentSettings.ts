@@ -10,12 +10,16 @@ export const AGENT_SETTINGS_DEFAULTS: ResolvedAgentSettings = {
   showWorkTime: true,
   showUsageLimits: true,
   showCost: false,
-  foldTurns: true,
   smoothText: true,
   fitWindowWidth: false,
-  playfulStatus: false,
-  playfulAfterSeconds: 0,
-  playfulWords: {},
+  chatUseUiFont: true,
+  chatFontFamily: "Inter",
+  chatFontFallback: "",
+  chatFontSize: 13,
+  codeUseDefaultFont: true,
+  codeFontFamily: "JetBrains Mono",
+  codeFontFallback: "",
+  codeFontSize: 13,
   thinking: "auto",
   toolCalls: "grouped",
   expandToolOutput: false,
@@ -24,6 +28,7 @@ export const AGENT_SETTINGS_DEFAULTS: ResolvedAgentSettings = {
   newTaskApprovals: "bypass",
   defaults: {},
   mcpServers: {},
+  skills: {},
 };
 
 export function resolveAgentSettings(s: AgentSettings | null | undefined): ResolvedAgentSettings {

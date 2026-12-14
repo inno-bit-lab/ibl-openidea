@@ -16,6 +16,8 @@
 //!
 //! Lines in the model are 0-based, like every IPC coordinate.
 
+mod cobertura;
+mod coveragepy;
 mod goprofile;
 mod import;
 mod jacoco;
@@ -23,7 +25,8 @@ mod lcov;
 mod plan;
 mod simplecov;
 
-pub use import::import;
+pub use coveragepy::is_data_file;
+pub use import::{import, import_data};
 pub use plan::prepare;
 
 use ide_core::{IdeError, IdeResult, IpcPath};
@@ -214,9 +217,8 @@ pub fn collect(spec: &CoverageReportSpec) -> IdeResult<CoverageSuite> {
         CoverageReportSpec::Exported { runner, argv, cwd, env, lcov } => {
             let (program, args) =
                 argv.split_first().ok_or_else(|| IdeError::invalid("empty coverage export command"))?;
-            let out = ide_core::process::prepare(&mut Command::new(program))
+            let out = ide_core::process::prepare(Command::new(program).current_dir(cwd))
                 .args(args)
-                .current_dir(cwd)
                 .envs(env)
                 .output()
                 .map_err(|e| IdeError::unavailable(format!("cannot run {program}: {e}")))?;

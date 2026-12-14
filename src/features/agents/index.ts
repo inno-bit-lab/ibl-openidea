@@ -1,42 +1,46 @@
 /**
  * Coding agents (Claude Code, Codex, Gemini CLI over ACP, run by `ide-agent`): the
  * Agents tool window lists tasks by what they need from the user, a task opens as an
- * editor tab (conversation + changed files), and New Task is an editor page.
+ * editor tab (its changed files in a Changes tab beside it), and New Task is an editor page.
  */
 import { createElement } from "react";
 import { registerActions } from "@/platform/actions";
 import { useProject } from "@/platform/project";
+import { tx } from "@/platform/i18n";
+import { clearContext, setContext } from "@/platform/context";
+import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
 import { executeAction } from "@/platform/actions";
 import { lazyComponent, lazyWhen } from "@/ui";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { call, commands } from "@/platform/ipc";
 import {
+  maybeEditorService,
   registerAgentContextSource,
   registerEditorDropHandler,
   registerEditorKind,
   registerMenuGroup,
   registerOverlay,
-  registerSettingsPage,
   registerStatusItem,
   registerToolWindow,
   toolWindowService,
 } from "@/workbench/contributions";
 import { AgentsStatus } from "./AgentsStatus";
+import { activateSettingsPages } from "./settingsPages";
 import {
-  AGENTS_GROUP,
   CATALOG_KIND,
+  CHANGES_KIND,
   HOME_KIND,
   MCP_PAGE,
-  POLICY_PAGE,
   REGISTRY_PAGE,
   SESSION_KIND,
   TASK_DRAG,
   TOOL_WINDOW,
-  WORKING_STATUS_PAGE,
   providerIcon,
 } from "./model";
 import { sendPaths, sendSelection, trackEditorCopies } from "./references";
-import { focusedSession } from "./sessionFocus";
+import { copyAgentReferenceActions, registerCopyAgentReference } from "./copyReference";
+import { diagnoseTestFailure, isTestFailure } from "./testFailure";
+import { focusedSession, inputSession } from "./sessionFocus";
 import { cycleFocusedEffort } from "./effortFocus";
 import { clearAgentTabFontZoom } from "./fontZoom";
 import {
@@ -48,52 +52,34 @@ import {
   openHome,
   refreshModels,
   refreshProviders,
+  refreshTaskModels,
+  releaseClosedTaskCache,
+  trackPromptHistory,
   useAgents,
 } from "./store";
 import { TaskStatusMark } from "./TaskStatusMark";
 import { taskActions, useAgentsHeaderMenu } from "./taskActions";
 import { replyActions } from "./replyActions";
+import { copyImageAction } from "./imageActions";
+import { activateTaskWindows, moveTaskToWindow, prepareTaskWindowInput, taskTabClosed } from "./taskWindows";
+import { auxiliaryWindow } from "@/platform/auxWindow";
 
-/** Settings › Agents › Coding Agents and Settings › Agents › External MCP Servers (also used by the Settings window). */
-export function activateSettingsPages(): () => void {
-  const disposers = [
-    registerSettingsPage({
-      id: REGISTRY_PAGE,
-      title: "Coding Agents",
-      group: AGENTS_GROUP,
-      // First in Agents, which sits after Languages & Frameworks and before Tools.
-      order: 450,
-      keywords: ["agent", "acp", "registry", "install", "update", "coding agent"],
-      component: lazyComponent(() => import("./AgentRegistryPage").then((m) => m.AgentRegistryPage)),
-    }),
-    registerSettingsPage({
-      id: WORKING_STATUS_PAGE,
-      title: "Working Status",
-      group: AGENTS_GROUP,
-      // After Chat.
-      order: 465,
-      keywords: ["agent", "status", "playful", "words", "working", "spinner", "fun", "delay", "seconds"],
-      component: lazyComponent(() => import("./WorkingStatusPage").then((m) => m.WorkingStatusPage)),
-    }),
-    registerSettingsPage({
-      id: MCP_PAGE,
-      title: "External MCP Servers",
-      group: AGENTS_GROUP,
-      order: 475,
-      keywords: ["mcp", "model context protocol", "servers", "tools", "agent"],
-      component: lazyComponent(() => import("./McpServersPage").then((m) => m.McpServersPage)),
-    }),
-    registerSettingsPage({
-      id: POLICY_PAGE,
-      title: "Command Permissions",
-      group: AGENTS_GROUP,
-      order: 490,
-      keywords: ["agent", "policy", "security", "whitelist", "blacklist", "permission", "command", "exec"],
-      component: lazyComponent(() => import("./AgentPolicyPage").then((m) => m.AgentPolicyPage)),
-    }),
-  ];
-  return () => disposers.reverse().forEach((d) => d());
+export { activateSettingsPages } from "./settingsPages";
+
+function trackAgentButtonSetting(): () => void {
+  setContext("commitAgentButton", workflowSettings().vcs.commit.agentButton);
+  const stop = onWorkflowSettingsChange(
+    (s) => s.vcs.commit.agentButton,
+    (on) => setContext("commitAgentButton", on),
+  );
+  return () => {
+    stop();
+    clearContext("commitAgentButton");
+  };
 }
+
+/** A lightweight editor window has agents only once it shows a conversation. */
+const agentsHere = () => !auxiliaryWindow() || useAgents.getState().loaded;
 
 export function activate(): () => void {
   const sync = (root: string | null | undefined) => {
@@ -102,12 +88,16 @@ export function activate(): () => void {
   };
   sync(useProject.getState().project?.root);
   const disposers = [
+    activateTaskWindows(),
+    trackPromptHistory(),
     activateSettingsPages(),
     registerOverlay({
       id: "agents.catalog",
       component: lazyComponent(() => import("./AgentsCatalogEditor").then((m) => m.AgentsCatalogOverlay)),
     }),
     trackEditorCopies(),
+    registerActions(copyAgentReferenceActions),
+    registerCopyAgentReference(),
     registerAgentContextSource({
       id: "changes",
       title: "Changes",
@@ -146,7 +136,7 @@ export function activate(): () => void {
       icon: "toolwindow-agents",
       anchor: "right",
       order: 0.5,
-      component: lazyComponent(() => import("./AgentsView").then((m) => m.AgentsView)),
+      component: lazyComponent(() => import("./AgentsView").then((m) => m.AgentsView), { prefetch: true }),
       headerMenu: useAgentsHeaderMenu,
       plainTitle: true,
       headerActions: lazyComponent(() => import("./AgentsView").then((m) => m.AgentsHeaderActions)),
@@ -166,7 +156,7 @@ export function activate(): () => void {
     }),
     registerEditorKind({
       kind: SESSION_KIND,
-      component: lazyComponent(() => import("./SessionEditor").then((m) => m.SessionEditor)),
+      component: lazyComponent(() => import("./SessionEditor").then((m) => m.SessionEditor), { prefetch: true }),
       title: (input) => {
         const data = input.data as { task: string; title?: string };
         return useAgents.getState().tasks.get(data.task)?.title ?? data.title ?? "Agent Task";
@@ -179,13 +169,48 @@ export function activate(): () => void {
       trailing: (input) => createElement(TaskStatusMark, { task: (input.data as { task: string }).task }),
       // Tabs of tasks deleted meanwhile are closed when the tasks load (`connect`).
       restorable: true,
+      canNavigate: (input, open) => {
+        if (open) return true;
+        const task = (input.data as { task?: string } | undefined)?.task;
+        if (!task) return false;
+        const s = useAgents.getState();
+        return !s.loaded || s.tasks.has(task);
+      },
       onTabClose: (tabId) => clearAgentTabFontZoom(tabId),
+      prepareWindowInput: prepareTaskWindowInput,
+      onClose: (input) => {
+        const task = (input.data as { task?: string } | undefined)?.task;
+        if (!task) return;
+        releaseClosedTaskCache(task);
+        taskTabClosed(task);
+      },
+      ...(auxiliaryWindow()
+        ? {}
+        : { openInWindow: (input) => moveTaskToWindow((input.data as { task: string }).task) }),
       // Rebuilding a long conversation on every switch back is slow.
       keepAlive: true,
     }),
     registerEditorKind({
+      kind: CHANGES_KIND,
+      component: lazyComponent(() => import("./session/ChangesTab").then((m) => m.ChangesTab)),
+      title: (input) => {
+        const title = useAgents.getState().tasks.get((input.data as { task: string }).task)?.title;
+        return title ? tx("Changes: {task}").replace("{task}", title) : tx("Changes");
+      },
+      icon: () => "diff",
+      restorable: true,
+      canNavigate: (input, open) => {
+        if (open) return true;
+        const task = (input.data as { task?: string } | undefined)?.task;
+        if (!task) return false;
+        const s = useAgents.getState();
+        return !s.loaded || s.tasks.has(task);
+      },
+      onClose: (input) => releaseClosedTaskCache((input.data as { task: string }).task),
+    }),
+    registerEditorKind({
       kind: HOME_KIND,
-      component: lazyComponent(() => import("./HomeEditor").then((m) => m.HomeEditor)),
+      component: lazyComponent(() => import("./HomeEditor").then((m) => m.HomeEditor), { prefetch: true }),
       title: () => "New Agent Task",
       icon: (input) => {
         const task = useAgents.getState().tasks.get((input.data as { task: string }).task);
@@ -201,8 +226,10 @@ export function activate(): () => void {
       accepts: (type) => type === TASK_DRAG,
       drop: ({ payload }) => void executeAction("agents.openTaskInEditor", payload),
     }),
-    // Fork: upstream's button above the commit message (agents.generateCommitMessage) is not
-    // registered; the Commit view's own Suggest button is the one entry point.
+    // Upstream tracks its Commit-tool button setting (`commitAgentButton`); fork: the button itself
+    // (agents.generateCommitMessage in the `commitMessage` slot) is not registered, the Commit
+    // view's own Suggest button is the one entry point.
+    trackAgentButtonSetting(),
     registerEditorKind({
       kind: CATALOG_KIND,
       component: lazyComponent(() => import("./AgentsCatalogEditor").then((m) => m.AgentsCatalogEditor)),
@@ -213,16 +240,45 @@ export function activate(): () => void {
     registerStatusItem({ id: "agents.status", align: "right", priority: 3, title: "Agents", component: AgentsStatus }),
     registerMenuGroup({
       id: "agents.send",
-      menus: ["editor", "projectView"],
+      menus: ["editor", "editorTab", "projectView"],
       order: 80,
-      items: (menu, { paths }) =>
-        paths.length && !paths.some(isVirtualUri)
-          ? [{ kind: "action", action: "agents.sendToAgent", arg: menu === "projectView" ? paths : undefined }]
+      items: (menu, { paths, dirs }) =>
+        paths.length && !paths.some(isVirtualUri) && agentsHere()
+          ? [
+              {
+                kind: "action",
+                action: "agents.sendToAgent",
+                // The editor sends its selection; a tab or the Project view sends the files.
+                arg: menu === "editor" ? undefined : paths.map((p, i) => (dirs?.[i] ? `${p}/` : p)),
+              },
+            ]
           : [],
     }),
     registerActions([
+      {
+        id: "agents.moveToNewWindow",
+        title: "Open in New Window",
+        category: "Agents",
+        when: "projectOpen",
+        enabled: ({ arg }) =>
+          !auxiliaryWindow() &&
+          (typeof arg === "string" ||
+            maybeEditorService()?.activeInput?.()?.kind === SESSION_KIND ||
+            !!useAgents.getState().docked),
+        run: async ({ arg }) => {
+          const input = maybeEditorService()?.activeInput?.();
+          const task =
+            typeof arg === "string"
+              ? arg
+              : input?.kind === SESSION_KIND
+                ? (input.data as { task: string }).task
+                : useAgents.getState().docked;
+          if (task) await moveTaskToWindow(task);
+        },
+      },
       ...taskActions,
       ...replyActions,
+      copyImageAction,
       {
         id: "agents.findInConversation",
         title: "Find in Conversation",
@@ -234,11 +290,13 @@ export function activate(): () => void {
       {
         id: "agents.focusInput",
         title: "Focus Agent Input",
-        description: "Focuses the message input of the current agent task without moving the caret.",
+        description:
+          "Focuses the message input of the current agent task, or of the one on screen when focus is elsewhere and no panel claims the shortcut, without moving the caret.",
         category: "Agents",
-        when: "agentSessionFocus && agentInputAvailable",
-        keyWhen: "agentSessionFocus && !popupOpen",
-        run: () => focusedSession()?.focusInput?.(),
+        when: "agentInputAvailable",
+        // In a task view it wins over the editor's Go to Line; elsewhere it yields wherever that applies.
+        keyWhen: "!popupOpen && (agentSessionFocus || !(textEditorActive && (editorFocus || !toolWindowFocus)))",
+        run: () => inputSession()?.focusInput?.(),
       },
       {
         id: "agents.cycleEffort",
@@ -282,7 +340,22 @@ export function activate(): () => void {
         title: "Refresh models",
         category: "Agents",
         when: "projectOpen",
-        run: () => refreshModels(),
+        run: ({ arg }) => {
+          if (typeof arg === "string") return refreshTaskModels(arg);
+          if (arg === null) return refreshModels(); // Explicitly invoked by the New Task picker.
+          const { sessionLocation, docked, homeOpen } = useAgents.getState();
+          if (sessionLocation === "toolWindow" && (homeOpen || docked) && toolWindowService().isVisible(TOOL_WINDOW)) {
+            return !homeOpen && docked ? refreshTaskModels(docked) : refreshModels();
+          }
+          const active = maybeEditorService()?.activeInput?.();
+          if (active?.kind === SESSION_KIND) {
+            const data = active.data;
+            if (data && typeof data === "object" && "task" in data && typeof data.task === "string")
+              return refreshTaskModels(data.task);
+            return;
+          }
+          return refreshModels();
+        },
       },
       {
         id: "agents.closeTask",
@@ -307,7 +380,7 @@ export function activate(): () => void {
       {
         id: "agents.addAgent",
         title: "More Agents…",
-        description: "Opens Settings › Tools › Agents: installs, updates or removes agents from the ACP Registry.",
+        description: "Install, update, or remove agents from the ACP Registry.",
         category: "Agents",
         icon: "plugin",
         keywords: ["agent", "acp", "registry", "install", "update"],
@@ -315,12 +388,11 @@ export function activate(): () => void {
       },
       {
         id: "agents.mcpServers",
-        title: "External MCP Servers…",
-        description:
-          "Opens Settings › Agents › External MCP Servers: configures the User and Workspace MCP servers coding agents use.",
+        title: "MCP Connections…",
+        description: "Configure the MCP servers that agents can use.",
         category: "Agents",
         icon: "settings",
-        keywords: ["mcp", "model context protocol", "servers", "tools", "agent"],
+        keywords: ["mcp", "model context protocol", "servers", "tools", "agent", "External MCP Servers"],
         run: () => void executeAction("file.settings", MCP_PAGE),
       },
       {
@@ -332,9 +404,26 @@ export function activate(): () => void {
         icon: "toolwindow-agents",
         when: "projectOpen",
         keywords: ["agent", "chat", "context", "reference", "selection"],
+        enabled: agentsHere,
         run: ({ arg }) => {
           if (Array.isArray(arg)) sendPaths(arg.filter((p): p is string => typeof p === "string"));
           else sendSelection();
+        },
+      },
+      {
+        id: "agents.diagnoseTestFailure",
+        title: "Diagnose with Agent",
+        description:
+          "Adds a failed test's name, source location, expected and actual values and output to the agent message typed last, to review and send.",
+        category: "Agents",
+        icon: "toolwindow-agents",
+        when: "projectOpen",
+        keywords: ["agent", "test", "failure", "diagnose", "explain", "fix"],
+        // Run from the test tree, which passes the failure.
+        hidden: true,
+        enabled: ({ arg }) => isTestFailure(arg),
+        run: ({ arg }) => {
+          if (isTestFailure(arg)) diagnoseTestFailure(arg);
         },
       },
       {

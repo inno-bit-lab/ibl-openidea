@@ -5,6 +5,8 @@
 //! this machine's Python must not have Django installed.
 #![cfg(unix)]
 
+mod common;
+
 use ide_core::IdeEvent;
 use ide_host::{Host, HostConfig, ops};
 use ide_run::{OutputChunk, RunConfig};
@@ -18,11 +20,6 @@ type Events = Arc<Mutex<Vec<IdeEvent>>>;
 
 fn host(base: &Path, events: &Events) -> Arc<Host> {
     Arc::new(Host::new(HostConfig {
-        config_dir: base.join("config"),
-        data_dir: base.join("data"),
-        local_data_dir: base.join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
         sink_for: Box::new({
             let events = events.clone();
             move |_| {
@@ -30,9 +27,7 @@ fn host(base: &Path, events: &Events) -> Arc<Host> {
                 Arc::new(move |e: IdeEvent| events.lock().unwrap().push(e))
             }
         }),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
+        ..common::host_config(base)
     }))
 }
 
@@ -101,7 +96,7 @@ async fn compose_target_is_the_python_interpreter() {
     set("runTargets", serde_json::json!([{ "kind": "compose", "id": "web", "name": "Compose web", "service": "web" }]));
 
     // A local interpreter: Django is only in the image.
-    ops::doc::open(&host, WINDOW, main.clone()).await.unwrap();
+    ops::doc::doc_open(&host, WINDOW, main.clone()).await.unwrap();
     let before = diagnostics(&events, &main, Duration::from_secs(120), unresolved).await;
     eprintln!("local interpreter: {before:?}");
 
@@ -140,15 +135,16 @@ async fn compose_target_is_the_python_interpreter() {
         allow_parallel: false,
         extras: Default::default(),
     };
-    ops::run::start(
+    ops::run::run_start(
         &host,
         WINDOW,
         config,
-        Arc::new(move |chunk| match chunk {
+        ide_host::ops::Channel::new(move |chunk| match chunk {
             OutputChunk::Stdout { text } | OutputChunk::Stderr { text } | OutputChunk::System { text } => {
                 sink.lock().unwrap().push_str(&text)
             }
         }),
+        None,
     )
     .await
     .unwrap();

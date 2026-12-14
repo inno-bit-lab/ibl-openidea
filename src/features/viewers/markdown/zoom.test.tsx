@@ -3,7 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { _addEditor, _removeEditor, editorContributions, type EditorDocContext } from "@/editor/api";
+import {
+  _addEditor,
+  _removeEditor,
+  _setFocusedCellEditor,
+  editorContributions,
+  type EditorDocContext,
+} from "@/editor/api";
 import { fontZoom, resetAllEditorsFontZoom, setFontZoom } from "@/editor/core/cm/prefs";
 import { fontExtension } from "@/editor/core/cm/setup";
 import type { EditorSlot } from "@/editor/core/model/slot";
@@ -19,6 +25,7 @@ let activeSlot: Partial<EditorSlot> | null = null;
 vi.mock("@/editor/core/controller", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   editorController: () => ({
+    slotFor: () => activeSlot,
     get activeSlot() {
       return activeSlot;
     },
@@ -47,7 +54,7 @@ describe("editor font size actions", () => {
     views.push(view);
     return view;
   };
-  const activate = (view: EditorView) => (activeSlot = { view, disposed: false });
+  const activate = (view: EditorView) => (activeSlot = { view, live: view, disposed: false });
   const zoom = (view: EditorView) => view.state.field(fontZoom);
 
   beforeEach(() => {
@@ -117,6 +124,72 @@ describe("editor font size actions", () => {
     expect(zoom(md)).toBe(0);
   });
 
+  it("zooms every open editor with Increase / Decrease Font Size in All Editors, whatever wheelZoomScope says", async () => {
+    const md = open(mdCtx);
+    const ts = open(tsCtx);
+    activate(md);
+    await executeAction("editor.increaseFontSize");
+    await executeAction("editor.increaseFontSize");
+    expect(zoom(md)).toBe(2);
+    expect(zoom(ts)).toBe(0);
+
+    // From the active editor's size, like ⌘/Ctrl+wheel with the "All editors" scope.
+    await executeAction("editor.increaseFontSizeAll");
+    expect(zoom(md)).toBe(3);
+    expect(zoom(ts)).toBe(3);
+    activate(ts);
+    await executeAction("editor.decreaseFontSizeAll");
+    expect(zoom(ts)).toBe(2);
+    expect(zoom(md)).toBe(2);
+    // Editors opened afterwards start from it; Increase Font Size still zooms only the active one.
+    const later = open({ ...tsCtx, doc: 3, path: "/p/b.ts" });
+    expect(zoom(later)).toBe(2);
+    await executeAction("editor.increaseFontSize");
+    expect(zoom(ts)).toBe(3);
+    expect(zoom(md)).toBe(2);
+
+    await executeAction("editor.resetFontSizeAll");
+    expect([zoom(md), zoom(ts), zoom(later)]).toEqual([0, 0, 0]);
+  });
+
+  it("steps all editors from the shared size when no editor is active and stops at -6", async () => {
+    const md = open(mdCtx);
+    const ts = open(tsCtx);
+    md.dispatch({ effects: setFontZoom.of(4) });
+    activeSlot = null;
+    await executeAction("editor.increaseFontSizeAll");
+    expect(zoom(md)).toBe(1);
+    expect(zoom(ts)).toBe(1);
+    expect(zoom(open({ ...tsCtx, doc: 3, path: "/p/b.ts" }))).toBe(1);
+
+    md.dispatch({ effects: setFontZoom.of(-5) });
+    activate(md);
+    await executeAction("editor.decreaseFontSizeAll");
+    expect(zoom(md)).toBe(-6);
+    expect(zoom(ts)).toBe(-6);
+    // At the limit the other editors still come to the same size.
+    ts.dispatch({ effects: setFontZoom.of(1) });
+    await executeAction("editor.decreaseFontSizeAll");
+    expect(zoom(md)).toBe(-6);
+    expect(zoom(ts)).toBe(-6);
+  });
+
+  it("steps from the focused notebook cell, which is not in the editor registry", async () => {
+    const md = open(mdCtx);
+    activate(md);
+    const cell = new EditorView({ state: EditorState.create({ extensions: [fontZoom] }) });
+    views.push(cell);
+    cell.dispatch({ effects: setFontZoom.of(5) });
+    _setFocusedCellEditor(cell);
+    try {
+      await executeAction("editor.increaseFontSizeAll");
+      expect(zoom(cell)).toBe(6);
+      expect(zoom(md)).toBe(6);
+    } finally {
+      _setFocusedCellEditor(null);
+    }
+  });
+
   it("scales only the focused Markdown preview tab (keyboard and ⌘/Ctrl+wheel) and resets with it", async () => {
     const otherMdCtx: EditorDocContext = {
       doc: 3,
@@ -128,7 +201,7 @@ describe("editor font size actions", () => {
     const md = open(mdCtx);
     const otherMd = open(otherMdCtx);
     activate(md);
-    act(() => useMarkdownModes.setState((s) => ({ byPath: { ...s.byPath, [mdCtx.path]: "split" } })));
+    act(() => useMarkdownModes.setState((s) => ({ byTab: { ...s.byTab, t: "split" } })));
     render(
       <MarkdownEditor path={mdCtx.path} tabId="t">
         <div />
@@ -171,6 +244,7 @@ describe("editor font size actions", () => {
   });
 
   it("sizes embedded excalidraw.svg, graph SVGs and raster images so they scale with font zoom", async () => {
+    const box = (img: HTMLImageElement) => img.closest<HTMLElement>(".image-zoom")!;
     const excalidrawSvg =
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 940" width="1280" height="940"><!-- svg-source:excalidraw --></svg>';
     const excalidrawUrl = `data:image/svg+xml;base64,${btoa(excalidrawSvg)}`;
@@ -208,7 +282,7 @@ describe("editor font size actions", () => {
       views.push(view);
       activate(view);
 
-      act(() => useMarkdownModes.setState((s) => ({ byPath: { ...s.byPath, [mdCtx.path]: "preview" } })));
+      act(() => useMarkdownModes.setState((s) => ({ byTab: { ...s.byTab, t: "preview" } })));
       render(
         <MarkdownEditor path={mdCtx.path} tabId="t">
           <div />
@@ -222,19 +296,19 @@ describe("editor font size actions", () => {
 
       const arch = preview.querySelector<HTMLImageElement>('img[alt="Architecture"]')!;
       expect(arch.hasAttribute("data-natural-width")).toBe(true);
-      expect(arch.style.getPropertyValue("--image-width")).toBe("1280px");
+      expect(box(arch).style.getPropertyValue("--image-width")).toBe("1280px");
 
       const graph = preview.querySelector<HTMLImageElement>('img[alt="Graph"]')!;
       expect(graph.hasAttribute("data-natural-width")).toBe(true);
-      expect(graph.style.getPropertyValue("--image-width")).toBe("400px");
+      expect(box(graph).style.getPropertyValue("--image-width")).toBe("400px");
 
       const wordmark = preview.querySelector<HTMLImageElement>('img[alt="Wordmark"]')!;
       expect(wordmark.hasAttribute("data-natural-width")).toBe(true);
-      expect(wordmark.style.getPropertyValue("--image-width")).toBe("280px");
+      expect(box(wordmark).style.getPropertyValue("--image-width")).toBe("280px");
 
       const icon = preview.querySelector<HTMLImageElement>('img[alt="Icon"]')!;
       expect(icon.hasAttribute("data-natural-width")).toBe(true);
-      expect(icon.style.getPropertyValue("--image-width")).toBe("80px");
+      expect(box(icon).style.getPropertyValue("--image-width")).toBe("80px");
 
       const shot = preview.querySelector<HTMLImageElement>('img[alt="Shot"]')!;
       Object.defineProperty(shot, "naturalWidth", { value: 960, configurable: true });
@@ -243,7 +317,60 @@ describe("editor font size actions", () => {
         shot.dispatchEvent(new Event("load"));
       });
       expect(shot.hasAttribute("data-natural-width")).toBe(true);
-      expect(shot.style.getPropertyValue("--image-width")).toBe("960px");
+      expect(box(shot).style.getPropertyValue("--image-width")).toBe("960px");
+    } finally {
+      fsReadImage.mockRestore();
+    }
+  });
+
+  it("zooms a preview image with ⌘/Ctrl+wheel without wheelZoom, and resets it with a double-click", async () => {
+    const ipc = await import("@/platform/ipc");
+    const fsReadImage = vi
+      .spyOn(ipc.commands, "fsReadImage")
+      .mockResolvedValue({ status: "ok", data: "data:image/png;base64,iVBORw0KGgo=" });
+    try {
+      const live = editorContributions().find((c) => c.id === "viewers.markdownLive")!;
+      const view = new EditorView({
+        state: EditorState.create({ doc: "![Shot](./shot.png)", extensions: [fontZoom, live.extensions(mdCtx)] }),
+      });
+      const handle = { view, ctx: mdCtx };
+      _addEditor(handle);
+      disposers.push(() => _removeEditor(handle));
+      views.push(view);
+      activate(view);
+      act(() => useMarkdownModes.setState((s) => ({ byTab: { ...s.byTab, t: "preview" } })));
+      render(
+        <MarkdownEditor path={mdCtx.path} tabId="t">
+          <div />
+        </MarkdownEditor>,
+      );
+      const preview = screen.getByRole("document", { name: "Markdown preview" });
+      const shot = await vi.waitFor(() => preview.querySelector<HTMLImageElement>('img[alt="Shot"]')!);
+      const box = shot.closest<HTMLElement>(".image-zoom")!;
+      const pan = box.querySelector<HTMLElement>(".pan-zoom-content")!;
+      expect(pan.contains(shot)).toBe(true);
+
+      const zoomIn = new WheelEvent("wheel", { bubbles: true, cancelable: true, metaKey: true, deltaY: -100 });
+      act(() => {
+        shot.dispatchEvent(zoomIn);
+      });
+      expect(zoomIn.defaultPrevented).toBe(true);
+      expect(pan.style.transform).toMatch(/scale\(1\.1/);
+      expect(box.dataset.zoomed).toBe("true");
+      expect(preview.style.getPropertyValue("--markdown-font-zoom")).toBe("0px");
+
+      // Once zoomed in, the image keeps the wheel even when wheelZoom scales the preview.
+      act(() => useProject.setState({ settings: { editor: { general: { wheelZoom: true } } } } as never));
+      act(() => {
+        shot.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -100 }));
+      });
+      expect(preview.style.getPropertyValue("--markdown-font-zoom")).toBe("0px");
+
+      act(() => {
+        box.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      });
+      expect(pan.style.transform).toBe("");
+      expect(box.dataset.zoomed).toBe("");
     } finally {
       fsReadImage.mockRestore();
     }
@@ -355,16 +482,21 @@ describe("editor font size actions", () => {
   });
 
   it("leaves ⌘= / ⌘- to fold and unfold", () => {
-    for (const km of [intellijMacos, intellijWindows]) {
-      expect(km["editor.increaseFontSize"]).toEqual(["Alt+Shift+."]);
-      expect(km["editor.decreaseFontSize"]).toEqual(["Alt+Shift+,"]);
-    }
+    expect(intellijWindows["editor.increaseFontSizeAll"]).toEqual(["Alt+Shift+."]);
+    expect(intellijWindows["editor.decreaseFontSizeAll"]).toEqual(["Alt+Shift+,"]);
+    expect(intellijMacos["editor.increaseFontSizeAll"]).toEqual(["Ctrl+Shift+."]);
+    expect(intellijMacos["editor.decreaseFontSizeAll"]).toEqual(["Ctrl+Shift+,"]);
     expect(intellijMacos["code.fold"]).toEqual(["Meta+-"]);
     expect(intellijMacos["code.unfold"]).toEqual(["Meta+="]);
     expect(intellijWindows["code.fold"]).toEqual(["Ctrl+-"]);
     expect(intellijWindows["code.unfold"]).toEqual(["Ctrl+="]);
     for (const km of [intellijMacos, intellijWindows, vscodeMacos]) {
-      const keys = [...(km["editor.increaseFontSize"] ?? []), ...(km["editor.decreaseFontSize"] ?? [])];
+      const keys = [
+        "editor.increaseFontSize",
+        "editor.decreaseFontSize",
+        "editor.increaseFontSizeAll",
+        "editor.decreaseFontSizeAll",
+      ].flatMap((id) => km[id] ?? []);
       expect(keys.filter((k) => /^(Meta|Ctrl)\+(Shift\+)?[=-]$/.test(k))).toEqual([]);
       expect(Object.keys(km).filter((id) => id.startsWith("markdown.zoom"))).toEqual([]);
     }
@@ -373,7 +505,7 @@ describe("editor font size actions", () => {
 
 describe("Markdown preview font size", () => {
   const preview = () => {
-    act(() => useMarkdownModes.setState((s) => ({ byPath: { ...s.byPath, [mdCtx.path]: "preview" } })));
+    act(() => useMarkdownModes.setState((s) => ({ byTab: { ...s.byTab, t: "preview" } })));
     render(
       <MarkdownEditor path={mdCtx.path} tabId="t">
         <div />

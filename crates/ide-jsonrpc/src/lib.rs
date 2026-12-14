@@ -252,8 +252,13 @@ type Pending = HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>;
 type ProcessExitResult = Result<Option<i32>, (std::io::ErrorKind, String)>;
 type ProcessExitSender = watch::Sender<Option<ProcessExitResult>>;
 
+enum Outgoing {
+    Message(Vec<u8>),
+    Flush(oneshot::Sender<()>),
+}
+
 struct Inner {
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: mpsc::UnboundedSender<Outgoing>,
     pending: Mutex<Pending>,
     next_id: AtomicI64,
     /// Set once the transport is gone; new requests fail fast.
@@ -280,7 +285,7 @@ impl Inner {
         }
         let body = serde_json::to_vec(value).map_err(|e| RpcError::Protocol(e.to_string()))?;
         tracing::trace!(target: "ide_jsonrpc::wire", "--> {}", String::from_utf8_lossy(&body));
-        self.out.send(body).map_err(|_| RpcError::Closed)
+        self.out.send(Outgoing::Message(body)).map_err(|_| RpcError::Closed)
     }
 
     /// Fails every in-flight request and refuses new ones.
@@ -452,6 +457,10 @@ impl Peer {
         // would (`PATH` × `PATHEXT`, e.g. `codex` → `codex.cmd`) first.
         let resolved = resolve_spawn_program(command, env);
         let mut cmd = tokio::process::Command::new(&resolved);
+        // The working directory first: it picks the project's environment.
+        cmd.current_dir(cwd)
+            .envs(ide_core::process::shell_env_in(cwd))
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         ide_core::process::prepare(cmd.as_std_mut());
         // Fork (Windows): agents run in a job object that owns their whole tree.
         if contain {
@@ -460,14 +469,7 @@ impl Peer {
         // Upstream: wrappers (`npx`, `codex.cmd`, launcher scripts) start the real server as a child:
         // stopping the connection stops the whole tree (own process group on Unix; no-op on Windows).
         ide_core::process::own_group(cmd.as_std_mut());
-        cmd.args(args)
-            .current_dir(cwd)
-            .envs(ide_core::process::shell_env())
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = cmd.spawn()?;
         let tree = if contain {
             #[cfg(windows)]
@@ -566,6 +568,20 @@ impl Peer {
         Self::start(reader, writer, handler, true, None, Framing::ContentLength, None)
     }
 
+    /// Like [`Peer::connect`], with diagnostics from a launcher sharing the stdout stream.
+    pub fn connect_with_output<R, W>(
+        reader: R,
+        writer: W,
+        handler: Arc<dyn Handler>,
+        on_output: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start(reader, writer, handler, true, None, Framing::ContentLength, Some(Arc::new(on_output)))
+    }
+
     /// [`connect`](Self::connect) with the given wire framing.
     pub fn connect_framed<R, W>(reader: R, writer: W, handler: Arc<dyn Handler>, framing: Framing) -> Self
     where
@@ -607,7 +623,7 @@ impl Peer {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (closed, _) = watch::channel(None);
         let (process_exited, _) = watch::channel(None);
         let inner = Arc::new(Inner {
@@ -636,7 +652,14 @@ impl Peer {
                         body = out_rx.recv() => body,
                         _ = kill.cancelled() => None,
                     };
-                    let Some(body) = body else { break };
+                    let body = match body {
+                        Some(Outgoing::Message(body)) => body,
+                        Some(Outgoing::Flush(done)) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                        None => break,
+                    };
                     if let Err(e) = framing.write(&mut writer, &body).await {
                         tracing::debug!("jsonrpc write failed: {e}");
                         if let Some(inner) = weak.upgrade() {
@@ -796,6 +819,13 @@ impl Peer {
             msg["params"] = params;
         }
         self.inner.send_value(&msg)
+    }
+
+    /// Waits until previously queued messages have been written.
+    pub async fn flush(&self) -> Result<(), RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.out.send(Outgoing::Flush(tx)).map_err(|_| RpcError::Closed)?;
+        rx.await.map_err(|_| RpcError::Closed)
     }
 
     /// Resolves when the connection closes (process exit or EOF), with the exit code if known.

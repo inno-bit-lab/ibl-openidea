@@ -23,14 +23,17 @@ import { revealRange, useEditorRegistry } from "@/editor/api";
 import { executeAction } from "@/platform/actions";
 import { tx, useTxTemplate } from "@/platform/i18n";
 import { isTauri } from "@/platform/ipc";
+import { canDragOut, dragOut, isDraggingOut } from "@/platform/dragOut";
 import { nativeDropPoint } from "@/platform/nativeDrop";
 import type { RootFolder } from "@/platform/languageSettings";
 import { useDetectedRoots, useEffectiveRoots } from "@/platform/projectRoots";
 import { macStroke, strokeOf } from "@/platform/keymap";
 import {
   OWNS_FILE_DROP,
+  getFileDecoration,
   prepareMenuGroups,
   useFileDecoration,
+  useFileDecorations,
   type DecorationSegment,
 } from "@/workbench/contributions";
 import { useFileColors } from "@/workbench/fileColors";
@@ -42,6 +45,7 @@ import {
   Popup,
   beginDrag,
   dragSession,
+  isOutsideWindow,
   registerDropTarget,
   Tree,
   acquirePopup,
@@ -69,7 +73,15 @@ import { relativePath } from "@/platform/project";
 import { folderKind } from "./folderKind";
 import { PROJECT_TYPES } from "@/ui/projectType";
 import { useHomeDir } from "./home";
-import { keyLike, memberNodes, nodeKeyFor, visibleInfo, type ProjectNode } from "./model";
+import {
+  compareNames,
+  keyLike,
+  memberNodes,
+  nodeKeyFor,
+  PLACEHOLDER_SUFFIX,
+  visibleInfo,
+  type ProjectNode,
+} from "./model";
 import {
   cancelEditing,
   checkEditingName,
@@ -86,8 +98,11 @@ import {
   VIEW_MODES,
   autoExpand,
   clearRevealRequest,
+  explainHiddenPath,
   loadDir,
+  loadVisibleDirs,
   loadOutline,
+  previewTabEnabled,
   revealPath,
   selectModel,
   setDropTarget,
@@ -122,7 +137,8 @@ export function showNewPopup(): boolean {
 }
 
 const getKey = (n: ProjectNode) => n.key;
-const getLabel = (n: ProjectNode) => n.label;
+const getLabel = (n: ProjectNode) =>
+  n.placeholder || n.member ? n.label : (getFileDecoration(n.path)?.label ?? n.label);
 
 function iconFor(
   node: ProjectNode,
@@ -293,11 +309,13 @@ const Row = memo(function Row({
   const file = useJvmPresentation(node.dir || node.placeholder ? "" : node.path, node.entry?.mtimeMs);
   const expanded = useProjectTree((s) => node.dir && s.expanded.has(node.key));
   const holdsOpen = useProjectTree((s) => node.dir && holdsOpenFile(node.path, s.openFiles));
-  const icon = projectType
-    ? PROJECT_TYPES[projectType].icon
-    : node.dir || node.placeholder || node.icon
-      ? iconFor(node, roots, root, build, detected, expanded, holdsOpen)
-      : presentationIcon(node.path, file, roots, root, build.spring);
+  const icon =
+    deco.icon ??
+    (projectType
+      ? PROJECT_TYPES[projectType].icon
+      : node.dir || node.placeholder || node.icon
+        ? iconFor(node, roots, root, build, detected, expanded, holdsOpen)
+        : presentationIcon(node.path, file, roots, root, build.spring));
   const moduleFolder =
     node.dir && !node.placeholder && !!root && isModuleFolder(relativePath(root, node.path), node.root, build.modules);
   const isEditing =
@@ -305,6 +323,7 @@ const Row = memo(function Row({
   const faded = node.ignored || deco.faded;
   // IDEA dims the icon of excluded folders only; git-ignored ones just get the ignored colour.
   const dimIcon = node.excluded;
+  const label = deco.label ?? node.label;
   return (
     <span
       className={clsx(styles.content, cut && styles.cut, dropTarget && styles.dropTarget)}
@@ -337,24 +356,29 @@ const Row = memo(function Row({
         />
       ) : (
         <>
-          <HighlightedText
-            className={clsx(
-              styles.label,
-              node.root && styles.rootName,
-              // Only the project itself is bold (IDEA); contributed roots like Scratches are not.
-              node.root && !node.icon && styles.rootLabel,
-              // Maven / Gradle module folders are bold too, as in IDEA.
-              moduleFolder && styles.moduleLabel,
-              faded && !deco.color && styles.excluded,
-              deco.error && styles.error,
+          <span className={styles.labelGroup}>
+            <HighlightedText
+              className={clsx(
+                styles.label,
+                // Project and module roots use semibold labels.
+                node.root && !node.icon && styles.rootLabel,
+                moduleFolder && styles.moduleLabel,
+                faded && !deco.color && styles.excluded,
+                file?.deprecated && styles.deprecated,
+                deco.error && styles.error,
+              )}
+              style={deco.color ? { color: deco.color } : undefined}
+              text={label}
+              indices={matches}
+              tone="accent"
+            />
+            {deco.suffix && <DecorationSuffix segments={deco.suffix} color={deco.suffixColor} />}
+            {detail && (
+              <span className={styles.detail} title={detail}>
+                {detail}
+              </span>
             )}
-            style={deco.color ? { color: deco.color } : undefined}
-            text={node.label}
-            indices={matches}
-            tone="accent"
-          />
-          {deco.suffix && <DecorationSuffix segments={deco.suffix} color={deco.suffixColor} />}
-          {detail && <span className={styles.detail}>{detail}</span>}
+          </span>
           {deco.badge && <span className={styles.badge}>{deco.badge}</span>}
         </>
       )}
@@ -383,6 +407,7 @@ function DecorationSuffix({ segments, color }: DecorationSuffixProps) {
             : undefined;
         return (
           <span
+            // oxlint-disable-next-line react/no-array-index-key -- decoration segments can repeat; position is the identity
             key={i}
             className={styles.suffixSegment}
             role={s.label ? "img" : undefined}
@@ -418,8 +443,14 @@ const MemberRow = memo(function MemberRow({
       onPointerDown={(e) => onPointerDown(node, e)}
     >
       <SymbolBadge kind={badgeKind(item.kind)} className={styles.icon} />
-      <HighlightedText className={styles.label} text={item.name} indices={matches} tone="accent" />
-      {item.detail && <span className={styles.detail}>{item.detail}</span>}
+      <span className={styles.labelGroup}>
+        <HighlightedText className={styles.label} text={item.name} indices={matches} tone="accent" />
+        {item.detail && (
+          <span className={styles.detail} title={item.detail}>
+            {item.detail}
+          </span>
+        )}
+      </span>
     </span>
   );
 });
@@ -462,6 +493,8 @@ export function ProjectView() {
   const txTemplate = useTxTemplate();
   // Rows compute their file icons while rendering: redraw when the icon theme changes.
   useFileIconRevision();
+  // Display aliases (data source names for console folders) also decide sibling order.
+  const decorationProviders = useFileDecorations((s) => s.providers);
   const root = useProjectTree((s) => s.root);
   const model = useProjectTree(selectModel);
   const fileColors = useFileColors("projectView");
@@ -496,7 +529,7 @@ export function ProjectView() {
 
   // Load folders that are expanded (restored state, reveal, chains) but not read yet.
   useEffect(() => {
-    for (const p of info.pending) void loadDir(p);
+    loadVisibleDirs(info.pending);
   }, [info.pending]);
 
   // Restored file expansion and enabling Show Members also need outlines.
@@ -517,7 +550,7 @@ export function ProjectView() {
   // Select a revealed path once its row exists.
   useEffect(() => {
     if (!revealRequest) return;
-    const { path, focus, seq } = revealRequest;
+    const { path, focus, seq, explain } = revealRequest;
     const exact = model.keyOfPath.get(path);
     const loadingAncestors = info.pending.some((p) => p === path || isInside(path, p));
     if (!exact && loadingAncestors) return;
@@ -528,7 +561,15 @@ export function ProjectView() {
     handle.current?.reveal(key);
     revealing.current = false;
     if (focus) handle.current?.focus();
+    const shown = model.byKey.get(key)?.path;
+    if (explain && !exact && shown) explainHiddenPath(path, shown);
   }, [revealRequest, model, info]);
+
+  // Rows outside the virtual window are not mounted: scroll the inline editor's row in so its input exists.
+  useEffect(() => {
+    if (editing)
+      handle.current?.scrollIntoView(editing.kind === "new" ? editing.parent + PLACEHOLDER_SUFFIX : editing.key);
+  }, [editing]);
 
   // Autoscroll from source: follow the active editor.
   const activePath = useEditorRegistry((s) => s.active?.ctx.path ?? null);
@@ -553,9 +594,25 @@ export function ProjectView() {
   );
 
   const getChildren = useCallback(
-    (n: ProjectNode) =>
-      n.member ? memberNodes(n.path, n.member.children) : n.dir ? model.children.get(n.key) : outlineRows.get(n.path),
-    [model, outlineRows],
+    (n: ProjectNode) => {
+      if (n.member) return memberNodes(n.path, n.member.children);
+      if (!n.dir) return outlineRows.get(n.path);
+      const children = model.children.get(n.key);
+      if (
+        !children ||
+        !decorationProviders.size ||
+        options.sortBy !== "name" ||
+        !children.some((child) => getLabel(child) !== child.label)
+      )
+        return children;
+      const labels = new Map(children.map((child) => [child, getLabel(child)]));
+      return [...children].sort((a, b) => {
+        if (!!a.placeholder !== !!b.placeholder) return a.placeholder ? -1 : 1;
+        if (options.foldersFirst && a.dir !== b.dir) return a.dir ? -1 : 1;
+        return compareNames(labels.get(a)!, labels.get(b)!);
+      });
+    },
+    [decorationProviders, model, options.foldersFirst, options.sortBy, outlineRows],
   );
 
   const onExpandedChange = useCallback((next: Set<string>, node: ProjectNode, open: boolean) => {
@@ -568,13 +625,10 @@ export function ProjectView() {
     setSelection(next, lead?.key ?? null);
     const { options: o } = useProjectTree.getState();
     if (revealing.current || !o.autoscrollToSource || !lead || lead.dir || lead.placeholder || next.size !== 1) return;
+    const opts = { preview: previewTabEnabled(), focus: false, external: false };
     if (lead.member) {
-      void revealRange(
-        lead.path,
-        { start: lead.member.selection_range.start },
-        { preview: o.previewTab, focus: false, external: false },
-      );
-    } else void openFile(lead.path, { preview: o.previewTab, focus: false, external: false });
+      void revealRange(lead.path, { start: lead.member.selection_range.start }, opts);
+    } else void openFile(lead.path, opts);
   }, []);
 
   const onActivate = useCallback((node: ProjectNode) => {
@@ -589,7 +643,7 @@ export function ProjectView() {
       const rootNode = m.roots[0];
       if (!rootNode) return;
       setSelection(new Set([rootNode.key]), rootNode.key);
-      showContextMenu(e, contextMenuItems([rootNode]));
+      showContextMenu(e, contextMenuItems([rootNode], { x: e.clientX, y: e.clientY }));
       return;
     }
     const nodes = [...sel].map((k) => m.byKey.get(k)).filter((n): n is ProjectNode => !!n && !n.placeholder);
@@ -598,7 +652,7 @@ export function ProjectView() {
     // Contributed groups may read the file first (bounded wait).
     const at = { x: e.clientX, y: e.clientY };
     void prepareMenuGroups("projectView", menuGroupContext(target)).then(() =>
-      showContextMenu(at, contextMenuItems(target)),
+      showContextMenu(at, contextMenuItems(target, at)),
     );
   }, []);
 
@@ -617,7 +671,7 @@ export function ProjectView() {
       if (o.singleClickExpand) toggleExpanded(node);
       return;
     }
-    if (!o.singleClickOpen && !o.previewTab) return;
+    if (!o.singleClickOpen && !previewTabEnabled()) return;
     const opts = { preview: o.singleClickOpen ? undefined : true, focus: false };
     if (node.member) void revealRange(node.path, { start: node.member.selection_range.start }, opts);
     else void openFile(node.path, opts);
@@ -646,11 +700,47 @@ export function ProjectView() {
       startY = e.clientY;
     let active = false;
     let paths: string[] = [];
+    // What an OS drag out of the window carries: groups ("External Libraries") have no folder.
+    let outPaths: string[] = [];
     // Files and folders can be dropped on the agent composer as references; an
     // editor opens only files, so folders carry the trailing slash `findDirs`
     // uses and the editor leaves them out.
     let files: DragSession | null = null;
     let endDrag: (() => void) | null = null;
+    // While dragging, the tree scrolls only when the pointer is near its top or bottom edge
+    // (IDEA's DnD autoscroll). Leaving the tree toward a drop target elsewhere (the terminal,
+    // an editor) keeps it where it is: WebKit's own autoscroll of the pressed scroll container
+    // would otherwise keep scrolling it toward the pointer. It never scrolls sideways: a pointer
+    // right of the tree would scroll its long rows out of view.
+    const scroller = containerRef.current?.querySelector<HTMLElement>('[role="tree"]') ?? null;
+    let held = scroller?.scrollTop ?? 0;
+    const heldLeft = scroller?.scrollLeft ?? 0;
+    let pointer: { x: number; y: number } | null = null;
+    let frame = 0;
+    const inside = (p: { x: number; y: number }) => {
+      const r = scroller?.getBoundingClientRect();
+      return !!r && p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
+    };
+    const keep = () => {
+      if (!scroller) return;
+      if (pointer && !inside(pointer)) scroller.scrollTop = held;
+      else held = scroller.scrollTop;
+      if (scroller.scrollLeft !== heldLeft) scroller.scrollLeft = heldLeft;
+    };
+    const edgeScroll = () => {
+      frame = 0;
+      if (!scroller || !pointer || !inside(pointer)) return;
+      const r = scroller.getBoundingClientRect();
+      const delta = pointer.y < r.top + 24 ? -8 : pointer.y > r.bottom - 24 ? 8 : 0;
+      const before = scroller.scrollTop;
+      scroller.scrollTop = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, before + delta));
+      held = scroller.scrollTop;
+      if (held !== before) {
+        const target = folderAt(containerRef.current, pointer.x, pointer.y);
+        setDropTarget(target && !paths.some((p) => target.path === p || isInside(target.path, p)) ? target.key : null);
+        frame = requestAnimationFrame(edgeScroll);
+      }
+    };
     const move = (ev: PointerEvent) => {
       // A press with no button held is a reordered macOS tap, not a drag (see pointerDrag.ts).
       if (!(ev.buttons & 1)) {
@@ -667,12 +757,25 @@ export function ProjectView() {
         if (before.has(node.key)) setSelection(before, lead);
         const nodes = keys.map((k) => m.byKey.get(k)).filter((n): n is ProjectNode => !!n && !n.root && !n.placeholder);
         paths = nodes.map((n) => n.path);
+        outPaths = nodes.filter((n) => !n.group).map((n) => n.path);
         if (!paths.length) return cleanup();
         files = dragSession({
           type: FILES_DRAG,
           payload: nodes.map((n) => (n.dir ? `${n.path}/` : n.path)).join("\n"),
         });
       }
+      // Leaving the window hands the files to an OS drag: the app they land on copies them.
+      const viewport = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+      if (outPaths.length && canDragOut() && isOutsideWindow(viewport, ev.clientX, ev.clientY)) {
+        const out = outPaths;
+        cleanup();
+        void dragOut(out);
+        return;
+      }
+      if (!pointer) scroller?.addEventListener("scroll", keep, { passive: true });
+      pointer = { x: ev.clientX, y: ev.clientY };
+      keep();
+      if (!frame) frame = requestAnimationFrame(edgeScroll);
       const target = folderAt(containerRef.current, ev.clientX, ev.clientY);
       const valid = target && !paths.some((p) => target.path === p || isInside(target.path, p));
       setDropTarget(valid ? target.key : null);
@@ -703,6 +806,10 @@ export function ProjectView() {
       }
     };
     const cleanup = () => {
+      scroller?.removeEventListener("scroll", keep);
+      cancelAnimationFrame(frame);
+      frame = 0;
+      pointer = null;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cleanup);
@@ -726,6 +833,7 @@ export function ProjectView() {
     void import("@tauri-apps/api/webview").then(({ getCurrentWebview }) =>
       getCurrentWebview()
         .onDragDropEvent((event) => {
+          if (isDraggingOut()) return;
           const p = event.payload;
           if (p.type === "leave") return setDropTarget(null);
           const { x, y } = nativeDropPoint(p.position);
@@ -863,7 +971,8 @@ export function ProjectView() {
         </div>
       )}
       <Tree<ProjectNode>
-        horizontalScroll
+        horizontalScroll={options.horizontalScroll}
+        speedSearchAbove
         aria-label="Project"
         focusContext="projectViewFocus"
         handleRef={setTreeHandle}

@@ -1,10 +1,14 @@
-use super::doc::blocking;
+use super::blocking;
+use super::pytest_fixtures::{PytestFixtureAt, PytestFixtureUsages, fixture_at, fixture_usages, rename_fixture};
+use super::python_stubs::{
+    PythonStubLinks, counterpart_candidates, match_declarations, module_name, site_packages, stub_path,
+};
 use crate::Host;
 use crate::Project;
-use crate::rpc::Dispatcher;
-use ide_core::{DocId, IdeResult, IpcPath, LanguageId, Location, Pos};
+use ide_command::command;
+use ide_core::{DocId, IdeResult, IpcPath, LanguageId, Location, Pos, RequestId, WorkspaceEdit};
 use ide_index::{ExtensionCount, FileMatch, IndexStatus, SymbolFilter, SymbolMatch};
-use ide_language::{FileReference, WebReference};
+use ide_language::{CSS_VARIABLE, FileReference, WebReference};
 use ide_workspace::file_refs::{self, PathCompletion};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -21,6 +25,18 @@ pub struct WebGoto {
 }
 
 const MAX_WEB_TARGETS: usize = 200;
+
+/// A custom property declaration (`--accent: #3b82f6`), for `var(--…)` completion and hover.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CssVariable {
+    pub name: String,
+    /// The declared value, whitespace collapsed.
+    pub value: Option<String>,
+    pub location: Location,
+}
+
+const MAX_CSS_VARIABLES: usize = 5000;
 
 /// A Python class definition and the base names written in its source. The UI builds a
 /// name → locations index from every class in the project (attached dependency roots
@@ -45,30 +61,62 @@ fn reference_roots(project: &Project) -> (PathBuf, Vec<PathBuf>) {
     (project.root.clone(), resources)
 }
 
+#[command(trust = always)]
 pub fn index_status(host: &Host, window: &str) -> IdeResult<IndexStatus> {
     Ok(host.project(window)?.index.status())
 }
 
-/// The project's file extensions, most common first.
+#[command(trust = always)]
 pub fn index_file_extensions(host: &Host, window: &str) -> IdeResult<Vec<ExtensionCount>> {
+    // Most common first.
     Ok(host.project(window)?.index.file_extensions())
 }
 
+#[command(trust = always)]
 pub async fn find_files(host: &Host, window: &str, query: String, limit: u32) -> IdeResult<Vec<FileMatch>> {
     let project = host.project(window)?;
     blocking(move || Ok(project.index.find_files(&query, limit as usize))).await
 }
 
+#[command(trust = always)]
 pub async fn find_files_named(host: &Host, window: &str, name: String) -> IdeResult<Vec<IpcPath>> {
     let project = host.project(window)?;
     blocking(move || Ok(project.index.files_named(&name).into_iter().map(Into::into).collect())).await
 }
 
+/// The files of a custom scope (`file:src//*.ts`), for the Project view's scope panes.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeFiles {
+    pub paths: Vec<IpcPath>,
+    /// More files than `limit` matched; `paths` holds the first ones.
+    pub truncated: bool,
+}
+
+#[command(trust = always)]
+pub async fn scope_files(host: &Host, window: &str, pattern: String, limit: u32) -> IdeResult<ScopeFiles> {
+    let project = host.project(window)?;
+    blocking(move || {
+        let mask = ide_search::FileMask::new(&[], &project.search_excludes())?;
+        let scope = ide_search::SearchScope::Pattern { pattern };
+        let mut files =
+            ide_search::scope_files(&project.root, &scope, &mask, None, &ide_core::CancellationToken::new())?;
+        files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let truncated = files.len() > limit as usize;
+        files.truncate(limit as usize);
+        Ok(ScopeFiles { paths: files.into_iter().map(|f| f.path.into()).collect(), truncated })
+    })
+    .await
+}
+
+/// Folders holding indexed files, for `@` references.
+#[command(trust = always)]
 pub async fn find_dirs(host: &Host, window: &str, query: String, limit: u32) -> IdeResult<Vec<FileMatch>> {
     let project = host.project(window)?;
     blocking(move || Ok(project.index.find_dirs(&query, limit as usize))).await
 }
 
+#[command(trust = always)]
 pub async fn find_symbols(
     host: &Host,
     window: &str,
@@ -80,35 +128,40 @@ pub async fn find_symbols(
     blocking(move || Ok(project.index.find_symbols(&query, filter, limit as usize))).await
 }
 
-/// Index symbols named exactly one of `names` inside `within` (an agent task's folder),
-/// at most `SYMBOLS_PER_NAME` each: every name an agent reply shows, in one lookup.
+/// Index symbols named exactly one of `names` inside `within` (an agent task's folder).
+#[command(trust = always)]
 pub async fn find_symbols_named(
     host: &Host,
     window: &str,
     names: Vec<String>,
     within: IpcPath,
 ) -> IdeResult<Vec<SymbolMatch>> {
+    // At most `SYMBOLS_PER_NAME` each: every name an agent reply shows, in one lookup.
     const SYMBOLS_PER_NAME: usize = 50;
     let project = host.project(window)?;
     blocking(move || Ok(project.index.symbols_named_any(&names, &PathBuf::from(within), SYMBOLS_PER_NAME))).await
 }
 
+#[command(trust = always)]
 pub fn mark_recent(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
     host.project(window)?.index.mark_recent(&path);
     Ok(())
 }
 
+#[command(trust = always)]
 pub fn remove_recent(host: &Host, window: &str, path: PathBuf) -> IdeResult<()> {
     host.project(window)?.index.remove_recent(&path);
     Ok(())
 }
 
 /// Recently opened files, most recent first (⌘E).
+#[command(trust = always)]
 pub fn recent_files(host: &Host, window: &str) -> IdeResult<Vec<ide_core::IpcPath>> {
     Ok(host.project(window)?.index.recent_files().into_iter().map(Into::into).collect())
 }
 
 /// The web reference at `pos` of `doc` and its targets; `None` when there is no reference.
+#[command(trust = always)]
 pub async fn web_goto(host: &Host, window: &str, doc: DocId, pos: Pos) -> IdeResult<Option<WebGoto>> {
     let project = host.project(window)?;
     let syntax = host.syntax();
@@ -145,12 +198,49 @@ pub async fn web_goto(host: &Host, window: &str, doc: DocId, pos: Pos) -> IdeRes
     .await
 }
 
-/// The file a Python import path names: `a.b.c` is `a/b/c.py(i)` or `a/b/c/__init__.py(i)`
-/// in the project or one of its content roots (an attached dependency project included);
-/// `.x` names it relative to `from`'s directory. Neither the language server (it analyses a
-/// single root) nor the definition index resolves a package segment, so ⌘B on the `a.b` of
-/// `from a.b import x` needs this.
+/// Custom properties declared in `doc` (from its current text, first) and in the project's
+/// other stylesheets (from the index, so kept up to date as files change).
+#[command(trust = always)]
+pub async fn web_css_variables(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<CssVariable>> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        let snap = project.documents.snapshot(doc)?;
+        let own = if snap.large { Vec::new() } else { syntax.web_definitions(&snap.language, &snap.text) };
+        let mut out: Vec<CssVariable> = own
+            .into_iter()
+            .filter(|t| t.kind == CSS_VARIABLE)
+            .map(|t| CssVariable {
+                name: t.name,
+                value: t.container,
+                location: Location { path: snap.path.clone(), range: t.range, uri: None },
+            })
+            .collect();
+        out.extend(
+            project
+                .index
+                .symbols_prefixed("--", CSS_VARIABLE, MAX_CSS_VARIABLES)
+                .into_iter()
+                .filter(|m| *m.path != *snap.path)
+                .map(|m| CssVariable {
+                    name: m.name,
+                    value: m.container,
+                    location: Location { path: m.path, range: m.range, uri: None },
+                }),
+        );
+        Ok(out)
+    })
+    .await
+}
+
+/// The file a Python import path (`a.b.c`, or `.x` relative to `from`) names; `None` when
+/// no project or content root has it.
+#[command(trust = always)]
 pub async fn nav_resolve_module(host: &Host, window: &str, name: String, from: IpcPath) -> IdeResult<Option<IpcPath>> {
+    // `a.b.c` is `a/b/c.py(i)` or `a/b/c/__init__.py(i)` in the project or one of its content roots
+    // (an attached dependency project included). Neither the language server (it analyses a single
+    // root) nor the definition index resolves a package segment, so ⌘B on the `a.b` of
+    // `from a.b import x` needs this.
     let project = host.project(window)?;
     blocking(move || {
         let dots = name.len() - name.trim_start_matches('.').len();
@@ -182,17 +272,19 @@ pub async fn nav_resolve_module(host: &Host, window: &str, name: String, from: I
     .await
 }
 
-/// Index definitions named `name` in the other roots `from` may navigate into (its configured
-/// dependencies and extra content roots — see `navigation_roots`): the cross-root answer when
-/// the language server cannot resolve an import into an attached dependency project. `from`'s
-/// own root is left out: the server sees it, so a name it could not resolve there is not
-/// answered by every declaration that happens to share it (any `save` for `repo.save()`).
+/// Index definitions named `name` within the roots `from` may navigate into (its own root
+/// plus its configured dependencies).
+#[command(trust = always)]
 pub async fn nav_index_definitions(
     host: &Host,
     window: &str,
     name: String,
     from: IpcPath,
 ) -> IdeResult<Vec<SymbolMatch>> {
+    // The cross-root answer when the language server cannot resolve an import into an attached
+    // dependency project. `from`'s own root is left out: the server sees it, so a name it could
+    // not resolve there is not answered by every declaration that happens to share it (any `save`
+    // for `repo.save()`).
     let project = host.project(window)?;
     blocking(move || {
         let roots = crate::project::navigation_roots(&project, &from);
@@ -207,11 +299,12 @@ pub async fn nav_index_definitions(
     .await
 }
 
-/// Every Python class in the project (attached dependency roots included) and its base
-/// names, answered from the project index: its symbols already carry the bases, and it
-/// covers content roots, so this is the whole-project answer the UI uses for inheritance
-/// gutter markers when no type-hierarchy provider exists. No file is parsed here.
+/// Every Python class in the project (attached dependency roots included) and its base names,
+/// for native inheritance gutter markers.
+#[command(trust = always)]
 pub async fn nav_inheritance(host: &Host, window: &str) -> IdeResult<Vec<ClassInheritance>> {
+    // The index covers content roots, so this is the whole-project answer when no type-hierarchy
+    // provider exists.
     let project = host.project(window)?;
     let syntax = host.syntax();
     blocking(move || {
@@ -284,6 +377,7 @@ static CLASS_BASES: std::sync::LazyLock<parking_lot::Mutex<ClassBasesCache>> =
     std::sync::LazyLock::new(Default::default);
 
 /// The existing file or directory a path written in `from` names (`href`, `url()`, a string literal).
+#[command(trust = always)]
 pub async fn fs_resolve_reference(
     host: &Host,
     window: &str,
@@ -300,6 +394,7 @@ pub async fn fs_resolve_reference(
 }
 
 /// Files and folders that continue `prefix`, a path being typed in `from`.
+#[command(trust = always)]
 pub async fn path_completions(
     host: &Host,
     window: &str,
@@ -316,6 +411,7 @@ pub async fn path_completions(
 }
 
 /// Paths in an HTML document or stylesheet that name no existing file.
+#[command(trust = always)]
 pub async fn web_unresolved_references(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<FileReference>> {
     let project = host.project(window)?;
     let syntax = host.syntax();
@@ -338,37 +434,146 @@ pub async fn web_unresolved_references(host: &Host, window: &str, doc: DocId) ->
     .await
 }
 
-/// Commands of this module the remote server answers.
-pub(crate) fn register(d: &mut Dispatcher) {
-    d.add("index_status", |c| async move { index_status(&c.host, &c.window) });
-    d.add("index_file_extensions", |c| async move { index_file_extensions(&c.host, &c.window) });
-    d.add("find_files", |c| async move { find_files(&c.host, &c.window, c.arg("query")?, c.arg("limit")?).await });
-    d.add("find_files_named", |c| async move { find_files_named(&c.host, &c.window, c.arg("name")?).await });
-    d.add("find_dirs", |c| async move { find_dirs(&c.host, &c.window, c.arg("query")?, c.arg("limit")?).await });
-    d.add("find_symbols", |c| async move {
-        find_symbols(&c.host, &c.window, c.arg("query")?, c.arg("filter")?, c.arg("limit")?).await
-    });
-    d.add("find_symbols_named", |c| async move {
-        find_symbols_named(&c.host, &c.window, c.arg("names")?, c.arg("within")?).await
-    });
-    d.add("mark_recent", |c| async move { mark_recent(&c.host, &c.window, c.arg("path")?) });
-    d.add("remove_recent", |c| async move { remove_recent(&c.host, &c.window, c.arg("path")?) });
-    d.add("recent_files", |c| async move { recent_files(&c.host, &c.window) });
-    d.add("web_goto", |c| async move { web_goto(&c.host, &c.window, c.arg("doc")?, c.arg("pos")?).await });
-    d.add("nav_resolve_module", |c| async move {
-        nav_resolve_module(&c.host, &c.window, c.arg("name")?, c.arg("from")?).await
-    });
-    d.add("nav_index_definitions", |c| async move {
-        nav_index_definitions(&c.host, &c.window, c.arg("name")?, c.arg("from")?).await
-    });
-    d.add("nav_inheritance", |c| async move { nav_inheritance(&c.host, &c.window).await });
-    d.add("fs_resolve_reference", |c| async move {
-        fs_resolve_reference(&c.host, &c.window, c.arg("from")?, c.arg("value")?).await
-    });
-    d.add("path_completions", |c| async move {
-        path_completions(&c.host, &c.window, c.arg("from")?, c.arg("prefix")?).await
-    });
-    d.add("web_unresolved_references", |c| async move {
-        web_unresolved_references(&c.host, &c.window, c.arg("doc")?).await
-    });
+/// The stub (`.pyi`) of a Python document, or the implementation of a stub, and the
+/// functions and classes declared in both: PyCharm's stub gutter markers.
+#[command(trust = always)]
+pub async fn nav_python_stubs(host: &Host, window: &str, doc: DocId) -> IdeResult<PythonStubLinks> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        let snap = project.documents.snapshot(doc)?;
+        if snap.large {
+            return Ok(PythonStubLinks::default());
+        }
+        let path = PathBuf::from(snap.path.clone());
+        // Modules are found in the project's Python roots and its virtualenv's site-packages.
+        let mut search = super::python::paths(&project);
+        let settings = project.settings.effective();
+        if let Some(venv) =
+            ide_sdk::apply::python_interpreter(&project.root, &settings).and_then(|p| ide_sdk::venv_of(&p))
+        {
+            search.extend(site_packages(&venv));
+        }
+        let module = module_name(&path, &search);
+        let candidates = counterpart_candidates(&path, &stub_path(&project.root), module.as_deref(), &search);
+        let watched = candidates.iter().cloned().map(IpcPath::from).collect();
+        let Some(counterpart) = candidates.into_iter().find(|p| project.documents.text_of(p).is_some() || p.is_file())
+        else {
+            return Ok(PythonStubLinks { candidates: watched, ..Default::default() });
+        };
+        // A counterpart too large to parse still opens; it just gets no markers.
+        let other = match project.documents.text_of(&counterpart) {
+            Some(text) => Some(text).filter(|t| t.len() as u64 <= ide_vfs::LARGE_FILE_THRESHOLD),
+            None => std::fs::metadata(&counterpart)
+                .is_ok_and(|m| m.len() <= ide_vfs::LARGE_FILE_THRESHOLD)
+                .then(|| project.text_of(&counterpart))
+                .transpose()?,
+        };
+        let links = other
+            .map(|other| {
+                match_declarations(&syntax.outline(&snap.language, &snap.text), &syntax.outline(&snap.language, &other))
+            })
+            .unwrap_or_default();
+        Ok(PythonStubLinks { counterpart: Some(IpcPath::from(counterpart)), links, candidates: watched })
+    })
+    .await
 }
+
+/// pytest fixtures at `pos` of a Python document: the definition pytest uses for the fixture
+/// named there (a test's parameter, a `usefixtures` / `getfixturevalue` string), and the
+/// fixtures visible where a fixture name goes, for completion.
+#[command(trust = always)]
+pub async fn nav_pytest_fixtures(host: &Host, window: &str, doc: DocId, pos: Pos) -> IdeResult<PytestFixtureAt> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    blocking(move || {
+        let snap = project.documents.snapshot(doc)?;
+        if snap.large || snap.language.as_str() != "python" {
+            return Ok(Default::default());
+        }
+        Ok(fixture_at(&project, &syntax, &snap.path, &snap.text, pos))
+    })
+    .await
+}
+
+/// Find Usages of the pytest fixture at `pos` (its definition, or a place asking for it): every
+/// test and fixture parameter, `usefixtures` and `getfixturevalue` string that gets it.
+/// None when `pos` names no fixture. Cancellable.
+#[command(trust = always)]
+pub async fn nav_pytest_fixture_usages(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    pos: Pos,
+    request: RequestId,
+) -> IdeResult<Option<PytestFixtureUsages>> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    let token = host.begin_request(request);
+    let result = blocking(move || {
+        let snap = project.documents.snapshot(doc)?;
+        if snap.large || snap.language.as_str() != "python" {
+            return Ok(None);
+        }
+        fixture_usages(&project, &syntax, &snap.path, &snap.text, pos, &|| token.is_cancelled())
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+/// Rename of the pytest fixture at `pos`: its definition, every place that gets it and the
+/// uses of those parameters in their functions. Cancellable.
+#[command(trust = always)]
+pub async fn nav_pytest_fixture_rename(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    pos: Pos,
+    new_name: String,
+    request: RequestId,
+) -> IdeResult<WorkspaceEdit> {
+    let project = host.project(window)?;
+    let syntax = host.syntax();
+    let token = host.begin_request(request);
+    let result = blocking(move || {
+        let snap = project.documents.snapshot(doc)?;
+        let mut edit =
+            rename_fixture(&project, &syntax, &snap.path, &snap.text, pos, &new_name, &|| token.is_cancelled())?;
+        if token.is_cancelled() {
+            return Err(ide_core::IdeError::cancelled());
+        }
+        project.documents.prepare_workspace_edit(&mut edit)?;
+        Ok(edit)
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+ide_command::domain!(
+    nav:
+    find_dirs,
+    find_files,
+    find_files_named,
+    find_symbols,
+    find_symbols_named,
+    fs_resolve_reference,
+    index_file_extensions,
+    index_status,
+    mark_recent,
+    nav_index_definitions,
+    nav_inheritance,
+    nav_pytest_fixture_rename,
+    nav_pytest_fixture_usages,
+    nav_pytest_fixtures,
+    nav_python_stubs,
+    nav_resolve_module,
+    path_completions,
+    recent_files,
+    remove_recent,
+    scope_files,
+    web_css_variables,
+    web_goto,
+    web_unresolved_references,
+);
