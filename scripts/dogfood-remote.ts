@@ -17,7 +17,9 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
-export const APP_IDENTIFIER = "ai.l0ng.openidea";
+// IBLOpenIdea fork: the desktop app keeps its settings (SSH remotes included) under the fork's
+// identifier, as `src-tauri/tauri.conf.json` and `ide_host::data_dirs` do.
+export const APP_IDENTIFIER = "it.innobitlab.iblopenidea";
 export const PROBE_MARK = "__OPENIDEA_DOGFOOD_PROBE__";
 export const BIN_MARK = "__OPENIDEA_DOGFOOD_BIN__:";
 export const DOGFOOD_MARKER_FILE = ".dogfood-build-id";

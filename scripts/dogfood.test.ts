@@ -95,15 +95,16 @@ describe("dogfood local and all", () => {
     expect(Date.now() - started).toBeLessThan(3_000);
   });
 
-  it("keeps the vanilla app identifier so settings, MCP, Skills and agent sessions are shared, without updates", () => {
+  // IBLOpenIdea fork: the dogfood app shares the fork's identifier (not upstream's ai.l0ng.openidea).
+  it("keeps the IBLOpenIdea app identifier so settings, MCP, Skills and agent sessions are shared, without updates", () => {
     const baseConfig = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8")) as {
       identifier: string;
     };
     const override = dogfoodTauriConfig(DEFAULT_DOGFOOD_APP_NAME, ["../target/dogfood-icons/dogfood.icns"]);
-    expect(baseConfig.identifier).toBe("ai.l0ng.openidea");
+    expect(baseConfig.identifier).toBe("it.innobitlab.iblopenidea");
     expect("identifier" in override).toBe(false);
     expect(override).toEqual({
-      productName: "openidea_dogfood",
+      productName: "iblopenidea_dogfood",
       bundle: {
         createUpdaterArtifacts: false,
         icon: ["../target/dogfood-icons/dogfood.icns"],
@@ -146,20 +147,31 @@ describe("dogfood local and all", () => {
     });
   });
 
-  it("keeps the dogfood source SVGs geometrically identical to the vanilla icons in grey", () => {
+  // IBLOpenIdea fork: the dogfood icons are the fork's mark in grey (one grey per fork colour).
+  it("keeps the dogfood source SVGs geometrically identical to the IBLOpenIdea icons in grey", () => {
     const sourceDir = join(root, "src-tauri", "icons", "source");
-    for (const [vanillaName, dogfoodName] of [
+    const greys = [
+      ["#EAE7E0", "#E6E7E9"],
+      ["#F89820", "#8A8D94"],
+      ["#E65C00", "#787B82"],
+      ["#5382A1", "#62656C"],
+      ["#FFB340", "#A3A6AD"],
+      ["#0E151C", "#1B1C1E"],
+      ["#F8FAFC", "#F1F2F4"],
+      ["#38BDF8", "#B4B7BD"],
+    ] as const;
+    for (const [brandName, dogfoodName] of [
       ["openidea.svg", "openidea-dogfood.svg"],
       ["openidea-windows.svg", "openidea-dogfood-windows.svg"],
     ] as const) {
-      const vanilla = readFileSync(join(sourceDir, vanillaName), "utf8");
+      const brand = readFileSync(join(sourceDir, brandName), "utf8");
       const dogfood = readFileSync(join(sourceDir, dogfoodName), "utf8");
-      expect(dogfood).not.toContain("#D9582C");
-      const recolored = vanilla
-        .replaceAll('aria-label="OpenIDEA"', 'aria-label="OpenIDEA Dogfood"')
-        .replaceAll("#EAE7E0", "#E6E7E9")
-        .replaceAll("#D9582C", "#787B82")
-        .replaceAll("#1B1A1A", "#1B1C1E");
+      for (const [colour] of greys) expect(dogfood).not.toContain(colour);
+      const recolored = greys.reduce(
+        (svg, [colour, grey]) => svg.replaceAll(colour, grey),
+        brand.replaceAll('aria-label="IBLOpenIdea"', 'aria-label="IBLOpenIdea Dogfood"'),
+      );
+      expect(recolored.match(/#[0-9A-Fa-f]{6}/g)?.every((c) => greys.some(([, grey]) => grey === c))).toBe(true);
       expect(dogfood).toBe(recolored);
     }
   });
