@@ -1,7 +1,12 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentConfigOption } from "@/bindings";
 import { ConfigPickers, configPickerOptions } from "./ConfigPickers";
+import { useAgents } from "./store";
+
+beforeEach(() => {
+  useAgents.setState({ pinnedModels: [] });
+});
 
 const config = (values: AgentConfigOption["values"], category = "model"): AgentConfigOption => ({
   id: "model",
@@ -46,6 +51,26 @@ describe("configPickerOptions", () => {
       { value: "a/One", label: "Custom", detail: "Description" },
     ]);
   });
+  it("places pinned models in a top Pinned section and prepends usageMultiplier to detail", () => {
+    const options = configPickerOptions(
+      config([
+        { value: "gpt-6-sol", name: "GPT-6 Sol", description: "Medium cost", usageMultiplier: "1x" },
+        {
+          value: "gemini-4-carbon",
+          name: "Gemini 4 Carbon",
+          description: "Powerful · Medium cost",
+          usageMultiplier: "1x",
+        },
+      ]),
+      ["gemini-4-carbon"],
+    );
+    expect(options).toEqual([
+      { value: "__pinned__", label: "Pinned", section: true },
+      { value: "gemini-4-carbon", label: "Gemini 4 Carbon", detail: "1x · Powerful · Medium cost", keywords: "" },
+      { value: "__models__", label: "Models", section: true },
+      { value: "gpt-6-sol", label: "GPT-6 Sol", detail: "1x · Medium cost", keywords: "" },
+    ]);
+  });
 });
 
 it("shows Cursor approvals separately from its execution mode and sends the choice", () => {
@@ -78,10 +103,268 @@ it("shows Cursor approvals separately from its execution mode and sends the choi
   expect(onChange).toHaveBeenCalledWith("openidea.cursor.approval", "bypass");
 });
 
+it("shows Allow All as a switch and sends on/off values", () => {
+  const onChange = vi.fn();
+  render(
+    <ConfigPickers
+      config={[
+        {
+          id: "allow_all",
+          name: "Allow All",
+          category: "permissions",
+          description: null,
+          current: "off",
+          via: "option",
+          values: [value("on", "On"), value("off", "Off")],
+        },
+      ]}
+      onChange={onChange}
+    />,
+  );
+  fireEvent.click(screen.getByRole("switch", { name: "Allow All" }));
+  expect(onChange).toHaveBeenCalledExactlyOnceWith("allow_all", "on");
+});
+
+it("shows Allow All inside the mode popup when both options exist", () => {
+  const onChange = vi.fn();
+  render(
+    <ConfigPickers
+      config={[
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          description: null,
+          current: "agent",
+          via: "option",
+          values: [value("agent", "Agent"), value("plan", "Plan"), value("autopilot", "Autopilot")],
+        },
+        {
+          id: "allow_all",
+          name: "Allow All",
+          category: "permissions",
+          description: null,
+          current: "off",
+          via: "option",
+          values: [value("on", "On"), value("off", "Off")],
+        },
+      ]}
+      onChange={onChange}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Mode" }));
+  fireEvent.click(screen.getByRole("option", { name: "Plan" }));
+  expect(onChange).toHaveBeenNthCalledWith(1, "mode", "plan");
+  fireEvent.click(screen.getByRole("button", { name: "Mode" }));
+  fireEvent.click(screen.getByRole("switch", { name: "Allow All" }));
+  expect(onChange).toHaveBeenNthCalledWith(2, "allow_all", "on");
+});
+
+it("shows Codex's collaboration mode next to its approval mode and sends Plan", () => {
+  const onChange = vi.fn();
+  render(
+    <ConfigPickers
+      config={[
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          description: null,
+          current: "workspace-write",
+          via: "option",
+          values: [value("read-only", "Read-only"), value("workspace-write", "Workspace access")],
+        },
+        {
+          id: "collaboration_mode",
+          name: "Collaboration mode",
+          category: "collaboration_mode",
+          description: null,
+          current: "default",
+          via: "option",
+          values: [value("default", "Default"), value("plan", "Plan")],
+        },
+      ]}
+      onChange={onChange}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Collaboration mode" })).toHaveTextContent("Default");
+  fireEvent.click(screen.getByRole("button", { name: "Collaboration mode" }));
+  fireEvent.click(screen.getByRole("option", { name: "Plan" }));
+  expect(onChange).toHaveBeenCalledExactlyOnceWith("collaboration_mode", "plan");
+});
+
 it("sends the complete nested model id through ConfigPickers", () => {
   const onChange = vi.fn();
   render(<ConfigPickers config={[config([value("9router/cmc/Beam")])]} onChange={onChange} />);
   fireEvent.click(screen.getByRole("button", { name: "Model" }));
   fireEvent.click(screen.getByRole("option", { name: "Beamcmc/Beam" }));
   expect(onChange).toHaveBeenCalledExactlyOnceWith("model", "9router/cmc/Beam");
+});
+
+it("edits secondary settings from the compact popup and restores focus when dismissed", () => {
+  const approval: AgentConfigOption = {
+    id: "approvals",
+    name: "Approvals",
+    category: "approval",
+    description: null,
+    current: "ask",
+    via: "option",
+    values: [value("ask", "Ask first"), value("bypass", "Bypass approvals")],
+  };
+  const onChange = vi.fn();
+  render(<ConfigPickers config={[approval]} values={{ approvals: "bypass" }} onChange={onChange} />);
+  const trigger = screen.getByRole("button", { name: "Agent settings" });
+  trigger.focus();
+  fireEvent.click(trigger);
+  const dialog = screen.getByRole("dialog", { name: "Agent settings" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Approvals" }));
+  fireEvent.click(screen.getByRole("option", { name: "Ask first" }));
+  expect(onChange).toHaveBeenCalledExactlyOnceWith("approvals", "ask");
+  expect(dialog).toBeInTheDocument();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: "Agent settings" })).not.toBeInTheDocument();
+  expect(trigger).toHaveFocus();
+});
+
+describe("model and effort button", () => {
+  const copilotConfig = (effortLevels: string[] | null = ["low", "medium", "high", "xhigh"]): AgentConfigOption[] => [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      description: null,
+      current: "claude-sonnet-5.5",
+      via: "option",
+      values: [value("claude-sonnet-5.5", "Claude Sonnet 5.5", "1x"), value("gpt-6-sol", "GPT-6 Sol", "1x")],
+    },
+    ...(effortLevels
+      ? [
+          {
+            id: "reasoning_effort",
+            name: "Reasoning Effort",
+            category: "thought_level",
+            description: null,
+            current: "medium",
+            via: "option" as const,
+            values: effortLevels.map((lvl) => value(lvl, lvl === "xhigh" ? "XHigh" : lvl)),
+          },
+        ]
+      : []),
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      description: null,
+      current: "https://agentclientprotocol.com/protocol/session-modes#agent",
+      via: "option",
+      values: [
+        value("https://agentclientprotocol.com/protocol/session-modes#agent", "Agent"),
+        value("https://agentclientprotocol.com/protocol/session-modes#plan", "Plan"),
+      ],
+    },
+    {
+      id: "allow_all",
+      name: "Allow All",
+      category: "permissions",
+      description: null,
+      current: "on",
+      via: "option",
+      values: [value("on", "On"), value("off", "Off")],
+    },
+  ];
+
+  it("shows the effort as its own picker beside the model, and the mode with Allow All", () => {
+    const onChange = vi.fn();
+    render(<ConfigPickers config={copilotConfig()} onChange={onChange} />);
+    expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent("Claude Sonnet 5.5");
+    expect(screen.getByRole("button", { name: "Mode" })).toHaveTextContent("AgentAllow All");
+    const effort = screen.getByRole("button", { name: "Reasoning Effort" });
+    expect(effort).toHaveTextContent("medium");
+    fireEvent.click(effort);
+    fireEvent.click(screen.getByRole("option", { name: "XHigh" }));
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("reasoning_effort", "xhigh");
+  });
+
+  it("tucks Fast into the model popup", () => {
+    const config = [
+      ...copilotConfig().filter((o) => o.category !== "thought_level"),
+      {
+        id: "fast",
+        name: "Fast",
+        category: "model_config",
+        description: null,
+        current: "false",
+        via: "option" as const,
+        values: [value("false", "Off"), value("true", "On")],
+      },
+    ];
+    render(<ConfigPickers config={config} onChange={vi.fn()} />);
+    expect(screen.queryByRole("switch", { name: "Fast" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    const dialog = screen.getByRole("dialog", { name: "Model" });
+    expect(within(dialog).getByRole("switch", { name: "Fast" })).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("lists models by name in one page, with context size, cost and pinning", () => {
+    const onChange = vi.fn();
+    const cfg = copilotConfig().map((o) =>
+      o.id === "model"
+        ? {
+            ...o,
+            values: o.values.map((v) =>
+              v.value === "claude-sonnet-5.5" ? { ...v, costCategory: "medium", description: "Balanced" } : v,
+            ),
+          }
+        : o,
+    );
+    cfg.push({
+      id: "contextTier",
+      name: "Context Size",
+      category: "model_config",
+      description: null,
+      current: "long_context",
+      defaultValue: "default",
+      via: "option",
+      values: [value("default", "200K"), value("long_context", "1M")],
+    });
+    render(<ConfigPickers config={cfg} onChange={onChange} />);
+    expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent("Claude Sonnet 5.51M");
+
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    const dialog = screen.getByRole("dialog", { name: "Model" });
+    expect(within(dialog).queryByText("Balanced")).not.toBeInTheDocument();
+    expect(within(dialog).getByText("Medium cost")).toBeVisible();
+
+    const contextGroup = within(dialog).getByRole("radiogroup", { name: "Context Size" });
+    expect(within(contextGroup).getByRole("radio", { name: "1M" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(within(contextGroup).getByRole("radio", { name: "200K" }));
+    expect(onChange).toHaveBeenCalledWith("contextTier", "default");
+
+    fireEvent.click(within(dialog).getAllByRole("button", { name: "Pin model" })[0]!);
+    const listbox = within(dialog).getByRole("listbox", { name: "Model" });
+    expect(within(listbox).getByText("Pinned")).toBeVisible();
+    expect(within(listbox).getByText("Models")).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole("option", { name: /GPT-6 Sol/ }));
+    expect(onChange).toHaveBeenCalledWith("model", "gpt-6-sol");
+    expect(screen.queryByRole("dialog", { name: "Model" })).not.toBeInTheDocument();
+  });
+
+  it("filters the model list and picks the highlighted model with the keyboard", () => {
+    const onChange = vi.fn();
+    render(<ConfigPickers config={copilotConfig()} onChange={onChange} />);
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    const search = screen.getByPlaceholderText("Search…");
+    expect(search).toHaveFocus();
+    fireEvent.change(search, { target: { value: "sol" } });
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onChange).toHaveBeenLastCalledWith("model", "gpt-6-sol");
+  });
+
+  it("keeps a plain model picker when the agent has no effort option", () => {
+    render(<ConfigPickers config={copilotConfig(null)} onChange={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-haspopup", "listbox");
+  });
 });

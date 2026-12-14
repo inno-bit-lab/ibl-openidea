@@ -11,8 +11,8 @@
  * optionally with modifiers (`Alt+Button4`); they are single strokes.
  */
 import { create } from "zustand";
-import { getAction, isActionKeyEnabled, executeAction } from "./actions";
-import { getContext } from "./context";
+import { executeAction, executeActionFrom, getAction, isActionKeyEnabled } from "./actions";
+import { evaluateWhen, getContext } from "./context";
 import { intellijMacos } from "./keymaps/intellij-macos";
 import { intellijWindows } from "./keymaps/intellij-windows";
 import { eclipseMacos } from "./keymaps/eclipse-macos";
@@ -21,6 +21,7 @@ import { vscodeMacos } from "./keymaps/vscode-macos";
 import { vscodeWindows } from "./keymaps/vscode-windows";
 import { usePlatform } from "./platformInfo";
 import { isImeKey } from "./ime";
+import { isPageSwipe, PAGE_SWIPE_EVENT } from "./pageSwipe";
 
 export type Keymap = Record<string, string[]>;
 
@@ -70,9 +71,11 @@ interface KeymapState {
   preset: string;
   /** User overrides: action id → bindings (empty array removes defaults). */
   overrides: Keymap;
+  /** Extensions' default bindings (plugins), below the preset. */
+  extensions: Keymap;
 }
 
-export const useKeymap = create<KeymapState>(() => ({ preset: defaultPreset(), overrides: {} }));
+export const useKeymap = create<KeymapState>(() => ({ preset: defaultPreset(), overrides: {}, extensions: {} }));
 
 const MOUSE_KEY_RE = /^Button(\d+)$/i;
 
@@ -116,6 +119,9 @@ export function isValidBinding(binding: unknown): binding is string {
   const b = binding.trim();
   if (parseDoubleModifier(b)) return true;
   const strokes = b.split(/\s+/);
+  if (strokes.some((s) => /swipe(left|right)$/i.test(s))) {
+    return strokes.length === 1 && /^swipe(left|right)$/i.test(b);
+  }
   return strokes.length >= 1 && strokes.length <= 2 && strokes.every((s) => STROKE_RE.test(s));
 }
 
@@ -189,15 +195,79 @@ export function suspendKeyboardDispatch(): () => void {
 }
 
 export function bindingsFor(actionId: string): string[] {
-  const { preset, overrides } = useKeymap.getState();
-  return overrides[actionId] ?? PRESETS[preset]?.[actionId] ?? [];
+  const { preset, overrides, extensions } = useKeymap.getState();
+  return overrides[actionId] ?? PRESETS[preset]?.[actionId] ?? usableExtensionBindings(extensions)[actionId] ?? [];
 }
+
+let bindingsCache: {
+  preset: string;
+  overrides: Keymap;
+  extensions: Keymap;
+  pairs: Array<[string, string]>;
+} | null = null;
 
 /** Every (binding, actionId) pair of the effective keymap. */
 export function effectiveBindings(): Array<[string, string]> {
+  const { preset, overrides, extensions } = useKeymap.getState();
+  // The dispatcher asks for these on every keystroke; merging and normalizing
+  // the whole keymap each time costs more than handling the key. The store
+  // replaces `overrides` / `extensions` wholesale, so identity tracks changes.
+  if (
+    bindingsCache?.preset === preset &&
+    bindingsCache.overrides === overrides &&
+    bindingsCache.extensions === extensions
+  )
+    return bindingsCache.pairs;
+  const merged: Keymap = { ...usableExtensionBindings(extensions), ...PRESETS[preset], ...overrides };
+  const pairs = Object.entries(merged).flatMap(([id, keys]) =>
+    keys.map((k) => [normalizeBinding(k), id] as [string, string]),
+  );
+  bindingsCache = { preset, overrides, extensions, pairs };
+  return pairs;
+}
+
+let extensionCache: { source: Keymap; preset: string; overrides: Keymap; usable: Keymap } | null = null;
+
+/**
+ * Plugin default bindings that stay: those of actions the preset and the
+ * user leave unbound, on keystrokes nothing else uses (the IDE's own
+ * shortcuts always win).
+ */
+function usableExtensionBindings(extensions: Keymap | undefined = {}): Keymap {
   const { preset, overrides } = useKeymap.getState();
-  const merged: Keymap = { ...PRESETS[preset], ...overrides };
-  return Object.entries(merged).flatMap(([id, keys]) => keys.map((k) => [normalizeBinding(k), id] as [string, string]));
+  if (
+    extensionCache?.source === extensions &&
+    extensionCache.preset === preset &&
+    extensionCache.overrides === overrides
+  )
+    return extensionCache.usable;
+  const builtIn: Keymap = { ...PRESETS[preset], ...overrides };
+  const taken = new Set(Object.values(builtIn).flatMap((keys) => keys.map(normalizeBinding)));
+  const usable: Keymap = {};
+  for (const [id, keys] of Object.entries(extensions)) {
+    if (id in builtIn) continue;
+    const free = keys.filter((k) => !taken.has(normalizeBinding(k)));
+    for (const k of free) taken.add(normalizeBinding(k));
+    if (free.length) usable[id] = free;
+  }
+  extensionCache = { source: extensions, preset, overrides, usable };
+  return usable;
+}
+
+/**
+ * Default bindings contributed by an extension (a plugin's `keymaps`), below
+ * the preset and the user's: dropped when the keystroke is already taken.
+ * Returns a disposer.
+ */
+export function registerExtensionBindings(actionId: string, bindings: string[]): () => void {
+  const valid = bindings.filter(isValidBinding);
+  useKeymap.setState((s) => ({ extensions: { ...(s.extensions ?? {}), [actionId]: valid } }));
+  return () =>
+    useKeymap.setState((s) => {
+      if (s.extensions?.[actionId] !== valid) return s;
+      const { [actionId]: _, ...rest } = s.extensions ?? {};
+      return { extensions: rest };
+    });
 }
 
 const MOD_ORDER = MODIFIERS;
@@ -214,6 +284,8 @@ export function normalizeBinding(binding: string): string {
       const key = parts.pop()!;
       const mods = MOD_ORDER.filter((m) => parts.some((p) => p.toLowerCase() === m.toLowerCase()));
       const mouse = MOUSE_KEY_RE.exec(key);
+      const swipe = /^swipe(left|right)$/i.exec(key);
+      if (swipe) return `Swipe${swipe[1]!.toLowerCase() === "left" ? "Left" : "Right"}`;
       return [...mods, mouse ? `Button${mouse[1]}` : key.length === 1 ? key.toUpperCase() : key].join("+");
     })
     .join(" ");
@@ -341,7 +413,7 @@ export function formatBinding(binding: string, mac = isMacHost()): string {
 
 /** The first keyboard binding of an action: what menus and tooltips show. */
 export function primaryKeyBinding(actionId: string): string | undefined {
-  return bindingsFor(actionId).find((b) => !isMouseBinding(b));
+  return bindingsFor(actionId).find((b) => !isMouseBinding(b) && !isPageSwipe(b));
 }
 
 export function shortcutLabel(actionId: string): string | undefined {
@@ -402,21 +474,112 @@ export function isAltGrTyping(
 function runIfEnabled(id: string): boolean {
   const action = getAction(id);
   if (!action || !isActionKeyEnabled(action)) return false;
-  void executeAction(id);
+  void executeActionFrom("keyboard", id);
   return true;
 }
 
 /** Run a configured mouse binding; editors prepare the clicked caret and focus first. */
-export function dispatchMouseShortcut(e: MouseEvent, prepare?: () => boolean): boolean {
+export function dispatchMouseShortcut(e: MouseEvent, prepare?: (id: string) => boolean, arg?: unknown): boolean {
   if (suspended > 0) return false;
   const stroke = mouseStrokeOf(e);
   if (!stroke) return false;
   const ids = effectiveBindings()
     .filter(([b]) => b === stroke)
     .map(([, id]) => id);
-  if (!ids.length || (prepare && !prepare())) return false;
-  for (const id of ids.reverse()) if (runIfEnabled(id)) return true;
+  for (const id of ids.reverse()) {
+    const action = getAction(id);
+    if (!action || !isActionKeyEnabled(action)) continue;
+    if (prepare && !prepare(id)) return false;
+    void executeAction(id, arg);
+    return true;
+  }
   return false;
+}
+
+/**
+ * Actions a shortcut passed on by a plugin's frame may run (`dispatchForwardedKey`) when the plugin
+ * does not hold `ide.commands`: saving, closing the editor tab, settings, and those that only move
+ * the caret or focus, or show a popup or tool window. The frame's page may send any key at any time,
+ * so nothing that runs, changes or sends something is listed: not themes, schemes, zoom or
+ * bookmarks, nor opening, merging or closing windows and tabs, nor the terminal (showing it starts
+ * a shell). Exact ids, never prefixes; a test checks that each one is still registered.
+ */
+export const FORWARDABLE_ACTIONS: ReadonlySet<string> = new Set([
+  "file.save",
+  "file.settings",
+  "editor.closeTab",
+  "navigate.back",
+  "navigate.forward",
+  "navigate.lastEditLocation",
+  "navigate.nextEditLocation",
+  "navigate.gotoLine",
+  "navigate.gotoClass",
+  "navigate.gotoFile",
+  "navigate.gotoSymbol",
+  "navigate.searchEverywhere",
+  "navigate.findAction",
+  "navigate.searchText",
+  "navigate.recentFiles",
+  "navigate.recentLocations",
+  "navigate.switcher",
+  "navigate.switcherBack",
+  "navigate.fileStructure",
+  "navigate.navigationBar",
+  "navigate.selectIn",
+  "navigate.selectInProjectView",
+  "navigate.showFilePath",
+  "navigate.showBookmarks",
+  ...Array.from({ length: 10 }, (_, d) => `navigate.gotoBookmark${d}`),
+  "navigate.declaration",
+  "navigate.typeDeclaration",
+  "navigate.implementation",
+  "navigate.superMethod",
+  "navigate.callHierarchy",
+  "navigate.typeHierarchy",
+  "navigate.nextError",
+  "navigate.prevError",
+  "navigate.nextMethod",
+  "navigate.previousMethod",
+  "navigate.nextOccurrence",
+  "navigate.prevOccurrence",
+  "navigate.nextHighlightedUsage",
+  "navigate.prevHighlightedUsage",
+  "toolwindow.project",
+  "toolwindow.structure",
+  "toolwindow.problems",
+  "toolwindow.find",
+  "toolwindow.bookmarks",
+  "toolwindow.git",
+  "toolwindow.commit",
+  "toolwindow.run",
+  "toolwindow.debug",
+  "toolwindow.hideActive",
+  "toolwindow.hideAll",
+  "toolwindow.jumpToLast",
+  "toolwindow.focusEditor",
+  "toolwindow.maximize",
+  "toolwindow.resizeUp",
+  "toolwindow.resizeDown",
+  "toolwindow.resizeLeft",
+  "toolwindow.resizeRight",
+  "window.next",
+  "window.previous",
+  "window.nextTab",
+  "window.previousTab",
+]);
+
+const restrictedKeys = new WeakSet<Event>();
+
+/**
+ * Dispatches on `target` a shortcut that a plugin's sandboxed frame says was pressed in it and left
+ * alone, for the keymap. The page can post one at any time, so unless the plugin may run any IDE
+ * action (`anyAction`: it holds `ide.commands`), the keymap runs only `FORWARDABLE_ACTIONS` from it,
+ * and it neither starts nor finishes a chord and takes no part in a double-modifier gesture.
+ */
+export function dispatchForwardedKey(target: EventTarget, init: KeyboardEventInit, anyAction = false): void {
+  const e = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+  if (!anyAction) restrictedKeys.add(e);
+  target.dispatchEvent(e);
 }
 
 /**
@@ -472,7 +635,7 @@ export function installKeyboardDispatcher(
       e.preventDefault();
       e.stopPropagation();
       tap.keyUsed = true;
-      void executeAction(id);
+      void executeActionFrom("keyboard", id);
       return true;
     }
     return false;
@@ -484,9 +647,11 @@ export function installKeyboardDispatcher(
       resetTap();
       return;
     }
+    const restricted = restrictedKeys.has(e);
+    if (restricted) reset();
     const modifier = KEY_MODIFIER[e.key];
-    if (modifier) return onModifierDown(e, modifier);
-    if (runHeldGesture(e)) return reset();
+    if (modifier) return restricted ? undefined : onModifierDown(e, modifier);
+    if (!restricted && runHeldGesture(e)) return reset();
     resetTap();
     otherKeyAt = e.key === "Escape" || e.key === "Tab" ? -Infinity : now();
     if (isImeKey(e)) return;
@@ -496,7 +661,12 @@ export function installKeyboardDispatcher(
     if (!chord) {
       if (isAltGrTyping(e)) return;
       const hasCommandMod = e.metaKey || e.ctrlKey || e.altKey;
-      if (!hasCommandMod && isPlainTextField(e.target) && !/^(Shift\+)?(F\d{1,2}|Escape)$/.test(stroke)) return;
+      if (isPlainTextField(e.target)) {
+        // Native deletion stays in the field; Shift bindings and terminal keys keep their own routing.
+        if ((e.key === "Backspace" || e.key === "Delete") && !e.shiftKey && !(e.target as Element).closest?.(".xterm"))
+          return;
+        if (!hasCommandMod && !/^(Shift\+)?(F\d{1,2}|Escape)$/.test(stroke)) return;
+      }
       if (isClaimed(e, stroke)) return;
     }
 
@@ -514,18 +684,35 @@ export function installKeyboardDispatcher(
       : physicalSeq.replace(/Numpad(Add|Subtract|Multiply|Divide)/g, (key) => keypadAliases[key]!);
     const ctx = getContext();
     const exact = bindings.filter(([b]) => b === seq).map(([, id]) => id);
-    // Later presets/overrides win; the first enabled match runs.
-    for (const id of exact.reverse()) {
+    // Later presets/overrides win; the first enabled match runs. When several
+    // actions share the sequence, a binding whose `keyWhen` matches the current
+    // context runs before one without it: the context-specific claim beats the
+    // context-free one at equal specificity, so Eclipse's Alt+Shift+R renames
+    // in the project view instead of reaching the Git log's Edit Commit
+    // Message. An unmatching `keyWhen` fails the enablement check below, and
+    // when no `keyWhen` matches, the preset/override order decides as before.
+    const keyWhenMatches = (id: string) => {
       const action = getAction(id);
-      if (action && isActionKeyEnabled(action, ctx)) {
+      return !!action?.keyWhen && evaluateWhen(action.keyWhen, ctx);
+    };
+    const ordered = exact.reverse();
+    const preferred: string[] = [];
+    const fallback: string[] = [];
+    for (const id of ordered) {
+      if (keyWhenMatches(id)) preferred.push(id);
+      else fallback.push(id);
+    }
+    for (const id of [...preferred, ...fallback]) {
+      const action = getAction(id);
+      if (action && isActionKeyEnabled(action, ctx) && (!restricted || FORWARDABLE_ACTIONS.has(id))) {
         e.preventDefault();
         e.stopPropagation();
         reset();
-        void executeAction(id);
+        void executeActionFrom("keyboard", id);
         return;
       }
     }
-    if (bindings.some(([b]) => b.startsWith(seq + " "))) {
+    if (!restricted && bindings.some(([b]) => b.startsWith(seq + " "))) {
       e.preventDefault();
       e.stopPropagation();
       pending.push(stroke);
@@ -562,7 +749,10 @@ export function installKeyboardDispatcher(
   const onMouseDown = (e: MouseEvent) => {
     // Shift+click (extend a selection) is not half of a double Shift.
     resetTap();
-    if (suspended > 0) return;
+    if (suspended > 0) {
+      reset();
+      return;
+    }
     const stroke = mouseStrokeOf(e);
     if (!stroke) return;
     if (e.button === 0) {
@@ -591,23 +781,80 @@ export function installKeyboardDispatcher(
     e.stopPropagation();
   };
 
+  /** macOS force click: no system Look Up popover over IDE text; the editor navigates instead. */
+  const onForceWillBegin = (e: Event) => e.preventDefault();
+
   const onBlur = () => {
     reset();
     resetTap();
   };
 
+  const onSwipe = (event: Event) => {
+    const stroke = (event as CustomEvent).detail;
+    if (suspended > 0 || !isPageSwipe(stroke)) return;
+    reset();
+    resetTap();
+    const ids = effectiveBindings()
+      .filter(([binding]) => binding === stroke)
+      .map(([, id]) => id);
+    for (const id of ids.reverse()) if (runIfEnabled(id)) return;
+  };
+  target.addEventListener(PAGE_SWIPE_EVENT, onSwipe);
   target.addEventListener("keydown", onKeyDown, true);
   target.addEventListener("keyup", onKeyUp, true);
   target.addEventListener("mousedown", onMouseDown, true);
   target.addEventListener("mouseup", onMouseRelease, true);
   target.addEventListener("auxclick", onMouseRelease, true);
+  target.addEventListener("webkitmouseforcewillbegin", onForceWillBegin, true);
   target.addEventListener("blur", onBlur);
   return () => {
+    target.removeEventListener(PAGE_SWIPE_EVENT, onSwipe);
     target.removeEventListener("keydown", onKeyDown, true);
     target.removeEventListener("keyup", onKeyUp, true);
     target.removeEventListener("mousedown", onMouseDown, true);
     target.removeEventListener("mouseup", onMouseRelease, true);
     target.removeEventListener("auxclick", onMouseRelease, true);
+    target.removeEventListener("webkitmouseforcewillbegin", onForceWillBegin, true);
     target.removeEventListener("blur", onBlur);
   };
+}
+
+/** A keymap being edited: a bundled preset and the overrides on top of it. */
+export interface KeymapDraft {
+  preset: string;
+  overrides: Keymap;
+}
+
+/**
+ * The defaults of `id`: the preset's, or for an action the preset leaves out,
+ * the shortcut its plugin declares (`keymaps`). Removing or changing one is an
+ * override like any other.
+ */
+export function presetBindings(preset: string, id: string): string[] {
+  const own = PRESETS[preset];
+  const keys = own && id in own ? own[id] : useKeymap.getState().extensions?.[id];
+  return (keys ?? []).map(normalizeBinding);
+}
+
+const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/** Sets the full binding list of `id`; drops the override when it equals the preset. */
+export function withBindings(draft: KeymapDraft, id: string, bindings: readonly string[]): Keymap {
+  const list = [...new Set(bindings.map(normalizeBinding))];
+  const overrides = { ...draft.overrides };
+  if (sameList(list, presetBindings(draft.preset, id))) delete overrides[id];
+  else overrides[id] = list;
+  return overrides;
+}
+
+/** A free id for a user keymap called `name`. */
+export function customKeymapId(name: string, customs: Record<string, unknown>): string {
+  const slug =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") || "keymap";
+  let id = `custom.${slug}`;
+  for (let i = 2; customs[id] || PRESETS[id]; i++) id = `custom.${slug}-${i}`;
+  return id;
 }

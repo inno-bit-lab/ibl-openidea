@@ -1,11 +1,11 @@
-import { focusRepo } from "./store";
 /**
  * Actions of the Git Log's inner panes: the Branches pane toolbar, Graph Options'
  * linear-branch actions and the changed-files pane (toolbar and context menu).
  */
 import { create } from "zustand";
 import type { Branch } from "@/bindings";
-import { registerActions, type Action } from "@/platform/actions";
+import { executeAction, registerActions, type Action } from "@/platform/actions";
+import { relativePath } from "@/platform/project";
 import { notifications, toolWindowService } from "@/workbench/contributions";
 import {
   deleteBranches,
@@ -25,9 +25,44 @@ import {
   useLogChanges,
 } from "./logChanges";
 import { logOptions } from "./logOptions";
-import { goToRef, updateLogOptions } from "./logStore";
+import { goToRef, selectedCommits, updateLogOptions, useGitLog } from "./logStore";
+import { commitKey, commitRepo } from "./multiRoot";
+import { currentRepoRoot, focusRepo } from "./store";
 
 const VCS = "vcsAvailable";
+const LOG = "vcsAvailable || projectOpen || vcsLogFocus";
+
+function showFocusedHistoryDiff() {
+  const selected = selectedCommits();
+  if (selected.length === 2) {
+    void executeAction("vcs.log.compareVersions");
+    return;
+  }
+  if (selected.length !== 1) return;
+
+  const state = useGitLog.getState();
+  const tab = state.logTabs.find((item) => item.id === state.shownLog);
+  if (tab?.kind !== "history") return;
+
+  const commit = selected[0]!;
+  const changes = useLogChanges.getState();
+  // The details pane loads asynchronously after a row selection. Never diff a stale pane.
+  if (changes.commits.length !== 1 || commitKey(changes.commits[0]!) !== commitKey(commit)) {
+    notifications().notify({ group: "vcs", level: "info", title: "Revision changes are still loading" });
+    return;
+  }
+
+  const root = commitRepo(commit) ?? currentRepoRoot();
+  const targetPath = root ? relativePath(root, tab.target) : tab.target;
+  const historyPath = "historyPath" in commit && typeof commit.historyPath === "string" ? commit.historyPath : null;
+  const relevant = changes.all.filter(
+    (change) =>
+      change.path === targetPath ||
+      change.oldPath === targetPath ||
+      (historyPath !== null && (change.path === historyPath || change.oldPath === historyPath)),
+  );
+  if (relevant.length) void showChangesDiff(relevant, false, relevant);
+}
 
 /** A ref selected in the Branches pane. */
 export interface BranchTarget {
@@ -82,7 +117,7 @@ export function registerLogPaneActions(): () => void {
       id: "vcs.log.showBranches",
       title: "Show Branches",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       toggled: () => logOptions().showBranches,
       run: () => {
         updateLogOptions({ showBranches: !logOptions().showBranches });
@@ -94,7 +129,7 @@ export function registerLogPaneActions(): () => void {
       title: "Collapse Linear Branches",
       category: "Git Log",
       icon: "collapse-all",
-      when: VCS,
+      when: LOG,
       run: () => updateLogOptions({ collapseLinear: true }),
     },
     {
@@ -102,7 +137,7 @@ export function registerLogPaneActions(): () => void {
       title: "Expand Linear Branches",
       category: "Git Log",
       icon: "expand-all",
-      when: VCS,
+      when: LOG,
       run: () => updateLogOptions({ collapseLinear: false }),
     },
 
@@ -142,7 +177,7 @@ export function registerLogPaneActions(): () => void {
       icon: "trash",
       when: VCS,
       hidden: true,
-      run: ({ arg }) => void deleteBranches(repoBranches(branchTargets(arg))),
+      run: ({ arg }) => deleteBranches(branchTargets(arg)),
     },
     {
       id: "vcs.log.branches.toggleFavorite",
@@ -158,12 +193,11 @@ export function registerLogPaneActions(): () => void {
       title: "Navigate Log to Selected Branch",
       category: "Git Log",
       icon: "locate",
-      when: VCS,
+      when: LOG,
       hidden: true,
       run: async ({ arg }) => {
         const t = branchArg(arg);
-        if (t?.repo) await focusRepo(t.repo);
-        if (t && !(await goToRef(t.ref)))
+        if (t && !(await goToRef(t.ref, t.repo)))
           notifications().notify({ group: "vcs", level: "warning", title: `'${t.ref}' was not found in the log` });
       },
     },
@@ -174,15 +208,22 @@ export function registerLogPaneActions(): () => void {
       title: "Show Diff",
       category: "Git Log",
       icon: "diff",
-      when: VCS,
+      when: LOG,
       hidden: true,
-      run: ({ arg }) => void showChangesDiff(changesArg(arg)),
+      keyWhen: "vcsLogChangesFocus || vcsLogRevisionFocus",
+      run: ({ arg, ctx }) => {
+        if (ctx.vcsLogRevisionFocus) {
+          showFocusedHistoryDiff();
+          return;
+        }
+        void showChangesDiff(changesArg(arg));
+      },
     },
     {
       id: "vcs.log.changes.compareWithLocal",
       title: "Compare with Local",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       hidden: true,
       run: ({ arg }) => {
         const c = changesArg(arg)[0];
@@ -193,7 +234,7 @@ export function registerLogPaneActions(): () => void {
       id: "vcs.log.changes.compareBeforeWithLocal",
       title: "Compare Before with Local",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       hidden: true,
       run: ({ arg }) => {
         const c = changesArg(arg)[0];
@@ -205,7 +246,7 @@ export function registerLogPaneActions(): () => void {
       title: "Jump to Source",
       category: "Git Log",
       icon: "edit",
-      when: VCS,
+      when: LOG,
       hidden: true,
       run: ({ arg }) => {
         for (const c of changesArg(arg)) if (c.after) void openChangeSource(c);
@@ -232,7 +273,7 @@ export function registerLogPaneActions(): () => void {
       id: "vcs.log.changes.groupByDirectory",
       title: "Group by Directory",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       toggled: () => logOptions().groupByDirectory,
       run: () => updateLogOptions({ groupByDirectory: !logOptions().groupByDirectory }),
     },
@@ -241,7 +282,7 @@ export function registerLogPaneActions(): () => void {
       title: "Show Diff Preview",
       category: "Git Log",
       description: "Selecting a changed file shows its diff in the editor's preview tab",
-      when: VCS,
+      when: LOG,
       toggled: () => logOptions().diffPreview,
       run: () => updateLogOptions({ diffPreview: !logOptions().diffPreview }),
     },

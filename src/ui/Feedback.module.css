@@ -28,17 +28,6 @@
   }
 }
 
-.spinner {
-  flex: none;
-  color: var(--fg-muted);
-  animation: spin 0.9s linear infinite;
-}
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 .badge {
   display: inline-flex;
   align-items: center;
@@ -86,7 +75,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 24px;
   text-align: center;
   color: var(--fg-subtle);
@@ -107,7 +96,7 @@
 }
 .emptyActions {
   display: flex;
-  gap: 8px;
+  gap: var(--space-2);
   margin-top: 4px;
 }
 
@@ -116,7 +105,9 @@
   display: flex;
   gap: 10px;
   width: 340px;
-  /* A balloon with a long body stays inside the window: its body scrolls. */
+  max-width: 100%;
+  /* A balloon with a long body stays inside the window: its body scrolls and the close button
+     stays reachable. */
   max-height: min(320px, calc(100vh - var(--h-titlebar, 40px) - var(--h-statusbar, 30px) - 28px));
   padding: 14px 34px 14px 14px;
   background: var(--bg-popup);
@@ -148,13 +139,13 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--space-1);
 }
 .toastHead {
   flex: none;
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: var(--space-2);
   min-height: 16px;
 }
 .toastTitle {
@@ -172,11 +163,15 @@
 .toastBody {
   flex: 1 1 auto;
   min-height: 0;
-  max-height: min(200px, calc(100vh - var(--h-titlebar, 40px) - var(--h-statusbar, 30px) - 120px));
+  max-height: min(200px, 40vh, calc(100vh - var(--h-titlebar, 40px) - var(--h-statusbar, 30px) - 120px));
   overflow-y: auto;
   white-space: pre-line;
   color: var(--fg-secondary);
   overflow-wrap: anywhere;
+  /* A huge message (stack trace, build output) scrolls inside the balloon instead
+     of growing past the window and pushing the close button off-screen. The max-height
+     above (fork clamp) already bounds it; upstream's 40vh is folded into it. */
+  overflow: auto;
   -webkit-user-select: text;
   user-select: text;
 }
@@ -210,8 +205,5 @@
     animation: none;
     left: 0;
     opacity: 0.6;
-  }
-  .spinner {
-    animation-duration: 2.4s;
   }
 }

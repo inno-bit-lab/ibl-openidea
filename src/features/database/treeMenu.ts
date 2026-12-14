@@ -4,8 +4,11 @@ import { notifications } from "@/workbench/contributions";
 import { fileSourceName, parseSourceUrl } from "./model";
 import { VENDORS, vendorPreset } from "./vendors";
 import { nodeTarget, objectOf, tableOf, type DbNode } from "./nodes";
-import { SCRIPT_LABELS, canDrop, canRename, type ScriptKind } from "./objects";
+import { SCRIPT_LABELS, canDrop, canModifyTable, canRename, type ScriptKind } from "./objects";
 import { connectedTargets, openDialog, openSourceDialog, sourceById, useDatabase } from "./store";
+import { readClipboardPlainText } from "@/platform/clipboard";
+import { useRemote } from "@/platform/remote";
+import { dumpScope } from "./dumpTools";
 
 const act = (
   action: string,
@@ -21,7 +24,7 @@ const act = (
 const sep: MenuItem = { kind: "separator" };
 
 async function sqliteFromFile() {
-  const { open } = await import("@tauri-apps/plugin-dialog");
+  const { open } = await import("@/platform/dialog");
   const file = await open({ multiple: false, directory: false, title: "SQLite Database File" });
   if (typeof file === "string") openSourceDialog(null, { driver: "sqlite", file, name: fileSourceName(file) });
 }
@@ -48,7 +51,7 @@ function dataSourceItems(): MenuItem[] {
 async function sourceFromClipboard() {
   let text = "";
   try {
-    text = (await navigator.clipboard?.readText()) ?? "";
+    text = await readClipboardPlainText();
   } catch {
     // Unreadable clipboard: reported below like an unknown one.
   }
@@ -65,7 +68,7 @@ async function sourceFromClipboard() {
 
 /** The toolbar's "+" menu (IDEA: New). */
 export function newMenu(): MenuItem[] {
-  return [{ kind: "action", action: "db.openConsole", label: "Query Console" }, sep, ...dataSourceItems()];
+  return [{ kind: "action", action: "db.newConsole", label: "Query Console" }, sep, ...dataSourceItems()];
 }
 
 function sqlScripts(n: DbNode, table: boolean): MenuItem {
@@ -80,6 +83,20 @@ function sqlScripts(n: DbNode, table: boolean): MenuItem {
   return { label: "SQL Scripts", submenu: [act("db.ddlToClipboard", n), act("db.ddlToConsole", n), sep, ...scripts] };
 }
 
+/** Export with 'pg_dump' / Restore of a PostgreSQL node; the tools run on this machine, so not in remote windows. */
+function dumpItems(n: DbNode, restore: boolean): MenuItem[] {
+  const source = sourceById(nodeTarget(n));
+  if (useRemote.getState().session || !dumpScope(n, source)) return [];
+  return [
+    act("db.dumpWithPgDump", n),
+    ...(restore ? [act("db.restoreWithPgRestore", n, { disabled: !!source?.readOnly })] : []),
+  ];
+}
+
+function importExport(items: MenuItem[]): MenuItem[] {
+  return items.length ? [{ label: "Import/Export", submenu: items }] : [];
+}
+
 /** Context menu of a tree node (`null`: the empty area). */
 export function nodeMenu(n: DbNode | null): MenuItem[] {
   if (!n) return [{ label: "New", icon: "plus", submenu: newMenu() }];
@@ -87,7 +104,7 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
   const driver = sourceById(id)?.driver ?? "sqlite";
   const o = objectOf(n);
   const t = tableOf(n);
-  const newConsole = act("db.openConsole", n, { label: "Query Console", icon: "db-console" });
+  const newConsole = act("db.newConsole", n, { label: "Query Console", icon: "db-console" });
   const refresh = act("db.refresh", n);
   const quickDoc = act("db.quickDoc", n);
   const rename = act("db.rename", n, { disabled: !(n.kind === "source" || (o && canRename(driver, o))) });
@@ -107,6 +124,7 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
         { label: "New", icon: "plus", submenu: [newConsole, sep, ...dataSourceItems()] },
         { label: "Copy/Paste", submenu: [copyRef, act("db.duplicateSource", n)] },
         refresh,
+        ...(n.source.driver === "snowflake" ? [act("db.introspect", n)] : []),
         act("db.disconnect", n, { disabled: !connected }),
         sep,
         rename,
@@ -115,6 +133,8 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
         navigation(),
         sep,
         sqlScripts(n, false),
+        act("db.compareSchemas", n),
+        ...importExport(dumpItems(n, true)),
         sep,
         act("db.drop", n, { label: "Remove Data Source…" }),
       ];
@@ -128,6 +148,7 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
         sep,
         navigation(),
         sqlScripts(n, false),
+        ...importExport(dumpItems(n, true)),
       ];
     case "schema":
     case "folder":
@@ -140,6 +161,8 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
         navigation(),
         sep,
         sqlScripts(n, false),
+        ...(n.kind === "schema" ? [act("db.compareSchemas", n)] : []),
+        ...importExport(dumpItems(n, true)),
         ...(n.kind === "schema" ? [sep, drop] : []),
       ];
     case "table":
@@ -150,9 +173,17 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
         {
           label: "New",
           icon: "plus",
-          submenu: [newConsole, sep, act("db.newColumn", n, { disabled: view }), act("db.newTable", n)],
+          submenu: [
+            newConsole,
+            sep,
+            act("db.newColumn", n, { disabled: view || !canModifyTable(driver) }),
+            act("db.newTable", n),
+          ],
         },
-        act("db.modifyTable", n, { label: column ? "Modify Column…" : "Modify Table…", disabled: view }),
+        act("db.modifyTable", n, {
+          label: column ? "Modify Column…" : "Modify Table…",
+          disabled: view || !canModifyTable(driver),
+        }),
         { label: "Copy/Paste", submenu: [copyRef] },
         act("db.editData", n),
         refresh,
@@ -165,7 +196,13 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
         sqlScripts(n, true),
         ...(n.kind === "table" && !view
           ? [
-              { label: "Import/Export", submenu: [act("db.importData", n)] },
+              {
+                label: "Import/Export",
+                submenu: [
+                  act("db.importData", n, { disabled: driver === "clickhouse" }),
+                  ...(dumpItems(n, false).length ? [sep, ...dumpItems(n, false)] : []),
+                ],
+              },
               { label: "Object Actions", submenu: [act("db.truncate", n)] },
             ]
           : []),
@@ -187,6 +224,7 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
     case "foreignKey":
       return [refresh, sep, { label: "Navigation", submenu: [act("db.goToReferencedTable", n), act("db.goToDdl", n)] }];
     case "routine":
+    case "package":
     case "sequence":
     case "trigger":
       return [
@@ -203,7 +241,7 @@ export function nodeMenu(n: DbNode | null): MenuItem[] {
     case "key":
       return [
         ...(n.kind === "group" && n.group === "columns"
-          ? [{ label: "New", icon: "plus", submenu: [act("db.newColumn", n)] }]
+          ? [{ label: "New", icon: "plus", submenu: [act("db.newColumn", n, { disabled: !canModifyTable(driver) })] }]
           : []),
         refresh,
         sep,

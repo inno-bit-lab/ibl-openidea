@@ -98,7 +98,11 @@ impl Cli for Process {
         use std::process::Stdio;
         let mut cmd = tokio::process::Command::new(&l.program);
         ide_core::process::prepare(cmd.as_std_mut());
+        // Fork (Windows): a suspended start assigned to a job object that owns the whole tree.
         ProcessTree::contain(cmd.as_std_mut());
+        // Upstream: `claude` may be a wrapper (`claude.cmd` → node): stopping it stops what it
+        // started. Its own process group on Unix (where `ProcessTree` is a no-op); a no-op on Windows.
+        ide_core::process::own_group(cmd.as_std_mut());
         cmd.args(&l.args)
             .current_dir(&l.cwd)
             .envs(ide_core::process::shell_env())
@@ -133,6 +137,11 @@ impl Cli for Process {
                     if let Err(error) = tokio::task::spawn_blocking(move || tree.kill()).await {
                         tracing::warn!(%error, "Claude process-tree teardown task failed");
                     }
+                    // Upstream's process-group kill covers Unix; on Windows the job above ended the tree.
+                    #[cfg(unix)]
+                    if let Some(pid) = child.id() {
+                        let _ = tokio::task::spawn_blocking(move || ide_core::process::kill_tree_of(pid)).await;
+                    }
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                 }
@@ -144,7 +153,7 @@ impl Cli for Process {
 }
 
 /// Claude Code's configuration directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`).
-pub(super) fn config_dir(env: &[(String, String)]) -> Option<PathBuf> {
+pub(crate) fn config_dir(env: &[(String, String)]) -> Option<PathBuf> {
     let set = env
         .iter()
         .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")

@@ -30,6 +30,7 @@ import {
   T,
   Tree,
   showContextMenu,
+  tooltipAttrs,
 } from "@/ui";
 import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
 import { compareBranchesInput, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
@@ -131,7 +132,16 @@ function RangeDialog(props: { title: string; from: string; to: string; repo: str
     };
   }, [from, to, repo]);
   return (
-    <Dialog open title={title} onClose={onClose} width={640} buttons={[{ label: "Close", role: "cancel" }]}>
+    <Dialog
+      open
+      title={title}
+      onClose={onClose}
+      width={640}
+      minWidth={420}
+      resizable="both"
+      className={styles.listDialog}
+      buttons={[{ label: "Close", role: "cancel" }]}
+    >
       <CommitList commits={commits} error={error} onClose={onClose} />
     </Dialog>
   );
@@ -147,7 +157,7 @@ function CommitList({
   onClose: () => void;
 }) {
   return (
-    <div style={{ height: 320, display: "flex", flexDirection: "column" }}>
+    <div className={styles.commitListBody}>
       {error ? (
         <div className={styles.error} style={{ padding: 14 }}>
           {error}
@@ -173,9 +183,11 @@ function CommitList({
             void executeAction("vcs.showCommit", c);
           }}
           renderItem={(c) => (
-            <span className={styles.commitRow} style={{ flex: 1, padding: 0 }}>
+            <span className={styles.commitRow} style={{ flex: 1, minWidth: 0, padding: 0 }}>
               <span className={styles.commitHash}>{c.shortId}</span>
-              <span className={styles.commitSubject}>{c.summary}</span>
+              <span className={styles.commitSubject} {...tooltipAttrs(c.message || c.summary, undefined, true)}>
+                {c.summary}
+              </span>
               <span className={styles.commitMeta}>{c.author}</span>
               <span className={styles.commitMeta}>{formatTime(c.timeMs)}</span>
             </span>

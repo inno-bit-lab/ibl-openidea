@@ -124,17 +124,41 @@ The fork is for private use on one x86_64 PC, which dual boots Windows and Omarc
 - Windows x64 (`x86_64-pc-windows-msvc`);
 - Linux x86_64 for Omarchy. Omarchy is Arch based, so `.deb` and `.rpm` do not fit; the candidates are AppImage or a pacman package.
 
-Other targets (Windows arm64, macOS, Linux arm64, mobile) stay in the workflow behind `workflow_dispatch` inputs and are off by default. Upstream-only workflows are disabled or guarded to this repository. This change comes after the last stage, because upstream restructured the release workflows. An AppImage built on Ubuntu has not been tested on Arch with Hyprland and Wayland, so the owner checks it on the Omarchy install.
+Other targets (Windows arm64, macOS, Linux arm64) stay in the workflow behind `workflow_dispatch` inputs and are off by default. The mobile app, which arrives at stage 3, is not built at all: `mobile.yml` is disabled and no mobile target goes into the release. Its sources stay in the tree, because removing them would only turn every later sync into delete conflicts. Upstream-only workflows are disabled or guarded to this repository. This change comes after the last stage, because upstream restructured the release workflows. An AppImage built on Ubuntu has not been tested on Arch with Hyprland and Wayland, so the owner checks it on the Omarchy install.
 
 ### 4.4 Verification and network
 
-Only CI verifies a stage, and that needs a push of the sync branch. Before the first push, read the `on:` triggers of the new upstream workflows so that none of them publishes or mirrors anything from the fork. Local builds follow the slot rules of the previous sync. The owner's home network is metered, so before the first local build the download is estimated from the lockfile diff against the local cargo registry (about 400 MB cached) and the pnpm store.
+Only CI verifies a stage, and that needs a push of the sync branch. Before the first push, read the `on:` triggers of the new upstream workflows so that none of them publishes or mirrors anything from the fork. Local builds follow the slot rules of the previous sync.
 
-## 5. Open decisions for the owner
+The owner's home network is metered. Estimates measured on 2026-12-14 (crate sizes use the local cache average of 158 KB, so they are approximate):
+
+| Item                                                                                                | Download or upload                                         |
+| --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Push of the sync branch (objects GitHub does not have yet)                                          | about 80 MB at stage 1, 140 MB at stage 2, 240 MB in total |
+| Rust toolchain: none on PATH, only an old 1.88 folder under rustup; the workspace needs 1.96        | about 250 to 350 MB, once                                  |
+| Crates: 1,060 missing from the local cache for `upstream/main` (962 already at stage 1; 252 cached) | about 150 to 300 MB, once                                  |
+| npm: 212 new packages against the current lockfile                                                  | about 50 to 150 MB, once                                   |
+| CI builds                                                                                           | none on the owner's network                                |
+
+A first full local build at the end costs about 0.5 to 0.8 GB of download, plus tens of GB of disk for `target` (not measured). Later builds download almost nothing. Local builds therefore wait for an unmetered network, and each stage is verified in CI.
+
+### 4.5 Italian
+
+After each stage, the Italian catalogs (`src/platform/locales/it.json`, `src/platform/locales/text/it.json`) get every key upstream introduced, so `textCatalog.test.ts` passes for `it`. Untranslated upstream strings are part of the stage, not a later cleanup.
+
+## 5. Decisions
+
+Decided by the owner on 2026-12-14:
+
+- **Fork features that upstream now covers too** (History for Selection, commit Suggest, repository pickers, Show Ignored Files, branch comparison, agent arguments): the fork version stays, because the owner tailored it. Only upstream elements that improve it are taken, on top of the fork version. Each overlap gets a parity note in section 6.
+- **Italian**: aligned to new keys at every stage (section 4.5).
+- **Size and download cost** of the resync (section 4.4): accepted, including a first local build.
+- **Mobile app**: not built (section 4.3).
+
+Still open:
 
 1. **C1 to C11**: keep each one dropped, or restore it on top of upstream after the resync.
-2. **Default policy for fork features that upstream now claims to cover.** Proposal: keep the fork version until the upstream code is checked and does at least as much. At stage 1 this concerns only History for Selection (upstream v0.1.37) and commit message generation (upstream v0.1.47). The rest lands in later stages.
-3. **Remote development server assets.** The `openidea-server-*.gz` builds serve remote development on Linux and macOS hosts. Should they follow the default (off) or stay on?
+2. **Remote development server assets.** The `openidea-server-*.gz` builds serve remote development on Linux and macOS hosts. Should they follow the default (off) or stay on?
 
 ## 6. Stage log
 

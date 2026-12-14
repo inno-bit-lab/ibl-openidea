@@ -1,5 +1,14 @@
 /** Debugger popovers and dialogs: breakpoint properties, View Breakpoints, Evaluate, config chooser. */
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject } from "react";
+import {
+  Fragment,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MutableRefObject,
+} from "react";
 import { basename, relativePath, useProject } from "@/platform/project";
 import { executeAction, getAction } from "@/platform/actions";
 import { call, commands, type AttachableProcess, type RunConfig, type Variable } from "@/platform/ipc";
@@ -13,7 +22,8 @@ import {
   updateBreakpoint,
   useBreakpoints,
 } from "../breakpoints/store";
-import { activeSession, addWatch, evaluate, isLive, startSession, useDebug } from "../state";
+import { activeSession, addWatch, evaluate, isLive, startSession, useDebug, resumeExecution } from "../state";
+import { AmbiguousClassError, rememberImport } from "../classImports";
 import {
   addMethodBreakpoint,
   removeAllSpecial,
@@ -23,14 +33,20 @@ import {
   type SpecialBreakpoint,
 } from "../breakpoints/special";
 import { attachConfig, attachDetail, attachRows, type AttachRow } from "../attach";
+import { openAttachPopup, installAttachAdapter } from "../attachPopup";
 import {
   exceptionGroups,
+  filterHint,
   refreshExceptionFilters,
   setExceptionFilter,
   useExceptionBreakpoints,
 } from "../breakpoints/exceptions";
+import { EventBreakpointsSection } from "../js/EventBreakpointsSection";
+import { StreamChainChooser } from "../streams/StreamChainChooser";
+import { StreamAbortDialog } from "../streams/StreamAbortDialog";
 import { closeBreakpointPopover, useOverlays } from "./popoverStore";
 import { VariablesView, type VarRoot } from "./VariablesView";
+import { useExpressionCompletion } from "./ExpressionCompletion";
 import { pushHistory, readHistory } from "./expressionHistory";
 import styles from "./Overlays.module.css";
 import { isImeKey } from "@/platform/ime";
@@ -45,6 +61,8 @@ export function DebuggerOverlays() {
       <ConfigChooser />
       <AttachPopup />
       <SmartStepChooser />
+      <StreamChainChooser />
+      <StreamAbortDialog />
     </>
   );
 }
@@ -500,6 +518,7 @@ function BreakpointsDialog() {
             }}
           />
           <ExceptionBreakpoints open={open} />
+          <EventBreakpointsSection />
         </div>
         <div className={styles.bpDetail}>
           {current?.type === "line" ? (
@@ -540,13 +559,18 @@ function ExceptionBreakpoints({ open }: { open: boolean }) {
           >
             {groups.length > 1 && <div className={styles.exceptionAdapter}>{g.adapter}</div>}
             {g.filters.map((f) => (
-              <span key={f.filter} title={f.description ?? undefined} className={styles.exceptionRow}>
-                <Checkbox
-                  checked={f.enabled}
-                  onChange={(on) => setExceptionFilter(g.adapter, f.filter, on)}
-                  label={f.label}
-                />
-              </span>
+              <Fragment key={f.filter}>
+                <span title={f.description ?? undefined} className={styles.exceptionRow}>
+                  <Checkbox
+                    checked={f.enabled}
+                    onChange={(on) => setExceptionFilter(g.adapter, f.filter, on)}
+                    label={f.label}
+                  />
+                </span>
+                {filterHint(g.adapter, f.filter) && (
+                  <div className={styles.exceptionHint}>{tx(filterHint(g.adapter, f.filter)!)}</div>
+                )}
+              </Fragment>
             ))}
           </div>
         ))
@@ -688,6 +712,7 @@ function EvaluateDialog() {
 function EvaluateDialogInner({ initial }: { initial: string }) {
   const [expression, setExpression] = useState(initial);
   const [result, setResult] = useState<VarRoot | null>(null);
+  const [ambiguous, setAmbiguous] = useState<AmbiguousClassError | null>(null);
   const [history, setHistory] = useState(() => readHistory("evaluate"));
   const [historyMenu, setHistoryMenu] = useState(false);
   const historyPos = useRef(-1);
@@ -697,21 +722,26 @@ function EvaluateDialogInner({ initial }: { initial: string }) {
   const paused = session?.status === "paused";
   const close = () => useOverlays.setState({ evaluate: null });
   const lines = Math.min(10, expression.split("\n").length);
+  const completion = useExpressionCompletion(field, expression, setExpression, session);
   const run = async () => {
     const e = expression.trim();
     if (!e) return;
     pushHistory("evaluate", e);
     setHistory(readHistory("evaluate"));
     historyPos.current = -1;
+    setAmbiguous(null);
     try {
-      const v: Variable = await evaluate(e, "repl", session ?? null);
+      const v: Variable = await evaluate(e, session?.adapter === "gdb" ? "watch" : "repl", session ?? null);
       setResult({ key: `eval:${e}:${Date.now()}`, kind: "eval", name: e, variable: v, error: null });
     } catch (err) {
       setResult({ key: `eval:${e}:${Date.now()}`, kind: "eval", name: e, variable: null, error: errorText(err) });
+      if (err instanceof AmbiguousClassError) setAmbiguous(err);
     }
   };
+  const className = ambiguous?.className ?? "";
   const recall = (text: string) => {
     setExpression(text);
+    setAmbiguous(null);
     requestAnimationFrame(() => {
       const el = field.current;
       if (!el) return;
@@ -720,7 +750,7 @@ function EvaluateDialogInner({ initial }: { initial: string }) {
     });
   };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (isImeKey(e.nativeEvent)) return;
+    if (isImeKey(e.nativeEvent) || completion.onKeyDown(e)) return;
     const el = e.currentTarget;
     if (e.key === "Enter" && e.shiftKey && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
@@ -746,6 +776,7 @@ function EvaluateDialogInner({ initial }: { initial: string }) {
       onClose={close}
       title="Evaluate"
       width={620}
+      resizable="both"
       aria-label="Evaluate expression"
       footerStart={
         <Button
@@ -777,9 +808,12 @@ function EvaluateDialogInner({ initial }: { initial: string }) {
               value={expression}
               onChange={(e) => {
                 setExpression(e.target.value);
+                setAmbiguous(null);
                 historyPos.current = -1;
+                completion.onInput();
               }}
               onKeyDown={onKeyDown}
+              onBlur={completion.close}
               onFocus={(e) => e.currentTarget.select()}
               spellCheck={false}
               autoComplete="off"
@@ -787,6 +821,7 @@ function EvaluateDialogInner({ initial }: { initial: string }) {
               aria-label={tx("Expression")}
               placeholder={paused ? "Expression to evaluate in the selected frame" : "Pause the program to evaluate"}
             />
+            {completion.popup}
             <span ref={historyButton}>
               <IconButton
                 icon="history"
@@ -808,6 +843,24 @@ function EvaluateDialogInner({ initial }: { initial: string }) {
               .map((h) => ({ label: h.replace(/\s+/g, " "), verbatim: true, run: () => recall(h) }))}
           />
         </div>
+        {ambiguous && (
+          <div className={styles.evalImport} role="group" aria-label={tx("Class to import")}>
+            <span className={styles.label}>{tx`Choose the class to import for ${className}:`}</span>
+            {ambiguous.candidates.map((c) => (
+              <Button
+                key={c}
+                variant="ghost"
+                size="small"
+                onClick={() => {
+                  if (session) rememberImport(session.id, c);
+                  void run();
+                }}
+              >
+                {c}
+              </Button>
+            ))}
+          </div>
+        )}
         <div className={styles.evalResult}>
           {result ? (
             <VariablesView roots={[result]} session={session?.id ?? null} aria-label="Evaluation result" />
@@ -867,6 +920,7 @@ function AttachPopup() {
   const root = useProject((s) => s.project?.root ?? null);
   const [filter, setFilter] = useState("");
   const [active, setActive] = useState(0);
+  const [installing, setInstalling] = useState(false);
   const rows = useMemo(() => attachRows(state?.processes ?? [], filter), [state?.processes, filter]);
   const firstItem = rows.findIndex((r) => r.kind === "process");
   const activeIndex = rows[active]?.kind === "process" ? active : firstItem;
@@ -877,10 +931,11 @@ function AttachPopup() {
     useOverlays.setState({ attach: null });
   };
   const attach = async (p: AttachableProcess) => {
+    if (state.projectRoot !== undefined && state.projectRoot !== root) return close();
     close();
     if (!root) return;
     try {
-      await startSession(await attachConfig(p, root), { rerunnable: false });
+      await startSession(await attachConfig(p, root), { rerunnable: false, runConfig: state.runConfig });
     } catch (e) {
       notifications().notify({
         group: "run",
@@ -900,8 +955,44 @@ function AttachPopup() {
     }
   };
   return (
-    <Dialog open onClose={close} title="Attach to Process" width={640} position="top" aria-label="Attach to process">
+    <Dialog
+      open
+      onClose={close}
+      title={state.mode === "unity" ? "Attach to Unity Process" : "Attach to Process"}
+      width={640}
+      position="top"
+      aria-label={state.mode === "unity" ? "Attach to Unity Process" : "Attach to process"}
+      buttons={[
+        {
+          label: "Refresh",
+          role: "extra",
+          disabled: state.processes === null || installing,
+          onClick: () => {
+            setActive(0);
+            void openAttachPopup(state.mode, state.runConfig);
+          },
+        },
+        { label: "Cancel", role: "cancel", onClick: close },
+        {
+          label: "Attach",
+          role: "default",
+          disabled: rows[activeIndex]?.kind !== "process" || installing,
+          onClick: () => {
+            const row = rows[activeIndex];
+            if (row?.kind === "process") void attach(row.process);
+          },
+        },
+      ]}
+    >
       <div className={styles.evalBody}>
+        {state.mode === "unity" && (
+          <p>
+            <T>
+              Open the project in Unity Editor, enable Editor Attaching and switch to Debug Mode. Select its process
+              below. Stopping debugging disconnects without closing Unity.
+            </T>
+          </p>
+        )}
         <Input
           value={filter}
           onChange={(e) => {
@@ -927,7 +1018,20 @@ function AttachPopup() {
             <T>Loading processes…</T>
           </div>
         ) : state.error ? (
-          <div className={styles.empty}>{state.error}</div>
+          <div className={styles.empty}>
+            <div>{state.error}</div>
+            {state.installTool && (
+              <Button
+                disabled={installing}
+                onClick={() => {
+                  setInstalling(true);
+                  void installAttachAdapter().finally(() => setInstalling(false));
+                }}
+              >
+                {installing ? "Installing…" : "Install Unity Debugger"}
+              </Button>
+            )}
+          </div>
         ) : (
           <List<AttachRow>
             items={rows}
@@ -948,7 +1052,11 @@ function AttachPopup() {
             className={styles.attachList}
             empty={
               <div className={styles.empty}>
-                {filter ? tx`No attachable processes match the filter.` : tx`No attachable processes.`}
+                {filter
+                  ? tx`No attachable processes match the filter.`
+                  : state.mode === "unity"
+                    ? tx`No Unity Editor processes found. Open Unity Editor, then refresh.`
+                    : tx`No attachable processes.`}
               </div>
             }
             renderItem={(r) =>
@@ -978,7 +1086,9 @@ function SmartStepChooser() {
   const pick = (targetId: number) => {
     if (!state) return;
     close();
-    void call(commands.debugStepInTarget(state.session, state.thread, targetId)).catch((e) =>
+    void resumeExecution(state.session, () =>
+      call(commands.debugStepInTarget(state.session, state.thread, targetId)),
+    ).catch((e) =>
       notifications().notify({ group: "run", level: "error", title: "Smart Step Into failed", body: errorText(e) }),
     );
   };

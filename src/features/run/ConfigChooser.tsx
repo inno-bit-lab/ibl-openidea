@@ -2,23 +2,52 @@ import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
 import { executeAction } from "@/platform/actions";
 import { shortcutLabel } from "@/platform/keymap";
-import { HighlightedText, Icon, IconButton, List, Popup, SearchField, fuzzyMatch, listNavigate, T } from "@/ui";
+import {
+  HighlightedText,
+  Icon,
+  IconButton,
+  List,
+  Menu,
+  Popup,
+  SearchField,
+  firstSelectable,
+  fuzzyMatch,
+  listNavigate,
+  T,
+  type MenuItem,
+} from "@/ui";
 import type { RunConfig } from "@/platform/ipc";
 import { useWorkflowSettings } from "@/platform/workflowSettings";
+import { useDebugRunSessions } from "@/workbench/contributions";
 import { commandLine, configIcon, groupConfigs } from "./configs";
 import { targetName } from "./remote";
-import { canDeleteConfig, CURRENT_FILE, deleteConfig, saveTemporary, selectConfig, startRun, useRun } from "./store";
+import {
+  canDeleteConfig,
+  CURRENT_FILE,
+  deleteConfig,
+  MAX_RECENT,
+  saveTemporary,
+  selectConfig,
+  startRun,
+  toggleAllConfigurations,
+  togglePinned,
+  useRun,
+} from "./store";
+import { selectedTarget } from "./sessionTargets";
 import styles from "./Run.module.css";
 import { tx } from "@/platform/i18n";
 
 type Row =
+  /** A labelled group, or a thin separator when `label` is empty. */
   | { type: "section"; key: string; label: string }
   | { type: "config"; key: string; config: RunConfig; indices: number[] | null }
+  | { type: "all"; key: string; count: number; expanded: boolean }
   | { type: "edit"; key: string }
   | { type: "current"; key: string; indices: number[] | null }
   | { type: "save"; key: string; config: RunConfig };
 
 const ROW = 24;
+const SEPARATOR = 9;
 const CURRENT_FILE_LABEL = "Current File";
 
 export function buildRows(
@@ -26,24 +55,50 @@ export function buildRows(
   query: string,
   selected?: RunConfig | null,
   temporary: readonly string[] = [],
+  pinned: readonly string[] = [],
+  recent: readonly string[] = [],
+  allExpanded = false,
 ): Row[] {
   const rows: Row[] = [];
   // IDEA: "Save '<name>' Configuration" first while a temporary configuration is selected.
   if (!query && selected && temporary.includes(selected.id)) rows.push({ type: "save", key: "save", config: selected });
-  // IDEA: the permanent "Current File" entry runs the active file's context.
-  const currentIndices = query ? fuzzyMatch(CURRENT_FILE_LABEL, query) : null;
-  if (!query || currentIndices) rows.push({ type: "current", key: "current", indices: currentIndices });
-  for (const group of groupConfigs(configs)) {
-    const matched = group.configs
-      .map((c) => ({ c, indices: query ? fuzzyMatch(c.name, query) : null }))
-      .filter((x) => !query || x.indices);
-    if (matched.length === 0) continue;
-    rows.push({ type: "section", key: `s:${group.kind}`, label: group.label });
-    for (const { c, indices } of matched) rows.push({ type: "config", key: `c:${c.id}`, config: c, indices });
+  const matching = (list: readonly RunConfig[]) =>
+    list.map((c) => ({ c, indices: query ? fuzzyMatch(c.name, query) : null })).filter((x) => !query || x.indices);
+  const pushGroup = (label: string, key: string, list: readonly RunConfig[], prefix = "c") => {
+    const matched = matching(list);
+    if (matched.length === 0) return;
+    rows.push({ type: "section", key, label });
+    for (const { c, indices } of matched) rows.push({ type: "config", key: `${prefix}:${c.id}`, config: c, indices });
+  };
+  // IDEA: pinned configurations come first, in the order they were pinned.
+  const pinnedConfigs = pinned.flatMap((id) => configs.find((c) => c.id === id) ?? []);
+  pushGroup(tx("Pinned"), "s:pinned", pinnedConfigs);
+  // Then the ones started last, newest first.
+  const recentConfigs = recent.flatMap((id) => configs.find((c) => c.id === id && !pinned.includes(id)) ?? []);
+  pushGroup(tx("Recent"), "s:recent", recentConfigs);
+  const rest = configs.filter((c) => !pinnedConfigs.includes(c) && !recentConfigs.includes(c));
+  // IDEA: once there are pinned or recent configurations, the others fold under "All Configurations"
+  // (collapsed by default). Expanded, it lists every configuration by type; a search finds the folded ones.
+  const folded = (pinnedConfigs.length > 0 || recentConfigs.length > 0) && configs.length >= MAX_RECENT;
+  if (folded && !query) {
+    rows.push({ type: "all", key: "all", count: configs.length, expanded: allExpanded });
+    if (allExpanded)
+      for (const group of groupConfigs(configs)) pushGroup(group.label, `a:${group.kind}`, group.configs, "a");
+  } else {
+    for (const group of groupConfigs(rest)) pushGroup(group.label, `s:${group.kind}`, group.configs);
   }
+  // IDEA: the permanent "Current File" entry (runs the active file's context) follows the configurations.
+  const currentIndices = query ? fuzzyMatch(CURRENT_FILE_LABEL, query) : null;
+  if (!query || currentIndices) {
+    if (rows.length) rows.push({ type: "section", key: "sep:current", label: "" });
+    rows.push({ type: "current", key: "current", indices: currentIndices });
+  }
+  if (rows.length) rows.push({ type: "section", key: "sep:edit", label: "" });
   rows.push({ type: "edit", key: "edit" });
   return rows;
 }
+
+const rowHeight = (r: Row) => (r.type === "section" && !r.label ? SEPARATOR : ROW);
 
 let closedAt = 0;
 /** The chooser closed within the last moment (a click on its own anchor shouldn't reopen it). */
@@ -62,10 +117,14 @@ export function ConfigChooserOverlay() {
   return <ConfigChooser />;
 }
 
-/** Numeric mnemonics (IDEA: 1–9 run the Nth configuration while the search is empty). */
+/**
+ * Numeric mnemonics (IDEA: 1–9 run the Nth configuration while the search is empty), for the
+ * configurations above "All Configurations".
+ */
 export function mnemonics(rows: readonly Row[]): Map<string, number> {
   const out = new Map<string, number>();
   for (const r of rows) {
+    if (r.type === "all") break;
     if (r.type !== "config") continue;
     if (out.size >= 9) break;
     out.set(r.key, out.size + 1);
@@ -78,7 +137,12 @@ function ConfigChooser() {
   const configs = useRun((s) => s.configs);
   const selectedId = useRun((s) => s.selectedId);
   const temporary = useRun((s) => s.temporary);
+  const pinned = useRun((s) => s.pinned);
+  const recent = useRun((s) => s.recent);
+  const allExpanded = useRun((s) => s.allExpanded);
   const runTargets = useWorkflowSettings((s) => s.runTargets);
+  const sessions = useRun((s) => s.sessions);
+  const debugSessions = useDebugRunSessions((s) => s.sessions);
   const [query, setQuery] = useState("");
   const rows = useMemo(
     () =>
@@ -87,24 +151,28 @@ function ConfigChooser() {
         query,
         configs.find((c) => c.id === selectedId),
         temporary,
+        pinned,
+        recent,
+        allExpanded,
       ),
-    [configs, query, selectedId, temporary],
+    [configs, query, selectedId, temporary, pinned, recent, allExpanded],
   );
   const isSection = (r: Row) => r.type === "section";
-  const initial = Math.max(
-    0,
+  const [active, setActive] = useState(() =>
     rows.findIndex(
       (r) =>
         (r.type === "config" && r.config.id === selectedId) || (r.type === "current" && selectedId === CURRENT_FILE),
     ),
   );
-  const [active, setActive] = useState(initial);
+  // The configuration whose actions menu (⋮) is open.
+  const [menu, setMenu] = useState<{ name: string; anchor: Element; items: MenuItem[] } | null>(null);
   const [anchor] = useState(anchorElement);
   const close = () => {
     closedAt = Date.now();
     useRun.setState({ chooserOpen: false });
   };
-  const clamped = Math.min(active, rows.length - 1);
+  // Negative: the first row that can be selected (on opening without a visible selection, after a search).
+  const clamped = active < 0 ? firstSelectable(rows, isSection) : Math.min(active, rows.length - 1);
   const numbers = useMemo(
     () => (mode === "select" || query ? new Map<string, number>() : mnemonics(rows)),
     [mode, query, rows],
@@ -127,6 +195,10 @@ function ConfigChooser() {
 
   const activate = (row: Row | undefined, how: "select" | "run" | "debug" | "edit" = executor) => {
     if (!row) return;
+    if (row.type === "all") {
+      toggleAllConfigurations();
+      return;
+    }
     close();
     if (row.type === "edit") {
       void executeAction("run.editConfigs");
@@ -153,23 +225,32 @@ function ConfigChooser() {
 
   const onKeyDown = (e: KeyboardEvent) => {
     const row = rows[clamped];
+    const input = () => e.target as HTMLInputElement;
     if (e.key === "Enter") {
       e.preventDefault();
       // The widget (select mode) keeps Shift+Enter = Debug and Alt/⌘+Enter = Run.
       activate(row, mode !== "select" ? executor : e.shiftKey ? "debug" : e.altKey || e.metaKey ? "run" : "select");
       return;
     }
+    // IDEA: → opens the configuration's actions, as its ⋮ button does.
+    if (e.key === "ArrowRight" && row?.type === "config" && input().selectionStart === query.length) {
+      const anchor = document.querySelector("[data-chooser-more]")?.closest("[role='option']");
+      if (anchor) {
+        e.preventDefault();
+        openMenu(row.config, anchor);
+        return;
+      }
+    }
     if (e.key === "F4" && row?.type === "config") {
       e.preventDefault();
       activate(row, "edit");
       return;
     }
-    const input = e.target as HTMLInputElement;
     if (
       e.key === "Delete" &&
       row?.type === "config" &&
       canDeleteConfig(row.config.id) &&
-      input.selectionStart === query.length
+      input().selectionStart === query.length
     ) {
       e.preventDefault();
       void deleteConfig(row.config.id);
@@ -191,7 +272,39 @@ function ConfigChooser() {
     }
   };
 
-  const height = Math.min(rows.length * ROW, 14 * ROW);
+  const height = Math.min(
+    rows.reduce((sum, r) => sum + rowHeight(r), 0),
+    14 * ROW,
+  );
+
+  // IDEA: a configuration's submenu lists its executors, then Edit and Pin.
+  const menuItems = (c: RunConfig): MenuItem[] => {
+    const row: Row = { type: "config", key: `c:${c.id}`, config: c, indices: null };
+    return [
+      { label: "Run", icon: "run", run: () => activate(row, "run") },
+      { label: "Debug", icon: "debug", run: () => activate(row, "debug") },
+      { kind: "header", label: "Configuration" },
+      { label: "Edit…", icon: "edit", run: () => activate(row, "edit") },
+      { label: pinned.includes(c.id) ? "Unpin" : "Pin", icon: "pin", run: () => togglePinned(c.id) },
+      ...(canDeleteConfig(c.id) ? [{ label: "Delete", danger: true, run: () => void deleteConfig(c.id) }] : []),
+    ];
+  };
+  const openMenu = (c: RunConfig, at: Element) => setMenu({ name: c.name, anchor: at, items: menuItems(c) });
+  const more = (c: RunConfig) => (
+    <IconButton
+      icon="more"
+      size="small"
+      iconSize={13}
+      title={tx("More Actions")}
+      data-chooser-more=""
+      tabIndex={-1}
+      onClick={(e) => {
+        e.stopPropagation();
+        // On the row, like IDEA's submenus: the button goes away when the pointer leaves the row.
+        openMenu(c, e.currentTarget.closest("[role='option']") ?? e.currentTarget);
+      }}
+    />
+  );
 
   return (
     <Popup
@@ -213,7 +326,7 @@ function ConfigChooser() {
           value={query}
           onChange={(v) => {
             setQuery(v);
-            setActive(1);
+            setActive(-1);
           }}
           placeholder="Search configurations"
           aria-label="Search configurations"
@@ -229,7 +342,14 @@ function ConfigChooser() {
           items={rows}
           getKey={(r) => r.key}
           isSection={isSection}
-          renderSection={(r) => (r.type === "section" ? r.label : null)}
+          sectionHeightOf={(r) => (r.type === "section" && !r.label ? SEPARATOR : undefined)}
+          renderSection={(r) =>
+            r.type === "section" && r.label ? (
+              <T>{r.label}</T>
+            ) : (
+              <span className={styles.chooserSeparator} role="separator" />
+            )
+          }
           activeIndex={clamped}
           onActiveChange={setActive}
           focusable={false}
@@ -259,6 +379,17 @@ function ConfigChooser() {
                 </span>
               );
             }
+            if (r.type === "all") {
+              return (
+                <span className={clsx(styles.chooserRow, styles.chooserEdit)} aria-expanded={r.expanded}>
+                  <Icon name={r.expanded ? "chevron-down" : "chevron-right"} size={13} />
+                  <span className={styles.chooserName}>
+                    <T>All Configurations</T>
+                    <span className={styles.chooserCount}>{r.count}</span>
+                  </span>
+                </span>
+              );
+            }
             if (r.type === "edit") {
               return (
                 <span className={clsx(styles.chooserRow, styles.chooserEdit)}>
@@ -272,13 +403,16 @@ function ConfigChooser() {
             }
             if (r.type !== "config") return null;
             const c = r.config;
+            const running = selectedTarget(c.id, sessions, debugSessions);
             return (
               <span className={styles.chooserRow} title={commandLine(c)}>
-                <Icon
-                  name={configIcon(c)}
-                  size={13}
-                  className={clsx(styles.chooserIcon, temporary.includes(c.id) && styles.chooserTemporary)}
-                />
+                <span className={clsx(styles.chooserIcon, running && styles.chooserRunning)}>
+                  <Icon
+                    name={configIcon(c)}
+                    size={13}
+                    className={clsx(temporary.includes(c.id) && styles.chooserTemporary)}
+                  />
+                </span>
                 {numbers.size > 0 && <span className={styles.chooserMnemonic}>{numbers.get(r.key) ?? ""}</span>}
                 <span className={clsx(styles.chooserName, c.id === selectedId && styles.chooserSelected)}>
                   {r.indices ? <HighlightedText text={c.name} indices={r.indices} /> : c.name}
@@ -299,7 +433,36 @@ function ConfigChooser() {
                     <T>temporary</T>
                   </span>
                 )}
-                {isActive && (
+                {isActive && running && (
+                  <span className={styles.chooserActions}>
+                    <IconButton
+                      icon={running.debug ? "restart-debug-filled" : "rerun-filled"}
+                      size="small"
+                      iconSize={11}
+                      title={tx`Rerun '${c.name}'`}
+                      tabIndex={-1}
+                      disabled={!running.rerun}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        close();
+                        running.rerun?.();
+                      }}
+                    />
+                    <IconButton
+                      icon="stop-filled"
+                      size="small"
+                      iconSize={11}
+                      title={tx`Stop '${c.name}'`}
+                      tabIndex={-1}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        running.stop();
+                      }}
+                    />
+                    {more(c)}
+                  </span>
+                )}
+                {isActive && !running && (
                   <span className={styles.chooserActions}>
                     <IconButton
                       icon="run"
@@ -323,6 +486,7 @@ function ConfigChooser() {
                         activate(r, "debug");
                       }}
                     />
+                    {more(c)}
                   </span>
                 )}
               </span>
@@ -338,6 +502,16 @@ function ConfigChooser() {
               : "Hold Shift to Run, F4 to edit, Delete to remove"}
           </T>
         </div>
+      )}
+      {menu && (
+        <Menu
+          open
+          anchor={menu.anchor}
+          placement="right-start"
+          items={menu.items}
+          onClose={() => setMenu(null)}
+          aria-label={tx`Actions for ${menu.name}`}
+        />
       )}
     </Popup>
   );

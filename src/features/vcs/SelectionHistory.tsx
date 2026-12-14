@@ -3,20 +3,23 @@ import { useEffect, useMemo, useState } from "react";
 import clsx from "clsx";
 import { Text, type EditorState } from "@codemirror/state";
 import { Chunk } from "@codemirror/merge";
-import type { Commit } from "@/bindings";
+import type { BlockHistory, BlockRevision, Commit } from "@/bindings";
 import { activeEditor, editorsFor } from "@/editor/api";
 import { tx } from "@/platform/i18n";
-import { call, commands } from "@/platform/ipc";
-import { Checkbox, Dialog, Icon, IconButton, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
-import { maybeEditorService, notifications } from "@/workbench/contributions";
+import { call, commands, isCancelled, nextRequestId } from "@/platform/ipc";
+import { Checkbox, Dialog, Icon, IconButton, List, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
+import { maybeEditorService, notifications, type EditorInput } from "@/workbench/contributions";
 import { DiffEditor, mapLine } from "./DiffEditor";
 import { openDialog } from "./dialogs";
-import { diffInput, openDiff } from "./diffInput";
+import { diffInput, openDiff, type DiffSide } from "./diffInput";
 import { IssueText } from "./issueLinks";
-import { formatTime } from "./model";
+import { baseName, formatTime } from "./model";
 import { errorMessage, readWorkingText } from "./ops";
 import { currentRepo, repoOf } from "./store";
+import type { SelectionHistoryData } from "./selectionHistoryKind";
 import styles from "./GitLog.module.css";
+import layout from "./LocalHistory.module.css";
+import blockStyles from "./SelectionHistory.module.css";
 
 const SELECTION_HISTORY_LIMIT = 150;
 
@@ -585,5 +588,146 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
         </SplitGroup>
       </div>
     </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Upstream's History for Selection editor tab (l0ng-ai/openidea #1266, v0.1.37).
+// SYNC-TODO(stage1): kept compiling but not reachable from any menu: the fork's dialog above
+// (`showSelectionHistory`, action vcs.showHistoryForSelection) is the active entry point.
+// The owner decides whether to keep one or merge them (see the parity note in the sync log).
+
+export type HistoryRow =
+  | { kind: "local"; head: string; current: string }
+  | { kind: "revision"; revision: BlockRevision };
+
+const HEAD = "HEAD";
+
+/** Lines `from..=to` of `text`, each ending with a line break (as Git prints a block). */
+export function blockOf(text: string, [from, to]: readonly [number, number]): string {
+  return text
+    .split("\n")
+    .slice(from, to + 1)
+    .map((line) => `${line.replace(/\r$/, "")}\n`)
+    .join("");
+}
+
+/** The rows of the list: Local Changes when the block differs from HEAD, then the commits. */
+export function historyRows(history: BlockHistory, current: string): HistoryRow[] {
+  const rows: HistoryRow[] = history.revisions.map((revision) => ({ kind: "revision", revision }));
+  const head = history.revisions[0]?.after;
+  if (history.headLines && head !== undefined && head !== current) rows.unshift({ kind: "local", head, current });
+  return rows;
+}
+
+function sides(row: HistoryRow): [DiffSide, DiffSide] {
+  if (row.kind === "local")
+    return [
+      { type: "text", text: row.head, label: HEAD },
+      { type: "text", text: row.current, label: tx("Local Changes") },
+    ];
+  const r = row.revision;
+  return [
+    { type: "text", text: r.before, label: `${r.shortId}^` },
+    { type: "text", text: r.after, label: r.shortId },
+  ];
+}
+
+export function SelectionHistoryEditor({ input }: { input: EditorInput }) {
+  const data = input.data as SelectionHistoryData;
+  const [history, setHistory] = useState<BlockHistory | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [active, setActive] = useState(0);
+
+  useEffect(() => {
+    const request = nextRequestId();
+    let done = false;
+    call(commands.vcsBlockHistory(request, data.path, data.text, data.lines))
+      .then(setHistory, (e: unknown) => {
+        if (!isCancelled(e)) setError(errorMessage(e));
+      })
+      .finally(() => {
+        done = true;
+      });
+    return () => {
+      if (!done) void commands.cancelRequest(request);
+    };
+  }, [data]);
+
+  const rows = history ? historyRows(history, blockOf(data.text, data.lines)) : [];
+  const current = rows[Math.min(active, rows.length - 1)];
+  const [from, to] = data.lines;
+
+  let detail;
+  if (!current)
+    detail = (
+      <div className={layout.message}>
+        <T>Select a revision</T>
+      </div>
+    );
+  else {
+    const [left, right] = sides(current);
+    detail = (
+      <DiffEditor
+        key={current.kind === "local" ? "local" : current.revision.id}
+        input={diffInput({ path: data.path, left, right })}
+      />
+    );
+  }
+
+  return (
+    <div className={layout.root}>
+      <div className={layout.sidebar}>
+        <div className={layout.header}>
+          <span className={layout.title}>
+            <T>History for Selection</T>
+          </span>
+          <span className={blockStyles.range}>{`${baseName(data.path)}:${from + 1}-${to + 1}`}</span>
+        </div>
+        {error ? (
+          <div className={layout.message}>{error}</div>
+        ) : !history ? (
+          <div className={layout.message}>
+            <Spinner size={14} />
+          </div>
+        ) : (
+          <List
+            items={rows}
+            getKey={(row) => (row.kind === "local" ? "local" : row.revision.id)}
+            activeIndex={Math.min(active, rows.length - 1)}
+            onActiveChange={setActive}
+            onActivate={(_row, i) => setActive(i)}
+            rowHeight={38}
+            aria-label="Revisions"
+            className={layout.list}
+            empty={
+              <span className={layout.message}>
+                {history.headLines ? tx`No commits changed these lines` : tx`These lines are not committed yet`}
+              </span>
+            }
+            renderItem={(row) =>
+              row.kind === "local" ? (
+                <span className={layout.entry}>
+                  <span className={blockStyles.summary}>
+                    <T>Local Changes</T>
+                  </span>
+                  <span className={blockStyles.meta}>
+                    <T>Not Committed Yet</T>
+                  </span>
+                </span>
+              ) : (
+                <span className={layout.entry}>
+                  <span className={blockStyles.summary}>{row.revision.summary}</span>
+                  <span className={blockStyles.meta}>
+                    {`${row.revision.shortId} · ${row.revision.author} · ${formatTime(row.revision.timeMs)}`}
+                  </span>
+                </span>
+              )
+            }
+          />
+        )}
+      </div>
+      <div className={layout.diff}>{detail}</div>
+    </div>
   );
 }

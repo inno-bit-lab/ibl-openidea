@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { Branch, BranchInfo } from "@/bindings";
 import { isMacHost } from "@/platform/keymap";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const branchesOf = vi.fn((_repo: string | null): Branch[] => []);
 const vcsRemote = vi.fn();
@@ -38,6 +38,12 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
   },
 }));
 
+const execute = vi.hoisted(() => vi.fn());
+vi.mock("@/platform/actions", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/platform/actions")>()),
+  executeAction: execute,
+}));
+
 import { setContext } from "@/platform/context";
 import { useProject } from "@/platform/project";
 import { ContextMenuHost, hideContextMenu } from "@/ui/Menu";
@@ -46,7 +52,8 @@ import { MessagesHost } from "@/workbench/messages";
 import { registerVcsActions } from "../actions";
 import { branchMenu, inRepo } from "../branchMenu";
 import { VcsDialogHost } from "../dialogs";
-import { BranchesPanel } from "../GitLog";
+import syncStyles from "../BranchSync.module.css";
+import { BranchesPanel } from "../log/BranchesPanel";
 import { emptyFilters, useGitLog } from "../logStore";
 import { useVcs } from "../store";
 
@@ -85,11 +92,47 @@ beforeEach(() => {
 });
 
 describe("Git Log branches pane", () => {
+  it("offers Manage Remotes… on the Remote node and on each remote, like IDEA", async () => {
+    useVcs.setState({ branches: [...branches, b("origin/main", { remote: true, commit: "1" })] });
+    render(
+      <>
+        <BranchesPanel />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.contextMenu(screen.getByText("Remote"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Remotes…" }));
+    await waitFor(() => expect(execute).toHaveBeenCalledWith("vcs.manageRemotes"));
+    execute.mockClear();
+    // Expand Remote, then the remote itself.
+    fireEvent.mouseDown(screen.getByText("Remote"));
+    fireEvent.keyDown(screen.getByRole("tree", { name: "Branches" }), { key: "ArrowRight" });
+    fireEvent.contextMenu(await screen.findByText("origin"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Remotes…" }));
+    await waitFor(() => expect(execute).toHaveBeenCalledWith("vcs.manageRemotes"));
+  });
+
   it("one click only selects the branch", () => {
     render(<BranchesPanel />);
     fireEvent.mouseDown(screen.getByText("feature"));
     expect(useGitLog.getState().filters.branches).toEqual([]);
     expect(screen.getByText("feature").closest("[data-row]")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it.each([
+    [2, 0],
+    [0, 3],
+    [2, 3],
+    [0, 0],
+  ])("renders shared branch markers for ahead %i / behind %i", (ahead, behind) => {
+    useVcs.setState({ branches: [b("main", { current: true, ahead, behind })] });
+    render(<BranchesPanel />);
+    const incoming = screen.queryByLabelText("3 incoming commits");
+    const outgoing = screen.queryByLabelText("2 outgoing commits");
+    if (behind) expect(incoming).toHaveClass(syncStyles.incoming!);
+    else expect(incoming).toBeNull();
+    if (ahead) expect(outgoing).toHaveClass(syncStyles.outgoing!);
+    else expect(outgoing).toBeNull();
   });
 
   it("double click switches the log to that branch", () => {
@@ -171,6 +214,10 @@ describe("Git Log branches pane", () => {
   });
 });
 
+// SYNC-TODO(stage1): the fork's multi-repository Branches pane tests below were written for the fork's
+// BranchesPanel in GitLog.tsx (toolbar on every selected branch, Manage Remotes… button, one "Delete
+// Branches" question for a selection). Upstream moved the pane to log/BranchesPanel.tsx and mocks
+// executeAction in this file; port those fork features to log/BranchesPanel.tsx, then re-check these.
 describe("Git Log branches pane with several repositories", () => {
   const FRONT = "/p/front";
   const BACK = "/p/back";
