@@ -1,6 +1,7 @@
 /** Branch context menu shared by the Branches popup and the Git Log Branches pane (IDEA's Git.Branch actions). */
 import type { Branch } from "@/bindings";
 import { executeAction } from "@/platform/actions";
+import { useProject } from "@/platform/project";
 import { showContextMenu, useContextMenuStore, type MenuItem } from "@/ui";
 import { isFavoriteBranch } from "./branches";
 import {
@@ -22,13 +23,13 @@ import {
   renameBranch,
   toggleFavoriteBranch,
   configuredRemoteNames,
-  updateBranches,
   type BranchUpdateTarget,
   useFavoriteBranches,
 } from "./branchOps";
 import { branchRebaseProblem } from "./branchRebase";
 import { showDiffWithWorkingTree } from "./operations";
 import type { CommonBranch } from "./repoBranches";
+import { saveAll } from "./ops";
 import { currentRepo, currentRepoRoot, focusRepo, useVcs } from "./store";
 import { openWorktree } from "./openWorktree";
 import { tx } from "@/platform/i18n";
@@ -86,6 +87,120 @@ function worktreeDiffItem(rev: string, label: string, run: Run, repositories?: r
   };
 }
 
+/** Fork: menu items acting on the Branches pane's whole selection, each branch in its own repository. */
+const selectionItems = new WeakSet<MenuItem>();
+
+/**
+ * Fork: whether `item` acts on the whole selection of the Branches pane, each branch in its own
+ * repository, so the pane must not scope it to the right-clicked branch's repository (`inRepo`).
+ */
+export function actsOnSelection(item: MenuItem): boolean {
+  return selectionItems.has(item);
+}
+
+function selectionItem(item: MenuItem): MenuItem {
+  selectionItems.add(item);
+  return item;
+}
+
+/** The selected branches, once per repository and ref. */
+function selectedBranches(selected: readonly { repo?: string; branch?: Branch }[]) {
+  const seen = new Set<string>();
+  return selected.flatMap((t) => {
+    if (!t.branch) return [];
+    const repo = t.repo ?? currentRepoRoot() ?? undefined;
+    const ref = branchRef(t.branch.name, t.branch.remote);
+    const key = `${repo ?? ""}\u0000${ref}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{ repo, ref, branch: t.branch }];
+  });
+}
+
+/** Fork: Push… of several selected current branches at once, each in its own repository. */
+function selectionPushItem(selected: readonly { repo?: string; branch?: Branch }[], run: Run): MenuItem | undefined {
+  const list = selectedBranches(selected);
+  if (list.length < 2 || !list.every((t) => t.branch.current && !t.branch.remote)) return undefined;
+  const roots = [...new Set(list.flatMap((t) => (t.repo ? [t.repo] : [])))];
+  return selectionItem({
+    label: "Push…",
+    icon: "git-push",
+    run: run(() => executeAction("vcs.push", roots.length === 1 ? { repo: roots[0] } : { repositories: roots })),
+  });
+}
+
+/**
+ * Fork: Show Diff with Working Tree of each of several selected branches, against the working
+ * tree of its own repository. One branch in several repositories is upstream's comparison of
+ * those repositories; with several branches the first one opens in the Compare tool window
+ * (when it is in the selected repository) and every other one in a comparison window of its
+ * own, so none replaces another.
+ */
+function selectionDiffItem(selected: readonly { repo?: string; branch?: Branch }[], run: Run): MenuItem | undefined {
+  const list = selectedBranches(selected);
+  if (list.length < 2) return undefined;
+  const first = list[0]!;
+  if (list.every((t) => t.ref === first.ref))
+    return selectionItem(
+      worktreeDiffItem(
+        first.ref,
+        first.branch.name,
+        run,
+        list.flatMap((t) => (t.repo ? [t.repo] : [])),
+      ),
+    );
+  return selectionItem({
+    label: "Show Diff with Working Tree",
+    run: run(async () => {
+      const project = useProject.getState().project;
+      await saveAll();
+      if (useProject.getState().project !== project) return;
+      list.forEach((t, i) => showDiffWithWorkingTree(t.ref, t.branch.name, t.repo, i > 0));
+    }),
+  });
+}
+
+/**
+ * Fork: one branch selected once in each of several repositories (as the Branches popup's common
+ * branches), when `b` is that branch: Checkout and Compare with Current then act in all of them.
+ */
+function commonSelection(selected: readonly { repo?: string; branch?: Branch }[], b: Branch) {
+  const list = selectedBranches(selected);
+  const ref = branchRef(b.name, b.remote);
+  if (list.length < 2 || !list.every((t) => t.ref === ref)) return undefined;
+  const roots = list.flatMap((t) => (t.repo ? [t.repo] : []));
+  if (new Set(roots).size !== list.length) return undefined;
+  return { roots, anyCurrent: list.some((t) => t.branch.current), allCurrent: list.every((t) => t.branch.current) };
+}
+
+/** Fork: Checkout of a branch selected in several repositories, in each of them (none has it checked out). */
+function selectionCheckoutItem(b: Branch, common: ReturnType<typeof commonSelection>, run: Run): MenuItem | undefined {
+  if (!common || common.anyCurrent) return undefined;
+  return selectionItem({ label: "Checkout", run: run(() => checkoutInRepos(b, common.roots)) });
+}
+
+/**
+ * Fork: Compare with Current of a branch selected in several repositories, against the current branch
+ * of each of them (also when it is the current branch of some of them).
+ */
+function selectionCompareItem(b: Branch, common: ReturnType<typeof commonSelection>, run: Run): MenuItem | undefined {
+  if (!common || common.allCurrent) return undefined;
+  const { heads } = useVcs.getState();
+  const bases = common.roots.map((root) => heads[root]?.head);
+  const base = bases[0];
+  return selectionItem({
+    label: base && bases.every((name) => name === base) ? tx`Compare with '${base}'` : "Compare with Current",
+    icon: "diff",
+    run: run(() =>
+      executeAction("vcs.log.compareBranches", {
+        name: b.name,
+        rev: branchRef(b.name, b.remote),
+        repositories: common.roots,
+      }),
+    ),
+  });
+}
+
 function worktreeMenuItem(branch: Pick<Branch, "name" | "remote" | "current">, run: Run, repo?: string): MenuItem {
   return {
     label: tx`New Worktree from '${branch.name}'…`,
@@ -138,7 +253,9 @@ export function branchMenu(
           run: run(() => updateSelection([{ repo: currentRepoRoot() ?? undefined, branch: b }])),
         };
   const history = historyMenuItem(b.name, run);
-  const worktreeDiff = worktreeDiffItem(branchRef(b.name, b.remote), b.name, run);
+  const worktreeDiff = selectionDiffItem(selected, run) ?? worktreeDiffItem(branchRef(b.name, b.remote), b.name, run);
+  const common = commonSelection(selected, b);
+  const selectionCompare = selectionCompareItem(b, common, run);
   const upstream = !b.remote && b.upstream ? branches.find((ref) => ref.remote && ref.name === b.upstream) : undefined;
   const trackedActions: MenuItem[] = upstream
     ? [{ label: tx`Tracked Branch '${upstream.name}'`, submenu: branchMenu(upstream, current, done, { branches }) }]
@@ -149,10 +266,11 @@ export function branchMenu(
       { label: tx`New Branch from '${b.name}'…`, icon: "branch", run: run(() => newBranch(b)) },
       newWorktree,
       { kind: "separator" },
+      ...(selectionCompare ? [selectionCompare] : []),
       worktreeDiff,
       { kind: "separator" },
       update,
-      pushBranchItem(b.name, run),
+      selectionPushItem(selected, run) ?? pushBranchItem(b.name, run),
       ...trackedActions,
       { kind: "separator" },
       { label: "Rename…", run: run(() => renameBranch(b)) },
@@ -161,7 +279,7 @@ export function branchMenu(
     ];
   }
   const items: MenuItem[] = [
-    { label: "Checkout", run: run(() => checkoutBranch(b)) },
+    selectionCheckoutItem(b, common, run) ?? { label: "Checkout", run: run(() => checkoutBranch(b)) },
     ...(b.remote
       ? []
       : [
@@ -186,7 +304,7 @@ export function branchMenu(
         ]
       : []),
     { kind: "separator" },
-    {
+    selectionCompare ?? {
       label: tx`Compare with '${cur}'`,
       icon: "diff",
       run: run(() => executeAction("vcs.log.compareBranches", { name: b.name, rev: branchRef(b.name, b.remote) })),
@@ -410,75 +528,6 @@ export function commonBranchMenu(
   return items;
 }
 
-/**
- * Fork: entries for several branches selected in the Git Log's Branches pane, in one or more
- * repositories: each acts on every selected branch in its own repository.
- * SYNC-TODO(stage2): not wired any more. Upstream v0.1.55's pane menu acts on the selection itself
- * (Update Selected, Delete, merged rows for a branch in several repositories); this adds Push… for
- * current branches and Show Diff with Working Tree for each. Owner decides whether to wire it back.
- */
-export function selectedBranchesMenu(
-  targets: readonly { ref?: string; branch?: Branch; repo?: string }[],
-  done: () => void = () => {},
-): MenuItem[] {
-  const run = (fn: () => unknown) => () => {
-    done();
-    void fn();
-  };
-  const list = targets.flatMap((t) => (t.branch ? [{ branch: t.branch, repo: t.repo }] : []));
-  const repos = list.map((t) => t.repo ?? currentRepo());
-  const name = list[0]?.branch.name ?? "";
-  // The same branch, once in each of several repositories (as the Branches popup's common branches).
-  const common = list.every((t) => t.branch.name === name) && new Set(repos).size === list.length;
-  const roots = repos.filter((r): r is string => !!r);
-  const allCurrent = list.every((t) => t.branch.current);
-  return [
-    ...(common && !list.some((t) => t.branch.current)
-      ? [{ label: "Checkout", run: run(() => checkoutInRepos(name, roots)) }, { kind: "separator" as const }]
-      : []),
-    {
-      label: "Update",
-      icon: "git-pull",
-      disabled: !list.some((t) => !t.branch.remote && (t.branch.current || t.branch.upstream)),
-      run: run(() => updateBranches(list)),
-    },
-    {
-      label: "Push…",
-      icon: "git-push",
-      disabled: !allCurrent,
-      run: run(() => executeAction("vcs.push", roots.length === 1 ? { repo: roots[0] } : { repositories: roots })),
-    },
-    { kind: "separator" },
-    ...(common && !allCurrent
-      ? [
-          {
-            label: "Compare with Current",
-            icon: "diff",
-            // The fork's Compare editor (and the Git log it reuses) loads when first asked for.
-            run: run(() => import("./CompareBranches").then((m) => m.showCompareBranches(name, roots))),
-          },
-        ]
-      : []),
-    {
-      label: "Show Diff with Working Tree",
-      // The first one in the Compare tool window (when it is in the selected repository), every other
-      // one in a comparison window of its own, so none replaces another.
-      run: run(() =>
-        list.forEach((t, i) => showDiffWithWorkingTree(t.branch.name, t.branch.name, t.repo ?? undefined, i > 0)),
-      ),
-    },
-    { kind: "separator" },
-    {
-      label: "Delete",
-      danger: true,
-      icon: "trash",
-      disabled: allCurrent,
-      // The whole selection: deleteBranches itself skips tags, groups and current branches.
-      run: run(() => deleteBranches(targets)),
-    },
-  ];
-}
-
 /** `items` acting on repository `root`: it is selected (with its branches loaded) before each entry runs. */
 export function inRepo(root: string, items: MenuItem[]): MenuItem[] {
   const runInRepo = (run: () => unknown) => () =>
@@ -523,9 +572,23 @@ export function mergedBranchMenu(
     void fn();
   };
   const several = new Set(selected.map((t) => t.branch?.name)).size > 1;
-  const own = commonBranchMenu(common, roots, current, done, checkedOutInWorktree).filter(
-    (item) => !several || !("label" in item) || (item.label !== "Update" && item.label !== "Delete"),
-  );
+  // Fork: with several branches selected, Push… (all current) and Show Diff with Working Tree act on each of them.
+  const selectionPush = several ? selectionPushItem(selected, run) : undefined;
+  const selectionDiff = several ? selectionDiffItem(selected, run) : undefined;
+  const own = commonBranchMenu(common, roots, current, done, checkedOutInWorktree)
+    .filter((item) => !several || !("label" in item) || (item.label !== "Update" && item.label !== "Delete"))
+    .map((item) =>
+      "label" in item && item.label === "Push…" && selectionPush
+        ? selectionPush
+        : "label" in item && item.label === "Show Diff with Working Tree" && selectionDiff
+          ? selectionDiff
+          : item,
+    );
+  // Repositories on different current branches offer no diff of the common branch: the selection's goes after Compare.
+  if (selectionDiff && !own.includes(selectionDiff)) {
+    const compare = own.findIndex((item) => "icon" in item && item.icon === "diff");
+    own.splice(compare < 0 ? own.length : compare + 1, 0, selectionDiff);
+  }
   const selection: MenuItem[] = several
     ? [
         ...(selected.filter((t) => t.branch && !t.branch.remote).length > 1

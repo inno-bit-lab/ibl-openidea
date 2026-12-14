@@ -302,14 +302,8 @@ fn provider_options(provider: &str, mut config: Vec<AgentConfigOption>) -> Vec<A
     // As upstream's `config_for_new_task`: model-specific options are never provider-wide defaults.
     config.retain(|o| !config::is_per_model_option(o));
     config::add_client_options(provider, &mut config);
-    if let Some((o, v)) = config::bypass_mode(&config).map(|(o, v)| (o.id.clone(), v.value.clone()))
-        && let Some(o) = config.iter_mut().find(|c| c.id == o)
-    {
-        o.current = Some(v);
-    }
-    if let Some(o) = config.iter_mut().find(|o| o.id == config::CURSOR_APPROVAL) {
-        o.current = Some("bypass".into());
-    }
+    // Welcome has no project settings: the default new-task approvals (upstream bypasses).
+    config::apply_bypass_approvals(&mut config);
     config
 }
 
@@ -1214,6 +1208,8 @@ impl AgentManager {
             .map(|p| {
                 let mut info = provider::describe(p);
                 info.extra_args = extra_args.get(&p.id).cloned().unwrap_or_default();
+                // Fork: `can_sign_in` starts no process (no `--version` probe), so this listing
+                // stays safe in Restricted Mode, where `agent_providers` answers too.
                 info.can_sign_in =
                     p.can_sign_in(&self.shared.paths.project_root, terminal_auth.get(&p.id).map(Vec::as_slice));
                 let catalog = self.shared.paths.catalogs.cached(&self.shared, &p.id);
@@ -1292,7 +1288,7 @@ impl AgentManager {
         let Some(dir) = self.shared.paths.custom_agents_dir.as_deref() else {
             return Err(IdeError::unavailable("there is no custom agents directory"));
         };
-        provider::set_builtin_additional_args(dir, self.shared.env_secrets(), id, args)
+        provider::set_builtin_additional_args(dir, id, args)
     }
 
     /// Sets the environment variables built-in `id` starts with; empty clears them.

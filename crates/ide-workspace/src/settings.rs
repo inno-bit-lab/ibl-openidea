@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 /// The UI languages the frontend ships (`LOCALES` in `src/platform/i18n.ts`).
-pub const UI_LOCALES: &[&str] = &["en", "zh", "zh-TW", "ko", "fr", "pl", "pt", "es", "tr", "ru"];
+// Fork: Italian (`it`) is a UI locale too.
+pub const UI_LOCALES: &[&str] = &["en", "zh", "zh-TW", "ko", "fr", "pl", "pt", "es", "tr", "ru", "it"];
 
 /// Maps an OS language tag (`tr-TR`, `fr_CA.UTF-8`, `zh-Hant-HK`) to one of [`UI_LOCALES`], English otherwise.
 pub fn ui_locale_for(language: &str) -> &'static str {
@@ -672,6 +673,7 @@ mod tests {
             ("tr-TR", "tr"),
             ("fr_CA.UTF-8", "fr"),
             ("pt-BR", "pt"),
+            ("it_IT.UTF-8", "it"),
             ("zh-Hant-HK", "zh-TW"),
             ("zh_TW.UTF-8", "zh-TW"),
             ("zh-Hans-HK", "zh"),

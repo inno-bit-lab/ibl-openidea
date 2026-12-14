@@ -1136,12 +1136,6 @@ impl Repo {
         let _scope = self.execution_scope();
         status::status(self)
     }
-    /// Like [`Repo::status`], with `include_ignored` also listing git-ignored files and
-    /// collapsed ignored directories (`unstaged: Some(ChangeKind::Ignored)`).
-    pub fn status_with_ignored(&self, include_ignored: bool) -> IdeResult<Vec<FileStatus>> {
-        let _scope = self.execution_scope();
-        status::status_with(self, include_ignored)
-    }
     pub fn ignored_files(&self) -> IdeResult<Vec<FileStatus>> {
         let _scope = self.execution_scope();
         status::ignored_files(self)

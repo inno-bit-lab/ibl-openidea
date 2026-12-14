@@ -32,11 +32,13 @@ function MessageSuggestion() {
   const modelOpt = selectedProvider?.config.find((c) => c.category === "model" || c.id === "model");
   const thinkingOpt = selectedProvider?.config.find((c) => c.category === "thought_level" || c.id === "thought_level");
 
+  // One catalog entry with the Agent Setup page's "Default ({fallback})".
+  const defaultLabel = (fallback: string) => tx`Default (${fallback})`;
   const modelOptions: SelectOption[] = [
     {
       value: "",
       label: modelOpt?.current
-        ? tx`Default (${modelOpt.values.find((v) => v.value === modelOpt.current)?.name ?? modelOpt.current})`
+        ? defaultLabel(modelOpt.values.find((v) => v.value === modelOpt.current)?.name ?? modelOpt.current)
         : "Default",
     },
     ...(modelOpt?.values ?? []).map((v) => ({ value: v.value, label: v.name || v.value })),
@@ -53,7 +55,7 @@ function MessageSuggestion() {
     {
       value: "",
       label: thinkingOpt?.current
-        ? tx`Default (${thinkingOpt.values.find((v) => v.value === thinkingOpt.current)?.name ?? thinkingOpt.current})`
+        ? defaultLabel(thinkingOpt.values.find((v) => v.value === thinkingOpt.current)?.name ?? thinkingOpt.current)
         : "Default",
     },
     ...(thinkingOpt?.values.length

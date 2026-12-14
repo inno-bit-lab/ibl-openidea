@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { Remote, RemoteEdit } from "@/bindings";
 
 const mocks = vi.hoisted(() => ({
@@ -46,7 +46,9 @@ afterEach(() => {
 
 const pick = async (combo: string, option: string) => {
   fireEvent.click(screen.getByRole("button", { name: combo }));
-  fireEvent.click(await screen.findByRole("option", { name: option }));
+  // Fork: a repository option also shows its path, so its accessible name starts with the repository's name.
+  const name = combo === "Repository" ? new RegExp(`^${option}\\b`) : option;
+  fireEvent.click(await screen.findByRole("option", { name }));
 };
 
 const addRemote = async (name: string, url: string) => {
@@ -76,36 +78,47 @@ it("offers no repository choice when the project has one repository", async () =
   );
 });
 
-it("lists and edits the remotes of the repository picked in the dialog", async () => {
+// Fork (kept on upstream's table in stage 2): Git Remotes lists every repository's remotes at once, one
+// group per repository, instead of upstream's one repository at a time behind a picker (#4373).
+it("fork: lists every repository's remotes, grouped, and adds a remote to the clicked repository", async () => {
   render(<VcsDialogHost />);
   await act(() => showManageRemotes());
-  expect(screen.getByRole("button", { name: "Repository" })).toHaveTextContent("a");
-  await waitFor(() => expect(remoteText()).toEqual(["origingit@example.com:a.git"]));
+  await waitFor(() =>
+    expect(remoteText()).toEqual([
+      "origingit@example.com:a.git",
+      "upstreamgit@example.com:b.git",
+      "forkgit@example.com:me/b.git",
+    ]),
+  );
+  expect(screen.getByRole("group", { name: "a" })).toBeInTheDocument();
+  expect(screen.getByRole("group", { name: "b" })).toBeInTheDocument();
+  // The first remote of the selected repository is selected.
+  expect(screen.getByRole("row", { name: /origin/ })).toHaveAttribute("aria-selected", "true");
 
-  await pick("Repository", "b");
-  expect(screen.getByRole("button", { name: "Repository" })).toHaveTextContent("b");
-  await waitFor(() => expect(remoteText()).toEqual(["upstreamgit@example.com:b.git", "forkgit@example.com:me/b.git"]));
-  // The first remote of the picked repository is selected.
-  expect(screen.getByRole("row", { name: /upstream/ })).toHaveAttribute("aria-selected", "true");
-
-  // "origin" exists only in a, so the name is free in b.
+  // A repository's header chooses where Add Remote… goes; "origin" exists only in a, so the name is free in b.
+  fireEvent.click(within(screen.getByRole("group", { name: "b" })).getByRole("button", { name: "b" }));
   await addRemote("origin", "git@example.com:b.git");
   await waitFor(() =>
     expect(mocks.edits).toEqual([{ repo: "/p/b", edit: { op: "add", name: "origin", url: "git@example.com:b.git" } }]),
   );
-  // Picking in the dialog doesn't change the selected repository elsewhere.
+  // Choosing in the dialog doesn't change the selected repository elsewhere.
   expect(useVcs.getState().repo).toBe("/p/a");
 });
 
-it("ignores the remotes of a repository that is no longer picked", async () => {
-  let resolveA: (remotes: Remote[]) => void = () => undefined;
-  mocks.remotes["/p/a"] = new Promise<Remote[]>((resolve) => (resolveA = resolve));
+it("fork: Define Remote picks the repository a new remote is added to", async () => {
   render(<VcsDialogHost />);
   await act(() => showManageRemotes());
-
+  await waitFor(() => expect(remotes()).toHaveLength(3));
+  fireEvent.click(screen.getByRole("button", { name: "Add Remote…" }));
+  const define = await screen.findByRole("dialog", { name: "Define Remote" });
+  expect(within(define).getByRole("button", { name: "Repository" })).toHaveTextContent("a");
   await pick("Repository", "b");
-  await waitFor(() => expect(remotes()).toHaveLength(2));
-  // a's remotes arrive after b was picked: they must not replace b's.
-  await act(async () => resolveA([remote("origin", "git@example.com:a.git")]));
-  expect(remoteText()).toEqual(["upstreamgit@example.com:b.git", "forkgit@example.com:me/b.git"]);
+  fireEvent.change(within(define).getByLabelText("Name"), { target: { value: "mirror" } });
+  fireEvent.change(within(define).getByLabelText("URL"), { target: { value: "git@example.com:mirror.git" } });
+  fireEvent.click(within(define).getByRole("button", { name: "OK" }));
+  await waitFor(() =>
+    expect(mocks.edits).toEqual([
+      { repo: "/p/b", edit: { op: "add", name: "mirror", url: "git@example.com:mirror.git" } },
+    ]),
+  );
 });

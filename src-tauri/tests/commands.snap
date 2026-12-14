@@ -9,6 +9,7 @@ agent_changes                                trusted            project_host bin
 agent_cli_update                             trusted            project_host bindings async
 agent_cli_update_check                       trusted            project_host bindings async
 agent_commands                               always             project_host bindings async
+agent_complete                               trusted            project_host bindings async
 agent_context_usage                          trusted            project_host bindings async
 agent_copilot_auth_status                    outside_restricted project_host bindings async
 agent_create                                 trusted            project_host bindings async
@@ -37,7 +38,7 @@ agent_mcp_test                               trusted            project_host bin
 agent_preview_copilot_models                 trusted            project_host bindings async
 agent_probe                                  trusted            project_host bindings async
 agent_prompt                                 trusted            project_host bindings async
-agent_providers                              trusted            project_host bindings async
+agent_providers                              always             project_host bindings async
 agent_refresh_models                         trusted            project_host bindings sync
 agent_registry_install                       always             project_host bindings async
 agent_registry_list                          always             project_host bindings async
@@ -48,6 +49,7 @@ agent_rollback                               trusted            project_host bin
 agent_rollback_changes                       trusted            project_host bindings async
 agent_send_queued_now                        trusted            project_host bindings async
 agent_set_additional_args                    trusted            project_host bindings sync
+agent_set_args                               always             project_host bindings async
 agent_set_command                            trusted            project_host bindings sync
 agent_set_config                             trusted            project_host bindings async
 agent_set_env                                trusted            project_host bindings sync

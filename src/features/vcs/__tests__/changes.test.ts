@@ -111,52 +111,16 @@ describe("buildChangeTree", () => {
     expect(changes.children![0]!.files).toHaveLength(3);
   });
 
-  it("groups by module, below the repositories and above the directories", () => {
-    const modules = [
-      { name: "r", path: "" },
-      { name: "core", path: "libs/core" },
-    ];
-    const items = [
-      fs("src/main/kotlin/App.kt", null, "modified"),
-      fs("README.md", "modified", null),
-      fs("libs/core/src/Lib.kt", null, "modified"),
-    ];
-    const byModule = buildChangeTree(items, "/r", false, undefined, ["/r"], false, {}, true, true, {
-      groupByModule: true,
-      modules,
-    });
-    expect(shape(byModule)).toEqual(["Changes", "  core", "    Lib.kt", "  r", "    App.kt", "    README.md"]);
-    expect(byModule[0]!.children!.map((n) => [n.type, n.path])).toEqual([
-      ["module", "/r/libs/core"],
-      ["module", "/r"],
-    ]);
-
-    const combined = buildChangeTree(items, "/r", true, undefined, ["/r", "/r/libs/core"], false, {}, true, true, {
-      groupByModule: true,
-      modules,
-    });
-    expect(shape(combined)).toEqual([
-      "Changes",
-      "  r",
-      "    r",
-      "      src/main/kotlin",
-      "        App.kt",
-      "      README.md",
-      "  libs/core",
-      "    core",
-      "      src",
-      "        Lib.kt",
-    ]);
-    expect(combined[0]!.children!.map((n) => n.type)).toEqual(["dir", "dir"]);
-  });
-
   it("shows the Ignored Files group with Show Ignored Files and counts its directories and files", () => {
-    const withIgnored = [...status, fs("debug.log", null, "ignored"), fs("build/cache/", null, "ignored")];
-    expect(buildChangeTree(withIgnored, "/r", false).some((n) => n.group === "ignored")).toBe(false);
+    // Upstream's mechanism (stage 2): the ignored files come apart from the status, loaded only while shown.
+    const ignoredFiles = [
+      fs("debug.log", null, "ignored"),
+      fs("build/cache/", null, "ignored"),
+      fs("out/", null, "ignored"),
+    ];
+    expect(buildChangeTree(status, "/r", false).some((n) => n.group === "ignored")).toBe(false);
 
-    const shown = buildChangeTree(withIgnored, "/r", true, undefined, ["/r"], false, {}, true, true, {
-      showIgnored: true,
-    });
+    const shown = buildChangeTree(status, "/r", true, undefined, ["/r"], false, {}, true, true, ignoredFiles);
     const ignored = shown.find((n) => n.group === "ignored")!;
     expect(ignored.label).toBe("Ignored Files");
     expect(shape([ignored])).toEqual(["Ignored Files", "  build", "    cache", "  debug.log", "  out"]);

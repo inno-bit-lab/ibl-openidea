@@ -57,31 +57,6 @@ pub async fn vcs_status_paths(host: &Host, window: &str, paths: Vec<std::path::P
     .await
 }
 
-/// Files git ignores in every repository of the project (Commit view › Show Ignored Files).
-/// Fork command: readable in Restricted Mode (git runs with the repository config's
-/// executables stripped, as for `vcs_status`).
-#[command(trust = always)]
-pub async fn vcs_ignored(host: &Host, window: &str) -> IdeResult<Vec<FileStatus>> {
-    let project = host.project(window)?;
-    host.blocking(move || {
-        let settings = project.settings.effective();
-        let repos = project.repos();
-        if repos.is_empty() {
-            return Err(ide_core::IdeError::unavailable("project is not a git repository"));
-        }
-        for r in repos.all() {
-            r.set_ignored_names(settings.ignored_names());
-            r.set_cli_status(settings.vcs.git.cli_status);
-        }
-        Ok(repos
-            .status_with_ignored(true)?
-            .into_iter()
-            .filter(|f| f.unstaged == Some(ide_vcs::ChangeKind::Ignored))
-            .collect())
-    })
-    .await
-}
-
 pub mod commands;
 mod rebase_editor;
 mod worktree_setup;
@@ -127,4 +102,4 @@ fn check_worktree_away_from_project(
     Ok(())
 }
 
-ide_command::domain!(vcs: vcs_status, vcs_status_paths, vcs_ignored_files, vcs_ignored);
+ide_command::domain!(vcs: vcs_status, vcs_status_paths, vcs_ignored_files);

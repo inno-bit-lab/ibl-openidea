@@ -30,6 +30,8 @@ const OFF_MAIN_THREAD: &[&str] = &[
     "run_env_files",
     "agent_entries",
     "agent_providers",
+    // Fork: writes the profile's extra-args store and re-reads the agent registries.
+    "agent_set_args",
     "plugin_secrets",
     "plugin_set_secret",
     "spring_route_sources",

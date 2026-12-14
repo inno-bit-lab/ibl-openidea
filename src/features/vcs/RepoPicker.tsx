@@ -22,7 +22,14 @@ export function RepoPicker({
       aria-label="Repository"
       className={className}
       value={repo ?? roots[0] ?? null}
-      options={roots.map((root) => ({ value: root, label: repoName(root), verbatim: true }))}
+      options={roots.map((root) => ({
+        value: root,
+        label: repoName(root),
+        verbatim: true,
+        detail: root,
+        verbatimDetail: true,
+        icon: "folder",
+      }))}
       onChange={onChange}
     />
   );

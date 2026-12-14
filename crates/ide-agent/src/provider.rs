@@ -178,8 +178,14 @@ impl ProviderSpec {
         Ok(resolved)
     }
 
-    fn resolve_for_launch_base(mut self, cwd: &Path, strip_ambient_tokens: bool) -> Self {
-        if self.driver != Driver::Acp {
+    fn resolve_for_launch_base(self, cwd: &Path, strip_ambient_tokens: bool) -> Self {
+        self.resolve_with(cwd, strip_ambient_tokens, true)
+    }
+
+    /// `pick_newest` asks every install found on PATH for its version (`<agent> --version`):
+    /// only for a launch, never for a listing (fork: `agent_providers` answers in Restricted Mode).
+    fn resolve_with(mut self, cwd: &Path, strip_ambient_tokens: bool, pick_newest: bool) -> Self {
+        if pick_newest && self.driver != Driver::Acp {
             self.command = crate::native::newest_install(&self.command);
         }
         if is_copilot_provider(&self.id) {
@@ -197,6 +203,15 @@ impl ProviderSpec {
     /// Resolves the executable, arguments, and environment to run this agent's interactive
     /// sign-in flow directly in an IDE PTY without shell quoting.
     pub(crate) fn login_launch(&self, cwd: &Path, terminal_auth_args: Option<&[String]>) -> Option<LoginLaunch> {
+        self.login_launch_with(cwd, terminal_auth_args, true)
+    }
+
+    fn login_launch_with(
+        &self,
+        cwd: &Path,
+        terminal_auth_args: Option<&[String]>,
+        pick_newest: bool,
+    ) -> Option<LoginLaunch> {
         let search = ide_core::tool_path::search_path();
         let resolve_exe = |cmd: &str, env: &[(String, String)]| -> Option<PathBuf> {
             let spawned = ide_jsonrpc::resolve_spawn_program(cmd, env);
@@ -227,7 +242,7 @@ impl ProviderSpec {
                 .filter(|_| matches!(self.source, AgentSource::Registry { .. }))
                 .map(<[String]>::to_vec)
                 .or_else(|| builtin_login_args(&builtin))?;
-            let resolved = self.clone().resolve_for_launch_base(cwd, true);
+            let resolved = self.clone().resolve_with(cwd, true, pick_newest);
             let program = resolve_exe(&resolved.command, &resolved.env)?;
             let mut env: BTreeMap<String, String> = resolved.env.into_iter().collect();
             if is_copilot_provider(&self.id) {
@@ -239,13 +254,14 @@ impl ProviderSpec {
         }
 
         let args = terminal_auth_args?.to_vec();
-        let resolved = self.clone().resolve_for_launch_base(cwd, true);
+        let resolved = self.clone().resolve_with(cwd, true, pick_newest);
         let program = resolve_exe(&resolved.command, &resolved.env)?;
         Some(LoginLaunch { program, args, env: resolved.env.into_iter().collect() })
     }
 
     pub(crate) fn can_sign_in(&self, cwd: &Path, terminal_auth_args: Option<&[String]>) -> bool {
-        self.login_launch(cwd, terminal_auth_args).is_some()
+        // A listing (`describe`, `AgentManager::providers`) only asks whether a program is found.
+        self.login_launch_with(cwd, terminal_auth_args, false).is_some()
     }
 }
 
@@ -651,19 +667,58 @@ pub(crate) fn set_builtin_command(
 }
 
 /// Appends arguments to a directly launched built-in ACP agent; an empty list resets them.
-pub(crate) fn set_builtin_additional_args(
-    custom_dir: &Path,
-    secrets: Option<&dyn EnvSecrets>,
-    id: &str,
-    args: Vec<String>,
-) -> IdeResult<()> {
-    update_builtin(custom_dir, secrets, id, |agent, builtin| {
-        if !allows_additional_args(builtin, agent.driver) {
-            return Err(IdeError::invalid(format!("{id} does not support additional arguments")));
+///
+/// Fork: the extra-args store (`agent_set_args`) is the one source of launch arguments, for every
+/// agent, so upstream's setter (#6199) writes there too instead of the agent file's
+/// `additional_args`; it keeps upstream's eligibility rules.
+pub(crate) fn set_builtin_additional_args(custom_dir: &Path, id: &str, args: Vec<String>) -> IdeResult<()> {
+    let unsupported = || IdeError::invalid(format!("{id} does not support additional arguments"));
+    let builtin = builtin_spec(id).ok_or_else(unsupported)?;
+    let spec = load(Some(custom_dir), None).into_iter().find(|spec| spec.id == id).ok_or_else(unsupported)?;
+    if matches!(spec.source, AgentSource::Registry { .. }) {
+        return Err(IdeError::invalid(format!("{id} is installed from the ACP Registry")));
+    }
+    if !allows_additional_args(&builtin, spec.driver) {
+        return Err(unsupported());
+    }
+    set_custom_args(custom_dir, id, &args)?;
+    Ok(())
+}
+
+/// Fork: moves upstream's agent-file `additional_args` (#6199) once into the extra-args store,
+/// ahead of the arguments already there (the order both launched in), so that store is the only
+/// source of launch arguments. The original file is kept as a backup, as for legacy agents.
+fn migrate_additional_args(custom_dir: &Path) -> io::Result<()> {
+    let mut paths: Vec<_> = std::fs::read_dir(custom_dir)?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "toml"))
+        .collect();
+    paths.sort();
+    let mut extra = read_extra_args(custom_dir)?;
+    for path in paths {
+        let Some(id) = path.file_stem().and_then(|name| name.to_str()) else { continue };
+        let bytes = std::fs::read(&path)?;
+        let Ok(mut agent) = CustomAgent::read(&path) else { continue };
+        // Only what upstream launched: a directly started built-in ACP agent's file.
+        let launched = builtin_spec(id)
+            .is_some_and(|builtin| agent.registry.is_none() && allows_additional_args(&builtin, agent.driver));
+        if agent.additional_args.is_empty() || !launched {
+            continue;
         }
-        agent.additional_args = args;
-        Ok(())
-    })
+        let moved: Vec<String> =
+            agent.additional_args.iter().map(|arg| arg.trim().to_owned()).filter(|arg| !arg.is_empty()).collect();
+        let existing = extra.get(id).cloned().unwrap_or_default();
+        // Already moved (a run that stopped before the agent file was rewritten): not twice.
+        if !moved.is_empty() && !existing.starts_with(&moved) {
+            extra.insert(id.to_owned(), [moved, existing].concat());
+            write_extra_args(custom_dir, &extra)?;
+        }
+        agent.additional_args.clear();
+        replace_legacy(&path, &bytes, &agent)?;
+    }
+    Ok(())
 }
 
 /// The environment built-in `id` starts with, through its agent file (empty clears it).
@@ -1285,6 +1340,7 @@ pub(crate) fn migrate_legacy(custom_dir: &Path, tools_dir: &Path) -> io::Result<
                         args: if !old_native && !legacy.args.is_empty() { legacy.args } else { base.args },
                         env: legacy.env,
                         registry: None,
+                        additional_args: Vec::new(),
                     };
                     if destination.try_exists()? {
                         if CustomAgent::read(&destination).ok().as_ref() != Some(&preserved) {
@@ -1320,6 +1376,7 @@ pub(crate) fn migrate_legacy(custom_dir: &Path, tools_dir: &Path) -> io::Result<
                         args,
                         env: legacy.env,
                         registry: None,
+                        additional_args: Vec::new(),
                     },
                 )?;
                 continue;
@@ -1338,6 +1395,7 @@ pub(crate) fn migrate_legacy(custom_dir: &Path, tools_dir: &Path) -> io::Result<
                 args,
                 env: legacy.env,
                 registry: legacy.registry,
+                additional_args: Vec::new(),
             };
             if let Some(command) = registry_command_at_current_root(&normalized, tools_dir) {
                 normalized.command = command;
@@ -1350,7 +1408,7 @@ pub(crate) fn migrate_legacy(custom_dir: &Path, tools_dir: &Path) -> io::Result<
             replace_legacy(&path, &bytes, &agent)?;
         }
     }
-    Ok(())
+    migrate_additional_args(custom_dir)
 }
 
 /// Built-in agents, then the `*.toml` agents of `custom_dir`; a custom agent with a
@@ -1407,10 +1465,10 @@ pub(crate) fn load(custom_dir: Option<&Path>, secrets: Option<&dyn EnvSecrets>) 
                     spec.args = crate::native::copilot::headless_args(&spec.args);
                 }
                 if spec.source == AgentSource::Custom {
-                    if allows_additional_args(existing, spec.driver) {
-                        spec.additional_args_len = agent.additional_args.len();
-                        spec.args.extend(agent.additional_args);
-                    }
+                    // Fork: an agent file's `additional_args` are not launched; `migrate_legacy`
+                    // moves them into the extra-args store, appended below for every agent. So
+                    // `additional_args_len` stays 0 and `describe` never reports the store's
+                    // arguments (`extra_args`) as upstream's `additional_args`.
                     spec.source = AgentSource::Builtin;
                 }
                 *existing = spec;
@@ -1719,9 +1777,9 @@ mod tests {
         let root = dir.path();
         let omp = || load(Some(root), None).into_iter().find(|spec| spec.id == "omp").unwrap();
         assert_eq!(describe(&omp()).additional_args, Some(vec![]));
-        set_builtin_additional_args(root, None, "omp", vec!["--extra".into()]).unwrap();
+        set_builtin_additional_args(root, "omp", vec!["--extra".into()]).unwrap();
         assert_eq!(omp().args, ["acp", "--extra"]);
-        set_builtin_additional_args(root, None, "omp", vec![]).unwrap();
+        set_builtin_additional_args(root, "omp", vec![]).unwrap();
         assert!(!root.join("omp.toml").exists());
 
         let file = root.join("omp.toml");
@@ -1732,12 +1790,41 @@ mod tests {
         .unwrap();
         let original = omp();
         let extra = vec!["--label".into(), "two words".into(), String::new()];
-        set_builtin_additional_args(root, None, "omp", extra.clone()).unwrap();
+        set_builtin_additional_args(root, "omp", extra.clone()).unwrap();
         let configured = omp();
-        assert_eq!(configured.args, ["acp", "--manual", "--label", "two words", ""]);
-        assert_eq!(describe(&configured).additional_args, Some(extra));
-        set_builtin_additional_args(root, None, "omp", vec![]).unwrap();
+        // Fork: they go to the extra-args store (blank entries dropped) and the agent file stays.
+        assert_eq!(configured.args, ["acp", "--manual", "--label", "two words"]);
+        assert_eq!(extra_args(Some(root)).get("omp").unwrap(), &["--label", "two words"]);
+        assert_eq!(describe(&configured).additional_args, Some(vec![]));
+        set_builtin_additional_args(root, "omp", vec![]).unwrap();
         assert_eq!(omp(), original);
+    }
+
+    /// Fork: upstream's agent-file `additional_args` move once into the extra-args store, ahead of
+    /// the arguments already there; each set is then described from its own source.
+    #[test]
+    fn agent_file_additional_args_move_once_into_the_extra_args_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("omp.toml"),
+            "name = \"My OMP\"\ncommand = \"omp\"\nargs = [\"acp\"]\nadditional_args = [\"--upstream\"]\n",
+        )
+        .unwrap();
+        // Never launched upstream (not a built-in): left as it is.
+        let mine = "command = \"mine\"\nadditional_args = [\"--inert\"]\n";
+        std::fs::write(root.join("mine.toml"), mine).unwrap();
+        set_custom_args(root, "omp", &["--fork".into()]).unwrap();
+        for _ in 0..2 {
+            migrate_legacy(root, &root.join("tools")).unwrap();
+            let spec = load(Some(root), None).into_iter().find(|spec| spec.id == "omp").unwrap();
+            assert_eq!(spec.args, ["acp", "--upstream", "--fork"], "launched once, in the old order");
+            assert_eq!(describe(&spec).additional_args, Some(vec![]));
+            assert_eq!(extra_args(Some(root)).get("omp").unwrap(), &["--upstream", "--fork"]);
+            assert!(CustomAgent::read(&root.join("omp.toml")).unwrap().additional_args.is_empty());
+            assert!(!extra_args(Some(root)).contains_key("mine"));
+            assert_eq!(std::fs::read_to_string(root.join("mine.toml")).unwrap(), mine);
+        }
     }
 
     #[test]
@@ -1755,7 +1842,7 @@ mod tests {
         for id in ["gemini", "mine", "omp", "codex", "claude-acp"] {
             let spec = before.iter().find(|spec| spec.id == id).unwrap();
             assert!(describe(spec).additional_args.is_none());
-            assert!(set_builtin_additional_args(root, None, id, vec!["--extra".into()]).is_err());
+            assert!(set_builtin_additional_args(root, id, vec!["--extra".into()]).is_err());
         }
         assert_eq!(load(Some(root), None), before);
     }
@@ -1974,6 +2061,7 @@ mod tests {
             args: [base.args.clone(), vec!["--legacy".into()]].concat(),
             env: BTreeMap::from([("KEY".into(), "kept".into())]),
             registry: None,
+            additional_args: Vec::new(),
         };
         legacy.write(&dir.path().join("codex.toml")).unwrap();
         let original = std::fs::read(dir.path().join("codex.toml")).unwrap();
@@ -2203,6 +2291,7 @@ mod tests {
             args: vec!["base".into()],
             env: BTreeMap::from([("KEY".into(), "keep".into())]),
             registry: Some(RegistryRef { id: "amp".into(), version: "1".into() }),
+            additional_args: Vec::new(),
         };
         agent.write(&custom.join("amp.toml")).unwrap();
         migrate_legacy(&custom, &tools).unwrap();

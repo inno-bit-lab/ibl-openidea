@@ -115,10 +115,7 @@ describe("replace flow model", () => {
     );
   });
 
-  it("confirmation and summary texts use one and other of each count, and keep the texts as written", () => {
-    expect(confirmText({ usages: 1, files: 2 }, "a{b}'c", "#x")).toBe(
-      "Replace 1 occurrence of 'a{b}'c' with '#x' in 2 files?",
-    );
+  it("summary texts use one and other of each count", () => {
     expect(summaryText({ files: 1, replacements: 2, failed: 2, cancelled: false, elapsedMs: 3 })).toBe(
       "Replaced 2 occurrences in 1 file (2 failed)",
     );
@@ -129,12 +126,10 @@ describe("replace flow model", () => {
     afterAll(() => setLocale("en"));
 
     it("confirmation and summary texts carry the counts", () => {
-      expect(confirmText({ usages: 3, files: 1 }, "foo", "bar")).toBe(
-        "Sostituire 3 occorrenze di 'foo' con 'bar' in 1 file?",
-      );
-      expect(confirmText({ usages: 1, files: 2 }, "a{b}'c", "#x")).toBe(
-        "Sostituire 1 occorrenza di 'a{b}'c' con '#x' in 2 file?",
-      );
+      // The pattern and the replacement are shown in their own boxes (`ReplaceAllConfirmation`).
+      expect(confirmText({ usages: 1, files: 1 })).toBe("Sostituire 1 occorrenza in 1 file?");
+      expect(confirmText({ usages: 3, files: 1 })).toBe("Sostituire 3 occorrenze in 1 file?");
+      expect(confirmText({ usages: 3, files: 2 })).toBe("Sostituire 3 occorrenze in 2 file?");
       expect(summaryText({ files: 2, replacements: 1, failed: 0, cancelled: false, elapsedMs: 3 })).toBe(
         "Sostituita 1 occorrenza in 2 file",
       );

@@ -53,10 +53,10 @@ afterEach(() => {
   for (const button of screen.queryAllByRole("button", { name: "Cancel" })) fireEvent.click(button);
 });
 
-const pick = async (combo: string, option: string) => {
+const pick = async (combo: string, option: string | RegExp) => {
   fireEvent.click(screen.getByRole("button", { name: combo }));
   // Fork: a repository option also shows its path, so its accessible name starts with the repository's name.
-  const name = combo === "Repository" ? new RegExp(`^${option}\\b`) : option;
+  const name = combo === "Repository" && typeof option === "string" ? new RegExp(`^${option}\\b`) : option;
   fireEvent.click(await screen.findByRole("option", { name }));
 };
 const openOptions = () => fireEvent.click(screen.getByRole("button", { name: "Modify options" }));
@@ -191,7 +191,8 @@ it("shows the branch to rebase as written in Chinese", async () => {
     expect(tx("dev")).not.toBe("dev");
     render(<VcsDialogHost />);
     await act(() => showRebaseDialog());
-    await pick(tx("Repository"), "b");
+    // The repository option also shows its path.
+    await pick(tx("Repository"), /^b\b/);
     fireEvent.click(await screen.findByRole("button", { name: tx("Modify options") }));
     fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: tx("Switch to branch") }));
     const branch = await screen.findByRole("button", { name: tx("Branch to rebase") });

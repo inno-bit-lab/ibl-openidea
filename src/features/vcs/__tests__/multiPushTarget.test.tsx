@@ -574,7 +574,7 @@ it("fork: sends Set upstream with a retargeted push of the one row it is checked
   expect(mocks.ops[0]?.op).toMatchObject({ selection: { branch: "feat-x", target: "renamed" } });
 });
 
-it("fork: sets the upstream of a branch that has none by default, even pushed to another target", async () => {
+it("fork: sets the upstream of a branch that has none, locked, even pushed to another target", async () => {
   mocks.untracked.add("/p/b");
   render(<VcsDialogHost />);
   await act(() => showPushDialog({ repo: "/p/b" }));
@@ -582,6 +582,7 @@ it("fork: sets the upstream of a branch that has none by default, even pushed to
   const target = await screen.findByRole("combobox", { name: "Target branch of b" });
   const box = setUpstreamBoxes()[0]!;
   expect(box).toBeChecked();
+  expect(box).toBeDisabled();
   fireEvent.change(target, { target: { value: "elsewhere" } });
   fireEvent.click(screen.getByRole("button", { name: "Push" }));
 

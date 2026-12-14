@@ -6312,5 +6312,6 @@
   "Sub-agents": "하위 에이전트",
   "Last turn": "마지막 턴",
   "Compact Conversation": "대화 압축",
-  "Premium requests": "프리미엄 요청"
+  "Premium requests": "프리미엄 요청",
+  "In {left}, not in {right}": "{left}에 있고 {right}에 없음"
 }

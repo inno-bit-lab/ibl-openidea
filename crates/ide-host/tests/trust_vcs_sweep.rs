@@ -110,7 +110,7 @@ fn arm(root: &Path, markers: &Path) -> Armed {
         ("remote.origin.uploadpack", format!("echo x > '{}'; git-upload-pack", marker("promisor"))),
     ];
     std::fs::write(root.join(".gitattributes"), "*.txt filter=marker\n").unwrap();
-    // An ignored file (excluded locally, so nothing new shows as untracked): `vcs_ignored` lists it.
+    // An ignored file (excluded locally, so nothing new shows as untracked): `vcs_ignored_files` lists it.
     std::fs::create_dir_all(root.join(".git/info")).unwrap();
     std::fs::write(root.join(".git/info/exclude"), "*.log\n").unwrap();
     std::fs::write(root.join("build.log"), "ignored\n").unwrap();
@@ -166,8 +166,6 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
         call!("vcs_status", "", ops::vcs::vcs_status(host, w)),
         call!("vcs_ignored_files", "", ops::vcs::vcs_ignored_files(host, w)),
         call!("vcs_status_paths", "", ops::vcs::vcs_status_paths(host, w, vec![file.clone()])),
-        // Fork (Show Ignored Files): the status walk with ignored files emitted.
-        call!("vcs_ignored", "", ops::vcs::vcs_ignored(host, w)),
         call!("vcs_roots", "", vcs::vcs_roots(host, w)),
         call!("vcs_project_update_plan", "", vcs::vcs_project_update_plan(host, w, vec![root()])),
         call!("vcs_detected_roots", "", vcs::vcs_detected_roots(host, w)),

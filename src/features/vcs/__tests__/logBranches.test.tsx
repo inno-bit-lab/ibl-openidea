@@ -586,11 +586,20 @@ describe("Git Log branches pane with several repositories: fork features", () =>
   };
 
   it("Update in a repository's branch menu pulls only that repository", async () => {
-    const update = inRepo(BACK, branchMenu(b("main", { current: true }), "main")).find(
+    // Upstream's rule (stage 2): Update needs an upstream, also for the current branch.
+    const update = inRepo(BACK, branchMenu(b("main", { current: true, upstream: "origin/main" }), "main")).find(
       (i) => "label" in i && i.label === "Update",
     );
-    if (update && "run" in update) update.run?.();
-    await waitFor(() => expect(vcsRemote.mock.calls).toEqual([[BACK, { op: "updateProjectBranch", rebase: false }]]));
+    // Upstream's Update runs the Git Log's Update Selected action: a pull of that repository's current branch.
+    const offPane = registerLogPaneActions();
+    try {
+      if (update && "run" in update) update.run?.();
+      await waitFor(() =>
+        expect(vcsRemote.mock.calls).toEqual([[BACK, { op: "pull", rebase: false, expectedBranch: "main" }]]),
+      );
+    } finally {
+      offPane();
+    }
   });
 
   it("Delete in the menu of branches selected in two repositories asks once and deletes each in its repository", async () => {
@@ -607,6 +616,21 @@ describe("Git Log branches pane with several repositories: fork features", () =>
         [BACK, "feature"],
       ]),
     );
+  });
+
+  it("Push… of current branches selected in two repositories pushes both, keeping the selected repository", async () => {
+    renderPane();
+    await waitFor(() => expect(screen.getAllByText("main")).toHaveLength(2));
+    const [front, back] = screen.getAllByText("main");
+    fireEvent.mouseDown(front!);
+    fireEvent.mouseDown(back!, cmd());
+    fireEvent.contextMenu(back!);
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getAllByRole("menuitem", { name: "Push…" })).toHaveLength(1);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Push…" }));
+    await waitFor(() => expect(execute).toHaveBeenCalledWith("vcs.push", { repositories: [FRONT, BACK] }));
+    // Not scoped to the right-clicked branch's repository (`inRepo` would select it first).
+    expect(useVcs.getState().repo).toBe(FRONT);
   });
 
   it("offers Manage Remotes… on the Remote group and in the toolbar", async () => {
@@ -648,7 +672,9 @@ describe("Git Log branches pane with several repositories: fork features", () =>
         expect.objectContaining({ ref: "feature", repo: BACK }),
       ]),
     );
-    expect(await screen.findByLabelText(/in 2 repositories/)).toBeInTheDocument();
+    // Upstream's multi-repository Create New Branch: a Repository scope, every selected repository by default.
+    const dialog = await screen.findByRole("dialog", { name: "Create New Branch from feature" });
+    expect(within(dialog).getByText("All repositories")).toBeInTheDocument();
     offPane();
   });
 });

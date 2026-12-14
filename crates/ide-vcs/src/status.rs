@@ -17,22 +17,15 @@ struct Entry {
 }
 
 pub(crate) fn status(r: &Repo) -> IdeResult<Vec<FileStatus>> {
-    status_with(r, false)
-}
-
-/// Working tree status; with `include_ignored` (Commit view › Show Ignored Files), also the
-/// files git ignores (an ignored directory collapsed to one `dir/` entry) as
-/// `unstaged: Ignored`, never over a tracked change.
-pub(crate) fn status_with(r: &Repo, include_ignored: bool) -> IdeResult<Vec<FileStatus>> {
     let ignored = r.ignored.read().unwrap_or_else(|p| p.into_inner()).clone();
     // gitoxide stops at the first IO error (a directory it may not read), where git warns
     // and lists the rest: git answers then.
     let (map, conflicts) = if r.cli_status.load(std::sync::atomic::Ordering::Acquire) {
-        cli_status(r, &ignored, include_ignored)?
+        cli_status(r, &ignored)?
     } else {
-        gix_status(r, &ignored, include_ignored).or_else(|e| {
+        gix_status(r, &ignored).or_else(|e| {
             tracing::debug!("status via gitoxide failed, asking git: {}", e.message);
-            cli_status(r, &ignored, include_ignored)
+            cli_status(r, &ignored)
         })?
     };
     Ok(collect(r, &ignored, map, conflicts))
@@ -164,7 +157,7 @@ impl DiskSpelling {
 
 type Entries = (BTreeMap<String, Entry>, HashSet<String>);
 
-fn gix_status(r: &Repo, ignored: &IgnoredNames, include_ignored: bool) -> IdeResult<Entries> {
+fn gix_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
     let repo = r.gix()?;
     let mut map: BTreeMap<String, Entry> = BTreeMap::new();
     let mut conflicts: HashSet<String> = HashSet::new();
@@ -175,17 +168,13 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames, include_ignored: bool) -> IdeRes
     // one stat refresh, which is safe.
     let index_path = repo.index_path();
     let opened = crate::index_writes::stamp(&index_path);
-    let mut platform = repo
+    let platform = repo
         .status(gix::progress::Discard)
         .map_err(gx)?
         .untracked_files(gix::status::UntrackedFiles::Files)
         .index_worktree_rewrites(None)
         .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
         .tree_index_track_renames(gix::status::tree_index::TrackRenames::Given(gix::diff::Rewrites::default()));
-    if include_ignored {
-        platform =
-            platform.dirwalk_options(|opts| opts.emit_ignored(Some(gix::dir::walk::EmissionMode::CollapseDirectory)));
-    }
     let mut iter = platform.into_iter(Vec::<gix::bstr::BString>::new()).map_err(gx)?;
     for item in iter.by_ref() {
         let item = item.map_err(gx)?;
@@ -208,11 +197,9 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames, include_ignored: bool) -> IdeRes
                     map.entry(path).or_default().unstaged = Some(kind);
                 }
                 WtItem::DirectoryContents { entry, .. } => {
-                    let kind = match entry.status {
-                        gix::dir::entry::Status::Untracked => ChangeKind::Untracked,
-                        gix::dir::entry::Status::Ignored(_) if include_ignored => ChangeKind::Ignored,
-                        _ => continue,
-                    };
+                    if entry.status != gix::dir::entry::Status::Untracked {
+                        continue;
+                    }
                     let mut path = to_string(entry.rela_path.as_ref());
                     if ignored.is_ignored_path(&path) {
                         continue;
@@ -220,11 +207,7 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames, include_ignored: bool) -> IdeRes
                     if entry.disk_kind.is_some_and(|k| k.is_dir()) && !path.ends_with('/') {
                         path.push('/');
                     }
-                    let e = map.entry(path).or_default();
-                    // A tracked file can match an ignore rule: its change wins.
-                    if kind != ChangeKind::Ignored || (e.staged.is_none() && e.unstaged.is_none()) {
-                        e.unstaged = Some(kind);
-                    }
+                    map.entry(path).or_default().unstaged = Some(ChangeKind::Untracked);
                 }
                 WtItem::Rewrite { dirwalk_entry, .. } => {
                     // Rewrites are disabled for index↔worktree, but stay correct if git config enables them.
@@ -293,14 +276,10 @@ fn read_only() -> [(&'static str, &'static std::ffi::OsStr); 1] {
 /// `git status --porcelain=v2`: what git lists, unreadable directories skipped.
 /// In Restricted Mode git compares content without the repository's clean/process
 /// filters and doesn't ask submodules for their own status (which runs their config).
-fn cli_status(r: &Repo, ignored: &IgnoredNames, include_ignored: bool) -> IdeResult<Entries> {
+fn cli_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
     let overrides = crate::cli::filter_overrides(r.root(), &ide_core::CancellationToken::new())?;
     let mut args: Vec<&str> = overrides.iter().map(String::as_str).collect();
     args.extend(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
-    if include_ignored {
-        // Fork (Show Ignored Files): `! path` records, an ignored directory as one `dir/`.
-        args.push("--ignored=traditional");
-    }
     if !crate::execution_allowed() {
         args.push("--ignore-submodules=dirty");
     }
@@ -364,13 +343,6 @@ fn parse_porcelain_v2(out: &str, ignored: &IgnoredNames) -> Entries {
             "?" if !rest.is_empty() && !ignored.is_ignored_path(rest) => {
                 map.entry(rest.to_owned()).or_default().unstaged = Some(ChangeKind::Untracked);
             }
-            // Only with `--ignored` (Show Ignored Files); a tracked change wins over an ignore rule.
-            "!" if !rest.is_empty() && !ignored.is_ignored_path(rest) => {
-                let e = map.entry(rest.to_owned()).or_default();
-                if e.staged.is_none() && e.unstaged.is_none() {
-                    e.unstaged = Some(ChangeKind::Ignored);
-                }
-            }
             _ => {}
         }
     }
@@ -419,16 +391,6 @@ mod tests {
     /// finished must not write its stale snapshot back over the new index.
     #[test]
     fn an_external_index_write_during_status_is_not_overwritten() {
-        external_index_write_survives(false);
-    }
-
-    /// The same guard holds for the status that also lists ignored files (Show Ignored Files).
-    #[test]
-    fn an_external_index_write_during_ignored_status_is_not_overwritten() {
-        external_index_write_survives(true);
-    }
-
-    fn external_index_write_survives(include_ignored: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         git(dir, &["init", "-q"]);
@@ -436,10 +398,7 @@ mod tests {
         git(dir, &["config", "user.email", "test@example.com"]);
         git(dir, &["config", "commit.gpgsign", "false"]);
         std::fs::write(dir.join("base.txt"), "base\n").unwrap();
-        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
         commit_all(dir, "base");
-        // Something for the ignored-files walk to report.
-        std::fs::write(dir.join("build.log"), "log\n").unwrap();
         // A branch that differs by a file and a deletion, so a switch rewrites the index.
         git(dir, &["checkout", "-q", "-b", "other"]);
         std::fs::write(dir.join("other.txt"), "other\n").unwrap();
@@ -463,11 +422,8 @@ mod tests {
         // The status result itself describes the tree as it was when it read the index
         // (base.txt still modified there); what matters is that it does not write that
         // snapshot back over the index `git switch` produced.
-        let listed = status_with(&repo, include_ignored).expect("status runs");
+        repo.status().expect("status runs");
         assert!(hook_ran.load(std::sync::atomic::Ordering::SeqCst), "the external write landed mid-status");
-        let ignored: Vec<&str> =
-            listed.iter().filter(|f| f.unstaged == Some(ChangeKind::Ignored)).map(|f| f.rel_path.as_str()).collect();
-        assert_eq!(ignored, if include_ignored { vec!["build.log"] } else { vec![] });
 
         // The index on disk is the one `git switch` wrote: its entries match the new branch.
         let listed = Command::new("git").current_dir(dir).args(["ls-files"]).output().unwrap();
@@ -551,8 +507,8 @@ mod tests {
                 .collect();
             (m, c)
         };
-        let from_git = show(cli_status(&repo, &ignored, false).unwrap());
-        assert_eq!(from_git, show(gix_status(&repo, &ignored, false).unwrap()));
+        let from_git = show(cli_status(&repo, &ignored).unwrap());
+        assert_eq!(from_git, show(gix_status(&repo, &ignored).unwrap()));
         assert!(from_git.0.iter().any(|l| l.starts_with("renamed with space.txt: Some(Renamed)")), "{from_git:?}");
         assert_eq!(from_git.1, ["conflict.txt"]);
     }
@@ -618,13 +574,13 @@ mod tests {
         let repo = Repo::discover(dir).unwrap().expect("repository found");
         let entries = {
             let _scope = crate::ExecutionScope::enter(false);
-            cli_status(&repo, &IgnoredNames::default(), false).unwrap()
+            cli_status(&repo, &IgnoredNames::default()).unwrap()
         };
         assert!(entries.0.contains_key("a.txt"), "the change is still listed");
         assert!(!marker.exists(), "Restricted Mode ran the repository's clean filter");
         // Control: a trusted run does use the filter, so the fixture is live.
         let _scope = crate::ExecutionScope::enter(true);
-        cli_status(&repo, &IgnoredNames::default(), false).unwrap();
+        cli_status(&repo, &IgnoredNames::default()).unwrap();
         assert!(marker.exists(), "control: git status did not run the filter");
     }
 

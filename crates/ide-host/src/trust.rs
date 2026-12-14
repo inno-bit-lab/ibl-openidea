@@ -348,13 +348,13 @@ impl crate::Host {
 // Fork command classification (2026-10-31-sync-v0.3.1-mt6-trust.md, section 3.2). Since upstream
 // v0.1.48 (#3598) the Restricted Mode tables that lived here (`restricted_command_allowed`) are
 // gone: every command declares its trust class on its implementation (`#[command(trust = …)]`).
-// The fork's commands declare theirs in `ops/agent.rs` and `ops/vcs.rs`; `fork_classification`
-// below pins them:
+// The fork's commands declare theirs in `ops/agent.rs`; `fork_classification` below pins them:
 // - `agent_providers`: `always` (deliberately overrides upstream's `trusted`: it reads the
 //   user's agent profile only, and answers on the Welcome screen);
 // - `agent_set_args`: `always` (writes the user's profile, never the project);
-// - `vcs_ignored`: `always` (Show Ignored Files; git runs as for `vcs_status`);
 // - `agent_complete`: `trusted` (runs an agent).
+// Show Ignored Files uses upstream's `vcs_ignored_files` (`always`) since stage 2; the fork's
+// `vcs_ignored` is gone (owner, 2026-12-14).
 #[cfg(test)]
 mod fork_classification {
     use crate::catalogue::TrustClass;
@@ -362,7 +362,8 @@ mod fork_classification {
     #[test]
     fn fork_commands_keep_their_restricted_mode_classification() {
         let d = crate::rpc::Dispatcher::standard();
-        for cmd in ["agent_providers", "agent_set_args", "vcs_ignored"] {
+        assert_eq!(d.trust("vcs_ignored"), None, "the fork's Show Ignored Files command is removed");
+        for cmd in ["agent_providers", "agent_set_args", "vcs_ignored_files"] {
             assert_eq!(d.trust(cmd), Some(TrustClass::Always), "{cmd}");
         }
         assert_eq!(d.trust("agent_complete"), Some(TrustClass::Trusted));

@@ -144,7 +144,8 @@ it("chooses a repository in the Unstash dialog and applies its selected stash", 
   act(() => showUnstashDialog(0, "/p/a"));
   expect(await screen.findByText("stash@{0}: On main: a0")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Repository" }));
-  fireEvent.click(screen.getByRole("option", { name: "b" }));
+  // Fork: a repository option also shows its path.
+  fireEvent.click(screen.getByRole("option", { name: /^b\b/ }));
   expect(screen.queryByText("stash@{0}: On main: a0")).toBeNull();
   expect(await screen.findByText("stash@{1}: On dev: second")).toBeInTheDocument();
   fireEvent.click(radio("stash@{1}"));

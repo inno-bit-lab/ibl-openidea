@@ -38,9 +38,11 @@ fn restricted_ignored_status_ignores_executable_repository_configuration() {
     }
     let repo = Repo::discover(&root).unwrap().unwrap();
     repo.set_execution_allowed(false);
-    let status = repo.status_with_ignored(true).unwrap();
+    // Show Ignored Files reads upstream's `ignored_files` (stage 2) beside the regular status.
+    let status = repo.status().unwrap();
     assert!(status.iter().any(|f| f.path.0 == root.join("a.txt")));
-    assert!(status.iter().any(|f| f.path.0 == root.join("ignored.log")));
+    let ignored = repo.ignored_files().unwrap();
+    assert!(ignored.iter().any(|f| f.path.0 == root.join("ignored.log")));
     for (_, channel) in channels {
         assert!(!root.join(format!("{channel}.marker")).exists(), "restricted {channel}");
     }

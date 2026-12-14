@@ -6243,6 +6243,7 @@ async fn per_session_skill_overrides_filter_commands_persist_and_reload_when_idl
             base: None,
             mcp_overrides: BTreeMap::new(),
             idle: false,
+            instructions: None,
             skill_overrides: BTreeMap::from([
                 ("tdd".into(), AgentSkillMode::Auto),
                 ("noisy".into(), AgentSkillMode::Off),
@@ -7471,7 +7472,9 @@ async fn real_registry_install_and_probe(id: &str) {
     let install_paths = paths.clone();
     let agent = id.to_owned();
     let installed =
-        tokio::task::spawn_blocking(move || registry::install(&install_paths, &agent, &cancel, &|_| {})).await.unwrap();
+        tokio::task::spawn_blocking(move || registry::install(&install_paths, &agent, false, &cancel, &|_| {}))
+            .await
+            .unwrap();
     deadline.abort();
     installed.unwrap();
     let file = paths.agents_dir.join(format!("{id}.toml"));
@@ -7742,6 +7745,7 @@ async fn complete_pi_light_policy_bypasses_restrictive_mode() {
         env: vec![],
         source: AgentSource::Builtin,
         login_hint: "".into(),
+        additional_args_len: 0,
     };
 
     let choices = vec![
@@ -7831,6 +7835,9 @@ async fn create_after_shutdown_never_reaches_the_connector() {
     let tmp = tempfile::tempdir().unwrap();
     let agent = Arc::new(FakeAgent::default());
     let mgr = manager(tmp.path(), agent.clone());
+    // Since v0.1.55 upstream reuses a manager after `shutdown`; the host closes a project's
+    // admission for good with `close` before its `shutdown`.
+    mgr.close();
     mgr.shutdown();
     let result = mgr
         .create(NewAgentTask {
@@ -7899,9 +7906,13 @@ async fn shutdown_while_a_task_session_starts_kills_its_agent() {
         .await
         .unwrap();
     arm.wait_reached().await;
+    // As the host closes a project: `close` (terminal for admission), then `shutdown`.
+    mgr.close();
     mgr.shutdown();
     arm.release();
-    wait_for(&mgr, &task.id, AgentStatus::Failed).await;
+    // Upstream (v0.1.55) settles a turn that a shutdown interrupts to Ready; what matters here is
+    // that the agent started for the session is killed, not registered.
+    wait_for(&mgr, &task.id, AgentStatus::Ready).await;
     wait_for_closed(agent.latest()).await;
 }
 
@@ -8034,7 +8045,10 @@ async fn dropped_fork_setup_kills_its_peer() {
     let forked_task = mgr.task(&forked.id).unwrap();
     let session_task = tokio::spawn({
         let forked_task = forked_task.clone();
-        async move { forked_task.ensure_session().await }
+        async move {
+            let epoch = forked_task.shared.shutdown_epoch();
+            forked_task.ensure_session(epoch).await
+        }
     });
     hold.wait_reached().await;
     session_task.abort();

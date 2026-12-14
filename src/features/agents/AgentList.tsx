@@ -60,6 +60,12 @@ const launchEnv = (env: Record<string, string>) =>
 
 /** How often the page checks on installs it did not start. */
 const BACKGROUND_POLL_MS = 1500;
+/**
+ * Fork: upstream's "Additional arguments" row (#6199, built-in ACP agents only) stays hidden. Every agent's
+ * arguments are set with the fork's Arguments… in the Agents catalog (`agent_set_args`), so a built-in ACP
+ * agent shows one arguments field, not two.
+ */
+const SHOW_UPSTREAM_ADDITIONAL_ARGS = false;
 
 /** An agent of the list: one this machine knows (`provider`), one of the registry, or both. */
 interface Agent {
@@ -1142,7 +1148,7 @@ function ProviderSettings({
               )}
             </p>
           )}
-          {agent.additionalArgs != null && (
+          {SHOW_UPSTREAM_ADDITIONAL_ARGS && agent.additionalArgs != null && (
             <Row
               label={<T>Additional arguments</T>}
               htmlFor={`agent-args-${agent.id}`}

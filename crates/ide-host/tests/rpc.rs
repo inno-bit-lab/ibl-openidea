@@ -428,13 +428,13 @@ async fn vcs_status_leaves_out_ignored_files() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vcs_ignored_lists_only_ignored_files() {
+async fn vcs_ignored_files_lists_only_ignored_files() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = git_repo_with_ignored(tmp.path());
     let peer = open_host(&tmp.path().join("server"), &repo).await;
 
     invoke(&peer, "project_trust_set", json!({"path": repo, "trusted": true, "folder": false})).await.unwrap();
-    let ignored = invoke(&peer, "vcs_ignored", json!({})).await.unwrap();
+    let ignored = invoke(&peer, "vcs_ignored_files", json!({})).await.unwrap();
     let entries = ignored.as_array().unwrap();
     assert_eq!(file_names(entries), ["ignored.log"], "{entries:?}");
     assert_eq!(entries[0]["unstaged"], "ignored");
@@ -634,7 +634,7 @@ async fn restricted_remote_project_keeps_fork_read_commands() {
     let peer = open_host(&base, &repo).await;
     invoke(&peer, "project_trust_set", json!({"path": repo, "trusted": false, "folder": false})).await.unwrap();
     assert_eq!(invoke(&peer, "project_current", json!({})).await.unwrap()["trusted"], false);
-    let ignored = invoke(&peer, "vcs_ignored", json!({})).await.unwrap();
+    let ignored = invoke(&peer, "vcs_ignored_files", json!({})).await.unwrap();
     assert_eq!(file_names(ignored.as_array().unwrap()), ["ignored.log"]);
     let error =
         invoke(&peer, "agent_complete", json!({"provider": "remote-witness", "prompt": "Suggest", "config": []}))

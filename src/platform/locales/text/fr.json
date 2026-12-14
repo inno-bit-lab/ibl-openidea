@@ -5849,5 +5849,6 @@
   "Sub-agents": "Sous-agents",
   "Last turn": "Dernier tour",
   "Compact Conversation": "Compacter la conversation",
-  "Premium requests": "Requêtes premium"
+  "Premium requests": "Requêtes premium",
+  "In {left}, not in {right}": "Dans {left}, pas dans {right}"
 }

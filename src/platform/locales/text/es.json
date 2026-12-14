@@ -6203,5 +6203,6 @@
   "Sub-agents": "Subagentes",
   "Last turn": "Último turno",
   "Compact Conversation": "Compactar conversación",
-  "Premium requests": "Solicitudes premium"
+  "Premium requests": "Solicitudes premium",
+  "In {left}, not in {right}": "En {left}, no en {right}"
 }

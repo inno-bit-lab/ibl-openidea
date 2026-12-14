@@ -796,7 +796,8 @@ describe("EditorController", () => {
           "vcs.compareWithRevision",
           "vcs.showHistory",
           "vcs.showCurrentRevision",
-          ...(menu === "editor" ? ["vcs.showHistoryForSelection"] : []),
+          // Fork: History for Selection in the tab menu too (owner, 2026-12-14).
+          "vcs.showHistoryForSelection",
           "vcs.rollback",
         ],
         ["vcs.push", "vcs.pull", "vcs.fetch"],
@@ -856,6 +857,13 @@ describe("EditorController", () => {
           action: "vcs.compareWithBranch",
           arg: "/p/a.ts",
           label: "Compare with Branch…",
+        });
+        // Fork: the row carries the file (and, in the editor menu, the selected lines).
+        expect(gitItems()).toContainEqual({
+          kind: "action",
+          action: "vcs.showHistoryForSelection",
+          arg: menu === "editor" ? { path: "/p/a.ts", startLine: 1, endLine: 1 } : { path: "/p/a.ts" },
+          label: "Show History for Selection…",
         });
 
         setContext("vcsAvailable", false);

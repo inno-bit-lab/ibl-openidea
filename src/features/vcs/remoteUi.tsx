@@ -618,13 +618,12 @@ function MultiPushDialog({
       ]);
     }
   };
-  // Fork: a Set upstream checkbox on each row that pushes a branch to a branch (as the single-repository
-  // dialog); untouched, a row keeps upstream's default.
-  const canSetUpstream = (r: RepoPush) => !!r.branch.head && !specialTarget(r);
+  // Fork: a Set upstream checkbox on each row that pushes a branch to a branch (not a reviewed revision, which
+  // upstream's backend never tracks either). The fork's default: on and locked for a branch with no upstream
+  // (the push records one), off and changeable for a tracked branch.
+  const canSetUpstream = (r: RepoPush) => !!r.branch.head && !specialTarget(r) && !r.review?.revision;
   const setUpstreamOf = (r: RepoPush) =>
-    (canSetUpstream(r) ? edits[r.root]?.setUpstream : undefined) ??
-    (!!r.branch.head &&
-      (targetNameOf(r) === targetOf(r) ? (destinationOf(r)?.setUpstream ?? !r.branch.upstream) : !r.branch.upstream));
+    canSetUpstream(r) && (!r.branch.upstream || (edits[r.root]?.setUpstream ?? false));
   const optionsOf = (r: RepoPush, tags: PushTags | null) => ({
     forceWithLease: force && !isProtectedBranch(targetNameOf(r)) && !specialTarget(r),
     setUpstream: setUpstreamOf(r),
@@ -903,6 +902,7 @@ function MultiPushDialog({
                         onTarget={(text) => edit(n.repo.root, { target: { text, remote: shownRemoteOf(n.repo) } })}
                         changed={retargetedRepo(n.repo)}
                         canSetUpstream={canSetUpstream(n.repo)}
+                        tracked={!!n.repo.branch.upstream}
                         setUpstream={setUpstreamOf(n.repo)}
                         onSetUpstream={(setUpstream) => edit(n.repo.root, { setUpstream })}
                         error={targetError(n.repo)}
@@ -1002,6 +1002,8 @@ function PushRowTarget(props: {
   changed: boolean;
   /** Fork: the row pushes a branch to a branch, so Set upstream applies. */
   canSetUpstream: boolean;
+  /** Fork: the branch has an upstream, so Set upstream can be changed (a new branch always records it). */
+  tracked: boolean;
   setUpstream: boolean;
   onSetUpstream: (setUpstream: boolean) => void;
   error: string | null;
@@ -1051,6 +1053,7 @@ function PushRowTarget(props: {
       {props.remote && props.canSetUpstream && (
         <Checkbox
           checked={props.setUpstream}
+          disabled={!props.tracked}
           onChange={props.onSetUpstream}
           label="Set upstream"
           className={styles.pushRowUpstream}
@@ -1173,11 +1176,9 @@ function PushDialog({
   const sameReview = reviewed && remote === reviewed.remote && target === reviewed.target;
   const specialRef = sameReview ? !!reviewed.specialRef : !retarget && !!remoteDestination?.selection.specialRef;
   const targetError = remote && target !== null && !specialRef ? validateBranchName(target, true, []) : null;
-  const setUpstream =
-    !!head &&
-    !revision &&
-    !specialRef &&
-    (upstreamOverride ?? (!retarget ? remoteDestination?.setUpstream : undefined) ?? !tracked);
+  // Fork (owner, stage 2): on and locked for a branch with no upstream (the push records one), off and
+  // changeable for a tracked branch, as in the multi-repository dialog.
+  const setUpstream = !!head && !revision && !specialRef && (!tracked || (upstreamOverride ?? false));
   const selection: InspectionTarget | null =
     source && remote && target && !targetError && !resolvingDestination && !resolution?.error && !sourceUnavailable
       ? {
@@ -1330,7 +1331,7 @@ function PushDialog({
           {remote && !revision && !specialRef && (
             <Checkbox
               checked={setUpstream}
-              disabled={resolvingDestination}
+              disabled={resolvingDestination || !tracked}
               onChange={setSetUpstream}
               label="Set upstream"
             />

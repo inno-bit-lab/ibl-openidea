@@ -32,8 +32,18 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsRebaseWith: (...a: unknown[]) => gitCall("rebase", ...a),
       vcsEditRemote: (...a: unknown[]) => gitCall("editRemote", ...a),
       vcsStashPush: (...a: unknown[]) => gitCall("stash", ...a),
-      vcsAddWorktree: (...a: unknown[]) => gitCall("addWorktree", ...a),
+      vcsAddWorktree: (...a: unknown[]) =>
+        gitCall("addWorktree", ...a).then(() => ({ status: "ok", data: { copyWarning: null, setupWarning: null } })),
       vcsWorktrees: async () => ({ status: "ok", data: [] }),
+      // Upstream v0.1.55's Merge, Rebase and New Worktree dialogs check these before enabling their button.
+      vcsMergeBase: async () => ({ status: "ok", data: "base" }),
+      vcsGitVersion: async () => ({ status: "ok", data: { version: "git version 2.49.0", path: "git" } }),
+      vcsHasCommit: async () => ({ status: "ok", data: true }),
+      vcsTags: async () => ({ status: "ok", data: [] }),
+      vcsWorktreeInclude: async (repo: string | null) => ({
+        status: "ok",
+        data: { path: `${repo}/.worktreeinclude`, exists: false },
+      }),
       // Upstream's Update Project plan: every root (`[]`), else the given ones, no submodules.
       vcsProjectUpdatePlan: async (roots: (string | null)[]) => ({
         status: "ok",
@@ -649,8 +659,8 @@ describe("Update Project and Push scoped to repositories", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Push" }));
     await waitFor(() =>
       expect(vcsRemote.mock.calls.map(([repo, op]) => [repo, (op as { op: string }).op])).toEqual([
-        ["/p/a", "push"],
-        ["/p/c", "push"],
+        ["/p/a", "pushSelected"],
+        ["/p/c", "pushSelected"],
       ]),
     );
   });
@@ -667,7 +677,9 @@ describe("Update Project and Push scoped to repositories", () => {
     expect(vcsLog.mock.calls.map(([repo]) => repo)).toEqual(["/p/b"]);
     fireEvent.click(within(dialog).getByRole("button", { name: "Push" }));
     await waitFor(() =>
-      expect(vcsRemote.mock.calls.map(([repo, op]) => [repo, (op as { op: string }).op])).toEqual([["/p/b", "push"]]),
+      expect(vcsRemote.mock.calls.map(([repo, op]) => [repo, (op as { op: string }).op])).toEqual([
+        ["/p/b", "pushSelected"],
+      ]),
     );
   });
 });
@@ -705,6 +717,8 @@ describe("Git dialogs: repository picker", () => {
   });
 
   const pick = async (dialog: HTMLElement, label: string, option: RegExp) => {
+    // Upstream's dialogs enable their pickers once the repository's data is loaded.
+    await waitFor(() => expect(within(dialog).getByLabelText(label)).toBeEnabled());
     fireEvent.click(within(dialog).getByLabelText(label));
     fireEvent.click(await screen.findByRole("option", { name: option }));
   };
@@ -730,17 +744,20 @@ describe("Git dialogs: repository picker", () => {
     const dialog = await screen.findByRole("dialog", { name: /^Merge into/ });
     await pick(dialog, "Repository", /^b/);
     await pick(dialog, "Branch to merge", /^feature/);
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Merge" })).toBeEnabled());
     fireEvent.click(within(dialog).getByRole("button", { name: "Merge" }));
     await waitFor(() => expect(repoCalls("merge")).toEqual(["/p/b"]));
-    expect(gitCall.mock.calls.find(([c]) => c === "merge")?.[2]).toEqual(["feature"]);
+    // Upstream merges the full ref.
+    expect(gitCall.mock.calls.find(([c]) => c === "merge")?.[2]).toEqual(["refs/heads/feature"]);
   });
 
   it("Rebase rebases the picked repository", async () => {
     render(createElement(VcsDialogHost));
     showRebaseDialog();
-    const dialog = await screen.findByRole("dialog", { name: "Rebase" });
+    const dialog = await screen.findByRole("dialog", { name: /^Rebase/ });
     await pick(dialog, "Repository", /^c/);
     await pick(dialog, "Upstream", /^feature/);
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Rebase" })).toBeEnabled());
     fireEvent.click(within(dialog).getByRole("button", { name: "Rebase" }));
     await waitFor(() => expect(repoCalls("rebase")).toEqual(["/p/c"]));
   });
@@ -757,17 +774,17 @@ describe("Git dialogs: repository picker", () => {
   it("New Worktree creates the worktree of the picked repository", async () => {
     render(createElement(VcsDialogHost));
     showNewWorktree();
-    const dialog = await screen.findByRole("dialog", { name: "New Worktree" });
+    let dialog = await screen.findByRole("dialog", { name: "New Worktree" });
     await pick(dialog, "Repository", /^c/);
+    // Upstream's dialog is rebuilt for the picked repository.
+    dialog = await screen.findByRole("dialog", { name: "New Worktree" });
     await pick(dialog, "Check out", /^feature/);
     fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(repoCalls("addWorktree")).toEqual(["/p/c"]));
-    // Upstream added the .worktreeinclude copy and setup script arguments after these.
-    expect(gitCall.mock.calls.find(([c]) => c === "addWorktree")?.slice(2, 5)).toEqual([
-      "/p/c-feature-wt",
-      "feature",
-      "feature-wt",
-    ]);
+    // Upstream v0.1.55 checks out a branch no worktree uses as it is (no new branch); it added the
+    // .worktreeinclude copy and setup script arguments after these.
+    const added = gitCall.mock.calls.find(([c]) => c === "addWorktree");
+    expect(added?.slice(2, 5)).toEqual(["/p/c-feature", "feature", null]);
   });
 
   it("Manage Remotes groups remotes by repository and adds a remote to the chosen one", async () => {
@@ -805,6 +822,7 @@ describe("Git dialogs: repository picker", () => {
       await executeAction("vcs.merge", "/p/b/src/x.ts");
       const dialog = await screen.findByRole("dialog", { name: /^Merge into/ });
       await pick(dialog, "Branch to merge", /^feature/);
+      await waitFor(() => expect(within(dialog).getByRole("button", { name: "Merge" })).toBeEnabled());
       fireEvent.click(within(dialog).getByRole("button", { name: "Merge" }));
       await waitFor(() => expect(repoCalls("merge")).toEqual(["/p/b"]));
     });

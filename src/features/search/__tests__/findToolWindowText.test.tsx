@@ -84,7 +84,7 @@ const SUMMARIES: { counts: number[]; limitHit: boolean; english: string; italian
 
 describe("Find tool window text in English", () => {
   it("counts excluded matches as before", async () => {
-    expect(await excludeOneThenAll("Exclude")).toEqual([
+    expect(await excludeOneThenAll("Exclude / include (⌫)")).toEqual([
       "3 matches in 1 file · 1 excluded",
       "3 matches in 1 file · 3 excluded",
     ]);
@@ -116,7 +116,7 @@ describe("Find tool window text in Italian", () => {
   });
 
   it("counts excluded matches with the singular and the plural", async () => {
-    expect(await excludeOneThenAll("Escludi")).toEqual([
+    expect(await excludeOneThenAll("Escludi / includi (⌫)")).toEqual([
       "3 corrispondenze in 1 file · 1 escluso",
       "3 corrispondenze in 1 file · 3 esclusi",
     ]);

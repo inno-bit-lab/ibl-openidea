@@ -7,6 +7,7 @@ const vcsDiffNumstat = vi.fn();
 const vcsTags = vi.fn();
 const branchesOf = vi.fn((_repo: string | null): Branch[] => []);
 const vcsRemote = vi.fn();
+const vcsUpdateBranches = vi.fn();
 const vcsDeleteBranch = vi.fn();
 const vcsRestoreBranch = vi.fn();
 const { deleteBranches } = vi.hoisted(() => ({ deleteBranches: vi.fn() }));
@@ -29,6 +30,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsConfigGet: () => Promise.resolve({ status: "ok", data: null }),
       vcsBranches: async (repo: string | null) => ({ status: "ok", data: branchesOf(repo) }),
       vcsRemote: (repo: string | null, _request: number, op: unknown) => vcsRemote(repo, op),
+      vcsUpdateBranches: (repo: string | null, _request: number, names: string[]) => vcsUpdateBranches(repo, names),
       vcsDeleteBranch: (repo: string | null, name: string) => vcsDeleteBranch(repo, name),
       vcsRestoreBranch: (repo: string | null, deleted: unknown) => vcsRestoreBranch(repo, deleted),
       vcsBranchInfo: async () => ({
@@ -410,6 +412,8 @@ describe("Branches pane with branches selected in several repositories", () => {
   let off: () => void = () => {};
 
   beforeEach(async () => {
+    // Upstream lists a branch of several repositories once; these tests use one row per repository.
+    localStorage.setItem("openidea.vcs.branchesPane.groupByRepository", "true");
     // This file mocks deleteBranches (and the file-level afterEach resets it): use the real one here.
     const actual = await vi.importActual<typeof import("../branchOps")>("../branchOps");
     deleteBranches.mockImplementation(actual.deleteBranches);
@@ -425,6 +429,10 @@ describe("Branches pane with branches selected in several repositories", () => {
         ...(repo === BACK ? [b("origin/old", { remote: true, commit: "3" })] : []),
       ]);
     vcsRemote.mockReset().mockResolvedValue({ status: "ok", data: { summary: "ok" } });
+    vcsUpdateBranches.mockReset().mockImplementation(async (_repo: string | null, names: string[]) => ({
+      status: "ok",
+      data: names.map((branch) => ({ branch, status: "updated" })),
+    }));
     vcsDeleteBranch.mockReset().mockImplementation(async (_repo: string, name: string) => ({
       status: "ok",
       data: { name, tip: "2", upstream: null, unmerged: false },
@@ -443,7 +451,10 @@ describe("Branches pane with branches selected in several repositories", () => {
     useBranchesPane.setState({ selected: [] });
   });
 
-  afterEach(() => off());
+  afterEach(() => {
+    off();
+    localStorage.removeItem("openidea.vcs.branchesPane.groupByRepository");
+  });
 
   /** Selects branch `name` of the Local group in each of `repos` (Local lists the repositories in order). */
   const selectLocal = async (name: string, repos: number[]) => {
@@ -462,19 +473,21 @@ describe("Branches pane with branches selected in several repositories", () => {
       [BACK, "feature"],
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Update Selected" }));
+    // Upstream's Update Selected (stage 2): every non-current branch of a repository in one update.
     await waitFor(() =>
-      expect(remoteCalls()).toEqual([
-        [FRONT, { op: "updateBranch", branch: "feature" }],
-        [BACK, { op: "updateBranch", branch: "feature" }],
+      expect(vcsUpdateBranches.mock.calls).toEqual([
+        [FRONT, ["feature"]],
+        [BACK, ["feature"]],
       ]),
     );
+    expect(vcsRemote).not.toHaveBeenCalled();
   });
 
   it("Update of current branches pulls only their repositories", async () => {
     render(<BranchesPanel />);
     await selectLocal("main", [1]);
     fireEvent.click(screen.getByRole("button", { name: "Update Selected" }));
-    await waitFor(() => expect(remoteCalls()).toEqual([[BACK, { op: "pull", rebase: false }]]));
+    await waitFor(() => expect(remoteCalls()).toEqual([[BACK, { op: "pull", rebase: false, expectedBranch: "main" }]]));
   });
 
   it("Delete asks once for branches selected in two repositories, then deletes each in its repository", async () => {
@@ -506,7 +519,9 @@ describe("Branches pane with branches selected in several repositories", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("review regression: deleting equal branch names retains both Restore actions", async () => {
+  // Upstream's deletion rework (stage 2): one balloon per branch name across repositories, whose Restore
+  // restores the branch in every repository it was deleted from.
+  it("review regression: deleting equal branch names keeps both repositories restorable", async () => {
     const { notify, useNotifications } = await import("@/workbench/notificationStore");
     useNotifications.setState({ items: [] });
     provideNotificationService({ notify });
@@ -527,11 +542,13 @@ describe("Branches pane with branches selected in several repositories", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     await waitFor(() => expect(vcsDeleteBranch).toHaveBeenCalledTimes(2));
     await waitFor(() =>
-      expect(useNotifications.getState().items.filter((n) => n.title === "Deleted branch feature")).toHaveLength(2),
+      expect(
+        useNotifications.getState().items.filter((n) => n.title === "Deleted branch feature in 2 repositories"),
+      ).toHaveLength(1),
     );
   });
 
-  it("each Restore after deleting the same name in two repositories restores it in its own repository", async () => {
+  it("Restore after deleting the same name in two repositories restores it in each repository", async () => {
     const { notify, useNotifications } = await import("@/workbench/notificationStore");
     useNotifications.setState({ items: [] });
     provideNotificationService({ notify });
@@ -552,13 +569,10 @@ describe("Branches pane with branches selected in several repositories", () => {
     fireEvent.click(
       within(await screen.findByRole("dialog", { name: "Delete Branches" })).getByRole("button", { name: "Delete" }),
     );
-    await waitFor(() =>
-      expect(useNotifications.getState().items.filter((n) => n.title === "Deleted branch feature")).toHaveLength(2),
-    );
-    const deleted = useNotifications.getState().items.filter((n) => n.title === "Deleted branch feature");
-    // Each balloon names its repository.
-    expect(deleted.map((n) => String(n.body).split("\n")[0]).sort()).toEqual(["back", "front"]);
-    for (const n of deleted) n.actions!.find((a) => a.label === "Restore")!.run();
+    const title = "Deleted branch feature in 2 repositories";
+    await waitFor(() => expect(useNotifications.getState().items.filter((n) => n.title === title)).toHaveLength(1));
+    const deleted = useNotifications.getState().items.find((n) => n.title === title)!;
+    deleted.actions!.find((a) => a.label === "Restore")!.run();
     await waitFor(() => expect(vcsRestoreBranch).toHaveBeenCalledTimes(2));
     expect(vcsRestoreBranch.mock.calls.map(([repo, d]) => [repo, (d as { tip: string }).tip]).sort()).toEqual([
       [BACK, "back-tip"],

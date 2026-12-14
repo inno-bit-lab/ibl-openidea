@@ -169,6 +169,47 @@ const SAME_IN_IT = new Set<string>([
   "Zoom",
   "{count} file",
   "{dirs} directory",
+  // Stage 2 (upstream v0.1.55): product, format and command names and short technical labels (owner, 2026-12-14).
+  "Shelve",
+  "Standard",
+  "Go Template",
+  "Helm Template",
+  "Patch",
+  "PID",
+  "Thread dump",
+  "Timeline",
+  "Unreal",
+  "Windows (\\r\\n)",
+  "1 core",
+  "SSH / RPC RTT {rttMs}",
+  "RTT {rttMs}",
+  "database",
+  "1 output",
+  "End-to-end",
+  "Entrypoint",
+  "Tablespace:",
+  "Database…",
+  "Schema…",
+  "60 FPS",
+  "30 FPS",
+  "15 FPS",
+  "10 FPS",
+  "5 FPS",
+  "Release",
+  "/Slash",
+  "Layout",
+  "Workspace (.agents/skills)",
+  "Pub Get",
+  "Pub Upgrade",
+  "Pub Outdated",
+  "Flutter Doctor",
+  "SQL INSERT",
+  "SQL UPDATE",
+  "SQL DELETE",
+  "Account",
+  "Python unittest",
+  "Python doctest",
+  "Link {text}",
 ]);
 
 afterEach(() => _resetI18nForTests());
@@ -382,7 +423,9 @@ describe("t / locales", () => {
     await setLocale("it");
     expect(tx(built)).toBe("Esegui 'orders'");
     expect(tx(zh)).toBe("Esegui 'orders'");
-    expect(tx`Run '${"Retry"}'`).toBe(`Esegui '${tx("Retry")}'`);
+    // Upstream: values are inserted as written; only `txPart` values are translated again.
+    expect(tx`Run '${"Retry"}'`).toBe("Esegui 'Retry'");
+    expect(tx(marked)).toBe(`Esegui '${tx("Retry")}'`);
     await setLocale("en");
     expect(tx(zh)).toBe("Run 'orders'");
     expect(tx(marked)).toBe("Run 'Retry'");

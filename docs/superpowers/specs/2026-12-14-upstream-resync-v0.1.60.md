@@ -183,3 +183,19 @@ Parity notes and decisions:
 - **Show Diff with Working Tree and Show Diff Between Branches.** These now use upstream's Compare tool window and comparison windows instead of the fork dialogs (owner, 2026-12-14).
 - **Update of the current branch.** This now goes through upstream's `vcs.update` action, with the same effect (owner, 2026-12-14).
 - **Process tree.** The fork's Windows job object and upstream's process-group and `taskkill` kill both remain, in `claude/cli.rs` and `ide-jsonrpc`. Folding them into one is left for a later tidy-up.
+
+### Stage 2: upstream v0.1.55
+
+Built in its own worktree (`.claude/worktrees/resync-stage2`, branch `sync/upstream-stage2`) while the stage 1 trust fixes were still running, from stage 1 plus the verified History for Selection and Worktrees work (`9168f3cb`). Merge commit `dbdf7502`: 84 conflicting files. Eleven were mechanical; the other 73 were split across three resolvers (VCS, other frontend, backend with agents). The fork commands `agent_complete`, `agent_set_args` and `vcs_ignored` were re-declared with upstream's IPC command declarations (v0.1.48). The fork menu labels were re-applied in `crates/ide-host/src/menu.rs`, where upstream moved the menu spec.
+
+Owner decisions on 2026-12-14:
+
+- **Show Ignored Files.** Upstream's mechanism (v0.1.51, `vcsIgnoredFiles`), with the fork's behaviour on top: available in every Commit view mode, ignored rows can't be deleted or checked, F4 and Local History work, and the fork's count text stays. The fork's `vcs_ignored` command is removed.
+- **Repository pickers in Git dialogs.** Upstream's `RepoPicker`, with the fork's detail (folder icon and repository path).
+- **History for Selection.** The entry is restored in the editor tab menu as well.
+- **Settings › Version Control.** Upstream's Directory Mappings table replaces the fork's nested-roots listing.
+- **Branches pane, several branches selected.** Upstream's menus act on the selection: Push… for every current branch, and Show Diff with Working Tree for each branch. The fork's Compare with Current and Checkout for a multi-branch selection are restored on top.
+- **Push, "Set upstream".** In both the single-repository and the multi-repository dialog, the fork's rule applies: on and locked for a branch with no upstream, off and changeable for a tracked branch.
+- **Group By › Module.** Upstream's rule: it is offered only when the project has modules.
+- **New Worktree.** Upstream's behaviour: a branch that no worktree uses is checked out directly, with no `-wt` branch.
+- **Agent launch arguments.** The fork's arguments field is the only one shown. Upstream's "Additional arguments" row for built-in ACP agents is hidden.

@@ -261,17 +261,6 @@ impl Repos {
         self.read_status(self.all_status_groups(), |repo, _| (repo as &dyn Backend).status())
     }
 
-    /// Like [`Repos::status`], with `include_ignored` also listing git-ignored files (Commit view ›
-    /// Show Ignored Files). A nested repository's root is dropped from the enclosing one's entries
-    /// whether untracked or ignored there; the ignored files inside the nested repository come
-    /// from its own status.
-    pub fn status_with_ignored(&self, include_ignored: bool) -> IdeResult<Vec<FileStatus>> {
-        if !include_ignored {
-            return self.status();
-        }
-        self.read_status(self.all_status_groups(), |repo, _| repo.status_with_ignored(true))
-    }
-
     /// Ignored entries for the staging tree. Commit and status consumers read the regular status.
     pub fn ignored_files(&self) -> IdeResult<Vec<FileStatus>> {
         self.read_status(self.all_status_groups(), |repo, _| repo.ignored_files())
@@ -605,38 +594,5 @@ mod tests {
             Repos::discover_roots(&[outer.join("left"), outer.join("docs"), outer.join("docs")], &|_| false).unwrap();
         let roots: Vec<&Path> = roots.all().iter().map(|r| r.root()).collect();
         assert_eq!(roots, [outer.as_path(), &outer.join("left/a")]);
-    }
-
-    #[test]
-    fn ignored_status_lists_a_nested_repository_once_and_its_ignored_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap();
-        git_init(&root);
-        git_init(&root.join("child"));
-        // The outer repository ignores the nested one's folder and its own logs.
-        std::fs::write(root.join(".gitignore"), "child/\n*.log\n").unwrap();
-        std::fs::write(root.join("build.log"), "x").unwrap();
-        std::fs::write(root.join("child/.gitignore"), "*.tmp\n").unwrap();
-        std::fs::write(root.join("child/cache.tmp"), "x").unwrap();
-        std::fs::write(root.join("child/main.rs"), "fn main() {}").unwrap();
-
-        let repos = Repos::discover(&root, &|_| false).unwrap();
-        let rel = |f: &FileStatus| f.path.0.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-        let ignored = |list: &[FileStatus]| -> Vec<String> {
-            list.iter().filter(|f| f.unstaged == Some(crate::ChangeKind::Ignored)).map(rel).collect()
-        };
-
-        let with = repos.status_with_ignored(true).unwrap();
-        let ignored_with = ignored(&with);
-        assert!(ignored_with.contains(&"build.log".to_owned()), "{ignored_with:?}");
-        assert!(ignored_with.contains(&"child/cache.tmp".to_owned()), "{ignored_with:?}");
-        assert!(
-            !ignored_with.iter().any(|p| p.trim_end_matches('/') == "child"),
-            "the nested root is listed by its own repository, not as ignored: {ignored_with:?}"
-        );
-        assert!(with.iter().any(|f| rel(f) == "child/main.rs"), "the nested repository's own changes stay");
-
-        // The plain status never reports ignored entries.
-        assert!(ignored(&repos.status().unwrap()).is_empty());
     }
 }

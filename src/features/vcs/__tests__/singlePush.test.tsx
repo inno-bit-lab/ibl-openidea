@@ -680,3 +680,25 @@ it.each([
     expect(mocks.remote).not.toHaveBeenCalled();
   }
 });
+
+// Fork rule (owner, stage 2), as in the multi-repository dialog.
+it("fork: Set upstream is on and locked for a branch without upstream", async () => {
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog());
+  const box = await screen.findByRole("checkbox", { name: "Set upstream" });
+  await waitFor(() => expect(box).toBeChecked());
+  expect(box).toBeDisabled();
+});
+
+it("fork: Set upstream is off and changeable for a tracked branch", async () => {
+  const branch = { ...useVcs.getState().branch!, upstream: "origin/feature" };
+  useVcs.setState({ branch });
+  mocks.branchInfo.mockReturnValue(branch);
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog());
+  const box = await screen.findByRole("checkbox", { name: "Set upstream" });
+  await waitFor(() => expect(box).toBeEnabled());
+  expect(box).not.toBeChecked();
+  fireEvent.click(box);
+  expect(box).toBeChecked();
+});

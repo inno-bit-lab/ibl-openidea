@@ -2631,7 +2631,16 @@ export class EditorController implements SlotHost {
             { kind: "separator" },
             localHistoryMenu(path),
             ...(inProject
-              ? ([{ label: "Git", submenu: gitMenuItems({ paths: [path], file: true, ignore: true }) }] as MenuItem[])
+              ? ([
+                  {
+                    label: "Git",
+                    // Fork: History for Selection here too; the dialog takes the file's editor selection.
+                    submenu: withSelectionLines(
+                      gitMenuItems({ paths: [path], file: true, ignore: true, editorSelection: true }),
+                      path,
+                    ),
+                  },
+                ] as MenuItem[])
               : []),
             { kind: "separator" },
             { kind: "action", action: "diff.compareWith", arg: path, label: "Compare With…" },
@@ -2715,8 +2724,9 @@ function selectionLineRange(state: EditorState): { startLine: number; endLine: n
 /**
  * Fork: the shared Git menu's History for Selection row carries the file and the selected lines,
  * so the fork's dialog (`SelectionHistory`) also works from a menu opened away from the selection.
+ * Without `sel` (editor tab menu) the dialog takes that file's editor selection.
  */
-function withSelectionLines(items: MenuItem[], path: string, sel: { startLine: number; endLine: number }): MenuItem[] {
+function withSelectionLines(items: MenuItem[], path: string, sel?: { startLine: number; endLine: number }): MenuItem[] {
   return items.map((i) =>
     i.kind === "action" && i.action === "vcs.showHistoryForSelection"
       ? { ...i, arg: { path, ...sel }, label: "Show History for Selection…" }

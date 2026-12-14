@@ -1145,8 +1145,8 @@ describe("fork agent selections and arguments", () => {
         s.applyPreset("high");
         s.updateDraft({ provider: "claude", presetId: null, config: {} });
       });
-      // A mode left at the agent's default is not sent.
-      expect(config).toEqual({ model: "big", effort: "low" });
+      // Upstream (v0.1.55) sends every current option, so the agent's default mode goes too.
+      expect(config).toEqual({ model: "big", mode: "default", effort: "low" });
     });
 
     it("keeps the model's own level when the model does not offer the preset's effort", async () => {

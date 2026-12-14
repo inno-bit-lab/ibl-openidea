@@ -1,4 +1,6 @@
-//! The selected Git executable is process-wide: isolate this witness in its own binary.
+//! The default Git executable is process-wide: isolate this witness in its own binary. Since
+//! upstream v0.1.55 a project's Git is carried per repository (scoped, trusted only), so this pins
+//! that a restricted read neither runs it nor leaves it as the default for later Git commands.
 use ide_core::NullSink;
 use ide_host::{Host, HostConfig, ops};
 use std::sync::Arc;
@@ -6,7 +8,7 @@ use std::sync::Arc;
 struct ResetGit;
 impl Drop for ResetGit {
     fn drop(&mut self) {
-        ide_vcs::set_git_executable(None);
+        ide_vcs::set_default_git_executable(None);
     }
 }
 
@@ -49,17 +51,17 @@ async fn restricted_ignored_does_not_select_the_project_git_for_other_windows() 
         project_environment: false,
     }));
     host.open_project("main", &root).unwrap();
-    ops::vcs::ignored(&host, "main").await.unwrap();
+    ops::vcs::vcs_ignored_files(&host, "main").await.unwrap();
     ide_vcs::git_version(None).unwrap();
     let restricted_spawned = marker.exists();
     if restricted_spawned {
         std::fs::remove_file(&marker).unwrap();
     }
     host.set_project_trust(&root, true, false).await.unwrap();
-    ops::vcs::ignored(&host, "main").await.unwrap();
+    ops::vcs::vcs_ignored_files(&host, "main").await.unwrap();
     ide_vcs::git_version(None).unwrap();
     let control_spawned = marker.exists();
-    ide_vcs::set_git_executable(None);
+    ide_vcs::set_default_git_executable(None);
     host.shutdown().await;
     assert!(control_spawned, "trusted use must execute the project's Git witness");
     assert!(!restricted_spawned, "restricted ignored selected a project binary for another window's next Git command");

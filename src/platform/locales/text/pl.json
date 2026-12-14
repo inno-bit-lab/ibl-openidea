@@ -6012,5 +6012,6 @@
   "Sub-agents": "Podagenci",
   "Last turn": "Ostatnia tura",
   "Compact Conversation": "Skompresuj rozmowę",
-  "Premium requests": "Żądania premium"
+  "Premium requests": "Żądania premium",
+  "In {left}, not in {right}": "W {left}, brak w {right}"
 }

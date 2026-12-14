@@ -5,6 +5,13 @@
   min-height: 0;
 }
 
+.picker {
+  display: flex;
+  flex: none;
+  align-items: center;
+  padding-block-end: var(--space-1);
+}
+
 .body {
   display: flex;
   flex: 1;

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { Commit } from "@/bindings";
 
@@ -46,6 +46,12 @@ vi.mock("@/workbench/contributions", async (importOriginal) => {
   };
 });
 
+// isTauri() is true here, so saving before a comparison must not reach Tauri's windows.
+vi.mock("../diffWindowSave", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../diffWindowSave")>()),
+  saveDiffWindows: () => Promise.resolve(),
+}));
+
 vi.mock("../graph", async (importOriginal) => {
   const real = await importOriginal<typeof import("../graph")>();
   return { ...real, computeGraph: vi.fn(real.computeGraph) };
@@ -82,9 +88,11 @@ vi.mock("../DiffEditor", async (importOriginal) => {
 });
 
 import { registerActions } from "@/platform/actions";
+import { setContext } from "@/platform/context";
+import { registerLogPaneActions } from "../logPaneActions";
 import type { MenuItem } from "@/ui";
 import { ContextMenuHost, hideContextMenu } from "@/ui/Menu";
-import { commonBranchMenu, selectedBranchesMenu } from "../branchMenu";
+import { actsOnSelection, branchMenu, commonBranchMenu, mergedBranchMenu } from "../branchMenu";
 import { CompareBranchesEditor, showCompareBranches } from "../CompareBranches";
 import { compareBranchesInput, compareBranchesTitle } from "../compareBranchesKind";
 import { useCompareTool } from "../compareTool";
@@ -539,10 +547,20 @@ describe("CompareBranchesEditor", () => {
         "/p/repo-b": { head: "main", headCommit: "b1111111" },
       },
     });
-    const items = commonBranchMenu({ name: "origin/develop", remote: true, current: false, favorite: false }, roots);
+    const items = commonBranchMenu(
+      { name: "origin/develop", remote: true, current: false, favorite: false, upstream: false },
+      roots,
+    );
+    // Upstream's entry (named after the common current branch) runs the Git Log's Compare action.
+    const dispose = registerLogPaneActions();
+    setContext("vcsAvailable", true);
+    onTestFinished(() => {
+      dispose();
+      setContext("vcsAvailable", false);
+    });
 
     render(<VcsDialogHost />);
-    run(items, "Compare with Current");
+    run(items, "Compare with 'main'");
     expect(await screen.findByRole("dialog", { name: "Compare: origin/develop and main" })).toBeInTheDocument();
     // The branch against HEAD in each repository.
     await waitFor(() =>
@@ -579,19 +597,19 @@ describe("CompareBranchesEditor", () => {
     closeDialogs("Compare: origin/develop and main");
   });
 
-  it("offers Compare with Current and Show Diff with Working Tree for branches selected in several repositories", async () => {
+  it("offers Checkout and Compare with Current for one branch selected in several repositories", async () => {
     const [a, b] = ["/p/a", "/p/b"];
     useVcs.setState({
       roots: [a, b],
       repo: a,
       heads: { [a]: { head: "main", headCommit: "a1111111" }, [b]: { head: "main", headCommit: "b1111111" } },
     });
-    const develop = (repo: string, name = "develop") => ({
+    const develop = (repo: string, name = "develop", current = false) => ({
       repo,
       branch: {
         name,
         remote: false,
-        current: false,
+        current,
         upstream: null,
         ahead: 0,
         behind: 0,
@@ -599,37 +617,135 @@ describe("CompareBranchesEditor", () => {
         commit: "d4444444",
       },
     });
-    const labels = (items: MenuItem[]) => items.flatMap((i) => ("label" in i && i.label ? [i.label] : []));
-    const items = selectedBranchesMenu([develop(a), develop(b)]);
-    // Different branches have no common "current" to compare with.
-    expect(labels(selectedBranchesMenu([develop(a), develop(b, "feature")]))).not.toContain("Compare with Current");
-    // Current in one repository only: still compared in the others.
-    const currentInA = { ...develop(a), branch: { ...develop(a).branch, current: true } };
-    expect(labels(selectedBranchesMenu([currentInA, develop(b)]))).toContain("Compare with Current");
-    expect(labels(selectedBranchesMenu([currentInA, { ...currentInA, repo: b }]))).not.toContain(
-      "Compare with Current",
-    );
+    const count = (items: MenuItem[], label: string) => items.filter((i) => "label" in i && i.label === label).length;
+    const item = (items: MenuItem[], label: string) => items.find((i) => "label" in i && i.label === label);
+    const compare = "Compare with 'main'";
+    const dispose = registerLogPaneActions();
+    setContext("vcsAvailable", true);
+    onTestFinished(() => {
+      dispose();
+      setContext("vcsAvailable", false);
+    });
+
+    const common = [develop(a), develop(b)];
+    const items = branchMenu(common[0]!.branch, "main", undefined, { selected: common });
+    expect(count(items, "Checkout")).toBe(1);
+    expect(actsOnSelection(item(items, "Checkout")!)).toBe(true);
+    expect(count(items, compare)).toBe(1);
+    expect(actsOnSelection(item(items, compare)!)).toBe(true);
+    // Different branches: the entries act on the right-clicked branch only.
+    const apart = [develop(a), develop(b, "feature")];
+    const apartItems = branchMenu(apart[0]!.branch, "main", undefined, { selected: apart });
+    expect(actsOnSelection(item(apartItems, "Checkout")!)).toBe(false);
+    expect(actsOnSelection(item(apartItems, compare)!)).toBe(false);
+    // Current in one repository only: still compared in each, but not checked out.
+    const currentInA = develop(a, "develop", true);
+    const partial = branchMenu(currentInA.branch, "develop", undefined, { selected: [currentInA, develop(b)] });
+    expect(count(partial, "Checkout")).toBe(0);
+    expect(actsOnSelection(item(partial, compare)!)).toBe(true);
+    const everywhere = [currentInA, develop(b, "develop", true)];
+    expect(count(branchMenu(currentInA.branch, "develop", undefined, { selected: everywhere }), compare)).toBe(0);
 
     render(<VcsDialogHost />);
-    run(items, "Compare with Current");
+    run(items, compare);
     expect(await screen.findByRole("dialog", { name: "Compare: develop and main" })).toBeInTheDocument();
     await waitFor(() => expect(vcsLog).toHaveBeenCalledWith(b, expect.objectContaining({ range: "HEAD..develop" })));
     expect(vcsLog).toHaveBeenCalledWith(a, expect.objectContaining({ range: "HEAD..develop" }));
     closeDialogs("Compare: develop and main");
+  });
 
-    // Each selected branch against the working tree of its own repository: the selected repository's
-    // in upstream's Compare tool window, another one's in a comparison window of that repository.
-    run(items, "Show Diff with Working Tree");
-    await waitFor(() => expect(comparisons()).toEqual([[b, "develop", null]]));
-    expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "develop" }, to: null });
-    useCompareTool.getState().close();
+  it("offers Push… and Show Diff with Working Tree for each of several selected branches", async () => {
+    const [a, b] = ["/p/a", "/p/b"];
+    useVcs.setState({
+      roots: [a, b],
+      repo: a,
+      heads: { [a]: { head: "main", headCommit: "a1111111" }, [b]: { head: "main", headCommit: "b1111111" } },
+    });
+    const target = (repo: string, name = "develop", current = false) => ({
+      repo,
+      branch: {
+        name,
+        remote: false,
+        current,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        lastCommitMs: 0,
+        commit: "d4444444",
+      },
+    });
+    const count = (items: MenuItem[], label: string) => items.filter((i) => "label" in i && i.label === label).length;
+    const item = (items: MenuItem[], label: string) => items.find((i) => "label" in i && i.label === label)!;
+    const push = vi.fn();
+    const diff = vi.fn();
+    const dispose = registerActions([
+      { id: "vcs.push", title: "Push…", run: ({ arg }) => push(arg) },
+      { id: "vcs.diffWithWorkingTree", title: "Show Diff with Working Tree", run: ({ arg }) => diff(arg) },
+    ]);
+    try {
+      // Two branches of the selected repository: the second does not replace the first.
+      const sameRepo = [target(a), target(a, "feature")];
+      const items = branchMenu(sameRepo[0]!.branch, "main", undefined, { selected: sameRepo });
+      expect(count(items, "Show Diff with Working Tree")).toBe(1);
+      expect(actsOnSelection(item(items, "Show Diff with Working Tree"))).toBe(true);
+      run(items, "Show Diff with Working Tree");
+      await waitFor(() => expect(comparisons()).toEqual([[a, "refs/heads/feature", null]]));
+      expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "refs/heads/develop" }, to: null });
+      useCompareTool.getState().close();
 
-    // Two branches of the selected repository: the second does not replace the first.
-    windowOpenComparison.mockClear();
-    run(selectedBranchesMenu([develop(a), develop(a, "feature")]), "Show Diff with Working Tree");
-    await waitFor(() => expect(comparisons()).toEqual([[a, "feature", null]]));
-    expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "develop" }, to: null });
-    useCompareTool.getState().close();
+      // Each one against the working tree of its own repository.
+      windowOpenComparison.mockClear();
+      const twoRepos = [target(a), target(b, "feature")];
+      run(branchMenu(twoRepos[0]!.branch, "main", undefined, { selected: twoRepos }), "Show Diff with Working Tree");
+      await waitFor(() => expect(comparisons()).toEqual([[b, "refs/heads/feature", null]]));
+      expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "refs/heads/develop" }, to: null });
+      useCompareTool.getState().close();
+
+      // One branch selected in two repositories: upstream's comparison of both repositories.
+      const common = [target(a), target(b)];
+      run(branchMenu(common[0]!.branch, "main", undefined, { selected: common }), "Show Diff with Working Tree");
+      await waitFor(() =>
+        expect(diff).toHaveBeenCalledWith({ rev: "refs/heads/develop", label: "develop", repositories: [a, b] }),
+      );
+
+      // Several current branches: one Push… of every selected repository.
+      const currents = [target(a, "main", true), target(b, "dev", true)];
+      const currentItems = branchMenu(currents[0]!.branch, "main", undefined, { selected: currents });
+      expect(count(currentItems, "Push…")).toBe(1);
+      run(currentItems, "Push…");
+      await waitFor(() => expect(push).toHaveBeenCalledWith({ repositories: [a, b] }));
+      // A selection with a non-current branch keeps the right-clicked branch's Push….
+      const mixed = [target(a, "main", true), target(b)];
+      const mixedItems = branchMenu(mixed[0]!.branch, "main", undefined, { selected: mixed });
+      expect(actsOnSelection(item(mixedItems, "Push…"))).toBe(false);
+
+      // A merged row (a branch in several repositories) with another branch selected too.
+      const merged = [target(a), target(b), target(a, "feature")];
+      const mergedItems = mergedBranchMenu(
+        merged[0]!.branch,
+        { name: "develop", remote: false, current: false, favorite: false, upstream: false },
+        [a, b],
+        "main",
+        merged,
+      );
+      expect(count(mergedItems, "Show Diff with Working Tree")).toBe(1);
+      expect(actsOnSelection(item(mergedItems, "Show Diff with Working Tree"))).toBe(true);
+      // Repositories on different branches: the common branch has no diff entry, the selection's is added.
+      useVcs.setState({
+        heads: { [a]: { head: "main", headCommit: "a1111111" }, [b]: { head: "dev", headCommit: "b1111111" } },
+      });
+      const apart = mergedBranchMenu(
+        merged[0]!.branch,
+        { name: "develop", remote: false, current: false, favorite: false, upstream: false },
+        [a, b],
+        null,
+        merged,
+      );
+      expect(count(apart, "Show Diff with Working Tree")).toBe(1);
+      expect(actsOnSelection(item(apart, "Show Diff with Working Tree"))).toBe(true);
+    } finally {
+      dispose();
+    }
   });
 
   it("keeps identical SHAs distinct across Compare repositories", async () => {

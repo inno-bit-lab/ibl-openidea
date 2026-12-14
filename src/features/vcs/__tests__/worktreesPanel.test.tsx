@@ -300,9 +300,8 @@ it.each(["toolbar", "double click"])("preserves the local project open via %s", 
   }
 });
 
-// SYNC-TODO(stage2): the fork's repository picker of the Worktrees panel (stage 1, owner request) lived in
-// gitMenuDialogs.tsx; upstream v0.1.55 moved the panel to WorktreesPanel.tsx without it. These tests stay
-// to guard the port onto WorktreesPanel.tsx; they fail until it is done.
+// The fork's repository picker of the Worktrees panel (stage 1, owner request), ported onto upstream's
+// WorktreesPanel.tsx in stage 2.
 describe("repository picker", () => {
   const lib = [
     { path: "/other/lib", branch: "trunk", head: "abcdef12", main: true, locked: false, prunable: false },

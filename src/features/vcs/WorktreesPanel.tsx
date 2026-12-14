@@ -5,13 +5,13 @@ import { choosePath } from "@/platform/choosePath";
 import { tx } from "@/platform/i18n";
 import { call, commands } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import { HighlightedText, Icon, IconButton, Menu, Tree, type MenuItem } from "@/ui";
+import { HighlightedText, Icon, IconButton, Menu, Select, Tree, type MenuItem } from "@/ui";
 import { useRowHeight } from "@/ui/density";
 import { confirmDialog } from "./dialogs";
 import { baseName } from "./model";
 import { errorMessage } from "./ops";
 import { openWorktree } from "./openWorktree";
-import { repoName, useVcs } from "./store";
+import { repoName, selectRepo, useVcs } from "./store";
 import {
   groupWorktrees,
   isCurrentWorktree,
@@ -38,16 +38,39 @@ interface WorktreeNode {
   children?: WorktreeNode[];
 }
 
+/** The Worktrees picker's choice of every repository at once. */
+const ALL_REPOS = "\u0000all";
+
 const folderOf = (node: WorktreeNode) =>
   node.worktree ? baseName(node.worktree.path.replaceAll("\\", "/")) || node.worktree.path : node.label;
 
+/**
+ * The worktrees of the project's repositories as a tree. With several repositories a picker
+ * chooses the one shown and acted upon (the selected repository first, as the other Git
+ * dialogs), or All of them (fork, kept on upstream's panel).
+ */
 export function WorktreesPanel({ className, listClassName }: { className?: string; listClassName?: string }) {
   const rowHeight = useRowHeight(40);
   const projectRoot = useProject((s) => s.project?.root);
   const repo = useVcs((s) => s.repo);
   const repos = useVcs((s) => s.roots);
   const branches = useVcs((s) => s.branches);
-  const [groups, setGroups] = useState<RepoWorktrees[]>([]);
+  /** "All" in the picker: every repository's worktrees, the picked one otherwise. */
+  const [showAll, setShowAll] = useState(false);
+  const picked = repo && repos.includes(repo) ? repo : (repos[0] ?? null);
+  const scoped = !showAll && repos.length > 1 && !!picked;
+  const [loaded, setLoaded] = useState<RepoWorktrees[]>([]);
+  // The picked repository's group: a linked worktree opened as a root of its own is
+  // grouped under its main repository, so the group is found by any of its worktrees.
+  const groups = useMemo(
+    () =>
+      scoped && picked
+        ? loaded.filter(
+            (g) => isCurrentWorktree(g.root, picked) || g.worktrees.some((w) => isCurrentWorktree(w.path, picked)),
+          )
+        : loaded,
+    [loaded, scoped, picked],
+  );
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => oneSelection());
   const [mutationError, setMutationError] = useState<{ project: string | undefined; message: string } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -68,7 +91,7 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
       ),
     ).then((lists) => {
       if (id !== run.current) return;
-      setGroups(groupWorktrees(lists));
+      setLoaded(groupWorktrees(lists));
     });
   }, []);
   useEffect(() => {
@@ -216,7 +239,7 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
 
   const createWorktree = () =>
     showNewWorktree({
-      repo: currentGroup?.root ?? repo ?? repos[0],
+      repo: scoped && picked ? picked : (currentGroup?.root ?? repo ?? repos[0]),
       onCreated: (path) => {
         setSelected(oneSelection(worktreeKey(path)));
         void reload();
@@ -240,6 +263,30 @@ export function WorktreesPanel({ className, listClassName }: { className?: strin
 
   return (
     <div className={clsx(layout.panel, className)}>
+      {repos.length > 1 && (
+        <div className={layout.picker}>
+          <Select
+            aria-label="Repository"
+            value={showAll ? ALL_REPOS : picked}
+            options={[
+              { value: ALL_REPOS, label: "All" },
+              ...repos.map((root) => ({
+                value: root,
+                label: repoName(root),
+                verbatim: true,
+                detail: root,
+                verbatimDetail: true,
+                icon: "folder" as const,
+              })),
+            ]}
+            onChange={(root) => {
+              setSelected(oneSelection());
+              setShowAll(root === ALL_REPOS);
+              if (root !== ALL_REPOS) void selectRepo(root);
+            }}
+          />
+        </div>
+      )}
       <div className={layout.body}>
         <div className={layout.toolbar} role="toolbar" aria-label={tx("Worktrees")} aria-orientation="vertical">
           <IconButton

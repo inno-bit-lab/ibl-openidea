@@ -48,9 +48,6 @@ interface CommitState extends CommitAuthorDetails {
   /** Commit Options › Run Git hooks. */
   runHooks: boolean;
   groupByDir: boolean;
-  groupByModule: boolean;
-  /** View Options › Show › Ignored Files. */
-  showIgnored: boolean;
   /** Group the changes into Staged / Unstaged instead of one "Changes" group. */
   groupByStaging: boolean;
   /** With several repositories, a node per repository above their files. */
@@ -111,8 +108,6 @@ export const useCommit = create<CommitState>(() => ({
   ...DEFAULT_COMMIT_AUTHOR,
   runHooks: true,
   groupByDir: readBool("openidea.vcs.groupByDir", false),
-  groupByModule: readBool("openidea.vcs.groupByModule", false),
-  showIgnored: readBool("openidea.vcs.showIgnored", false),
   groupByStaging: readBool("openidea.vcs.groupByStaging", false),
   groupByRepo: readBool("openidea.vcs.groupByRepo", true),
   groupByModule: readBool("openidea.vcs.groupByModule", false),
@@ -183,28 +178,10 @@ export function setGroupByDir(v: boolean) {
   }
 }
 
-export function setGroupByModule(v: boolean) {
-  useCommit.setState({ groupByModule: v });
-  try {
-    localStorage.setItem("openidea.vcs.groupByModule", String(v));
-  } catch {
-    // ignore
-  }
-}
-
 export function setGroupByStaging(v: boolean) {
   useCommit.setState({ groupByStaging: v });
   try {
     localStorage.setItem("openidea.vcs.groupByStaging", String(v));
-  } catch {
-    // ignore
-  }
-}
-
-export function setShowIgnored(v: boolean) {
-  useCommit.setState({ showIgnored: v });
-  try {
-    localStorage.setItem("openidea.vcs.showIgnored", String(v));
   } catch {
     // ignore
   }

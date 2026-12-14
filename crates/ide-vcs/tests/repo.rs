@@ -258,8 +258,9 @@ fn status_matrix() {
     assert_eq!(paths, sorted);
     assert!(!st.iter().any(|s| s.unstaged == Some(Ignored)), "status never lists ignored files: {st:#?}");
 
-    // Show Ignored Files: git-ignored files and collapsed ignored folders, the rest unchanged.
-    let with = repo.status_with_ignored(true).unwrap();
+    // Show Ignored Files (upstream's `ignored_files` since stage 2): git-ignored files and
+    // collapsed ignored folders, nothing else.
+    let with = repo.ignored_files().unwrap();
     let ignored = |rel: &str| {
         let s = status_of(&with, rel);
         assert_eq!((s.staged, s.unstaged), (None, Some(Ignored)), "{rel}");
@@ -267,14 +268,10 @@ fn status_matrix() {
     ignored("debug.log");
     ignored("build/");
     assert!(!with.iter().any(|s| s.rel_path.starts_with("build/") && s.rel_path != "build/"), "{with:#?}");
-    // A tracked change wins over an ignore rule; the IDE's ignored names stay hidden.
-    assert_eq!(status_of(&with, "tracked.log").unstaged, Some(Modified));
+    assert!(with.iter().all(|s| s.unstaged == Some(Ignored)), "{with:#?}");
+    // A tracked file that matches an ignore rule is not ignored; the IDE's ignored names stay hidden.
+    assert!(!with.iter().any(|s| s.rel_path == "tracked.log"), "{with:#?}");
     assert!(!with.iter().any(|s| s.rel_path.contains(".DS_Store") || s.rel_path.contains("pkg")), "{with:#?}");
-    assert_eq!(
-        with.iter().filter(|s| s.unstaged != Some(Ignored)).map(|s| s.rel_path.clone()).collect::<Vec<_>>(),
-        paths,
-        "the other entries are those of the plain status"
-    );
 }
 
 #[test]

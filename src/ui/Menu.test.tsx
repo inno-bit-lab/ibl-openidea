@@ -11,8 +11,8 @@ afterEach(() => {
 
 describe("Menu names", () => {
   it("keep their English text in English", () => {
-    render(<Menu open onClose={() => {}} anchor={{ x: 0, y: 0 }} items={items} aria-label="Recent searches" />);
-    expect(screen.getByRole("menu", { name: "Recent searches" })).toBeInTheDocument();
+    render(<Menu open onClose={() => {}} anchor={{ x: 0, y: 0 }} items={items} aria-label="Recent Searches" />);
+    expect(screen.getByRole("menu", { name: "Recent Searches" })).toBeInTheDocument();
   });
 
   describe("in Italian", () => {
@@ -24,7 +24,7 @@ describe("Menu names", () => {
     });
 
     it("translate the name of a dropdown menu", () => {
-      render(<Menu open onClose={() => {}} anchor={{ x: 0, y: 0 }} items={items} aria-label="Recent searches" />);
+      render(<Menu open onClose={() => {}} anchor={{ x: 0, y: 0 }} items={items} aria-label="Recent Searches" />);
       expect(screen.getByRole("menu", { name: "Ricerche recenti" })).toBeInTheDocument();
     });
 

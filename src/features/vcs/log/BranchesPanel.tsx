@@ -17,7 +17,7 @@ import {
   mergedRefTooltip,
   type BranchTreeNode,
 } from "../branches";
-import { branchMenu, inRepo, mergedBranchMenu, showTagContextMenu } from "../branchMenu";
+import { actsOnSelection, branchMenu, inRepo, mergedBranchMenu, showTagContextMenu } from "../branchMenu";
 import { canDeleteBranch, loadFavoriteBranches, useFavoriteBranches } from "../branchOps";
 import { BranchSync } from "../BranchSync";
 import { summarizeBranchSync, type BranchSyncSummary } from "../branchSyncState";
@@ -458,11 +458,14 @@ export function BranchesPanel() {
               : n?.kind === "remote" || (n?.kind === "group" && n.key.endsWith("g:remote"))
                 ? REMOTES_MENU
                 : [];
-            // Update Selected and Delete scope each selected target themselves and must preserve the original focus.
+            // Update Selected and Delete scope each selected target themselves and must preserve the original focus
+            // (fork: so do Push… and Show Diff with Working Tree of several selected branches).
             const items =
               repo && repo !== currentRepository
                 ? menu.flatMap((item) =>
-                    n?.branch && "label" in item && (item.label === "Delete" || item.label === "Update Selected")
+                    n?.branch &&
+                    (actsOnSelection(item) ||
+                      ("label" in item && (item.label === "Delete" || item.label === "Update Selected")))
                       ? [item]
                       : inRepo(repo, [item]),
                   )
