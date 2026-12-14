@@ -1,0 +1,141 @@
+# Upstream resync to v0.1.60: analysis and plan
+
+- **Date**: 2026-12-14
+- **Status**: analysis done; stage 1 not started. The owner chose the base (`next/v0.3.2`). The decisions in section 5 are still open.
+- **Branch**: `sync/upstream-v0.1.60`, cut from `next/v0.3.2`, with `main` (v0.3.1 release commits) merged in at `21acc986` with no conflicts.
+- **Previous sync**: [`2026-10-31-upstream-sync-design.md`](2026-10-31-upstream-sync-design.md), [port map](2026-10-31-upstream-sync-port-map.md), [v0.3.1 ledger](2026-10-31-upstream-sync-v0.3.1-ledger.md).
+
+## 1. Where the fork stands
+
+`main` is the v0.3.1 release (`817e0ef5`). Its merge base with `upstream/main` is `06109aae` (upstream v0.1.31). Upstream `main` is 5,978 commits past that point, at v0.1.60 plus 49 untagged commits. Tracked files went from 3,201 to 9,726.
+
+The upstream ancestry the fork records is honest. `504d859` (the v0.3.0 base) is a real ancestor of `main`. The 33 commits from `504d859` to `06109aae` match the v0.3.1 ledger one for one, and `git diff 06109aae main` deletes no upstream file. No upstream feature up to v0.1.31 is missing without a recorded reason.
+
+`next/v0.3.2` holds 23 commits that never reached `main`: the light Pi profile for commit Suggest, the trust race admission gate with revocation and shutdown, Italian accessible names for menus, lists and dialogs, the localized commit suggestion, profile migration cleanup, and test and CI fixes. The sync starts from it so that this work is not lost a second time.
+
+## 2. What the last sync lost
+
+The v0.3.0 port rebuilt the fork on upstream by hand. The old fork history was then attached with `-s ours` merges (`2cd2eb03`, `904af483`, `e84ee7bc`, `78435008`, `127abeba`, `353cafd2`), which keep the port's tree and discard the other side. So git will never offer the discarded changes again. Every commit that landed on the old line after the port map snapshot is in `main`. The losses are in the v0.2.0 and v0.2.1 multi-repository Git UX that the port re-implemented only in part.
+
+### 2.1 Lost with no record
+
+| Id  | Feature                                                                                                                                                                                               | Evidence                                                                                                                                                                                                                                                                                                                                                                                                   | Restore                                         |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| D1  | Branches pane toolbar in the Git log: Show Only Favorites, Select Current, the Branch Settings menu with Git Settings…                                                                                | `8727ac7f:src/features/vcs/GitLog.tsx:560-700`, `branches.ts:342-380` (`filterFavoriteBranchTree`, `currentBranchFolderKeys`). None of these strings or symbols is in `main`, `next/v0.3.2` or `upstream/main`. The MT-3 plan (line 44) ported only Manage Remotes, Update and New Branch and never lists the rest as dropped. Upstream's `log/BranchesPanel.tsx` brings Expand All and Collapse All back. | S, after the resync, on `log/BranchesPanel.tsx` |
+| D2  | Common branches in the multi-repository Branches popup: Update, Push…, Show Diff with Working Tree and Show History for a non-current local branch; delete a common remote branch in every repository | `deleteRemoteInRepos` is in the MT-3 plan (line 44) but in neither `main` nor `upstream/main`. `branchMenu.ts:136-167` on `main` is upstream's menu plus Compare with Current.                                                                                                                                                                                                                             | S, after the resync                             |
+| D3  | The Remove Remote confirmation names the repository                                                                                                                                                   | old `gitMenuDialogs.tsx:537`                                                                                                                                                                                                                                                                                                                                                                               | S                                               |
+| D4  | Repository nodes in the Commit view show a colour swatch and the current branch                                                                                                                       | `cd6b3a09`                                                                                                                                                                                                                                                                                                                                                                                                 | S                                               |
+
+### 2.2 Dropped on purpose, where upstream does less
+
+The coordinator approved these drops under delegation in October. The owner has not confirmed them, and they are probably most of what feels lost. Section 5 asks the owner to keep or reverse each one.
+
+| Id  | Fork behaviour                                                                                      | What upstream offers                                              | Effort |
+| --- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------ |
+| C1  | One Branches tree node per branch name across repositories, aware of where it is checked out        | a tree per repository                                             | L      |
+| C2  | Roots filter on any subset of repositories                                                          | one repository or all                                             | M      |
+| C3  | "Select in Tree…" picker for the log's Paths filter; the two-pane Compare editor with several paths | text Paths filter; one path per Compare pane                      | M      |
+| C4  | Cherry-pick of a selection that spans repositories (`2bbab62b`)                                     | selection limited to one repository                               | L      |
+| C5  | Repository picker in the Tag and Reset dialogs                                                      | the commit's or the current repository                            | S      |
+| C6  | Multi-repository graph layout (`computeMultiRepoGraph`)                                             | upstream `graphCommit`; quality difference not checked at runtime | M      |
+| C7  | Group by Repository in the Commit view as a toggle                                                  | always grouped with two or more repositories                      | S      |
+| C8  | Discovery of an existing Antigravity or JetBrains install of agy                                    | install from the agent registry only                              | M      |
+| C9  | Website, licence and update links per agent in the catalog                                          | removed                                                           | S      |
+| C10 | Standard nodejs, Git and npm folders always on PATH                                                 | user PATH only; clashes with the PATH budget fix                  | S      |
+| C11 | Compare with Revision chooses among the file's own commits                                          | branches and tags of the selected repository                      | M      |
+
+None of C1 to C11 or D1 to D4 is in `next/v0.3.2`.
+
+## 3. What upstream added since v0.1.31
+
+Release notes v0.1.32 to v0.1.60 and `git log`; v0.1.52 has a tag but no GitHub release.
+
+- Platform: Wasm plugins and a marketplace (v0.1.36), a built-in MCP server (v0.1.40), the IPC refactor into `crates/ide-command` (v0.1.48, `be384e46`), crate tests moved to `tests/integration/` (v0.1.58), and a mobile companion app (v0.1.60).
+- Agents: configurable executable and environment per agent, custom ACP agents, extra launch arguments for built-in agents (v0.1.54), Swarm mode and Agent Memory, rollback of agent turns.
+- Git: History for Selection (v0.1.37), Generate Commit Message with a read-only agent (v0.1.47), repository choosers in the Git dialogs (v0.1.45 to v0.1.49), Directory Mappings (v0.1.49), Show Ignored Files and a branch comparison editor (v0.1.51), staging area mode, merge editor, Subversion.
+- Windows: the killed process tree is waited for (v0.1.36), Stop ends the whole tree (v0.1.41), project windows stay within the work area (v0.1.52), and the child PATH is kept under the cmd.exe limit (v0.1.60).
+- Languages and tools: Python, .NET, Swift, PHP, Ruby, Flutter, Go, Scala, Android, database tools, Docker, HTTP client.
+- i18n: 8 new UI languages, but no Italian. The text catalog grew by about 8,160 entries, and the keyed catalog by 149. Upstream requires a complete catalog only for `zh`.
+- Release: `release.yml` is split into `release.yml` and `release-build.yml`. New workflows: `nightly`, `mobile`, `homebrew`, `cnb-mirror`, `language-smoke`, `pr-check`, `plugins-index`, `docs-plugin-catalog`, `smoke-flake-report`, `cancel-on-close`. Sixteen non-test files hard-code `l0ng-ai` URLs.
+
+Most upstream equivalents of fork-only features are known from release notes only. The code has not been compared, and the same assumption caused the C rows above. Section 5 sets the policy.
+
+## 4. Plan
+
+### 4.1 Stages
+
+Conflicting files when merging each upstream point into `next/v0.3.2`, from `git merge-tree`:
+
+| Target        | Files | modify/delete |
+| ------------- | ----- | ------------- |
+| v0.1.36       | 70    | 0             |
+| v0.1.40       | 96    | 0             |
+| v0.1.45       | 115   | 0             |
+| v0.1.47       | 118   | 0             |
+| v0.1.48       | 120   | 0             |
+| v0.1.50       | 121   | 0             |
+| v0.1.55       | 125   | 0             |
+| v0.1.60       | 146   | 8             |
+| upstream/main | 146   | 8             |
+
+Upstream touches 117 to 154 fork files in every interval, so most of the conflict work happens at the first stage whatever the boundary. Stages keep the build fixes small enough to bisect:
+
+1. **v0.1.47**, the last tag before the IPC refactor (`be384e46` is in v0.1.48).
+2. **v0.1.55**, which absorbs the IPC refactor and still has no modify/delete conflicts.
+3. **upstream/main**, with the test move and the `commands/agent.rs` removal.
+
+Every merge and its commit run with `-c rerere.enabled=true`, so later stages reuse earlier resolutions without changing the shared repository config. The rules from the previous sync still hold. `src/bindings.ts` is regenerated, never merged by hand. `Cargo.lock` comes from the merged tree. Both take upstream's version as a placeholder until the tree compiles. VCS and agent files are resolved one by one, never with a blanket `--ours` or `--theirs`.
+
+### 4.2 Guard against silent losses
+
+A real merge does not turn every loss into a conflict: 40 fork files auto-merge although upstream changed them too, and 58 fork-only files are exposed to API drift. After each stage, every kept feature below must still be findable in the merged tree:
+
+| Feature                            | Token                               | Where on `next/v0.3.2`                                                                      |
+| ---------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------- |
+| Commit Suggest backend             | `agent_complete`, `CompletionScope` | `crates/ide-host/src/ops/agent.rs`, `crates/ide-agent/src/lib.rs`                           |
+| Light Pi profile for Suggest       | `pi_light`                          | `crates/ide-agent/src/pi_light.rs`                                                          |
+| Agent presets and custom arguments | `agent_set_args`, `extra_args`      | `crates/ide-host/src/ops/agent.rs`, `crates/ide-agent/src/model.rs`                         |
+| History for Selection              | `SelectionHistory`                  | `src/features/vcs/SelectionHistory.tsx`                                                     |
+| Show Ignored Files                 | `vcs_ignored`                       | `crates/ide-host/src/rpc.rs`                                                                |
+| Two-pane Compare Branches          | `CompareBranches`                   | `src/features/vcs/CompareBranches.tsx`                                                      |
+| Repository pickers in Git dialogs  | dialog repo selects                 | `src/features/vcs/gitMenuDialogs.tsx:229,309,399,453-470,657,768-774,880`                   |
+| Ancestor repository exclusion      | roots filtering                     | `crates/ide-vcs/src/roots.rs:70,291`                                                        |
+| Dialog and balloon viewport clamp  | CSS max sizes                       | `src/ui/Dialog.module.css:21`, `Feedback.module.css:120,177`, `Notifications.module.css:19` |
+| Identity migration and progress    | `check_destinations`                | `src-tauri/src/migrate.rs`                                                                  |
+| Identifier                         | `it.innobitlab.iblopenidea`         | `src-tauri/tauri.conf.json`, `src-tauri/src/dev.rs`                                         |
+| Windows process tree teardown      | `process_tree`                      | `crates/ide-core/src/lib.rs`                                                                |
+| PATH budget                        | `extend_process_path`               | `crates/ide-tools/src/lib.rs`                                                               |
+| Project trust and trust races      | `trust_gate`                        | `crates/ide-host/src/trust.rs`                                                              |
+| Update Project without options     | `showUpdateOptions` default `false` | `crates/ide-core/src/workflow_settings.rs`                                                  |
+| Italian UI                         | `it.json` complete                  | `src/platform/locales/it.json`, `src/platform/locales/text/it.json`, `textCatalog.test.ts`  |
+
+```sh
+for t in agent_complete CompletionScope pi_light agent_set_args extra_args SelectionHistory vcs_ignored CompareBranches check_destinations it.innobitlab.iblopenidea process_tree extend_process_path trust_gate showUpdateOptions; do
+  printf '%s: ' "$t"; git grep -l "$t" -- src src-tauri crates | wc -l
+done
+```
+
+A token that drops to zero stops the stage until someone explains it. If the fork version gives way to upstream's, write that down in section 6.
+
+### 4.3 Release targets
+
+The fork is for private use on one x86_64 PC, which dual boots Windows and Omarchy. By default the release builds only:
+
+- Windows x64 (`x86_64-pc-windows-msvc`);
+- Linux x86_64 for Omarchy. Omarchy is Arch based, so `.deb` and `.rpm` do not fit; the candidates are AppImage or a pacman package.
+
+Other targets (Windows arm64, macOS, Linux arm64, mobile) stay in the workflow behind `workflow_dispatch` inputs and are off by default. Upstream-only workflows are disabled or guarded to this repository. This change comes after the last stage, because upstream restructured the release workflows. An AppImage built on Ubuntu has not been tested on Arch with Hyprland and Wayland, so the owner checks it on the Omarchy install.
+
+### 4.4 Verification and network
+
+Only CI verifies a stage, and that needs a push of the sync branch. Before the first push, read the `on:` triggers of the new upstream workflows so that none of them publishes or mirrors anything from the fork. Local builds follow the slot rules of the previous sync. The owner's home network is metered, so before the first local build the download is estimated from the lockfile diff against the local cargo registry (about 400 MB cached) and the pnpm store.
+
+## 5. Open decisions for the owner
+
+1. **C1 to C11**: keep each one dropped, or restore it on top of upstream after the resync.
+2. **Default policy for fork features that upstream now claims to cover.** Proposal: keep the fork version until the upstream code is checked and does at least as much. At stage 1 this concerns only History for Selection (upstream v0.1.37) and commit message generation (upstream v0.1.47). The rest lands in later stages.
+3. **Remote development server assets.** The `openidea-server-*.gz` builds serve remote development on Linux and macOS hosts. Should they follow the default (off) or stay on?
+
+## 6. Stage log
+
+Empty until stage 1.
