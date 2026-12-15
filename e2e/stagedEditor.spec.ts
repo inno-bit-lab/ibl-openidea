@@ -742,7 +742,8 @@ test("shows ignored paths on demand without including them in the staging workfl
   await view.click();
   const showIgnored = page.getByRole("menuitemcheckbox", { name: "Show Ignored Files", exact: true });
   await showIgnored.click();
-  await expect(ignored).toContainText("1 file · 1 folder");
+  // Fork count text (owner, 2026-12-14): directories first, spelled out.
+  await expect(ignored).toContainText("1 directory and 1 file");
   await ignored.click();
   await page.keyboard.press("ArrowRight");
   const log = tree.getByRole("treeitem", { name: "local.log", exact: true });
