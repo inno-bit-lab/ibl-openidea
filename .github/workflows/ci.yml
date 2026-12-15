@@ -7,6 +7,17 @@ on:
     types: [opened, synchronize, reopened]
   merge_group:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Also run the Rust job on macOS"
+        type: boolean
+        default: false
+
+# IBLOpenIdea fork, "minimal always" (owner policy): a pull request (or the merge queue) runs only
+# the light checks: changes, frontend, catalog, deny and Rust on ubuntu-latest. The full Rust
+# matrix (ubuntu and windows, macOS only with the `macos` input), e2e, server and plugins run only
+# on a push to main or a manual run. Reason: private-use fork, the upstream resync is not final,
+# and heavy jobs should not spend runners on every push. The jobs stay, gated, so syncs merge.
 
 permissions:
   contents: read
@@ -111,7 +122,9 @@ jobs:
       fail-fast: false
       matrix:
         # Keep hosted macOS runners available for nightly and release builds.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["macos-latest", "ubuntu-latest", "windows-latest"]') }}
+        # IBLOpenIdea fork: ubuntu only on pull requests; ubuntu and windows on a push to main or a
+        # manual run, plus macOS when the manual run asks for it.
+        os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (inputs.macos && '["macos-latest", "ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest"]') || '["ubuntu-latest"]') }}
     # Self-hosted runners (scripts/selfhost-runner) only for trusted events, and only while the
     # SELFHOSTED_RUNNERS repository variable is 'true': runs-on cannot fall back when none is online.
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.SELFHOSTED_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "openidea-selfhosted"]') || matrix.os }}
@@ -300,7 +313,8 @@ jobs:
   server:
     name: Remote server (linux musl)
     needs: changes
-    if: needs.changes.outputs.server == 'true'
+    # IBLOpenIdea fork: push to main or manual run only (see the policy at the top).
+    if: needs.changes.outputs.server == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     timeout-minutes: 40
     runs-on: ${{ vars.SELFHOSTED_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "openidea-selfhosted"]') || 'ubuntu-latest' }}
     steps:
@@ -331,7 +345,8 @@ jobs:
   plugins:
     name: Plugins (SDK, fixtures)
     needs: changes
-    if: needs.changes.outputs.plugins == 'true'
+    # IBLOpenIdea fork: push to main or manual run only (see the policy at the top).
+    if: needs.changes.outputs.plugins == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     timeout-minutes: 30
     runs-on: ${{ vars.SELFHOSTED_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "openidea-selfhosted"]') || 'ubuntu-latest' }}
     steps:
@@ -442,7 +457,8 @@ jobs:
   e2e:
     name: E2E (${{ matrix.shard }}/4)
     needs: changes
-    if: needs.changes.outputs.e2e == 'true'
+    # IBLOpenIdea fork: push to main or manual run only (see the policy at the top).
+    if: needs.changes.outputs.e2e == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     timeout-minutes: 45
     # ubuntu-latest now resolves to 26.04, where Playwright's --with-deps apt list no longer
     # resolves (25 'Unable to locate package' errors); pin the E2E shards to 24.04 until

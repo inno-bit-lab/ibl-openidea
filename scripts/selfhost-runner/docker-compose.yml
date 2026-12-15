@@ -10,7 +10,7 @@ services:
 
     environment:
       RUNNER_SCOPE: repo
-      REPO_URL: ${REPO_URL:-https://github.com/l0ng-ai/openidea}
+      REPO_URL: ${REPO_URL:-https://github.com/inno-bit-lab/ibl-openidea}
       # Only needed the first time a new slot registers; registered slots reuse saved credentials.
       RUNNER_TOKEN: ${RUNNER_TOKEN:-}
       RUNNER_NAME_PREFIX: ${RUNNER_NAME_PREFIX:-openidea-runner}

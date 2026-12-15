@@ -22,7 +22,9 @@ concurrency:
   group: homebrew-tap
 
 jobs:
+  # IBLOpenIdea fork: off. The tap is upstream's and the fork builds no macOS app by default.
   cask:
+    if: false
     environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/l0ng-ai/openidea/releases/latest"><b>ダウンロード</b></a>
+  <a href="https://github.com/inno-bit-lab/ibl-openidea/releases/latest"><b>ダウンロード</b></a>
   &nbsp;·&nbsp;
   <a href="https://openidea.sh">公式サイト</a>
   &nbsp;·&nbsp;
@@ -35,11 +35,8 @@ OpenIDEA は、キーマップ、ツールウィンドウ、すべてを検索�
 エディター、コードインサイト、デバッガー、Git、ターミナル、データベースおよび HTTP クライアントを備え、
 60 以上の言語に対応。macOS、Windows、Linux 向けビルドを提供しています。
 
-macOS では Homebrew を使ってインストールすることもできます：
-
-```bash
-brew install --cask l0ng-ai/tap/openidea
-```
+IBLOpenIdea のリリースには Windows x64 インストーラーと Linux x86_64 AppImage が含まれます。他のプラットフォームは必要なときだけビルドします。
+Homebrew の `l0ng-ai/tap/openidea` でインストールされるのは、このフォークではなくアップストリームの OpenIDEA です。
 
 ## スポンサー
 

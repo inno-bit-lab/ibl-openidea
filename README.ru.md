@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/l0ng-ai/openidea/releases/latest"><b>Скачать</b></a>
+  <a href="https://github.com/inno-bit-lab/ibl-openidea/releases/latest"><b>Скачать</b></a>
   &nbsp;·&nbsp;
   <a href="https://openidea.sh">Сайт</a>
   &nbsp;·&nbsp;
@@ -35,11 +35,9 @@ OpenIDEA переносит привычные для пользователей
 Редактор, средства анализа кода, отладчик, Git, терминал, клиенты для работы с базами данных и HTTP.
 Поддержка более 60 языков. Сборки для macOS, Windows и Linux.
 
-На macOS IDE также можно установить через Homebrew:
-
-```bash
-brew install --cask l0ng-ai/tap/openidea
-```
+Релизы IBLOpenIdea содержат установщики для Windows x64 и AppImage для Linux x86_64; другие
+платформы собираются только по запросу. Cask Homebrew `l0ng-ai/tap/openidea` устанавливает
+исходный OpenIDEA, а не этот форк.
 
 ## Сравнение производительности
 

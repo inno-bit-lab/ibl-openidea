@@ -2,11 +2,19 @@ name: Release build
 
 # Builds a tag's desktop apps, remote servers and updater manifest into its draft release
 # (run by release.yml).
+# IBLOpenIdea fork: the matrices and the latest.json platforms come from release.yml's `plan`
+# (scripts/release-plan.ts), so only the selected targets build and latest.json requires only
+# theirs. Linux builds only the AppImage. The fork keeps its secrets at repository level, so the
+# jobs name no `environment` (upstream's run in `release`).
 on:
   workflow_call:
     inputs:
       tag: { type: string, required: true }
       release_id: { type: string, required: true }
+      # JSON arrays: [{name, os, target, bundles}], [{runner, target, os, arch}], ["<platform key>"].
+      desktop: { type: string, required: true }
+      servers: { type: string, required: true }
+      updater: { type: string, required: true }
 
 permissions:
   contents: read
@@ -19,7 +27,6 @@ env:
 jobs:
   plugin-keys:
     permissions: {}
-    environment: release
     runs-on: ubuntu-latest
     outputs:
       keys: ${{ steps.keys.outputs.keys }}
@@ -43,33 +50,16 @@ jobs:
     permissions:
       contents: write
     needs: plugin-keys
+    if: inputs.desktop != '[]'
     name: Build (${{ matrix.name }})
-    environment: release
     env:
       OPENIDEA_OFFICIAL_PLUGIN_KEYS: ${{ needs.plugin-keys.outputs.keys }}
       OPENIDEA_BUILD: ${{ github.sha }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - name: macOS x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-          - name: Linux x64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - name: Linux arm64
-            os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-          - name: Windows arm64
-            os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-          - name: Windows x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
+        # Windows x64 and Linux x64 by default; see scripts/release-plan.ts for the rest.
+        include: ${{ fromJSON(inputs.desktop) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,6 +109,8 @@ jobs:
       - name: Compile for signing
         if: steps.signing.outputs.updater == 'true'
         run: pnpm exec tauri build --no-bundle --target ${{ matrix.target }}
+      # IBLOpenIdea fork: Linux bundles only the AppImage (matrix.bundles); .deb and .rpm do not
+      # fit Omarchy (Arch), and the AppImage is the Linux bundle the updater replaces in place.
       - name: Bundle and sign
         if: steps.signing.outputs.updater == 'true'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -136,7 +128,7 @@ jobs:
           tauriScript: bash .github/scripts/bundle-built-app.sh
           releaseId: ${{ inputs.release_id }}
           tagName: ${{ env.TAG }}
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }}${{ matrix.bundles != '' && format(' --bundles {0}', matrix.bundles) || '' }}
           # The parallel builds would race on one latest.json; `updater-manifest` writes it once.
           uploadUpdaterJson: false
       - name: Build (unsigned)
@@ -147,7 +139,7 @@ jobs:
         with:
           releaseId: ${{ inputs.release_id }}
           tagName: ${{ env.TAG }}
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }}${{ matrix.bundles != '' && format(' --bundles {0}', matrix.bundles) || '' }}
           uploadUpdaterJson: false
       # tauri-action notarizes the .app but not the DMG around it; notarize and
       # staple the DMG too, then replace the uploaded asset.
@@ -182,7 +174,7 @@ jobs:
           $target = "${{ matrix.target }}"
           $arch = if ($target -like "x86_64*") { "x64" } else { "arm64" }
           $version = $env:TAG -replace '^v', ''
-          $asset = "OpenIDEA_${version}_windows_${arch}_portable.zip"
+          $asset = "IBLOpenIdea_${version}_windows_${arch}_portable.zip"
           $dir = "target/$target/release"
           $files = @("$dir/openidea.exe")
           if (Test-Path "$dir/WebView2Loader.dll") {
@@ -203,18 +195,16 @@ jobs:
   # The remote development server, per host platform it can run on. The desktop
   # app downloads the one for the host (ide-tools `server`) and installs it over SSH.
   # Linux builds are static (musl), so they run whatever the host's glibc.
+  # IBLOpenIdea fork: Linux x86_64 by default; the others are opt-in (release.yml `servers`).
   server:
     permissions:
       contents: write
+    if: inputs.servers != '[]'
     name: Server (${{ matrix.os }}-${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: ubuntu-22.04, target: x86_64-unknown-linux-musl, os: linux, arch: x86_64 }
-          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, os: linux, arch: aarch64 }
-          - { runner: macos-latest, target: aarch64-apple-darwin, os: macos, arch: aarch64 }
-          - { runner: macos-latest, target: x86_64-apple-darwin, os: macos, arch: x86_64 }
+        include: ${{ fromJSON(inputs.servers) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -249,7 +239,6 @@ jobs:
     permissions:
       contents: write
     needs: server
-    environment: release
     runs-on: ubuntu-latest
     steps:
       - name: Signing configured
@@ -281,8 +270,10 @@ jobs:
           done
           gh release upload "$TAG" "$RUNNER_TEMP"/server/*.gz.sig --clobber
 
-  # The updater manifest (latest.json), built once from the signed bundles every build uploaded.
-  # Fails when a platform is missing, so a release never ships a manifest without it.
+  # The updater manifest (latest.json), built once from the signed bundles the release holds.
+  # Fails when a platform this release built (UPDATER_PLATFORMS, from release.yml's plan) is
+  # missing, so a release never ships a manifest without it; other signed bundles the release
+  # already holds (an earlier run's targets) are listed too.
   updater-manifest:
     permissions:
       contents: write
@@ -292,6 +283,7 @@ jobs:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_ID: ${{ inputs.release_id }}
+          UPDATER_PLATFORMS: ${{ inputs.updater }}
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -336,7 +328,12 @@ jobs:
               const url = `https://github.com/${owner}/${repo}/releases/download/${tag}/${encodeURIComponent(bundle)}`;
               for (const key of kind[1]) platforms[key] = { signature, url };
             }
-            const missing = kinds.flatMap(([, keys]) => keys).filter((k) => !platforms[k]);
+            // IBLOpenIdea fork: only the platforms this release built are required. Without the
+            // list (an older caller) every platform is, as upstream requires.
+            const required = process.env.UPDATER_PLATFORMS
+              ? JSON.parse(process.env.UPDATER_PLATFORMS)
+              : kinds.flatMap(([, keys]) => keys);
+            const missing = required.filter((k) => !platforms[k]);
             if (missing.length) {
               core.setFailed(`latest.json would miss ${missing.join(", ")}`);
               return;

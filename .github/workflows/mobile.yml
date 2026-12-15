@@ -39,10 +39,13 @@ env:
   SIGNED: ${{ github.event_name != 'pull_request' }}
   RELEASE: ${{ startsWith(github.ref, 'refs/tags/mobile-v') }}
 
+# IBLOpenIdea fork: the phone app is never built (owner, 2026-12-14), so every job is off
+# (`if: false`). The file and mobile/ stay so that syncs with upstream merge cleanly.
 jobs:
   # The version is the one in the tagged commit, so the repository always says what was
   # shipped; a tag that disagrees with it is a mistake, not an override.
   version:
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -66,6 +69,7 @@ jobs:
 
   android:
     needs: version
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -185,6 +189,7 @@ jobs:
 
   ios:
     needs: version
+    if: false
     # Select Xcode 27 or later before April 2027 for App Store Connect (see mobile/README.md).
     runs-on: macos-26
     timeout-minutes: 90

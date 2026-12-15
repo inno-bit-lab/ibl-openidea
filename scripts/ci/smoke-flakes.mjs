@@ -7,7 +7,7 @@
 const args = process.argv.slice(2);
 const opt = (name, fallback) => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : fallback);
 const days = Number(opt("days", "30"));
-const repo = opt("repo", process.env.GITHUB_REPOSITORY || "l0ng-ai/openidea");
+const repo = opt("repo", process.env.GITHUB_REPOSITORY || "inno-bit-lab/ibl-openidea");
 const workflow = opt("workflow", "language-smoke.yml");
 if (!(days > 0)) throw new Error("--days must be a positive number");
 

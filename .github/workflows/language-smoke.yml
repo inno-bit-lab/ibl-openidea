@@ -84,7 +84,11 @@ jobs:
   # The languages a pull request can affect: a change to one language's fixture, definition or
   # JDT LS bundle runs that language; crates the smoke doesn't exercise and other crates' tests
   # run none; anything else runs them all. Pushes and manual runs always run them all.
+  # IBLOpenIdea fork ("minimal always" CI): the smoke runs only on a push to main or a manual run,
+  # never on a pull request (private-use fork, the upstream resync is not final, and heavy jobs
+  # should not spend runners on every push). Skipping this job skips build and smoke too.
   changes:
+    if: github.event_name != 'pull_request'
     name: Changes
     # Self-hosted runners (scripts/selfhost-runner) only for trusted events, and only while the
     # SELFHOSTED_RUNNERS repository variable is 'true': runs-on cannot fall back when none is online.

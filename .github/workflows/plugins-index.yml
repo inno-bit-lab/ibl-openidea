@@ -23,7 +23,9 @@ env:
 jobs:
   merge:
     # The schedule is for this repository's release; forks can still run it by hand.
-    if: github.event_name != 'schedule' || github.repository == 'l0ng-ai/openidea'
+    # IBLOpenIdea fork: off. Its releases carry no plugin index (release.yml `plugins` is off) and
+    # the app reads upstream's, so there is nothing to merge the community registry into.
+    if: false && (github.event_name != 'schedule' || github.repository == 'l0ng-ai/openidea')
     runs-on: ubuntu-latest
     steps:
       - name: Merge the community index

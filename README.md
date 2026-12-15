@@ -35,11 +35,9 @@ its search-everything habits — to a native app with a Rust core.
 Editor, code insight, debugger, Git, terminal, database and HTTP clients,
 for 60+ languages. Builds for macOS, Windows and Linux.
 
-On macOS you can also install it with Homebrew:
-
-```bash
-brew install --cask l0ng-ai/tap/openidea
-```
+IBLOpenIdea releases ship the Windows x64 installers and a Linux x86_64 AppImage; other
+platforms are built only on request. The Homebrew cask `l0ng-ai/tap/openidea` installs
+upstream OpenIDEA, not this fork.
 
 ## Sponsors
 

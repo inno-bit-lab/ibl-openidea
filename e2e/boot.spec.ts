@@ -48,7 +48,9 @@ test("a rejected boot shows Chinese diagnostics without application modules", as
     expect(await page.evaluate(() => sessionStorage.getItem("copied-diagnostics"))).toContain("Boot rejected");
     const popup = page.waitForEvent("popup");
     await page.getByRole("link", { name: "报告问题" }).click();
-    await expect(await popup).toHaveURL("https://github.com/l0ng-ai/openidea/issues/new?template=bug_report.yml");
+    await expect(await popup).toHaveURL(
+      "https://github.com/inno-bit-lab/ibl-openidea/issues/new?template=bug_report.yml",
+    );
   } finally {
     await context.close();
   }

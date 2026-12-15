@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/l0ng-ai/openidea/releases/latest"><b>İndir</b></a>
+  <a href="https://github.com/inno-bit-lab/ibl-openidea/releases/latest"><b>İndir</b></a>
   &nbsp;·&nbsp;
   <a href="https://openidea.sh">Web sitesi</a>
   &nbsp;·&nbsp;
@@ -35,11 +35,9 @@ her şeyi arama alışkanlığını) çekirdeği Rust ile yazılmış yerel bir 
 Editör, kod analizi, hata ayıklayıcı (debugger), Git, terminal, veritabanı ve HTTP istemcileri;
 60'tan fazla dil için. macOS, Windows ve Linux sürümleri var.
 
-macOS'ta Homebrew ile de kurabilirsiniz:
-
-```bash
-brew install --cask l0ng-ai/tap/openidea
-```
+IBLOpenIdea sürümleri Windows x64 yükleyicilerini ve Linux x86_64 AppImage dosyasını içerir;
+diğer platformlar yalnızca istek üzerine derlenir. Homebrew cask'ı `l0ng-ai/tap/openidea`
+bu çatalı değil, asıl OpenIDEA'yı kurar.
 
 ## Performans karşılaştırması
 

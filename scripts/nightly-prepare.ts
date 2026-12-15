@@ -20,8 +20,12 @@ import {
   syncApiSnapshot,
 } from "./release-prepare.ts";
 
-/** The nightly channel's updater manifest: the rolling `nightly` release (nightly.yml). */
-export const NIGHTLY_ENDPOINT = "https://github.com/l0ng-ai/openidea/releases/download/nightly/latest.json";
+/**
+ * The nightly channel's updater manifest: the rolling `nightly` release (nightly.yml).
+ * IBLOpenIdea fork: the fork's repository (src-tauri/src/commands/window.rs `NIGHTLY_ENDPOINT`
+ * must match). The fork publishes no nightlies today: nightly.yml is upstream-only.
+ */
+export const NIGHTLY_ENDPOINT = "https://github.com/inno-bit-lab/ibl-openidea/releases/download/nightly/latest.json";
 
 /**
  * Bundle targets built for a nightly: every target except RPM, whose package version rejects

@@ -175,9 +175,8 @@ describe("dogfood local, servers and all", () => {
   });
 
   // IBLOpenIdea fork: the dogfood icons are the fork's mark in grey (one grey per fork colour).
-  // SYNC-TODO(stage3): upstream added openidea-{macos,linux}.svg and their dogfood twins with the
-  // upstream logo (and a saturate filter for the grey); they fail this check until they are redrawn
-  // from the fork mark like openidea.svg and openidea-windows.svg.
+  // The per-platform sources (-macos, -windows, -linux) are copies of the fork's openidea.svg, so
+  // the generated icons match on every platform; upstream's tighter platform margins are not applied.
   it("keeps the dogfood source SVGs geometrically identical to the IBLOpenIdea icons in grey", () => {
     const sourceDir = join(root, "src-tauri", "icons", "source");
     const greys = [

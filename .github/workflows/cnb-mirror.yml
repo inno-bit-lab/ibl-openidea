@@ -20,7 +20,9 @@ concurrency:
   group: cnb-mirror-${{ inputs.tag }}
 
 jobs:
+  # IBLOpenIdea fork: off. The CNB repository is upstream's; the fork mirrors nothing.
   mirror:
+    if: false
     environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 120

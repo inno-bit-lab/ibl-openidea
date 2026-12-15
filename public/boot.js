@@ -92,7 +92,7 @@
         }
       });
       const report = document.createElement("a");
-      report.href = "https://github.com/l0ng-ai/openidea/issues/new?template=bug_report.yml";
+      report.href = "https://github.com/inno-bit-lab/ibl-openidea/issues/new?template=bug_report.yml";
       report.target = "_blank";
       report.rel = "noreferrer";
       report.textContent = text.link;

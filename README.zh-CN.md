@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/l0ng-ai/openidea/releases/latest"><b>下载</b></a>
+  <a href="https://github.com/inno-bit-lab/ibl-openidea/releases/latest"><b>下载</b></a>
   &nbsp;·&nbsp;
   <a href="https://openidea.sh/zh">官网</a>
   &nbsp;·&nbsp;
@@ -37,11 +37,8 @@ OpenIDEA 把 IntelliJ IDEA 的使用方式（快捷键、工具窗口、随处�
 编辑器、代码洞察、调试器、Git、终端、数据库客户端和 HTTP 客户端，支持 60 多种语言。
 提供 macOS、Windows 和 Linux 版本。
 
-在 macOS 上也可以用 Homebrew 安装：
-
-```bash
-brew install --cask l0ng-ai/tap/openidea
-```
+IBLOpenIdea 的发布包含 Windows x64 安装程序和 Linux x86_64 AppImage，其他平台仅按需构建。
+Homebrew 的 `l0ng-ai/tap/openidea` 安装的是上游 OpenIDEA，而不是这个分支。
 
 ## 项目赞助商
 
