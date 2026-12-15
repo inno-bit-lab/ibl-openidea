@@ -10,6 +10,7 @@ import { useProject } from "@/platform/project";
 import { isRemoteWindow, parseRemoteLocation, projectLocation } from "@/platform/remote";
 import { useSystemFontStore } from "@/platform/systemFonts";
 import { onWorkflowSettingsChange } from "@/platform/workflowSettings";
+import { useContributedSchemes } from "@/platform/themes";
 import {
   EDITOR_TAB_MIME,
   maybeEditorService,
@@ -39,6 +40,23 @@ import { loadTerminalRuntime, terminalRuntime } from "./loader";
 import { SAMPLE_TUI_END, SAMPLE_TUI_START, sampleTuiFrame } from "./sampleTui";
 import { notifyTerminalVisibility } from "./outputGate";
 import type { SessionOptions } from "./session";
+
+/**
+ * Loads the terminal when project `root` has live PTYs to show: a remote daemon's, or those the
+ * project's other windows opened (a paired phone shares the desktop's project).
+ */
+function loadForLiveTerminals(root: string) {
+  if (!isTauri()) return;
+  const remote = isRemoteWindow();
+  void commands
+    .termList()
+    .then(async (list) => {
+      if (list.some((s) => remote || !s.shown) && useProject.getState().project?.root === root) {
+        await loadTerminalRuntime();
+      }
+    })
+    .catch(() => {});
+}
 
 const WINDOW = "terminal";
 
@@ -293,14 +311,25 @@ export function activate(): () => void {
       {
         id: "terminal.runCommand",
         title: "Run Command in Terminal",
-        description: "Opens a terminal tab running `{ program, args, name?, cwd? }` instead of the shell.",
+        description:
+          "Opens a terminal tab running `{ program, args, name?, cwd?, keepOpen? }` instead of the shell. " +
+          "`keepOpen`: the tab stays when the program ends.",
         category: "Terminal",
         icon: "terminal",
         when: "projectOpen",
         hidden: true,
         run: async ({ arg }) => {
           const a = arg as
-            | { program?: unknown; args?: unknown; name?: unknown; cwd?: unknown; spawn?: unknown }
+            | {
+                program?: unknown;
+                args?: unknown;
+                name?: unknown;
+                cwd?: unknown;
+                spawn?: unknown;
+                keepOpen?: unknown;
+                ssh?: unknown;
+                desktopPty?: unknown;
+              }
             | undefined;
           const spawn =
             typeof a?.spawn === "function" ? (a.spawn as NonNullable<SessionOptions["command"]>["spawn"]) : undefined;
@@ -310,7 +339,14 @@ export function activate(): () => void {
           if (!cwd) return;
           const rt = await loadTerminalRuntime();
           const program = typeof a.program === "string" ? a.program : "";
-          rt.newTab(cwd, typeof a.name === "string" && a.name ? a.name : undefined, { program, args, spawn });
+          rt.newTab(cwd, typeof a.name === "string" && a.name ? a.name : undefined, {
+            program,
+            args,
+            spawn,
+            keepOpen: a.keepOpen === true,
+            ssh: a.ssh === true,
+            desktopPty: !!spawn && a.desktopPty === true,
+          });
           toolWindowService().show(WINDOW, true);
           focusActiveSoon();
         },
@@ -361,6 +397,32 @@ export function activate(): () => void {
         },
       },
       {
+        id: "terminal.sendKey",
+        title: "Send Terminal Key",
+        when: "formFactor == 'phone' && (terminalFocus || activeToolWindow == 'terminal')",
+        category: "Terminal",
+        hidden: true,
+        run: ({ arg }) => {
+          const session = terminalRuntime()?.activeSession();
+          if (!session || session.state.status !== "running") return;
+          const cursor = session.term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[";
+          const keys = new Map([
+            ["Escape", "\x1b"],
+            ["Tab", "\t"],
+            ["Ctrl+C", "\x03"],
+            ["ArrowUp", cursor + "A"],
+            ["ArrowDown", cursor + "B"],
+            ["ArrowRight", cursor + "C"],
+            ["ArrowLeft", cursor + "D"],
+          ]);
+          const data = typeof arg === "string" && keys.get(arg);
+          if (data) {
+            session.focus();
+            session.input(data);
+          }
+        },
+      },
+      {
         id: "terminal.find",
         title: "Find in Terminal",
         category: "Terminal",
@@ -372,6 +434,23 @@ export function activate(): () => void {
           if (!rt?.activeSession()) return;
           toolWindowService().show(WINDOW);
           rt.openTerminalFind();
+        },
+      },
+      {
+        id: "terminal.runHighlightedCommand",
+        title: "Run Highlighted Command Using IDE",
+        category: "Terminal",
+        icon: "run",
+        when: "terminalFocus",
+        // Its key is left to the shell unless a recognised command is typed (set by keys.ts).
+        keyWhen: "terminalCommandRecognised",
+        keywords: ["smart command", "run anything", "pytest", "npm run"],
+        // Settings › Tools › Terminal › Run commands using IDE.
+        run: () => {
+          const rt = terminalRuntime();
+          const focused = document.activeElement;
+          const s = rt && (rt.sessionFromElement(focused) ?? rt.cliSessionFromElement(focused) ?? rt.activeSession());
+          void s?.runTypedCommand();
         },
       },
       {
@@ -421,9 +500,26 @@ export function activate(): () => void {
       terminalRuntime()?.applySettingsToAll();
       terminalRuntime()?.applySettingsToClis();
     }),
+    // A theme plugin's editor scheme leaves or arrives with its plugin, without a settings change.
+    useContributedSchemes.subscribe(() => {
+      terminalRuntime()?.applyThemeToAll();
+      terminalRuntime()?.applyThemeToClis();
+      terminalRuntime()?.applyThemeToEmbedded();
+    }),
+    // Another window of the project (a paired phone) opened a terminal: it shows here too.
+    onIdeEvent("terminalOpened", (e) => {
+      const rt = terminalRuntime();
+      if (rt) rt.adoptTerminal(e.terminal, e.title);
+      // Loading binds the project, which adopts the project's live terminals.
+      else if (useProject.getState().project) void loadTerminalRuntime();
+    }),
     onIdeEvent("terminalExited", (e) => {
       const rt = terminalRuntime();
-      (rt?.sessionForTerminalId(e.terminal) ?? rt?.cliSessionForTerminalId(e.terminal))?.exited(e.code);
+      if (!rt) return;
+      for (const desktop of [false, true]) {
+        const session = rt.sessionForTerminalId(e.terminal, desktop) ?? rt.cliSessionForTerminalId(e.terminal, desktop);
+        void session?.exited(e.code);
+      }
     }),
     (() => {
       if (typeof document === "undefined") return () => {};
@@ -433,6 +529,8 @@ export function activate(): () => void {
     })(),
     // Sessions belong to the project. Remember this project's tabs, then open the next one's.
     (() => {
+      const root = useProject.getState().project?.root;
+      if (root && !terminalRuntime()) loadForLiveTerminals(root);
       let prevLocation = projectLocation(useProject.getState().project?.root);
       return useProject.subscribe((s) => {
         const nextLocation = projectLocation(s.project?.root);
@@ -446,16 +544,8 @@ export function activate(): () => void {
           // The editor drops the old project's tabs without `onClose`; their CLIs end with it locally,
           // or detach without killing the remote daemon's PTYs.
           rt.disposeAllClis(!wasRemote);
-        } else if (s.project?.root && isRemoteWindow() && isTauri()) {
-          const root = s.project.root;
-          void commands
-            .termList()
-            .then(async (list) => {
-              if (list.length > 0 && useProject.getState().project?.root === root) {
-                await loadTerminalRuntime();
-              }
-            })
-            .catch(() => {});
+        } else if (s.project?.root) {
+          loadForLiveTerminals(s.project.root);
         }
       });
     })(),

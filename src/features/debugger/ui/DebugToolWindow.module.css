@@ -291,14 +291,7 @@
   border-bottom: 1px solid var(--border);
 }
 .consoleToolbar {
-  flex: none;
-  width: 32px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-0-5);
-  padding: 4px 0;
-  border-right: 1px solid var(--border);
+  composes: toolWindowRail from "../../../ui/Toolbar.module.css";
 }
 .console {
   flex: 1;
@@ -325,6 +318,18 @@
   user-select: text;
   outline: none;
   color: var(--fg);
+}
+
+.programInput {
+  padding: 0;
+  border: 0;
+  outline: none;
+  font: inherit;
+  color: var(--ansi-green);
+  caret-color: var(--fg);
+  background: transparent;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .consoleInner {

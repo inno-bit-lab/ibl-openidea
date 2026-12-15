@@ -15,6 +15,7 @@ import { Popup } from "./Popup";
 import { List, listNavigate } from "./List";
 import { tx, useGivenTx } from "@/platform/i18n";
 import { SearchField } from "./Input";
+import { useFormFactor } from "@/platform/formFactor";
 import { HighlightedText } from "./HighlightedText";
 import { fuzzyMatch } from "./match";
 import styles from "./Select.module.css";
@@ -58,6 +59,8 @@ export interface SelectProps<V extends string = string> {
   renderValue?: (option: SelectOption<V> | undefined) => ReactNode;
   /** Show a search box in the popup (useful for long option lists); typing on the closed trigger opens it with that text. */
   searchable?: boolean;
+  /** Align descriptive details in a shared column rather than trailing metadata at the right. */
+  alignDetails?: boolean;
   /** Optional choice for an exact value entered into the search field. */
   customOption?: (query: string) => SelectOption<V>;
   /** The option under the pointer or keyboard while the list is open; `null` once it closes. */
@@ -70,7 +73,7 @@ export interface SelectProps<V extends string = string> {
 
 const TYPE_AHEAD_MS = 800;
 
-/** Substring or subsequence (fuzzy) match. */
+/** Substring, else a subsequence, within the name a row shows. */
 function containsOrFuzzy(haystack: string, needle: string): boolean {
   if (haystack.includes(needle)) return true;
   let i = 0;
@@ -82,11 +85,14 @@ function containsOrFuzzy(haystack: string, needle: string): boolean {
 }
 
 export interface SelectListboxProps<V extends string = string> {
+  id?: string;
   value: V | null;
   options: readonly SelectOption<V>[];
   /** Called with the chosen option; closing, if any, is the caller's. */
   onChoose: (value: V) => void;
   searchable?: boolean;
+  /** Align details for rows with the same leading icon/check slots. */
+  alignDetails?: boolean;
   customOption?: (query: string) => SelectOption<V>;
   /** Search text the list opens with. */
   initialQuery?: string;
@@ -104,10 +110,12 @@ export interface SelectListboxProps<V extends string = string> {
 
 /** The searchable listbox of a {@link Select}, for a popup that shows it without a trigger button. */
 export function SelectListbox<V extends string = string>({
+  id,
   value,
   options,
   onChoose,
   searchable = false,
+  alignDetails = false,
   customOption,
   initialQuery = "",
   searchLabel,
@@ -118,12 +126,87 @@ export function SelectListbox<V extends string = string>({
   listClassName,
   ...aria
 }: SelectListboxProps<V>) {
+  const touch = useFormFactor((s) => s.touch);
   const given = useGivenTx();
   const labelOf = (o: SelectOption<V>) => (o.verbatim ? o.label : given(o.label));
   const detailOf = (o: SelectOption<V>) => (o.verbatimDetail ? o.detail : given(o.detail));
   const [active, setActive] = useState<number | null>(null);
   const [query, setQuery] = useState(initialQuery);
-  const listId = useId();
+  const generatedId = useId();
+  const listId = id ?? generatedId;
+  const popupInner = useRef<HTMLDivElement>(null);
+  const sizer = useRef<HTMLDivElement>(null);
+  const fontProbe = useRef<HTMLSpanElement>(null);
+  const [measuredOptions, setMeasuredOptions] = useState<readonly SelectOption<V>[]>([]);
+  const large = options.length > 60;
+  const sizerOptions = large ? measuredOptions : options;
+  // Rank large sets by glyph width and mount only the widest candidates for DOM measurement.
+  useLayoutEffect(() => {
+    const probe = fontProbe.current;
+    if (!large || !probe) return;
+    const canvas = probe.ownerDocument.createElement("canvas").getContext("2d");
+    if (!canvas) {
+      setMeasuredOptions(options);
+      return;
+    }
+    const measure = () => {
+      const { fontStyle, fontWeight, fontSize, fontFamily } = getComputedStyle(probe);
+      const normal = `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`;
+      const emphasized = `${fontStyle} 600 ${fontSize} ${fontFamily}`;
+      const ranked = options.map((option) => {
+        canvas.font = option.emphasized ? emphasized : normal;
+        const label = canvas.measureText(option.verbatim ? option.label : given(option.label)).width;
+        canvas.font = normal;
+        const detail = option.verbatimDetail ? option.detail : given(option.detail);
+        const detailWidth = detail ? Math.min(240, canvas.measureText(detail).width) + 6 : 0;
+        const indent = option.tree ? option.tree.depth * 16 + 18 : 0;
+        return { option, label, total: label + detailWidth + indent + (option.icon ? 20 : 0) };
+      });
+      const picked = new Set(
+        ranked
+          .sort((a, b) => b.total - a.total)
+          .slice(0, 16)
+          .map(({ option }) => option),
+      );
+      if (alignDetails) {
+        const labels = ranked
+          .filter(({ option }) => !option.section && option.detail)
+          .sort((a, b) => b.label - a.label);
+        for (const { option } of labels.slice(0, 12)) picked.add(option);
+      }
+      const next = [...picked];
+      setMeasuredOptions((previous) =>
+        previous.length === next.length && previous.every((option, i) => option === next[i]) ? previous : next,
+      );
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(probe);
+    const fonts = probe.ownerDocument.fonts;
+    fonts?.addEventListener("loadingdone", measure);
+    return () => {
+      observer.disconnect();
+      fonts?.removeEventListener("loadingdone", measure);
+    };
+  }, [options, large, alignDetails, given]);
+  // The list virtualizes its rows, so measure the widest labels in the hidden sizer.
+  // Keep the column stable when searching and when the UI font changes.
+  useLayoutEffect(() => {
+    if (!alignDetails || !sizer.current || !popupInner.current) return;
+    const inner = popupInner.current;
+    const labels = Array.from(sizer.current.querySelectorAll<HTMLElement>(`.${styles.sizerLabel}`));
+    const measure = () => {
+      const width = Math.max(0, ...labels.map((label) => Math.ceil(label.getBoundingClientRect().width)));
+      inner.style.setProperty("--select-label-width", `${width}px`);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    labels.forEach((label) => observer.observe(label));
+    return () => {
+      observer.disconnect();
+      inner.style.removeProperty("--select-label-width");
+    };
+  }, [alignDetails, sizerOptions, given]);
   const caretPlaced = useRef(false);
   const typeAhead = useRef({ text: "", at: -Infinity });
   const isSection = (o: SelectOption<V>) => !!o.section;
@@ -133,17 +216,30 @@ export function SelectListbox<V extends string = string>({
       ? (() => {
           const q = query.trim().toLowerCase();
           const tokens = q.split(/\s+/).filter(Boolean);
-          const matches = (o: SelectOption<V>) => {
-            const haystack = `${labelOf(o)} ${detailOf(o) ?? ""} ${o.keywords ?? ""}`.toLowerCase();
-            return tokens.every((tok) => containsOrFuzzy(haystack, tok));
+          /** 0: every token is a substring, 1: some only as a loose subsequence, null: no match. */
+          const rank = (o: SelectOption<V>) => {
+            const label = labelOf(o).toLowerCase();
+            // The loose subsequence is for the name alone: over a long description or the
+            // provider name it matches almost anything (#9327).
+            const rest = `${detailOf(o) ?? ""} ${o.keywords ?? ""}`.toLowerCase();
+            let loose = false;
+            for (const tok of tokens) {
+              if (label.includes(tok) || rest.includes(tok)) continue;
+              if (!containsOrFuzzy(label, tok)) return null;
+              loose = true;
+            }
+            return loose ? 1 : 0;
           };
           // Keep section headers visible as long as at least one of their
           // items matches, so the provider grouping survives filtering.
           const out: SelectOption<V>[] = [];
           let section: SelectOption<V> | null = null;
           let bucket: SelectOption<V>[] = [];
+          let loose: SelectOption<V>[] = [];
           let sectionMatched = false;
           const flush = () => {
+            // Within a section, whole-substring matches come before loose ones (#10304).
+            bucket.push(...loose);
             if (section && sectionMatched) {
               out.push(section, ...bucket);
             } else if (!section && bucket.length) {
@@ -151,14 +247,17 @@ export function SelectListbox<V extends string = string>({
             }
             section = null;
             bucket = [];
+            loose = [];
             sectionMatched = false;
           };
           for (const o of options) {
             if (o.section) {
               flush();
               section = o;
-            } else if (matches(o)) {
-              bucket.push(o);
+            } else {
+              const r = rank(o);
+              if (r === null) continue;
+              (r === 0 ? bucket : loose).push(o);
               sectionMatched = true;
             }
           }
@@ -245,6 +344,7 @@ export function SelectListbox<V extends string = string>({
 
   return (
     <div
+      ref={popupInner}
       tabIndex={-1}
       data-autofocus={searchable ? undefined : true}
       onKeyDown={onPopupKey}
@@ -254,7 +354,8 @@ export function SelectListbox<V extends string = string>({
         <div className={styles.searchWrap}>
           <SearchField
             value={query}
-            autoFocus
+            // A touch screen keeps the keyboard down until the field is tapped.
+            autoFocus={!touch}
             data-autofocus
             onFocus={(e) => {
               // Keep typing after the text that opened the list instead of before it.
@@ -278,13 +379,21 @@ export function SelectListbox<V extends string = string>({
         </div>
       )}
       {/* Virtualised rows are absolutely positioned; this sizes the popup to the widest label. */}
-      <div aria-hidden className={styles.sizer}>
-        {options.map((o) => (
+      <div ref={sizer} aria-hidden className={styles.sizer}>
+        {large && <span ref={fontProbe} className={styles.fontProbe} />}
+        {sizerOptions.map((o) => (
           <div key={`${o.section ? "section" : "option"}:${o.value}`} className={styles.sizerRow}>
             <span className={styles.check} />
             {o.tree && <TreeIndent {...o.tree} />}
             {o.icon && <Icon name={o.icon} size={14} />}
-            <span className={o.emphasized ? styles.emphasized : undefined}>{labelOf(o)}</span>
+            <span
+              className={clsx(
+                o.emphasized && styles.emphasized,
+                alignDetails && !o.section && o.detail && styles.sizerLabel,
+              )}
+            >
+              {labelOf(o)}
+            </span>
             {o.detail && <span className={styles.sizerDetail}>{detailOf(o)}</span>}
           </div>
         ))}
@@ -320,13 +429,18 @@ export function SelectListbox<V extends string = string>({
               {o.tree && <TreeIndent {...o.tree} />}
               {o.icon && <Icon name={o.icon} size={14} />}
               <span
-                className={clsx(styles.optionLabel, detail && styles.withDetail, o.emphasized && styles.emphasized)}
+                className={clsx(
+                  styles.optionLabel,
+                  detail && styles.withDetail,
+                  detail && alignDetails && styles.alignedLabel,
+                  o.emphasized && styles.emphasized,
+                )}
                 title={label}
               >
                 {highlight(label)}
               </span>
               {detail && (
-                <span className={styles.detail} title={detail}>
+                <span className={clsx(styles.detail, alignDetails && styles.alignedDetail)} title={detail}>
                   {highlight(detail)}
                 </span>
               )}
@@ -371,6 +485,7 @@ export function Select<V extends string = string>({
   title,
   renderValue,
   searchable = false,
+  alignDetails = false,
   customOption,
   onPreview,
   onOpen,
@@ -453,6 +568,7 @@ export function Select<V extends string = string>({
           value={value}
           options={options}
           searchable={searchable}
+          alignDetails={alignDetails}
           customOption={customOption}
           initialQuery={initialQuery}
           onPreview={preview}

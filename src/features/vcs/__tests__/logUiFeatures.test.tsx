@@ -1,9 +1,18 @@
 import type { Commit } from "@/bindings";
+import { getContext } from "@/platform/context";
 import { ContextMenuHost, hideContextMenu } from "@/ui";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const api = vi.hoisted(() => ({ commits: [] as Commit[], details: vi.fn(), diff: vi.fn(), invalidate: vi.fn() }));
+const api = vi.hoisted(() => ({
+  commits: [] as Commit[],
+  /** Commits of one repository, when they differ from `commits`. */
+  repoCommits: {} as Record<string, Commit[]>,
+  details: vi.fn(),
+  diff: vi.fn(),
+  invalidate: vi.fn(),
+}));
 vi.mock("@/platform/ipc", async (original) => {
   const real = await original<typeof import("@/platform/ipc")>();
   const ok = <T,>(data: T) => Promise.resolve({ status: "ok" as const, data });
@@ -11,13 +20,18 @@ vi.mock("@/platform/ipc", async (original) => {
     ...real,
     commands: {
       ...real.commands,
-      vcsLog: () => ok(api.commits),
+      vcsLog: (repo: string | null) => ok((repo && api.repoCommits[repo]) || api.commits),
       vcsLogRefs: () => ok({}),
       vcsBranches: () => ok([]),
       vcsTags: () => ok([]),
       vcsBranchInfo: () => ok({ upstream: null }),
       vcsConfigGet: () => ok(null),
       vcsCommitFiles: () => ok([{ path: "src/a.ts", kind: "modified", oldPath: null }]),
+      vcsCommitsChanges: () =>
+        ok([
+          { path: "src/old.ts", kind: "modified", oldPath: null, before: "base", after: "tip" },
+          { path: "src/other.ts", kind: "modified", oldPath: null, before: "base", after: "tip" },
+        ]),
       vcsLogDetails: () => api.details(),
       vcsInvalidateLogSignatures: (...args: unknown[]) => api.invalidate(...args),
       vcsLogDetailsBatch: async (_repo: string, ids: string[]) => ({
@@ -32,6 +46,7 @@ vi.mock("@/platform/ipc", async (original) => {
 import { LogView } from "../GitLog";
 import { LogScope } from "../LogScope";
 import { CommitDetails } from "../log/CommitDetails";
+import { viewOptionsMenu } from "../log/FilterBar";
 import { DEFAULT_LOG_OPTIONS, useLogOptions } from "../logOptions";
 import { emptyFilters, openLogTab, reloadLog, selectGitTab, useGitLog } from "../logStore";
 import * as logPresentation from "../logPresentation";
@@ -53,6 +68,7 @@ const c = (id: string, parents: string[] = [], refs: string[] = []): Commit => (
 beforeEach(() => {
   api.invalidate.mockReset().mockResolvedValue({ status: "ok", data: null });
   api.commits = [c("tip", ["middle"], ["HEAD"]), c("middle", ["base"]), c("base")];
+  api.repoCommits = {};
   api.details.mockReset().mockResolvedValue({
     status: "ok",
     data: {
@@ -103,6 +119,23 @@ afterEach(async () => {
 });
 
 describe("log controls", () => {
+  it("leaves the Commits list with one Tab, past the graph controls", async () => {
+    api.commits = Array.from({ length: 25 }, (_, i) => c(`c${i}`, i < 24 ? [`c${i + 1}`] : []));
+    render(
+      <>
+        <LogView />
+        <button type="button">After</button>
+      </>,
+    );
+    const list = await screen.findByRole("listbox", { name: "Commits" });
+    await waitFor(() =>
+      expect(within(list).getAllByRole("button", { name: /branch|fragment/ }).length).toBeGreaterThan(0),
+    );
+    list.focus();
+    await userEvent.tab();
+    expect(list.contains(document.activeElement)).toBe(false);
+  });
+
   it("keeps a pending text edit with its original view when focus changes before the debounce", async () => {
     const other = openLogTab("log", "Other");
     selectGitTab("log");
@@ -137,6 +170,15 @@ describe("log controls", () => {
     fireEvent.click(within(tip).getByRole("button", { name: "Collapse or expand this branch" }));
     await waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(3));
     expect(useLogOptions.getState().collapseLinear).toBe(true);
+  });
+
+  it("gives the commit keys back when the focused list is removed", async () => {
+    const { unmount } = render(<LogView />);
+    const list = await screen.findByRole("listbox", { name: "Commits" });
+    act(() => list.focus());
+    expect(getContext().vcsLogCommitsFocus).toBe(true);
+    unmount();
+    expect(getContext().vcsLogCommitsFocus).toBe(false);
   });
 
   it("keeps the selected middle commit visible under collapse and supports speed search", async () => {
@@ -235,7 +277,7 @@ describe("log controls", () => {
 
   it("dragging the first column's divider resizes the Repository column", async () => {
     useVcs.setState({ roots: ["/repo", "/other"] });
-    useLogOptions.setState({ showColumnHeaders: true, showRepository: true });
+    useLogOptions.setState({ showColumnHeaders: true, showRepository: true, showRootNames: true });
     render(<LogView />);
     // Commit is first by default; with Repository on its left its divider is live.
     const handle = await screen.findByRole("separator", { name: "Resize Commit column" });
@@ -285,7 +327,7 @@ describe("log controls", () => {
     useVcs.setState({ roots: ["/repo", "/other"] });
     const tip = { ...c("tip"), repo: "/repo" };
     api.commits = [tip];
-    useLogOptions.setState({ showRepository: true, showHash: false, columnOrder });
+    useLogOptions.setState({ showRepository: true, showRootNames: true, showHash: false, columnOrder });
     render(<LogView />);
     const rows = await within(screen.getByRole("listbox", { name: "Commits" })).findAllByRole("option");
     const strip = rows[0]!.querySelector<HTMLElement>('[class*="columnResize"]')!;
@@ -300,12 +342,125 @@ describe("log controls", () => {
     expect(rows[0]!.querySelector<HTMLElement>('[class*="colRepository"]')!.style.width).toBe("130px");
   });
 
+  it("fits the Repository column to the longest repository name until it is dragged", async () => {
+    // The test canvas measures 8px a character; the name's insets add 8px.
+    useVcs.setState({ root: "/p", roots: ["/p/api", "/p/billing-service-platform"] });
+    useLogOptions.setState({ showColumnHeaders: true, showRepository: true, showRootNames: true });
+    render(<LogView />);
+    const header = await screen.findByText("Repository");
+    expect(header.style.width).toBe(`${"billing-service-platform".length * 8 + 8}px`);
+    act(() => useVcs.setState({ roots: ["/p/api", "/p/web"] }));
+    expect(screen.getByText("Repository").style.width).toBe("100px");
+    act(() => useVcs.setState({ roots: ["/p/api", `/p/${"x".repeat(60)}`] }));
+    expect(screen.getByText("Repository").style.width).toBe("300px");
+    act(() => useLogOptions.setState({ columnWidths: { repository: 120 } }));
+    expect(screen.getByText("Repository").style.width).toBe("120px");
+  });
+
+  it("fits the Repository column again when the UI font size changes", async () => {
+    const context = document.createElement("canvas").getContext("2d")!;
+    // Measure in proportion to the font size, so a new `--fs-ui` gives a new width.
+    const measure = vi
+      .spyOn(context, "measureText")
+      .mockImplementation((text: string) => ({ width: text.length * parseFloat(context.font) }) as TextMetrics);
+    document.documentElement.style.setProperty("--fs-ui", "8px");
+    const observe = vi.spyOn(MutationObserver.prototype, "observe");
+    const styleObservers = () =>
+      observe.mock.calls.filter(
+        ([target, init]) => target === document.documentElement && init?.attributeFilter?.includes("style"),
+      ).length;
+    try {
+      useVcs.setState({ root: "/p", roots: ["/p/api", "/p/billing-service-platform"] });
+      api.commits = [c("a"), c("b"), c("c")].map((commit) => ({ ...commit, repo: "/p/api" }));
+      useLogOptions.setState({ showColumnHeaders: true, showRepository: true, showRootNames: true });
+      render(<LogView />);
+      const header = await screen.findByText("Repository");
+      const cells = () =>
+        within(screen.getByRole("listbox", { name: "Commits" }))
+          .getAllByRole("option")
+          .map((row) => row.querySelector<HTMLElement>('[class*="colRepository"]')!.style.width);
+      expect(header.style.width).toBe(`${"billing-service-platform".length * 8 + 8}px`);
+      await waitFor(() => expect(cells().length).toBeGreaterThan(1));
+      expect(new Set(cells())).toEqual(new Set([header.style.width]));
+      // The header and every row share one observer.
+      expect(styleObservers()).toBe(1);
+      act(() => document.documentElement.style.setProperty("--fs-ui", "10px"));
+      const wide = `${"billing-service-platform".length * 10 + 8}px`;
+      await waitFor(() => expect(screen.getByText("Repository").style.width).toBe(wide));
+      expect(new Set(cells())).toEqual(new Set([wide]));
+    } finally {
+      document.documentElement.style.removeProperty("--fs-ui");
+      observe.mockRestore();
+      measure.mockRestore();
+    }
+  });
+
+  it("shows each commit's repository colour in the Repository column", async () => {
+    useVcs.setState({ roots: ["/repo", "/other"] });
+    const tip = { ...c("tip"), repo: "/other" };
+    api.commits = [tip];
+    useLogOptions.setState({ showRepository: true });
+    render(<LogView />);
+    const rows = await within(screen.getByRole("listbox", { name: "Commits" })).findAllByRole("option");
+    const cells = rows.map((row) => row.querySelector<HTMLElement>('[class*="colRepository"]')!);
+    const root = (cell: HTMLElement) => cell.title.split("\n")[0];
+    expect(
+      cells.map((cell) => [
+        root(cell),
+        cell.querySelector<HTMLElement>('[class*="rootStripe"]')?.style.getPropertyValue("--root-color"),
+      ]),
+    ).toEqual(cells.map((cell) => [root(cell), `var(--repo-color-${root(cell) === "/repo" ? 1 : 2})`]));
+    expect(cells.map(root)).toContain("/other");
+  });
+
+  it("offers Root Names first in View Options when the log shows several repositories", () => {
+    const labels = () =>
+      viewOptionsMenu(useLogOptions.getState()).map((item) => ("label" in item ? item.label : undefined));
+    useVcs.setState({ roots: ["/repo"] });
+    expect(labels()).not.toContain("Root Names");
+    useVcs.setState({ roots: ["/repo", "/other"] });
+    expect(labels().slice(0, 2)).toEqual(["Show", "Root Names"]);
+  });
+
+  it("shows only a fixed-width repository stripe until Root Names is on, like IDEA", async () => {
+    useVcs.setState({ root: "/p", roots: ["/p/api", "/p/web"] });
+    // Newest first: three commits of api, then one of web.
+    const at = (id: string, timeMs: number) => ({ ...c(id), timeMs });
+    api.repoCommits = { "/p/api": [at("a", 4), at("b", 3), at("c", 2)], "/p/web": [at("d", 1)] };
+    useLogOptions.setState({ showRepository: true, showRootNames: false });
+    render(<LogView />);
+    const list = screen.getByRole("listbox", { name: "Commits" });
+    await waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(4));
+    const cells = () =>
+      within(list)
+        .getAllByRole("option")
+        .map((row) => row.querySelector<HTMLElement>('[class*="colRepository"]')!);
+    const segments = () =>
+      cells().map((cell) => cell.querySelector<HTMLElement>('[class*="rootStripe"]')!.dataset.segment);
+    // One stripe per run of commits from a repository, without names or a resizable divider.
+    expect(segments()).toEqual(["start", "middle", "end", "single"]);
+    expect(cells().map((cell) => [cell.style.width, cell.textContent])).toEqual(Array(4).fill(["10px", ""]));
+    expect(list.querySelector('[class*="colSubject"] > [class*="columnResize"]')).toBeNull();
+    expect(cells()[0]!.title).toBe("/p/api\nClick to expand");
+
+    // A click on the stripe shows the names without selecting the commit; the first row of each run names it.
+    fireEvent.mouseDown(cells()[1]!, { button: 0 });
+    fireEvent.click(cells()[1]!);
+    expect(useLogOptions.getState().showRootNames).toBe(true);
+    expect(useGitLog.getState().selected).toBeNull();
+    await waitFor(() => expect(cells().map((cell) => cell.textContent)).toEqual(["api", "", "", "web"]));
+    expect(cells()[0]!.style.width).toBe("100px");
+    expect(cells()[0]!.title).toBe("/p/api\nClick to collapse");
+    fireEvent.click(cells()[0]!);
+    expect(useLogOptions.getState().showRootNames).toBe(false);
+  });
+
   it("without headers, a row strip on a leading Commit cell resizes the Repository column", async () => {
     useVcs.setState({ roots: ["/repo", "/other"] });
     const tip = { ...c("tip"), repo: "/repo" };
     api.commits = [tip];
     // Defaults: headers hidden, Commit first.
-    useLogOptions.setState({ showRepository: true });
+    useLogOptions.setState({ showRepository: true, showRootNames: true });
     render(<LogView />);
     const rows = await within(screen.getByRole("listbox", { name: "Commits" })).findAllByRole("option");
     const strip = rows[0]!.querySelector<HTMLElement>('[class*="colSubject"] > [class*="columnResize"]')!;
@@ -529,6 +684,24 @@ describe("commit details", () => {
     expect(screen.getByText(/Signature.*Verified/)).toBeInTheDocument();
   });
 
+  it("keeps the file when both selected history commits predate its rename", async () => {
+    const commits = [c("tip", ["middle"]), c("middle", ["base"])].map((revision) => ({
+      ...revision,
+      repo: "/repo",
+      historyPath: "src/old.ts",
+    }));
+    useGitLog.setState({
+      commits,
+      selected: commitKey(commits[0]!),
+      selection: commits.map(commitKey),
+      filters: { ...emptyFilters(), path: "/repo/src/new.ts" },
+    });
+    useLogOptions.setState({ showOnlyAffected: true });
+    render(<CommitDetails commits={commits} />);
+    expect(await screen.findByText("old.ts")).toBeInTheDocument();
+    expect(screen.queryByText("other.ts")).toBeNull();
+  });
+
   it("compares real merge parents and retains renamed files under affected-path filtering", async () => {
     const merge = { ...c("merge", ["p1", "p2"]), repo: "/repo", graphParents: ["filtered-base"] };
     useGitLog.setState({
@@ -544,11 +717,61 @@ describe("commit details", () => {
         <ContextMenuHost />
       </>,
     );
-    expect(await screen.findByText("4 files")).toBeInTheDocument();
+    // The merge's own two changes, then each parent's two under "Changes to <parent>".
+    expect(await screen.findByText("6 files")).toBeInTheDocument();
     expect(api.diff).toHaveBeenCalledWith("/repo", "p1", "merge");
+    expect(screen.getByText("Changes to p1")).toBeInTheDocument();
+    expect(screen.getByText("Changes to p2")).toBeInTheDocument();
     expect(screen.queryByText("c.ts")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "All Parents" }));
     fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Parent 2: p2" }));
     await waitFor(() => expect(api.diff).toHaveBeenLastCalledWith("/repo", "p2", "merge"));
+    expect(await screen.findByText("4 files")).toBeInTheDocument();
+    expect(screen.queryByText("Changes to p1")).toBeNull();
+    expect(screen.getByText("Changes to p2")).toBeInTheDocument();
+  });
+
+  it("lists a merge's own changes above each parent's, like IDEA's Show Changes to Parents", async () => {
+    const merge = { ...c("merge", ["p1", "p2"]), repo: "/repo" };
+    const p2 = { ...c("p2", ["base"]), repo: "/repo", summary: "fix: pricing" };
+    api.diff.mockImplementation(async (_repo: string, from: string) => ({
+      status: "ok",
+      data:
+        from === "p1"
+          ? [
+              { path: "app/Posts.php", kind: "modified", oldPath: null, before: "p1", after: "merge" },
+              { path: "config/pricing.php", kind: "modified", oldPath: null, before: "p1", after: "merge" },
+            ]
+          : [{ path: "app/Posts.php", kind: "modified", oldPath: null, before: "p2", after: "merge" }],
+    }));
+    useGitLog.setState({ commits: [merge, p2], selected: commitKey(merge), selection: [commitKey(merge)] });
+    useLogOptions.setState({ changesFromParents: false, showOnlyAffected: false });
+    const view = render(<CommitDetails commits={[merge, p2]} />);
+    // Off: only the merge's own change.
+    expect(await screen.findByText("Posts.php")).toBeInTheDocument();
+    expect(screen.queryByText("pricing.php")).toBeNull();
+    expect(screen.queryByText(/^Changes to/)).toBeNull();
+    view.unmount();
+
+    useLogOptions.setState({ changesFromParents: true });
+    render(<CommitDetails commits={[merge, p2]} />);
+    expect(await screen.findByText("4 files")).toBeInTheDocument();
+    const rows = screen.getAllByRole("treeitem").map((r) => r.textContent ?? "");
+    const at = (text: string) => rows.findIndex((r) => r.includes(text));
+    expect(at("Posts.php")).toBeLessThan(at("Changes to p1"));
+    expect(at("Changes to p1")).toBeLessThan(at("Changes to p2 fix: pricing"));
+  });
+
+  it("says a merge without changes of its own has no merge conflicts", async () => {
+    const merge = { ...c("merge", ["p1", "p2"]), repo: "/repo" };
+    api.diff.mockImplementation(async (_repo: string, from: string) => ({
+      status: "ok",
+      data: [{ path: `${from}.ts`, kind: "modified", oldPath: null, before: from, after: "merge" }],
+    }));
+    useGitLog.setState({ commits: [merge], selected: commitKey(merge), selection: [commitKey(merge)] });
+    useLogOptions.setState({ changesFromParents: true, showOnlyAffected: false });
+    render(<CommitDetails commits={[merge]} />);
+    expect(await screen.findByText("No merge conflicts")).toBeInTheDocument();
+    expect(screen.getByText("2 files")).toBeInTheDocument();
   });
 });

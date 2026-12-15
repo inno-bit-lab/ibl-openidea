@@ -34,6 +34,11 @@ export function nativePath(p: string): string {
 const SHARE = /^[\\/]{2}/;
 const SHARE_NAME = /^[\\/]{2}(?:\?[\\/]UNC[\\/])?([^\\/]+)[\\/]([^\\/]+)/i;
 
+/** Recognizes POSIX roots, Windows drive roots and UNC paths on any host. */
+export function isAbsolutePath(path: string): boolean {
+  return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || SHARE.test(path);
+}
+
 /**
  * `server/share` of a path on a network share, in lower case; null for any other path. The
  * host hands out a share's paths as `//?/UNC/server/share/…`, the dialogs as `//server/share/…`.
@@ -69,4 +74,19 @@ export function isSameOrInside(path: string, ancestor: string): boolean {
   path = ipcPath(path);
   ancestor = ipcPath(ancestor);
   return path === ancestor || path.startsWith(ancestor.endsWith("/") ? ancestor : ancestor + "/");
+}
+
+const URI_FORBIDDEN = /[?#]/g;
+
+/**
+ * `path` (the UI's `/`-separated form) as an LSP document URI: `C:/a/b` becomes
+ * `file:///C:/a/b`, `/a/b` becomes `file:///a/b`, `//server/share/x` becomes
+ * `file://server/share/x`. Mirrors `ide_lsp::uri::path_to_uri_string`.
+ */
+export function pathToFileUri(path: string): string {
+  const encode = (s: string) =>
+    encodeURI(s).replace(URI_FORBIDDEN, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  if (path.startsWith("//")) return `file://${encode(path.slice(2))}`;
+  if (path.startsWith("/")) return `file://${encode(path)}`;
+  return `file:///${encode(path)}`;
 }

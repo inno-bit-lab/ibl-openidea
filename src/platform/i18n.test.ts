@@ -385,6 +385,15 @@ describe("t / locales", () => {
     expect(txTemplate("Retry failed")).toBe(`${tx("Retry")}失败`);
     expect(txTemplate("Sync with OS")).toBe("与操作系统同步");
     expect(txTemplate("Something else entirely")).toBe("Something else entirely");
+    expect(txTemplate("Laravel Pint: configuration file /work/shop/build/pint.json does not exist")).toBe(
+      "Laravel Pint：配置文件 /work/shop/build/pint.json 不存在",
+    );
+    expect(txTemplate("Laravel Pint: PHP is not installed")).toBe("Laravel Pint：未安装 PHP");
+    expect(
+      txTemplate(
+        "Laravel Pint is selected to reformat PHP files, but the project has no vendor/bin/pint or no pint.json",
+      ),
+    ).toBe("已选择 Laravel Pint 重新格式化 PHP 文件，但项目中没有 vendor/bin/pint 或 pint.json");
     expect(
       txTemplate(
         "The PHP language server can't rename this symbol; renaming only the plugin's indexed names would leave it half renamed",
@@ -398,6 +407,26 @@ describe("t / locales", () => {
     await setLocale("it");
     expect(txTemplate("ruff is not installed")).toBe("ruff non è installato");
     expect(txTemplate("Language server 'gopls' is not installed")).toBe("Il language server 'gopls' non è installato");
+  });
+
+  it("matches a count placeholder only with a number", async () => {
+    await setLocale("zh");
+    expect(txTemplate("12 found")).toBe("找到 12 项");
+    expect(txTemplate("Nothing like this found")).toBe("Nothing like this found");
+    expect(txTemplate("No implementations found")).toBe("未找到实现");
+  });
+
+  it("keeps known text a locale lacks in English rather than matching it with a template", async () => {
+    await setLocale("zh-TW");
+    const rearrange = "Nothing to rearrange: members are in order, or moving them could change the class";
+    expect(txTemplate(rearrange)).toBe(rearrange);
+    expect(txTemplate("Nothing to put in a gist")).toBe("Nothing to put in a gist");
+    // Also when a `tx` tag has built the same text.
+    expect(tx`${txPart("Amend commit")} failed`).toBe("Amend commit失敗");
+    expect(txTemplate("Amend commit failed")).toBe("Amend commit failed");
+    expect(tx("Amend commit failed")).toBe("Amend commit failed");
+    // Text built at runtime still matches templates.
+    expect(txTemplate("ruff is not installed")).toBe(tx`${"ruff"} is not installed`);
   });
 
   it("translates text built by the tx tag, again after the locale changes", async () => {
@@ -475,6 +504,7 @@ describe("t / locales", () => {
   it("lists keys by prefix", () => {
     const keys = keysWithPrefix("menu.");
     expect(keys).toContain("menu.file.save");
+    expect(keys).toContain("menu.file.saveAs");
     expect(keys.every((k) => k.startsWith("menu."))).toBe(true);
   });
 });
@@ -499,12 +529,44 @@ describe("catalogs", () => {
   const OWN_SCRIPT = new Set(["zh", "ko"]);
   /** Product names intentionally kept as written in every locale. */
   const SAME_AS_ENGLISH = new Set([
+    // The feature name, as the agents call it.
+    "Swarm",
+    // Java's term: IDEA's Lambda gutter icon option keeps it untranslated.
+    "Lambda",
+    "SCREAMING_SNAKE_CASE",
+    "camelCase",
+    // Microsoft's product name, the .NET project menu's EF Core submenu.
+    "Entity Framework Core",
+    // PostgreSQL storage parameters, the placeholder of Modify Table's Storage options field.
+    "fillfactor=70, autovacuum_enabled=false",
+    // The placeholder of an Xcode run configuration's project or workspace field.
+    "App.xcodeproj",
+    // An AVD's Android API level in the run device chooser, as Android Studio shows it in every locale.
+    "API {level}",
+    // A device connected over wireless debugging, the same word in Chinese, Japanese and Korean.
+    "Wi-Fi",
+    // The Swift settings field naming the Xcode a project uses.
+    "Xcode",
+    // The Android settings page, named after the platform as in Android Studio.
+    "Android",
+    // Apple platforms, the sections of the Xcode project wizard.
+    "iOS",
+    "macOS",
+    // GitHub's product name, the title of its tool window.
+    "GitHub Actions",
+    "Visual Studio",
+    // The version control system's name, and a property name as a field's placeholder.
+    "Subversion",
+    "svn:ignore",
     "Flutter DevTools",
+    "openidea-pair:…",
     // The package index's name, as a project link in the Python Packages tool window.
     "PyPI",
     // Pub / Flutter command names on the pubspec.yaml banner.
     "Pub get",
     "Pub upgrade",
+    // The Settings window title joins the translated title and the project name, no words of its own.
+    "{title} – {project}",
     "Pub outdated",
     "Flutter doctor",
     "4096 MB",
@@ -513,8 +575,15 @@ describe("catalogs", () => {
     "12288 MB",
     "16384 MB",
     "Docker",
+    // The OpenPGP signing format, in Configure GPG Signature.
+    "OpenPGP",
     "URL",
+    // The sync protocol's name, kept as written in every locale.
+    "WebDAV",
+    // The character set's name, as the Memory View's text column header.
+    "ASCII",
     "ID:",
+    "Perforce",
     "Code Vision",
     "JUnit",
     "HotSwap",
@@ -526,6 +595,9 @@ describe("catalogs", () => {
     "Java",
     "Python",
     "Python {short}",
+    "FastAPI",
+    // The FastAPI configuration's Application placeholder.
+    "main:app",
     "Flutter {framework}",
     "Dart {dart}",
     "C/C++",
@@ -533,6 +605,9 @@ describe("catalogs", () => {
     "Go",
     "Rust",
     "Kotlin",
+    "Groovy",
+    "Hibernate",
+    "Swift",
     "Claude Code",
     "GitHub Copilot",
     "Codex",
@@ -553,6 +628,7 @@ describe("catalogs", () => {
     // Python profilers (Settings › Python › Profiler).
     "cProfile",
     "py-spy",
+    "yappi",
     // Python unittest: the runner's name and a dotted module placeholder.
     "unittest",
     "tests.test_models",
@@ -581,13 +657,24 @@ describe("catalogs", () => {
     "Deno",
     "Node.js",
     "bun-dap (Bun)",
-    // DuckDB data source: the product name, the JDBC URL field and its path placeholder.
+    // DuckDB and DuckLake product names, the JDBC URL field and its path placeholder.
     "DuckDB",
+    "DuckLake",
     "JDBC URL",
     "path/to/database.duckdb",
     // Unreal Engine projects: the product name and the .uproject path placeholder.
     "Unreal Engine",
     "…/Game.uproject",
+    // Celery run configuration: the product and its worker, and the module / task placeholders.
+    "Celery",
+    "Worker",
+    "proj",
+    "proj.tasks",
+    "add",
+    // Protocol acronym used as the Settings › Agents › MCP page title.
+    "MCP",
+    // Example URL placeholder for Settings › Tools › Mobile Pairing › Relay URLs.
+    "https://relay.example:3340",
   ]);
   const translated = SUPPORTED_LOCALES.filter((locale) => locale !== "en").sort();
 

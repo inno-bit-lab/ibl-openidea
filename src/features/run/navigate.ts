@@ -2,7 +2,7 @@
 import { executeAction, getAction } from "@/platform/actions";
 import { call, commands, isTauri, nextRequestId } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import { useRemote } from "@/platform/remote";
+import { hostSupports } from "@/platform/hostCommands";
 import { editorService, notifications } from "@/workbench/contributions";
 import { streamSearch } from "@/platform/textSearch";
 import { useBuildModel } from "@/platform/buildModel";
@@ -10,6 +10,7 @@ import { joinPath, type FileTarget } from "./links";
 import { scopeToRunModule } from "./moduleScope";
 import { findRubyTest } from "./rubyTests";
 import { tx } from "@/platform/i18n";
+import { openCodeLocation } from "@/editor/api";
 
 async function exists(path: string): Promise<boolean> {
   const slash = path.lastIndexOf("/");
@@ -29,7 +30,11 @@ const packageOf = (className: string) =>
 /** Whether a JVM source file declares `pkg` (Kotlin files needn't sit in their package's directory). */
 async function declaresPackage(path: string, pkg: string): Promise<boolean> {
   try {
-    const text = (await call(commands.fsReadText(path))).slice(0, 20_000);
+    // Comments first: a commented-out `package` line is not the file's package.
+    const text = (await call(commands.fsReadText(path)))
+      .slice(0, 20_000)
+      // One pass, so a `/*` inside a line comment does not start a block comment.
+      .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
     const declared = /^\s*package\s+([\w.`]+)/m.exec(text)?.[1]?.replace(/`/g, "") ?? "";
     return declared === pkg;
   } catch {
@@ -37,31 +42,82 @@ async function declaresPackage(path: string, pkg: string): Promise<boolean> {
   }
 }
 
-async function findByName(target: FileTarget, module?: string | null): Promise<string | null> {
-  const name = target.path.split("/").pop() ?? target.path;
+async function indexedNamedPaths(name: string, module?: string | null): Promise<string[]> {
+  // Older remote servers only have fuzzy search: request the whole inventory before filtering.
+  const found = !hostSupports("find_files_named")
+    ? (await call(commands.findFiles(name, (await call(commands.indexStatus())).files)))
+        .filter((h) => h.relPath.split("/").pop() === name)
+        .map((h) => h.path)
+    : await call(commands.findFilesNamed(name));
+  // A multi-module build compiles the same class in several modules; the run only has the
+  // one on its classpath, so its module's folder decides before the name does.
+  const build = useBuildModel.getState();
+  return scopeToRunModule(found, build.root, module, build.model);
+}
+
+/** The project's files named like the target: those under the printed path (a JVM frame's package directory), and the others. */
+async function namedHits(target: FileTarget, module?: string | null): Promise<{ exact: string[]; rest: string[] }> {
+  const hits = await indexedNamedPaths(target.path.split("/").pop() ?? target.path, module);
+  const tail = target.path.replace(/^\.?\//, "");
+  const isExact = (path: string) => path === tail || path.endsWith(`/${tail}`);
+  return { exact: hits.filter(isExact), rest: hits.filter((path) => !isExact(path)) };
+}
+
+/**
+ * The project files a bare-name target can be, best first: those under the printed path, then the
+ * others declaring the frame's package; without a class, the files under the printed path, else
+ * every same-named file.
+ */
+export async function nameCandidates(target: FileTarget, module?: string | null): Promise<string[]> {
   try {
-    const remote = useRemote.getState().session;
-    // Older remote servers only have fuzzy search: request the whole inventory before filtering.
-    const found =
-      remote && !remote.commands.includes("find_files_named")
-        ? (await call(commands.findFiles(name, (await call(commands.indexStatus())).files)))
-            .filter((h) => h.relPath.split("/").pop() === name)
-            .map((h) => h.path)
-        : await call(commands.findFilesNamed(name));
-    // A multi-module build compiles the same class in several modules; the run only has the
-    // one on its classpath, so its module's folder decides before the name does.
-    const build = useBuildModel.getState();
-    const hits = scopeToRunModule(found, build.root, module, build.model);
-    const tail = target.path.replace(/^\.?\//, "");
-    const exact = hits.find((path) => path === tail || path.endsWith(`/${tail}`));
-    if (exact) return exact;
-    // A stack frame names its class: a same-named file of another package is not it.
+    const { exact, rest } = await namedHits(target, module);
+    // A stack frame names its class: a same-named file of another package is not it, but one of
+    // the same package outside its package directory (another source set) still is.
     if (target.className) {
       const pkg = packageOf(target.className);
-      for (const path of hits) if (await declaresPackage(path, pkg)) return path;
-      return null;
+      const declaring = await Promise.all(rest.map((path) => declaresPackage(path, pkg)));
+      return [...exact, ...rest.filter((_, i) => declaring[i])];
     }
-    return hits[0] ?? null;
+    return exact.length ? exact : rest;
+  } catch {
+    return [];
+  }
+}
+
+/** The best of `nameCandidates`, reading other files only when none is under the printed path. */
+async function findByName(target: FileTarget, module?: string | null): Promise<string | null> {
+  try {
+    const { exact, rest } = await namedHits(target, module);
+    if (exact.length) return exact[0]!;
+    if (!target.className) return rest[0] ?? null;
+    const pkg = packageOf(target.className);
+    for (const path of rest) if (await declaresPackage(path, pkg)) return path;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve the full module in the run's import roots, never an arbitrary tests.py of another package. */
+async function findPythonModule(dotted: string, cwd: string, module?: string | null): Promise<string | null> {
+  const stem = dotted.replace(/\./g, "/");
+  const relative = [`${stem}/__init__.py`, `${stem}.py`];
+  const root = useProject.getState().project?.root;
+  const roots = root && root !== cwd ? [cwd, root] : [cwd];
+  const direct = roots.flatMap((base) => relative.map((file) => joinPath(base, file)));
+  const present = await Promise.all(direct.map(exists));
+  const first = present.indexOf(true);
+  if (first >= 0) return direct[first]!;
+  // src-layout packages may be below another source root; the indexed suffix must be unique.
+  try {
+    const matches = await Promise.all(
+      relative.map(async (file) => {
+        const paths = await indexedNamedPaths(file.split("/").pop()!, module);
+        return paths.filter((path) => path.endsWith(`/${file}`));
+      }),
+    );
+    const unique = [...new Set(matches.flat())];
+    return unique.length === 1 ? unique[0]! : null;
   } catch {
     return null;
   }
@@ -96,7 +152,18 @@ export function runDirectory(cwd: string | null | undefined): string {
  * `cwd` resolves relative paths; `module` is the run configuration's owning module (RunConfig
  * `module`), which picks between same-named files of a multi-module build.
  */
-export async function resolveTarget(target: FileTarget, cwd: string, module?: string | null): Promise<string | null> {
+export async function resolveTarget(
+  target: FileTarget,
+  cwd: string,
+  module?: string | null,
+  container?: string | null,
+): Promise<string | null> {
+  if (target.resolve === "pythonModule") return findPythonModule(target.path, cwd, module);
+  // An absolute path a container printed: the project folder it mounts or the copy of its
+  // libraries. A file of this machine or of the same name elsewhere would be another file.
+  if (container && target.resolve === "path" && target.path.startsWith("/")) {
+    return call(commands.runContainerPath(target.path, container)).catch(() => null);
+  }
   if (target.resolve === "path") {
     const candidate = joinPath(cwd, target.path);
     if (await exists(candidate)) return candidate;
@@ -130,7 +197,7 @@ async function searchRuby(pattern: string, files?: string[]) {
   return out.sort((a, b) => a.relPath.localeCompare(b.relPath));
 }
 
-/** 1-based line declaring the JS test (or suite) with this describe chain and name. */
+/** 1-based declaration line of a test (or suite) identified by its name chain. */
 export async function declarationLine(path: string, test: string[]): Promise<number | undefined> {
   try {
     const { detectRunTargets } = await import("./targets");
@@ -142,7 +209,14 @@ export async function declarationLine(path: string, test: string[]): Promise<num
   }
 }
 
-export async function openTarget(target: FileTarget, cwd: string, focus = true, module?: string | null): Promise<void> {
+/** `container`: the Docker / Compose run target the output came from (`containerTarget`). */
+export async function openTarget(
+  target: FileTarget,
+  cwd: string,
+  focus = true,
+  module?: string | null,
+  container?: string | null,
+): Promise<void> {
   if (!isTauri()) return;
   if (target.resolve === "rubyTest") {
     const site = target.className
@@ -161,7 +235,7 @@ export async function openTarget(target: FileTarget, cwd: string, focus = true, 
     await editorService().openFile(site.path, { selection: { line: site.line - 1, col: 0 }, focus });
     return;
   }
-  const path = await resolveTarget(target, cwd, module);
+  const path = await resolveTarget(target, cwd, module, container);
   if (!path && target.className) {
     // A library or JDK frame without sources: nothing to open, which is no error.
     notifications().notify({
@@ -185,7 +259,9 @@ export async function openTarget(target: FileTarget, cwd: string, focus = true, 
   }
   const line = target.line ?? (target.test ? await declarationLine(path, target.test) : undefined);
   const selection = line ? { line: line - 1, col: Math.max(0, (target.col ?? 1) - 1) } : undefined;
-  await editorService().openFile(path, { selection, focus });
+  // The copy of a container's library opens read-only, like External Libraries.
+  if (container) await openCodeLocation(path, selection, { focus });
+  else await editorService().openFile(path, { selection, focus });
 }
 
 /**

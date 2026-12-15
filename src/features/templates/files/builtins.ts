@@ -154,6 +154,25 @@ export const BUILTIN_FILE_TEMPLATES: readonly FileTemplate[] = [
     ],
   },
   {
+    id: "vue",
+    name: "Vue Component",
+    icon: "file-vue",
+    extension: "vue",
+    nameStyle: "pascal",
+    kinds: [
+      {
+        id: "composition",
+        label: "Composition API",
+        body: '<script setup lang="ts">\n$END$\n</script>\n\n<template>\n  <div></div>\n</template>\n\n<style scoped>\n\n</style>\n',
+      },
+      {
+        id: "options",
+        label: "Options API",
+        body: '<script lang="ts">\nimport { defineComponent } from "vue";\n\nexport default defineComponent({\n  name: "$NAME$",\n});\n</script>\n\n<template>\n  <div>$END$</div>\n</template>\n\n<style scoped>\n\n</style>\n',
+      },
+    ],
+  },
+  {
     id: "svelte",
     name: "Svelte Component",
     icon: "file-svelte",
@@ -291,31 +310,43 @@ export const BUILTIN_FILE_TEMPLATES: readonly FileTemplate[] = [
       {
         id: "class",
         label: "Class",
+        icon: "class",
         body: 'package $PACKAGE$;\n\n#parse("File Header")\npublic class $NAME$ {\n    $END$\n}\n',
       },
       {
         id: "interface",
         label: "Interface",
+        icon: "interface",
         body: 'package $PACKAGE$;\n\n#parse("File Header")\npublic interface $NAME$ {\n    $END$\n}\n',
       },
       {
         id: "enum",
         label: "Enum",
+        icon: "enum",
         body: 'package $PACKAGE$;\n\n#parse("File Header")\npublic enum $NAME$ {\n    $END$\n}\n',
       },
       {
         id: "record",
         label: "Record",
+        icon: "record",
         body: 'package $PACKAGE$;\n\n#parse("File Header")\npublic record $NAME$($END$) {\n}\n',
       },
       {
         id: "annotation",
         label: "Annotation",
+        icon: "annotation",
         body: 'package $PACKAGE$;\n\n#parse("File Header")\npublic @interface $NAME$ {\n    $END$\n}\n',
+      },
+      {
+        id: "exception",
+        label: "Exception",
+        icon: "exception",
+        body: 'package $PACKAGE$;\n\n#parse("File Header")\npublic class $NAME$ extends java.lang.Exception {\n    $END$\n}\n',
       },
       {
         id: "test",
         label: "JUnit 5 Test",
+        icon: "jvm-test",
         body: 'package $PACKAGE$;\n\nimport org.junit.jupiter.api.Test;\n\nimport static org.junit.jupiter.api.Assertions.*;\n\n#parse("File Header")\nclass $NAME$ {\n\n    #parse("JUnit5 Test Method")\n}\n',
       },
     ],
@@ -396,6 +427,42 @@ export const BUILTIN_FILE_TEMPLATES: readonly FileTemplate[] = [
         body: '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <title>$NAME$</title>\n</head>\n<body>\n$END$\n</body>\n</html>\n',
       },
       { id: "fragment", label: "Fragment", body: "$END$\n" },
+    ],
+  },
+  {
+    // ASP.NET Core: MVC views and layouts, Razor Pages, Razor components (`.razor`).
+    id: "razor",
+    name: "Razor File",
+    icon: "file-razor",
+    extension: "cshtml",
+    nameStyle: "asis",
+    kinds: [
+      {
+        id: "view",
+        label: "View",
+        body: '@{\n    ViewData["Title"] = "$NAME$";\n}\n\n<h1>@ViewData["Title"]</h1>\n$END$\n',
+      },
+      { id: "partial", label: "Partial View", body: "$END$\n" },
+      {
+        id: "layout",
+        label: "Layout",
+        body:
+          '<!DOCTYPE html>\n<html lang="en">\n<head>\n    <meta charset="utf-8" />\n' +
+          '    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n' +
+          '    <title>@ViewData["Title"]</title>\n</head>\n<body>\n    @RenderBody()\n    $END$\n' +
+          '    @await RenderSectionAsync("Scripts", required: false)\n</body>\n</html>\n',
+      },
+      {
+        id: "page",
+        label: "Razor Page",
+        body: '@page\n@{\n    ViewData["Title"] = "$NAME$";\n}\n\n<h1>@ViewData["Title"]</h1>\n$END$\n',
+      },
+      {
+        id: "component",
+        label: "Razor Component",
+        extension: "razor",
+        body: "<h3>$NAME$</h3>\n\n@code {\n    $END$\n}\n",
+      },
     ],
   },
   {

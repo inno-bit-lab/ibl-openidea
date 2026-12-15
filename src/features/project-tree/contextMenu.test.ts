@@ -2,11 +2,14 @@ import { clearContext, setContext } from "@/platform/context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerActions } from "@/platform/actions";
 import { useProject } from "@/platform/project";
+import { useBuildPresentation } from "@/platform/projectPresentation";
 import { useProjectRoots } from "@/platform/projectRoots";
 import { useRemote } from "@/platform/remote";
 import { resolveMenuItems, type MenuItem } from "@/ui";
-import { registerMenuGroup } from "@/workbench/contributions";
-import { contextMenuItems, keyLabel, revealLabel } from "./contextMenu";
+import { prepareMenuGroups, registerMenuGroup, type MenuGroupContext } from "@/workbench/contributions";
+import { effectiveRoots, markFolder, rootRole, validateProjectStructure } from "@/platform/languageSettings";
+import { contextMenuItems, keyLabel, projectViewMenuGroupContext, revealLabel } from "./contextMenu";
+import { directoryRole } from "./markDirectory";
 import type { ProjectNode } from "./model";
 import { useProjectTree } from "./store";
 import { closePopup, useLspPopup } from "@/editor/lsp/popupStore";
@@ -95,6 +98,29 @@ afterEach(() => {
 });
 
 describe("project view context menu", () => {
+  it("offers virtual folders only to context contributors that accept them", () => {
+    const ordinary = vi.fn(() => [{ label: "Filesystem command", run: () => undefined }]);
+    const virtual = vi.fn(() => [{ label: "Group command", run: () => undefined }]);
+    disposers.push(
+      registerMenuGroup({ id: "test.paths", menus: ["projectView"], items: ordinary }),
+      registerMenuGroup({ id: "test.groups", menus: ["projectView"], virtualProjectFolders: true, items: virtual }),
+    );
+    const previousMode = useProjectTree.getState().mode;
+    useProjectTree.setState({ mode: "plugin:p:groups" });
+    try {
+      const group = { ...node("project-group:mod/A", true), virtualFolder: true, virtualFolderId: "mod/A" } as const;
+      expect(labels(contextMenuItems([group])).filter((label) => label !== "-")).toEqual(["Group command"]);
+      expect(ordinary).not.toHaveBeenCalled();
+      expect(virtual).toHaveBeenCalledWith("projectView", {
+        paths: [],
+        dirs: [],
+        projectView: { viewId: "plugin:p:groups", nodes: [{ id: "mod/A", kind: "virtualFolder" }] },
+      });
+    } finally {
+      useProjectTree.setState({ mode: previousMode });
+    }
+  });
+
   it("offers directory comparison only for two folders and Compare With for a single folder", () => {
     expect(labels(contextMenuItems([node("/p/left", true), node("/p/right", true)]))).toContain("Compare Directories");
     expect(labels(contextMenuItems([node("/p/left", true)]))).toContain("Compare With…");
@@ -128,6 +154,79 @@ describe("project view context menu", () => {
     expect(shortcut([node("/p/a.txt"), node("/p/b.txt")], "Compare Files")).toBe(expected);
     expect(shortcut([node("/p/left", true), node("/p/right", true)], "Compare Directories")).toBe(expected);
     expect(shortcut([node("/p/left", true)], "Compare With…")).toBe(expected);
+  });
+
+  it("offers Open Module Settings on modules and source roots, above Mark Directory as, with F4 / ⌘↓ on a module", () => {
+    const opened: unknown[] = [];
+    const dispose = registerActions([
+      { id: "project.openModuleSettings", title: "Open Module Settings", run: ({ arg }) => void opened.push(arg) },
+    ]);
+    useProjectRoots.setState({ root: ROOT, detected: [{ path: "app/src", kind: "source", detectedFrom: "maven" }] });
+    useBuildPresentation.setState({ modules: new Map([["app", "maven"]]) });
+    try {
+      const find = (n: ProjectNode) =>
+        resolveMenuItems(contextMenuItems([n])).find((r) => r.label === "Open Module Settings");
+      // The project folder and a module folder: F4 / ⌘↓ opens it there.
+      expect(find(node("/p", true, true))?.shortcut).toBe(keyLabel("project.open"));
+      expect(find(node("/p/app", true))?.shortcut).toBe(keyLabel("project.open"));
+      // A sources root: listed, without the shortcut, above Mark Directory as.
+      const srcItems = labels(contextMenuItems([node("/p/app/src", true)]));
+      expect(srcItems.indexOf("Open Module Settings")).toBeGreaterThan(-1);
+      expect(srcItems.indexOf("Open Module Settings")).toBeLessThan(srcItems.indexOf("Mark Directory as"));
+      expect(find(node("/p/app/src", true))?.shortcut).toBeUndefined();
+      find(node("/p/app/src", true))?.run?.();
+      expect(opened).toEqual(["/p/app/src"]);
+      // Not for plain folders, files, several nodes or outside the project.
+      expect(find(node("/p/docs", true))).toBeUndefined();
+      expect(find(node("/p/app/src/A.java"))).toBeUndefined();
+      expect(labels(contextMenuItems([node("/p", true, true), node("/p/app", true)]))).not.toContain(
+        "Open Module Settings",
+      );
+      expect(labels(contextMenuItems([node(`${SCRATCHES}/s.txt`)]))).not.toContain("Open Module Settings");
+    } finally {
+      useBuildPresentation.setState({ modules: new Map() });
+      dispose();
+    }
+  });
+
+  it("offers Add as Library… on WEB-INF/lib and JAR files, and Open Library Settings once added", () => {
+    const opened: unknown[] = [];
+    const dispose = registerActions([
+      { id: "file.projectStructure", title: "Project Structure…", run: ({ arg }) => void opened.push(arg) },
+    ]);
+    try {
+      const webLib = node(`${ROOT}/WebContent/WEB-INF/lib`, true);
+      const libItems = labels(contextMenuItems([webLib]));
+      expect(libItems).toContain("Add as Library…");
+      expect(libItems.indexOf("Add as Library…")).toBeGreaterThan(libItems.indexOf("Mark Directory as"));
+      expect(libItems.indexOf("Add as Library…")).toBeLessThan(libItems.indexOf("File Color"));
+
+      const jar = node(`${ROOT}/ext/spring-core.jar`);
+      expect(labels(contextMenuItems([jar]))).toContain("Add as Library…");
+
+      // Plain non-library folder does not offer Add as Library….
+      expect(labels(contextMenuItems([node(`${ROOT}/docs`, true)]))).not.toContain("Add as Library…");
+
+      // Once configured in projectStructure.libraries, Add as Library… disappears and Open Library Settings is offered.
+      useProject.setState({
+        project: { name: "p", root: ROOT, trusted: true, isGit: true, settings: {} } as never,
+        settings: {
+          projectStructure: {
+            libraries: [
+              { name: "lib", classes: ["WebContent/WEB-INF/lib"], sources: [], javadocs: [], scope: "compile" },
+            ],
+          },
+        } as never,
+      });
+      const configured = contextMenuItems([webLib]);
+      expect(labels(configured)).not.toContain("Add as Library…");
+      const openSettings = resolveMenuItems(configured).find((r) => r.label === "Open Library Settings");
+      expect(openSettings).toBeDefined();
+      openSettings!.run!();
+      expect(opened).toEqual(["libraries"]);
+    } finally {
+      dispose();
+    }
   });
 
   it("offers Git for repositories found below a non-Git project root", () => {
@@ -290,8 +389,10 @@ describe("project view context menu", () => {
       "-",
       "Compare With…",
       "-",
+      "Mark File as",
       "File Color",
     ]);
+    expect(sub(items, "Mark File as")).toEqual(["Excluded"]);
     expect(sub(items, "Refactor")).toEqual(["Rename…", "Move File…", "Copy File…", "-", "Safe Delete…"]);
     expect(sub(items, "File Color")).toEqual([
       "Blue",
@@ -399,6 +500,87 @@ describe("project view context menu", () => {
     expect(sub(contextMenuItems([node(`${ROOT}/src`, true)]), "Refactor")).toContain("Move Directory…");
     for (const fileOnly of ["Find Usages", "Optimize Imports", "Run 'a'", "Open in Right Split"])
       expect(l).not.toContain(fileOnly);
+  });
+
+  it("offers only common marks for the selected directories", () => {
+    useProjectRoots.setState({ root: ROOT, detected: [{ path: "src", kind: "source", detectedFrom: "pom.xml" }] });
+    useProject.setState({ settings: { projectStructure: { sourceRoots: ["api"], excluded: ["build"] } } as never });
+    const marks = (...names: string[]) =>
+      sub(contextMenuItems(names.map((name) => node(`${ROOT}/${name}`, true))), "Mark Directory as");
+    expect(marks("docs", "assets")).toEqual([
+      "Sources Root",
+      "Test Sources Root",
+      "Resources Root",
+      "Test Resources Root",
+      "Excluded",
+    ]);
+    expect(marks("src", "api")).toEqual([
+      "Test Sources Root",
+      "Resources Root",
+      "Test Resources Root",
+      "Excluded",
+      "Unmark as Sources Root",
+    ]);
+    expect(marks("src", "build", "assets")).toEqual(["Test Sources Root", "Resources Root", "Test Resources Root"]);
+  });
+
+  it("names the build file that excluded a folder above Cancel Exclusion", () => {
+    useProjectRoots.setState({
+      root: ROOT,
+      detected: [
+        { path: "node_modules", kind: "excluded", detectedFrom: "package.json" },
+        { path: ".venv", kind: "excluded", detectedFrom: "pyproject.toml" },
+      ],
+    });
+    useProject.setState({ settings: { projectStructure: { excluded: ["tmp"] } } as never });
+    const marks = (...names: string[]) =>
+      sub(contextMenuItems(names.map((name) => node(`${ROOT}/${name}`, true))), "Mark Directory as");
+    expect(marks("node_modules")?.slice(-3)).toEqual(["-", "Excluded by package.json", "Cancel Exclusion"]);
+    // Marked by the user, or excluded by different files: no single file to name.
+    expect(marks("tmp")?.slice(-2)).toEqual(["Test Resources Root", "Cancel Exclusion"]);
+    expect(marks("node_modules", ".venv")?.slice(-2)).toEqual(["Test Resources Root", "Cancel Exclusion"]);
+  });
+
+  it("keeps a cancelled exclusion that detection no longer reports markable", () => {
+    // Settings written before `build` stopped being detected: its cancellation is left over.
+    useProjectRoots.setState({ root: ROOT, detected: [] });
+    useProject.setState({ settings: { projectStructure: { unmarked: ["build"] } } as never });
+    expect(directoryRole(`${ROOT}/build`)).toBeNull();
+    const ps = markFolder(validateProjectStructure({ unmarked: ["build"] }), "build", "excluded", []);
+    expect(rootRole(effectiveRoots([], ps), "build")).toBe("excluded");
+  });
+
+  it("marks files as excluded, cancels it, and offers nothing inside an excluded folder", () => {
+    useProject.setState({ settings: { projectStructure: { excluded: ["build", "package-lock.json"] } } as never });
+    const marks = (...names: string[]) =>
+      sub(contextMenuItems(names.map((name) => node(`${ROOT}/${name}`))), "Mark File as");
+    expect(marks("package.json")).toEqual(["Excluded"]);
+    expect(marks("package-lock.json")).toEqual(["Cancel Exclusion"]);
+    // A mixed selection gets Excluded, which keeps the excluded one excluded.
+    expect(marks("package.json", "package-lock.json")).toEqual(["Excluded"]);
+    expect(labels(contextMenuItems([node(`${ROOT}/build/out.js`)]))).not.toContain("Mark File as");
+  });
+
+  it("does not mark a subset when the selection contains a protected or non-directory row", () => {
+    const dir = node(`${ROOT}/assets`, true);
+    useBuildPresentation.setState({ modules: new Map([["app", "maven"]]) });
+    try {
+      for (const other of [
+        node(`${ROOT}/README.md`),
+        node(ROOT, true, true),
+        node(`${ROOT}/app`, true),
+        node(`${SCRATCHES}/outside`, true),
+        node("jar:file:///library.jar!/sources", true),
+        { ...dir, placeholder: "dir" as const },
+        { ...dir, readOnly: true },
+        { ...dir, group: true },
+        { ...dir, virtualFolder: true as const },
+      ]) {
+        expect(sub(contextMenuItems([dir, other]), "Mark Directory as")).toBeUndefined();
+      }
+    } finally {
+      useBuildPresentation.setState({ modules: new Map() });
+    }
   });
 
   it("offers Reformat Code for a directory and a multiple selection, through the Reformat Code dialog", () => {
@@ -564,4 +746,24 @@ it("does not offer removal on the attached primary", () => {
   expect(contextMenuItems([node("/b", true, true)])).toContainEqual(
     expect.objectContaining({ action: "project.detach" }),
   );
+});
+
+it("hands contributions the context their menu was prepared with", async () => {
+  const prepared = new WeakSet<MenuGroupContext>();
+  const off = registerMenuGroup({
+    id: "test.prepared",
+    menus: ["projectView"],
+    prepare: async (_menu, ctx) => void prepared.add(ctx),
+    items: (_menu, ctx) => (prepared.has(ctx) ? [{ label: "Prepared", run: () => undefined }] : []),
+  });
+  try {
+    const root = node(ROOT, true, true);
+    const contributionContext = projectViewMenuGroupContext([root]);
+    await prepareMenuGroups("projectView", contributionContext);
+    expect(labels(contextMenuItems([root], "center", { contributionContext }))).toContain("Prepared");
+    // The empty area's menu is built without preparing.
+    expect(labels(contextMenuItems([root]))).not.toContain("Prepared");
+  } finally {
+    off();
+  }
 });

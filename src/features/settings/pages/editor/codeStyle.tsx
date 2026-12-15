@@ -512,7 +512,7 @@ function LanguageStyle({ lang }: { lang: LanguageInfo }) {
           </div>
           <div className={styles.note}>
             {tx(
-              "Lines up => in multi-line arrays and = in consecutive assignments after the language server or PHP-CS-Fixer formats the file; for a selection, only its lines.",
+              "Lines up => in multi-line arrays and = in consecutive assignments after the language server, PHP-CS-Fixer or Laravel Pint formats the file; for a selection, only its lines.",
             )}
           </div>
         </section>
@@ -630,6 +630,7 @@ const ENCODINGS: SelectOption[] = ENCODING_CHOICES.map(([value, label]) => ({ va
 
 const ENCODINGS_PAGE = editorPage({
   id: "editor.fileEncodings",
+  alignFields: true,
   title: "File Encodings",
   order: 27,
   projectScope: true,

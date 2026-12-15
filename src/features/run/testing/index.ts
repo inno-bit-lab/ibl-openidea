@@ -2,6 +2,7 @@
 import type { RunConfig } from "@/platform/ipc";
 import { isJunitRunner } from "../application";
 import { cargoParser } from "./cargo";
+import { CPP_FRAMEWORKS, cppReportingArgs, cppTestParser, type CppFramework } from "./cpp";
 import { cypressParser, cypressSpecs } from "./cypress";
 import { goParser } from "./go";
 import { jsParser } from "./js";
@@ -16,8 +17,11 @@ import { pytestParser } from "./pytest";
 import { withDoctestReporter } from "./pythonDoctest";
 import { withUnittestReporter } from "./pythonUnittest";
 import { rubyParser } from "./ruby";
+import { scalaParser } from "./scala";
 import { unittestParser } from "./unittest";
+import { swiftParser, withSwiftEventStream } from "./swift";
 import { zigParser } from "./zig";
+import { isWindows } from "../jvmTypes";
 import type { TestEvent, TestOutputParser } from "./types";
 import { appendScriptArgs } from "../scriptArgs";
 
@@ -34,6 +38,8 @@ export {
   pytestParser,
   recordsParser,
   rubyParser,
+  scalaParser,
+  swiftParser,
   unittestParser,
   zigParser,
 };
@@ -64,15 +70,23 @@ export type Framework =
   | "phpunit"
   | "go"
   | "jvm"
+  /** ScalaTest / MUnit / JUnit tests run through sbt. */
+  | "scala"
   | "ruby"
   | "dotnet"
   | "zig"
+  /** `swift test`: XCTest and Swift Testing. */
+  | "swift"
+  | "xcode"
+  /** C / C++ test executables (CMake), and CTest. */
+  | CppFramework
   | "auto";
 
 type FrameworkConfig = Pick<RunConfig, "kind" | "command" | "args"> &
   Partial<Pick<RunConfig, "testRunner" | "env" | "watch">>;
 
 export function frameworkFor(config: FrameworkConfig): Framework {
+  if (config.kind === "sbt") return "scala";
   const cmd = [config.command, ...config.args].join(" ");
   // A `package.json` script names its runner only in package.json: detection records it.
   if (config.testRunner === "playwright" || /\bplaywright\s+test\b/.test(cmd)) return "playwright";
@@ -81,7 +95,9 @@ export function frameworkFor(config: FrameworkConfig): Framework {
     return "node-test";
   if (config.testRunner === "mocha" || /(^|[\s/\\])_?mocha(\.cmd|\.js)?(\s|$)/.test(cmd)) return "mocha";
   if (config.testRunner === "jasmine" || /(^|[\s/\\])jasmine(\.cmd|\.js)?(\s|$)/.test(cmd)) return "jasmine";
-  if (isJunitRunner(config)) return "jvm";
+  if (config.testRunner === "jvm" || isJunitRunner(config)) return "jvm";
+  // Set by CMake detection on test executables and CTest.
+  if (config.testRunner && CPP_FRAMEWORKS.has(config.testRunner)) return config.testRunner as CppFramework;
   switch (config.kind) {
     case "dotnet-test":
       return "dotnet";
@@ -117,6 +133,8 @@ export function frameworkFor(config: FrameworkConfig): Framework {
       return "ruby";
     case "zig":
       return "zig";
+    case "xcode-test":
+      return "xcode";
   }
   if (/(^|[/\\])dotnet(?:\.exe)?$/i.test(config.command) && config.args[0] === "test") return "dotnet";
   if (/\bcargo\b/.test(cmd)) return "cargo";
@@ -125,6 +143,8 @@ export function frameworkFor(config: FrameworkConfig): Framework {
   if (/\bmanage\.py test\b/.test(cmd)) return "unittest";
   if (/(^|[/\\\s])(phpunit|pest)(\.phar|\.bat)?(\s|$)/.test(cmd)) return "phpunit";
   if (/\bgo\s+test\b/.test(cmd)) return "go";
+  if (/(^|[/\\\s])swift(\.exe)?\s+test(\s|$)/.test(cmd)) return "swift";
+  if (/(^|[/\\\s])sbtx?(\.cmd|\.bat|\.sh)?(\s|$)/i.test(cmd)) return "scala";
   if (/\b(gradlew?|mvnw?)\b/.test(cmd)) return "jvm";
   return "auto";
 }
@@ -151,7 +171,10 @@ function rubyVerbose<T extends Pick<RunConfig, "kind" | "command" | "args">>(con
  * IDEA's runner) unless the user chose a verbosity already.
  */
 export function withTestReporting<T extends FrameworkConfig>(config: T): T {
-  if (frameworkFor(config) === "node-test") return { ...config, env: withNodeTestReporter(config.env ?? {}) };
+  const framework = frameworkFor(config);
+  if (framework === "catch2" || framework === "doctest")
+    return { ...config, args: cppReportingArgs(framework, config.args) };
+  if (framework === "node-test") return { ...config, env: withNodeTestReporter(config.env ?? {}) };
   if (frameworkFor(config) === "mocha") return { ...config, env: withMochaHook(config.env ?? {}) };
   if (frameworkFor(config) === "jasmine") return { ...config, env: withJasmineHook(config.env ?? {}) };
   if (frameworkFor(config) === "python-unittest") return withUnittestReporter(config);
@@ -182,6 +205,7 @@ export function withTestReporting<T extends FrameworkConfig>(config: T): T {
     // `zig build test` prints nothing for a passing (or cached) run; the summary reports the counts.
     return config.args.includes("--summary") ? config : { ...config, args: [...config.args, "--summary", "all"] };
   }
+  if (frameworkFor(config) === "swift") return { ...config, args: withSwiftEventStream(config.args, isWindows()) };
   if (frameworkFor(config) === "unittest") {
     const chosen = config.args.some((a) => /^(-v|--verbosity)(=?\d)?$/.test(a));
     return chosen ? config : { ...config, args: [...config.args, "-v", "2"] };
@@ -198,6 +222,7 @@ export function withTestReporting<T extends FrameworkConfig>(config: T): T {
 export function createTestParser(config: FrameworkConfig): TestOutputParser {
   switch (frameworkFor(config)) {
     case "dotnet":
+    case "xcode":
       return { feed: () => [] };
     case "cargo":
       return cargoParser();
@@ -223,10 +248,19 @@ export function createTestParser(config: FrameworkConfig): TestOutputParser {
       return goParser();
     case "jvm":
       return jvmParser();
+    case "scala":
+      return scalaParser();
     case "ruby":
       return rubyParser();
     case "zig":
       return zigParser();
+    case "swift":
+      return swiftParser();
+    case "gtest":
+    case "catch2":
+    case "doctest":
+    case "ctest":
+      return cppTestParser(frameworkFor(config) as CppFramework);
     default:
       return combinedParser([
         cargoParser(),

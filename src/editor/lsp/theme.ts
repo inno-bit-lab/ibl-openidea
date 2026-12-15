@@ -1,6 +1,7 @@
 /** Editor-side styling for LSP features (CodeMirror theme; tokens only). */
 import { EditorView } from "@codemirror/view";
 import {
+  FULL_ROW_PADDING,
   inlineBackground,
   inlineFramedFallback,
   inlineFramedModern,
@@ -33,7 +34,7 @@ const completionRowMetrics = {
 const markdown = {
   ".cm-lsp-markdown": {
     fontFamily: "var(--font-ui)",
-    fontSize: "var(--fs-ui)",
+    fontSize: "calc(var(--fs-ui) + var(--documentation-font-zoom, 0px))",
     lineHeight: "1.55",
     color: "var(--fg-strong)",
     overflowWrap: "anywhere",
@@ -44,7 +45,7 @@ const markdown = {
   ".cm-lsp-markdown p, .cm-lsp-markdown ul, .cm-lsp-markdown ol": { margin: "6px 0" },
   ".cm-lsp-markdown ul, .cm-lsp-markdown ol": { paddingLeft: "18px" },
   ".cm-lsp-markdown h1, .cm-lsp-markdown h2, .cm-lsp-markdown h3, .cm-lsp-markdown h4": {
-    fontSize: "var(--fs-ui)",
+    fontSize: "calc(var(--fs-ui) + var(--documentation-font-zoom, 0px))",
     fontWeight: "600",
     color: "var(--fg-strong)",
     margin: "8px 0 4px",
@@ -55,13 +56,13 @@ const markdown = {
   ".cm-lsp-markdown code": {
     fontFamily: "var(--openidea-editor-font, var(--font-mono))",
     fontWeight: "var(--fw-code, 400)",
-    fontSize: "var(--fs-small)",
+    fontSize: "calc(var(--fs-small) + var(--documentation-font-zoom, 0px))",
     color: "var(--fg-emphasis)",
   },
   ".cm-lsp-markdown pre, .cm-lsp-code": {
     fontFamily: "var(--openidea-editor-font, var(--font-mono))",
     fontWeight: "var(--fw-code, 400)",
-    fontSize: "var(--fs-ui)",
+    fontSize: "calc(var(--fs-ui) + var(--documentation-font-zoom, 0px))",
     lineHeight: "1.5",
     margin: "6px 0",
     whiteSpace: "pre-wrap",
@@ -81,7 +82,7 @@ const markdown = {
   ".tok-string, .tok-string2": { color: "var(--syn-string)" },
   ".tok-number, .tok-bool, .tok-atom": { color: "var(--syn-number)" },
   ".tok-typeName, .tok-className, .tok-namespace": { color: "var(--syn-type)" },
-  ".tok-comment": { color: "var(--syn-comment)", fontStyle: "italic" },
+  ".tok-comment": { color: "var(--syn-comment)", fontStyle: "var(--syn-comment-italic, var(--syn-comment-style))" },
   ".tok-meta, .tok-macroName": { color: "var(--syn-annotation)" },
   ".tok-propertyName": { color: "var(--syn-property)" },
   ".tok-variableName.tok-definition": { color: "var(--syn-function)" },
@@ -97,6 +98,7 @@ function semanticAttributes(token: string, fallback: string) {
     "--openidea-token-bg": `var(--syn-${token}-bg, initial)`,
     textDecoration: `var(--syn-${token}-effect, none)`,
     WebkitTextDecoration: `var(--syn-${token}-effect, none)`,
+    textDecorationThickness: `var(--syn-${token}-effect-thickness, auto)`,
   };
 }
 
@@ -116,6 +118,7 @@ function inheritedStyle(token: string, parent: string) {
     ...inlineTokenBackground,
     textDecoration: v("-effect", "none"),
     WebkitTextDecoration: v("-effect", "none"),
+    textDecorationThickness: v("-effect-thickness", "auto"),
   };
 }
 
@@ -131,6 +134,35 @@ function fallbackStyle(token: string, parents: string[]) {
     ...inlineTokenBackground,
     textDecoration: v("-effect", "none"),
     WebkitTextDecoration: v("-effect", "none"),
+    textDecorationThickness: v("-effect-thickness", "auto"),
+  };
+}
+
+/** A reassigned variable: `parents`' style while its own is unset, underlined unless its effect is set. */
+function reassignedStyle(token: string, parents: string[]) {
+  const effect = `var(--syn-${token}-effect, underline var(--fg-faint))`;
+  return {
+    ...fallbackStyle(token, parents),
+    textDecoration: effect,
+    WebkitTextDecoration: effect,
+    textDecorationThickness: `var(--syn-${token}-effect-thickness, auto)`,
+    textUnderlineOffset: "3px",
+  };
+}
+
+/** A static field kind: unset, the Language Defaults static field (italic by default), then the instance field. */
+function staticFieldStyle(tokens: string[]) {
+  const v = (names: string[], suffix: string, fallback: string) =>
+    names.reduceRight((inner, name) => `var(--syn-${name}${suffix}, ${inner})`, fallback);
+  const chain = [...tokens, "static-property"];
+  return {
+    color: v([...chain, "property"], "", "inherit"),
+    fontWeight: v([...chain, "property"], "-bold", "inherit"),
+    fontStyle: v([...chain, "static"], "-italic", "italic"),
+    "--openidea-token-bg": v(chain, "-bg", "initial"),
+    textDecoration: v(chain, "-effect", "none"),
+    WebkitTextDecoration: v(chain, "-effect", "none"),
+    textDecorationThickness: v(chain, "-effect-thickness", "auto"),
   };
 }
 
@@ -428,6 +460,9 @@ export const lspTheme = EditorView.theme({
     WebkitTextFillColor: "currentcolor",
     textDecoration: "underline",
     textUnderlineOffset: "2px",
+    // The pointer cursor only applies over the mark's box: grow the box to the row so the
+    // gap above and below the font hovers (and clicks, via posAtCoords) as the link too.
+    paddingBlock: FULL_ROW_PADDING,
     cursor: "pointer",
   },
   ".cm-lsp-occurrence, .cm-lsp-occurrence-tail": {
@@ -437,6 +472,13 @@ export const lspTheme = EditorView.theme({
     "--lsp-occurrence-bg": "var(--bg-identifier-under-caret-write, color-mix(in srgb, var(--danger) 12%, transparent))",
   },
   ".cm-line.cm-lsp-occurrence": { backgroundColor: "var(--lsp-occurrence-bg)" },
+  // A fold hiding a usage: its placeholder takes the usage colour.
+  ".cm-foldPlaceholder.cm-lsp-fold-occurrence": {
+    backgroundColor: "var(--bg-identifier-under-caret, color-mix(in srgb, var(--accent) 14%, transparent))",
+  },
+  ".cm-foldPlaceholder.cm-lsp-fold-occurrence-write": {
+    backgroundColor: "var(--bg-identifier-under-caret-write, color-mix(in srgb, var(--danger) 12%, transparent))",
+  },
   "span.cm-lsp-occurrence": inlineBackground("var(--lsp-occurrence-bg)"),
   // Text fill, not `color`: it reaches the syntax and semantic spans nested inside, and with the
   // variable unset the declaration drops, so they keep their own colours.
@@ -601,6 +643,8 @@ export const lspTheme = EditorView.theme({
     ...semanticStyle("python-docstring-tag", "doc-comment-tag"),
     textDecoration: "var(--syn-python-docstring-tag-effect, var(--syn-doc-comment-tag-effect, none))",
     WebkitTextDecoration: "var(--syn-python-docstring-tag-effect, var(--syn-doc-comment-tag-effect, none))",
+    textDecorationThickness:
+      "var(--syn-python-docstring-tag-effect-thickness, var(--syn-doc-comment-tag-effect-thickness, auto))",
   },
   ".cm-sem-python-docstring-keyword": semanticStyle("python-docstring-keyword", "doc-comment-tag-value"),
   ".cm-sem-python-bytes": semanticStyle("python-bytes", "string"),
@@ -628,6 +672,15 @@ export const lspTheme = EditorView.theme({
   ".cm-sem-java-abstract-class": inheritedStyle("java-abstract-class", "type"),
   ".cm-sem-java-enum": inheritedStyle("java-enum", "type"),
   ".cm-sem-java-type-parameter": inheritedStyle("java-type-parameter", "type"),
+  // Rider's C# Interface / Enum / Struct / Type parameter: unset, they keep the type colour,
+  // and the predefined types (`int`, `string`, …) keep the keyword colour.
+  ".cm-sem-csharp-interface": inheritedStyle("csharp-interface", "type"),
+  ".cm-sem-csharp-enum": inheritedStyle("csharp-enum", "type"),
+  ".cm-sem-csharp-struct": inheritedStyle("csharp-struct", "type"),
+  ".cm-sem-csharp-type-parameter": inheritedStyle("csharp-type-parameter", "type"),
+  ".cm-sem-csharp-predefined-type": inheritedStyle("csharp-predefined-type", "keyword"),
+  // Rider's C# Control flow keyword: unset, it keeps the keyword colour.
+  ".cm-sem-csharp-control-flow": inheritedStyle("csharp-control-flow", "keyword"),
   // IDEA colours declarations, calls stay (nearly) plain text.
   ".cm-sem-function": semanticStyle("function-call", "function"),
   // Keep role selectors at one class so static/deprecated modifiers can override their styles.
@@ -662,10 +715,28 @@ export const lspTheme = EditorView.theme({
   ".cm-sem-keyword": semanticStyle("keyword", "keyword"),
   // Before the builtin rule: library globals (`print`, `string`) keep the predefined colour.
   ".cm-sem-global:where(:not(.cm-sem-function))": semanticStyle("global", "variable"),
+  // WebStorm's Exported variable: unset, it keeps the variable style.
+  ".cm-sem-js-exported-variable": inheritedStyle("javascript-exported-variable", "variable"),
   ".cm-sem-builtin:where(:not(.cm-sem-function))": semanticStyle("builtin", "variable"),
   ".cm-sem-builtin:where(.cm-sem-type)": inheritedStyle("builtin-type", "builtin"),
   ".cm-sem-builtin.cm-sem-python-builtin": semanticStyle("python-builtin", "builtin"),
+  ".cm-sem-php-named-argument": inheritedStyle("php-named-argument", "param"),
+  ".cm-sem-php-this": inheritedStyle("php-this", "param"),
+  ".cm-sem-php-promoted-property": inheritedStyle("php-promoted-property", "param"),
+  ".cm-sem-php-attribute-bracket": inheritedStyle("php-attribute-bracket", "decorator"),
+  ".cm-sem-php-cast": fallbackStyle("php-cast", ["builtin-type", "builtin"]),
+  ".cm-sem-go-package": semanticStyle("go-package", "namespace"),
+  ".cm-sem-go-type": semanticStyle("go-type", "type"),
+  ".cm-sem-go-call": semanticStyle("go-call", "function-call"),
   ".cm-sem-static": { fontStyle: "var(--syn-static-italic, italic)" },
+  ".cm-sem-php-class-constant": {
+    ...inheritedStyle("php-class-constant", "constant"),
+    fontStyle: "var(--syn-php-class-constant-italic, var(--syn-constant-italic, italic))",
+  },
+  ".cm-sem-php-enum-case": {
+    ...inheritedStyle("php-enum-case", "constant"),
+    fontStyle: "var(--syn-php-enum-case-italic, var(--syn-constant-italic, italic))",
+  },
   ".cm-sem-property.cm-sem-static, .cm-sem-property.cm-sem-static *": {
     color: "var(--syn-static-property, var(--syn-property))",
     fontStyle: "var(--syn-static-property-italic, var(--syn-static-italic, italic))",
@@ -673,13 +744,28 @@ export const lspTheme = EditorView.theme({
     "--openidea-token-bg": "var(--syn-static-property-bg, initial)",
     textDecoration: "var(--syn-static-property-effect, none)",
     WebkitTextDecoration: "var(--syn-static-property-effect, none)",
+    textDecorationThickness: "var(--syn-static-property-effect-thickness, auto)",
   },
+  // IntelliJ's Java › Class Fields: unset, a final field keeps its field's style, and a field keeps
+  // the Language Defaults instance / static field style.
+  ".cm-sem-property.cm-sem-java-instance-field": fallbackStyle("java-instance-field", ["property"]),
+  ".cm-sem-property.cm-sem-java-instance-final-field": fallbackStyle("java-instance-final-field", [
+    "java-instance-field",
+    "property",
+  ]),
+  ".cm-sem-property.cm-sem-static.cm-sem-java-static-field, .cm-sem-property.cm-sem-static.cm-sem-java-static-field *":
+    staticFieldStyle(["java-static-field"]),
+  ".cm-sem-property.cm-sem-static.cm-sem-java-constant, .cm-sem-property.cm-sem-static.cm-sem-java-constant *":
+    staticFieldStyle(["java-constant", "java-static-field"]),
   ".cm-sem-python-static": { fontStyle: "var(--syn-python-static-italic, normal)" },
   ".cm-sem-mutable": {
     textDecoration: "underline",
     textDecorationColor: "var(--fg-faint)",
     textUnderlineOffset: "3px",
   },
+  // Java › Reassigned local variable / parameter (Color Scheme): unset, the variable's own style, underlined.
+  ".cm-sem-java-reassigned-local": reassignedStyle("java-reassigned-local", ["variable"]),
+  ".cm-sem-java-reassigned-parameter": reassignedStyle("java-reassigned-parameter", ["param", "variable"]),
   ".cm-sem-python-local-variable": semanticStyle("python-local-variable", "variable"),
   ".cm-sem-global.cm-sem-python-global-variable": semanticStyle("python-global-variable", "global"),
   ".cm-sem-python-instance-attribute": semanticStyle("python-instance-attribute", "property"),
@@ -689,6 +775,12 @@ export const lspTheme = EditorView.theme({
   ".cm-sem-python-type-parameter": semanticStyle("python-type-parameter", "type"),
   // Deprecation wins over role effects, including static fields.
   ".cm-content .cm-sem-deprecated, .cm-content .cm-sem-deprecated *": { textDecoration: "line-through" },
+  // CLion's inactive preprocessor branches (clangd): the unused-code grey, over the syntax colours inside.
+  ".cm-content .cm-sem-inactive, .cm-content .cm-sem-inactive *": {
+    color: "var(--syn-inactive-code, var(--fg-unused, var(--fg-faint)))",
+    fontWeight: "normal",
+    fontStyle: "normal",
+  },
   // Semantic highlighting: after the base classes so a parameter's colour gives way, and over the
   // syntax highlighter's span inside.
   ...Object.fromEntries(

@@ -11,9 +11,15 @@ import { JUNIT_RUNNER_MAIN } from "@/platform/javaLaunch";
 import { appendScriptArgs } from "../scriptArgs";
 import { djangoTestsOf } from "../djangoTypes";
 import { goTestParts, withoutGoSelection } from "../goArguments";
+import { instrumentationClass } from "../gradleModuleTests";
 import { withMavenTests } from "../mavenTests";
 import { frameworkFor } from "./index";
+import { cargoRerunArgs, cargoRunOf, isCargoDoctest } from "./cargoRerun";
+import { vitestProject } from "./js";
+import { runnerOf } from "./watch";
+import { jvmMethodName } from "./jvm";
 import { dotnetFilter } from "./dotnet";
+import { xcodeOnlyTesting } from "./xcode";
 import { pytestNodeId } from "./pytest";
 import { cypressSelection } from "./cypress";
 import { playwrightProject, playwrightTitles } from "./playwright";
@@ -66,32 +72,42 @@ function dropFlag(args: string[], flags: string[]): string[] {
   return out;
 }
 
-function cargoArgs(base: string[], paths: string[][]): string[] | null {
-  // Paths are [suite (src/lib.rs, tests/x.rs or a nextest binary id), ...module::name parts].
-  const names = unique(
-    paths.filter((p) => !p[0]?.startsWith("Doc-tests ")).map((p) => (p.length > 1 ? p.slice(1) : p).join("::")),
-  );
-  if (!names.length) return null;
-  const { before, after } = splitDashDash(base);
-  const rest = (after ?? []).filter((a) => a !== "--exact");
-  return [...before, "--", ...rest, ...names, "--exact"];
-}
-
 function dotnetArgs(base: string[], filter: string): string[] {
   const { before, after } = splitDashDash(base);
   return [...dropFlag(before, ["--filter"]), "--filter", filter, ...(after ? ["--", ...after] : [])];
 }
 
+/** A file as the runner's argument: Vitest looks for the text, Jest takes a pattern; a script may run either. */
+function jsFileArgs(config: RunConfig, file: string): string[] {
+  if (!/[()[\]{}+*?^$|]/.test(file)) return [file];
+  const runner = [config.command, ...config.args].map(runnerOf).find((r) => r !== null);
+  if (runner === "vitest") return [file];
+  return runner === "jest" ? [escapeRegExp(file)] : [file, escapeRegExp(file)];
+}
+
 function jsArgs(config: RunConfig, paths: string[][]): string[] | null {
   const base = config.args;
   const files = unique(paths.map((p) => p[0]!).filter(Boolean));
-  const names = unique(paths.filter((p) => p.length > 1).map((p) => p.slice(1).join(" ")));
+  const project = vitestProject(paths[0]!);
+  // The runners match suites and test joined by a space. A title with the reporters' own separator
+  // may have been split at it (`js.ts`): the separator is optional between names.
+  const pattern = (names: string[]) => names.map(escapeRegExp).join(" (?:[>\\u203a] )?");
+  const names = unique(
+    paths
+      .map((p) => p.slice(project === null ? 1 : 2))
+      .filter((p) => p.length)
+      .map(pattern),
+  );
   if (!files.length) return null;
   const { before, after } = splitDashDash(base);
-  const flags = ["-t", "--testNamePattern"];
+  const flags = ["-t", "--testNamePattern", ...(project === null ? [] : ["--project"])];
   const args = after === null ? dropFlag(before, flags) : [...before, "--", ...dropFlag(after, flags)];
-  const filter = names.length ? ["-t", `^(?:${names.map(escapeRegExp).join("|")})$`] : [];
-  return appendScriptArgs(config.command, args, [...files, ...filter]);
+  const filter = names.length ? ["-t", `^(?:${names.join("|")})$`] : [];
+  return appendScriptArgs(config.command, args, [
+    ...files.flatMap((f) => jsFileArgs(config, f)),
+    ...filter,
+    ...(project === null ? [] : ["--project", project]),
+  ]);
 }
 
 /**
@@ -152,9 +168,8 @@ function goArgs(base: string[], paths: string[][], file?: string): string[] | nu
 }
 
 function jvmArgs(config: RunConfig, paths: string[][]): string[] | null {
-  const tests = paths
-    .filter((p) => p.length >= 2)
-    .map((p) => ({ cls: p[0]!, method: p[p.length - 1]!.replace(/\(\)$/, "") }));
+  // `[class, method]`, or `[class, method, invocation]`: an invocation reruns its method.
+  const tests = paths.filter((p) => p.length >= 2).map((p) => ({ cls: p[0]!, method: jvmMethodName(p[1]!) }));
   const classes = unique(paths.filter((p) => p.length === 1).map((p) => p[0]!));
   if (!tests.length && !classes.length) return null;
   if (isJunitRunner(config)) {
@@ -169,6 +184,13 @@ function jvmArgs(config: RunConfig, paths: string[][]): string[] | null {
       ...classes.filter((c) => !byClass.has(c)),
     ];
     return withMavenTests(config.args, specs.join(","));
+  }
+  if (config.kind === "gradle" && config.args.some((a) => a.startsWith(instrumentationClass))) {
+    const filters = unique([...tests.map((t) => `${t.cls}#${t.method}`), ...classes]);
+    return [
+      ...config.args.filter((a) => !a.startsWith(instrumentationClass)),
+      instrumentationClass + filters.join(","),
+    ];
   }
   const filters = [...unique(tests.map((t) => `${t.cls}.${t.method}`)), ...classes];
   return [...dropFlag(config.args, ["--tests"]), ...filters.flatMap((f) => ["--tests", f])];
@@ -201,7 +223,10 @@ export function rerunFailedConfigs(config: RunConfig, paths: string[][]): RunCon
   return testsConfigs(config, paths, `Failed: ${baseName}`);
 }
 
-/** Go filters apply to every package of an invocation, Playwright's to every project: each keeps its own selection. */
+/**
+ * Go filters apply to every package of an invocation, Cargo's to every test binary, Playwright's and
+ * Vitest's to every project: each keeps its own selection.
+ */
 export function testsConfigs(config: RunConfig, paths: string[][], name: string): RunConfig[] | Promise<RunConfig[]> {
   if (!paths.length) return [];
   if (config.params?.framework === "plugin") {
@@ -211,9 +236,15 @@ export function testsConfigs(config: RunConfig, paths: string[][], name: string)
   }
   const groups = new Map<string, string[][]>();
   const framework = frameworkFor(config);
+  const keyOf = (path: string[]) => {
+    if (framework === "go") return path[0] ?? "";
+    if (framework === "cargo") return cargoRunOf(config.args, path);
+    if (framework === "js") return vitestProject(path) ?? "";
+    return framework === "playwright" ? (playwrightProject(path) ?? "") : "";
+  };
   for (const path of paths) {
-    const key =
-      framework === "go" ? (path[0] ?? "") : framework === "playwright" ? (playwrightProject(path) ?? "") : "";
+    if (framework === "cargo" && isCargoDoctest(path)) continue;
+    const key = keyOf(path);
     const group = groups.get(key) ?? [];
     group.push(path);
     groups.set(key, group);
@@ -265,7 +296,7 @@ function builtinTestsConfig(config: RunConfig, paths: string[][], name: string):
       break;
     }
     case "cargo":
-      args = cargoArgs(config.args, paths);
+      args = cargoRerunArgs(config.args, paths);
       break;
     case "js":
       args = jsArgs(config, paths);
@@ -347,8 +378,20 @@ function builtinTestsConfig(config: RunConfig, paths: string[][], name: string):
       args = ["test", file, ...rest, ...names.flatMap((n) => ["--test-filter", n])];
       break;
     }
+    case "swift": {
+      // `--filter` per test: a regular expression over `Module.Type/test()` (XCTest on Linux names
+      // no module), so the path's parts may be joined by either separator.
+      const filters = unique(
+        paths.map((p) => String.raw`\b${p.map((n) => escapeRegExp(n.replace(/\(.*\)$/, ""))).join("[./]")}\b`),
+      );
+      args = [...dropFlag(config.args, ["--filter"]), ...filters.flatMap((f) => ["--filter", f])];
+      break;
+    }
     case "jvm":
       args = jvmArgs(config, paths);
+      break;
+    case "xcode":
+      args = [...config.args.filter((a) => !a.startsWith("-only-testing:")), ...xcodeOnlyTesting(paths)];
       break;
     default:
       args = null;

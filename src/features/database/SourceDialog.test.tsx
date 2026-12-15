@@ -47,6 +47,24 @@ beforeEach(() => {
 });
 
 describe("new data source", () => {
+  it("starts PostgreSQL with the postgres database", () => {
+    render(<SourceDialog initial={null} />);
+    expect(screen.getByLabelText("Database:")).toHaveValue("postgres");
+  });
+
+  it("drops the PostgreSQL default when another type is chosen", () => {
+    render(<SourceDialog initial={null} />);
+    select("Data source type", "MySQL");
+    expect(screen.getByLabelText("Database:")).toHaveValue("");
+  });
+
+  it("uses ClickHouse's own defaults after starting from PostgreSQL", () => {
+    render(<SourceDialog initial={null} />);
+    select("Data source type", "ClickHouse");
+    expect(screen.getByLabelText("Database:")).toHaveValue("default");
+    expect(screen.getByLabelText("User:")).toHaveValue("default");
+  });
+
   it("does not save the database password unless asked to", () => {
     render(<SourceDialog initial={null} />);
     expect(savePassword().checked).toBe(false);
@@ -59,6 +77,32 @@ describe("new data source", () => {
     fireEvent.click(screen.getByRole("button", { name: "SSH authentication type" }));
     fireEvent.click(within(screen.getByRole("listbox")).getByText("Password"));
     expect(savePassword().checked).toBe(false);
+  });
+
+  it("keeps Windows authentication visible in URL mode and omits hidden credentials", async () => {
+    useRemote.setState({
+      session: {
+        target: { kind: "ssh", config: "example" },
+        root: "/project",
+        host: "example",
+        os: "windows",
+        commands: [],
+      },
+    });
+    render(<SourceDialog initial={null} preset={{ driver: "sqlServer", host: "sql.example" }} />);
+    fireEvent.change(screen.getByLabelText("User:"), { target: { value: "old" } });
+    fireEvent.change(screen.getByLabelText("Password:"), { target: { value: "draft" } });
+    fireEvent.click(savePassword());
+    select("SQL Server authentication", "Windows credentials");
+    fireEvent.click(button("URL only"));
+    expect(button("SQL Server authentication")).toHaveTextContent("Windows credentials");
+    expect(screen.queryByLabelText("User:")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "Save password" })).toBeNull();
+    const source = expect.objectContaining({ auth: "windows", user: "", savePassword: false, urlOnly: true });
+    fireEvent.click(button("Test Connection"));
+    await waitFor(() => expect(ipc.call).toHaveBeenCalledWith(["dbTest", source, null, null]));
+    fireEvent.click(button("OK"));
+    await waitFor(() => expect(ipc.saveSource).toHaveBeenCalledWith(source, null, undefined));
   });
 
   it("names the secret of a Snowflake source after its authentication method", () => {
@@ -259,6 +303,16 @@ describe("External TCP tunnel", () => {
     fireEvent.click(button("Test Connection"));
     expect(review().getByText('"db.example.test:5432"')).toBeVisible();
     expect(review().queryByText(/different\.example\.test/)).toBeNull();
+  });
+
+  it("offers the helper for every network database an SSH tunnel can carry", () => {
+    for (const driver of ["mysql", "sqlServer", "clickhouse", "oracle"] as const) {
+      const { unmount } = render(<SourceDialog initial={null} preset={{ driver, host: "db.example.test" }} />);
+      sshTab();
+      select("Connection method", "External TCP tunnel");
+      expect(screen.getByLabelText("Executable:")).toBeVisible();
+      unmount();
+    }
   });
 
   it("keeps the legacy SSH editor in remote windows", () => {

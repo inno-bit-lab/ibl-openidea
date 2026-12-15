@@ -14,7 +14,7 @@ import { call, commands, isTauri } from "@/platform/ipc";
 import type { LocalDataInfo } from "@/bindings";
 import { notifications } from "@/workbench/contributions";
 import { ZOOM_LIMITS } from "@/platform/zoom";
-import { SCHEMES as EDITOR_SCHEMES, listSchemes, customSchemes } from "@/platform/colorScheme";
+import { customSchemes } from "@/platform/colorScheme";
 import { formatTimestamp } from "@/platform/dateFormat";
 import { Button, Checkbox, IconButton, Input, List, Popup, type SelectOption, T } from "@/ui";
 import { NOTIFICATION_GROUPS } from "@/workbench/notificationStore";
@@ -23,11 +23,13 @@ import { useLabelMatch, useSearchQuery, useSetting } from "../components/context
 import {
   IDLE_LIMITS,
   PROJECT_COLOR_STRENGTH,
+  TREE_STICKY_MAX_ROWS,
   type Antialiasing,
   type BackgroundImageAnchor,
   type BackgroundImageFill,
   type BackgroundImageValid,
   type ConcreteTheme,
+  DEFAULT_APPEARANCE_EXTRAS,
   type DateFormatValid,
   type NotificationDisplay,
   type NotificationGroupValid,
@@ -43,8 +45,15 @@ import type { PageSpec } from "./spec";
 import { HTTP_PROXY_PAGE } from "./httpProxy";
 import styles from "./Behavior.module.css";
 import { LOCALES, SUPPORTED_LOCALES, tx, txPart, useT, useTx } from "@/platform/i18n";
-import { BUILTIN_THEMES, useContributedIconThemes } from "@/platform/themes";
-import { currentThemeChoice, originDetail, previewTheme, themeSelectOptions, useThemeChoices } from "@/workbench/theme";
+import { BUILTIN_THEMES, useContributedIconThemes, useContributedSchemes } from "@/platform/themes";
+import {
+  currentThemeChoice,
+  originDetail,
+  previewTheme,
+  schemeSelectOptions,
+  themeSelectOptions,
+  useThemeChoices,
+} from "@/workbench/theme";
 import { themePreview } from "@/workbench/quickSwitch";
 import { selectPage } from "../model/staging";
 
@@ -168,15 +177,12 @@ function ThemeRow() {
   );
 }
 
-const SCHEMES: SelectOption[] = [
-  { value: "theme-default", label: "Theme default" },
-  ...EDITOR_SCHEMES.map((x) => ({ value: x.id, label: x.name })),
-];
-
 function ColorSchemeRow() {
   const [scheme, setScheme] = useSetting<string>("editor.colorScheme");
   const [customs] = useSetting<unknown>("editor.customSchemes", "global");
-  const options = [SCHEMES[0]!, ...listSchemes(customSchemes(customs)).map((s) => ({ value: s.id, label: s.name }))];
+  // Theme plugins contribute schemes too; subscribe so they appear as soon as their plugin loads.
+  const contributed = useContributedSchemes((s) => s.schemes);
+  const options = schemeSelectOptions(customSchemes(customs), scheme, contributed);
   return (
     <Indented>
       <Row label="Editor color scheme">
@@ -275,7 +281,13 @@ function CustomFontRow() {
       <span className={styles.fontCheck}>
         <Checkbox checked={on} onChange={setOn} label={<SearchLabel text="Use custom font:" />} />
       </span>
-      <FontPicker label="UI font" disabled={!on} value={family} onChange={setFamily} />
+      <FontPicker
+        label="UI font"
+        disabled={!on}
+        value={family}
+        onChange={setFamily}
+        defaultFamily={DEFAULT_APPEARANCE_EXTRAS.uiFontFamily}
+      />
       <div className={clsx(styles.fontSize, !on && styles.disabled)}>
         <label htmlFor={`${id}-size`}>
           <SearchLabel text="Size:" />
@@ -376,13 +388,62 @@ function ProjectColorsOption() {
   );
 }
 
+/**
+ * The sticky folders switch and the most folders the stack holds.
+ */
+function TreeStickyOption() {
+  const [on, setOn] = useSetting<boolean>("appearance.treeStickyScroll");
+  const [maxRows, setMaxRows] = useSetting<number>("appearance.treeStickyScrollMaxRows");
+  const id = useId();
+  return (
+    <>
+      <Toggle
+        label="Show sticky folders while scrolling"
+        hint="Folders that contain the top row stay pinned in the Project view"
+        checked={on}
+        onChange={setOn}
+      />
+      <Indented>
+        <Row label="Maximum number of folders" htmlFor={id} disabled={!on}>
+          <NumberInput
+            id={id}
+            value={maxRows}
+            min={TREE_STICKY_MAX_ROWS.min}
+            max={TREE_STICKY_MAX_ROWS.max}
+            integer
+            disabled={!on}
+            aria-label="Maximum number of folders"
+            onChange={setMaxRows}
+          />
+        </Row>
+      </Indented>
+    </>
+  );
+}
+
+/** The project window switchers side by side: the top tab row and the left sidebar rail. */
+function ProjectWindowToggles() {
+  return (
+    <Grid
+      left={<BoundToggle k="appearance.showProjectTabs" label="Show project window tabs" />}
+      right={<BoundToggle k="appearance.showProjectWindowRail" label="Show open project windows in the sidebar" />}
+    />
+  );
+}
+
 function UiOptionsGrid() {
+  const supportsMnemonics = usePlatform((s) => s.os === "windows" || s.os === "linux");
   return (
     <Grid
       left={
         <>
           <BoundToggle k="appearance.compactMode" label="Compact mode" hint="UI elements take up less screen space" />
           <BoundToggle k="appearance.fullPathInTitle" label="Always show full path in window header" />
+          <BoundToggle
+            k="appearance.projectTabsFitNames"
+            label="Size project tabs to their names"
+            hint="Project tabs of a window group no longer share the row equally"
+          />
           <ProjectColorsOption />
         </>
       }
@@ -398,7 +459,9 @@ function UiOptionsGrid() {
             label="Use smaller indents in trees"
             hint="Project, Structure, Commit and other tool window trees indent less per level"
           />
+          <TreeStickyOption />
           <BoundToggle k="appearance.menuIcons" label="Display icons in menu items" />
+          {supportsMnemonics && <BoundToggle k="appearance.menuMnemonics" label="Enable mnemonics in menu" />}
           <BoundToggle
             k="appearance.mainMenuAlt"
             label="Open main menu with a lone Alt press"
@@ -478,6 +541,11 @@ const ANCHOR_OPTIONS: SelectOption<BackgroundImageAnchor>[] = [
   { value: "bottom-left", label: "Bottom left" },
   { value: "bottom", label: "Bottom" },
   { value: "bottom-right", label: "Bottom right" },
+];
+
+const SCOPE_OPTIONS: readonly { value: BackgroundImageValid["scope"]; label: string }[] = [
+  { value: "surfaces", label: "Editor and tool windows" },
+  { value: "window", label: "Entire window" },
 ];
 
 const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"];
@@ -564,6 +632,15 @@ function BackgroundImageRows() {
             aria-label="Anchor"
           />
         </Row>
+        <Row label="Apply to">
+          <Select
+            value={bg.scope}
+            options={SCOPE_OPTIONS}
+            disabled={off}
+            onChange={(scope) => set({ scope })}
+            aria-label="Apply to"
+          />
+        </Row>
       </Indented>
     </>
   );
@@ -594,6 +671,16 @@ function ToolWindowsGrid() {
             k="appearance.rememberToolWindowSizes"
             label="Remember size for each tool window"
             hint="Off, the tool windows of one side share its size"
+          />
+          <BoundToggle
+            k="appearance.toggleToolWindowsOnShortcut"
+            label="Hide open tool windows on shortcut"
+            hint="Off, a shortcut focuses an unfocused tool window before hiding it"
+          />
+          <BoundToggle
+            k="appearance.toolWindowOpenIn"
+            label="Choose where tool windows open"
+            hint="Adds Open In to a stripe button's menu; off, a tool window opens where its button is"
           />
         </>
       }
@@ -1015,6 +1102,12 @@ export const BEHAVIOR_PAGES: PageSpec[] = [
         options: [
           { kind: "toggle", key: "appearance.showMainToolbar", label: "Show main toolbar" },
           { kind: "toggle", key: "appearance.showStatusBar", label: "Show status bar" },
+          {
+            kind: "custom",
+            label: "Show project window tabs",
+            keywords: ["Show open project windows in the sidebar"],
+            component: ProjectWindowToggles,
+          },
           { kind: "select", key: "appearance.navigationBar", label: "Navigation bar", options: NAV_BAR_OPTIONS },
           {
             kind: "custom",
@@ -1031,8 +1124,11 @@ export const BEHAVIOR_PAGES: PageSpec[] = [
               "Project color strength",
               "Drag-and-drop with Alt pressed only",
               "Display icons in menu items",
+              "Enable mnemonics in menu",
               "Use smaller indents in trees",
               "tree indent",
+              "Show sticky folders while scrolling",
+              "Maximum number of folders",
             ],
             component: UiOptionsGrid,
           },
@@ -1067,6 +1163,8 @@ export const BEHAVIOR_PAGES: PageSpec[] = [
               "Show tool window names",
               "Widescreen tool window layout",
               "Remember size for each tool window",
+              "Hide open tool windows on shortcut",
+              "Choose where tool windows open",
               "stripes",
             ],
             component: ToolWindowsGrid,

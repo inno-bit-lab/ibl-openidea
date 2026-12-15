@@ -4,9 +4,17 @@ use crate::{ProfileMode, ProfilePrepared, ProfileSpec, ProfilerInstall};
 use ide_run::RunConfig;
 use ide_run::wrap::{self, program_name};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const ASYNC_PROFILER_HOME: &str = "https://github.com/async-profiler/async-profiler/releases";
+const YAPPI_HOME: &str = "https://github.com/sumerc/yappi";
+const MEMRAY_HOME: &str = "https://github.com/bloomberg/memray";
 const PY_SPY_HOME: &str = "https://github.com/benfred/py-spy";
+/// Starts `-c` code that imports memray without the working directory on `sys.path`: a project's
+/// own `memray.py` or `csv.py` must not stand in for the installed modules.
+pub(crate) const WITHOUT_CWD: &str =
+    "import os, sys; sys.path[:] = [p for p in sys.path if p not in ('', os.getcwd())]; ";
+const PYTHON_LAUNCHER: &str = include_str!("python_profile.py");
 
 fn s(v: &str) -> String {
     v.to_owned()
@@ -38,7 +46,7 @@ fn append_env(config: &mut RunConfig, key: &str, value: &str) {
 
 /// How to run `config` under a profiler. `out` is an existing empty directory for the
 /// profile; `python_profiler` is the `languages.python.profiler` setting. Probes tools:
-/// call from a blocking thread. Allocation modes exist for JVM programs only.
+/// call from a blocking thread. Allocations: JVM and Python programs; live objects: JVM only.
 pub fn prepare(
     root: &Path,
     config: &RunConfig,
@@ -49,7 +57,14 @@ pub fn prepare(
     let dir = wrap::run_dir(root, config);
     let program = program_name(&config.command);
     if mode != ProfileMode::Cpu && program != "java" {
-        return unsupported("Allocation profiling is available for JVM applications.");
+        let py = wrap::python_command(config).filter(|_| mode == ProfileMode::Allocations && config.kind != "native");
+        return match py {
+            Some(py) => memray(config, &dir, out, py),
+            None => unsupported("Allocation profiling is available for JVM and Python programs."),
+        };
+    }
+    if config.kind == "dotnet" {
+        return dotnet(config, out);
     }
     match program.as_str() {
         "node" | "npx" | "tsx" | "ts-node" | "npm" | "pnpm" | "yarn" => node(root, config, out),
@@ -62,6 +77,51 @@ pub fn prepare(
             None => unsupported(format!("No profiler is known for '{}'.", config.name)),
         },
     }
+}
+
+/// Runs a .NET project's built program under `dotnet-trace collect`, which writes a speedscope
+/// file when the program exits or is stopped. The caller resolves the configuration
+/// (`ide_run::dotnet::resolve`) and puts the program into `targetPath` and dotnet-trace into
+/// `dotnetTrace`: `dotnet run` would leave the traced process the SDK, not the program.
+/// The first dotnet-trace with the `dotnet-common` and `dotnet-sampled-thread-time` profiles.
+pub const DOTNET_TRACE_MIN: &str = "9.0.661903";
+
+/// Whether a `dotnet-trace --version` (`10.0.750501+<commit>`) is at least [`DOTNET_TRACE_MIN`].
+pub fn dotnet_trace_supported(version: &str) -> bool {
+    let parts = |v: &str| -> Vec<u64> {
+        v.split(['+', '-']).next().unwrap_or("").split('.').map(|n| n.parse().unwrap_or(0)).collect()
+    };
+    parts(version) >= parts(DOTNET_TRACE_MIN)
+}
+
+fn dotnet(config: &RunConfig, out: &Path) -> ProfilePrepared {
+    let params = &config.extras.params;
+    let (Some(target), Some(trace)) = (params.get("targetPath"), params.get("dotnetTrace")) else {
+        return unsupported("The .NET program to profile was not resolved.");
+    };
+    let program_args = params.get("programArgs").filter(|a| !a.trim().is_empty()).or(params.get("profileArgs"));
+    let mut args = vec![
+        s("collect"),
+        s("--format"),
+        s("Speedscope"),
+        s("--profile"),
+        s("dotnet-common,dotnet-sampled-thread-time"),
+        // Method loads at the verbose level name the methods as they are compiled. Without them
+        // the names come from the rundown at the end, which a program ended by Stop never sends.
+        s("--providers"),
+        s("Microsoft-Windows-DotNETRuntime:0x100003801D:5"),
+        s("-o"),
+        path(&out.join("trace.nettrace")),
+        s("--show-child-io"),
+        s("--"),
+        config.command.clone(),
+        target.clone(),
+    ];
+    args.extend(program_args.map(|a| ide_run::import::split_args(a)).unwrap_or_default());
+    // `shell`: the `.NET Project` type would rebuild these arguments into `dotnet run`.
+    let launch = RunConfig { command: trace.clone(), args, kind: s("shell"), ..config.clone() };
+    let spec = ProfileSpec::Speedscope { file: out.join("trace.speedscope.json").into(), tracer: Some(trace.clone()) };
+    ready("dotnet-trace", launch, spec)
 }
 
 fn node(root: &Path, config: &RunConfig, out: &Path) -> ProfilePrepared {
@@ -95,25 +155,23 @@ fn python(
     let beside =
         Path::new(&py.interpreter[0]).parent().map(|d| d.join(if cfg!(windows) { "py-spy.exe" } else { "py-spy" }));
     let found = beside.filter(|p| p.is_file()).or_else(|| wrap::find_tool("py-spy", config, dir, root));
+    // yappi imported by the interpreter itself: it profiles every thread and coroutine.
+    let yappi = match profiler {
+        "cprofile" | "py-spy" => false,
+        _ => has_yappi(config, dir, &py),
+    };
+    if yappi {
+        return python_launcher(config, dir, out, py, "yappi", "yappi");
+    }
+    if profiler == "yappi" {
+        return missing_python_tool("yappi", YAPPI_HOME, dir, &py);
+    }
     let py_spy = match (profiler, found) {
         ("cprofile", _) => return cprofile(config, dir, out, py),
         ("py-spy", Some(found)) => found,
         // On macOS py-spy samples only as root, which a run from the IDE isn't.
         (_, Some(found)) if !cfg!(target_os = "macos") => found,
-        ("py-spy", None) => {
-            let install = (py.manager.is_none()).then(|| {
-                let mut argv = py.interpreter.clone();
-                argv.extend([s("-m"), s("pip"), s("install"), s("py-spy")]);
-                let (command, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec())).unwrap_or_default();
-                ProfilerInstall { command, args, cwd: Some(dir.to_path_buf().into()) }
-            });
-            return ProfilePrepared::MissingTool {
-                tool: s("py-spy"),
-                message: s("Profiling Python with py-spy needs py-spy."),
-                install,
-                homepage: Some(PY_SPY_HOME.into()),
-            };
-        }
+        ("py-spy", None) => return missing_python_tool("py-spy", PY_SPY_HOME, dir, &py),
         _ => return cprofile(config, dir, out, py),
     };
     let mut args = vec![
@@ -140,17 +198,153 @@ fn python(
     ready("py-spy", launch, spec)
 }
 
-/// `python -m cProfile -o <out>/profile.pstats <script or -m module> …` with the configuration's
-/// own interpreter (`uv run python`, a virtualenv's). cProfile writes the file when the program
-/// ends, also when Stop interrupts it.
+/// Whether the run's interpreter (`uv run python`, a virtualenv's) can import yappi. A probe
+/// that takes longer than `PROBE_SECS` (a project manager syncing its environment) counts as no.
+fn has_yappi(config: &RunConfig, dir: &Path, py: &wrap::PythonCommand) -> bool {
+    const PROBE_SECS: u64 = 20;
+    let Some((command, args)) = py.interpreter.split_first() else { return false };
+    let Ok(mut child) = ide_core::process::prepare_tool(Command::new(command).current_dir(dir).envs(&config.env), None)
+        .args(args)
+        .args(["-c", "import yappi"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(PROBE_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Profiling needs `tool`, which `pip install` puts into the interpreter's environment;
+/// where a project manager (uv, poetry) owns the environment the user adds it there.
+fn missing_python_tool(tool: &str, homepage: &str, dir: &Path, py: &wrap::PythonCommand) -> ProfilePrepared {
+    let install = py.manager.is_none().then(|| {
+        let mut argv = py.interpreter.clone();
+        argv.extend([s("-m"), s("pip"), s("install"), s(tool)]);
+        let (command, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec())).unwrap_or_default();
+        ProfilerInstall { command, args, cwd: Some(dir.to_path_buf().into()) }
+    });
+    ProfilePrepared::MissingTool {
+        tool: s(tool),
+        message: format!("Profiling Python with {tool} needs {tool}."),
+        install,
+        homepage: Some(homepage.into()),
+    }
+}
+
+/// Runs the program with memray tracking its allocations, through the same launcher as cProfile.
+fn memray(config: &RunConfig, dir: &Path, out: &Path, py: wrap::PythonCommand) -> ProfilePrepared {
+    if cfg!(windows) {
+        return unsupported("Python allocation profiling needs memray, which does not run on Windows.");
+    }
+    if py.target.is_empty() {
+        return unsupported("Profiling needs a Python script or module to run.");
+    }
+    if config.extras.target.is_some() {
+        return unsupported("Python allocation profiling runs on this machine only, not on a run target.");
+    }
+    // memray allows one tracker per process, and pytest-memray would start a second one.
+    if py.target.iter().any(|a| a == "--memray") {
+        return unsupported("Remove --memray from the pytest arguments to profile allocations.");
+    }
+    let with =
+        |extra: &[&str]| -> Vec<String> { py.interpreter.iter().cloned().chain(extra.iter().map(|e| s(e))).collect() };
+    if !wrap::probe(&with(&["-E", "-c", &format!("{WITHOUT_CWD}import memray")]), dir, config) {
+        let mut argv = match py.manager.as_deref() {
+            Some("uv") => vec![s("uv"), s("add"), s("--dev"), s("memray")],
+            Some("poetry") => vec![s("poetry"), s("add"), s("--group"), s("dev"), s("memray")],
+            Some("pdm") => vec![s("pdm"), s("add"), s("-d"), s("memray")],
+            _ => with(&["-m", "pip", "install", "memray"]),
+        };
+        let command = argv.remove(0);
+        return ProfilePrepared::MissingTool {
+            tool: s("memray"),
+            message: s("Profiling Python allocations needs memray in the project's interpreter."),
+            install: Some(ProfilerInstall { command, args: argv, cwd: Some(dir.to_path_buf().into()) }),
+            homepage: Some(MEMRAY_HOME.into()),
+        };
+    }
+    // The report is read later by this process, whose PATH may lack `uv` or the interpreter.
+    let search = wrap::search_path_in(config, dir);
+    let mut interpreter = py.interpreter.clone();
+    if let Some(program) = interpreter.first_mut()
+        && Path::new(program.as_str()).components().count() == 1
+        && let Some(found) = ide_core::process::find_executable(program, &search)
+    {
+        *program = path(&found);
+    }
+    let mut env = config.env.clone();
+    env.entry(s("PATH")).or_insert_with(|| search.to_string_lossy().into_owned());
+    let spec =
+        ProfileSpec::Memray { python: interpreter, dir: out.to_path_buf().into(), root: dir.to_path_buf().into(), env };
+    match python_launcher(config, dir, out, py, "memray", "memray") {
+        ProfilePrepared::Ready { profiler, launch, .. } => ProfilePrepared::Ready { profiler, launch, spec },
+        other => other,
+    }
+}
+
+/// Runs the script, module or `-c` code under cProfile with the configuration's own interpreter
+/// (`uv run python`, a virtualenv's) through `python_profile.py`, written to `out`.
+/// `python -m cProfile` would end every run with exit code 0, take no `-c` and not run a
+/// module as `__main__`. The profile is written when the program ends, also when Stop
+/// interrupts it.
 fn cprofile(config: &RunConfig, dir: &Path, out: &Path, py: wrap::PythonCommand) -> ProfilePrepared {
-    let file = out.join("profile.pstats");
+    python_launcher(config, dir, out, py, "cprofile", "cProfile")
+}
+
+fn python_launcher(
+    config: &RunConfig,
+    dir: &Path,
+    out: &Path,
+    py: wrap::PythonCommand,
+    mode: &str,
+    profiler: &str,
+) -> ProfilePrepared {
+    let launcher = out.join("python_profile.py");
+    if let Err(e) = std::fs::write(&launcher, PYTHON_LAUNCHER) {
+        return unsupported(format!("Cannot write {}: {e}", launcher.display()));
+    }
     let mut argv = py.interpreter;
-    argv.extend([s("-m"), s("cProfile"), s("-o"), path(&file)]);
+    argv.extend([path(&launcher), s(mode), path(out)]);
+    let mut launch = config.clone();
+    // Stop on Windows ends the process tree at once; the configuration's stop command
+    // runs first, and the launcher saves the profile when the command opens its pipe.
+    if cfg!(windows) && launch.extras.stop_command.is_none() {
+        let pipe = stop_pipe(out);
+        launch.extras.stop_command = Some(format!("type nul > \"{pipe}\""));
+        argv.extend([s("--stop"), pipe]);
+    }
     argv.extend(py.target);
-    let (command, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec())).unwrap_or_default();
-    let launch = RunConfig { command, args, ..config.clone() };
-    ready("cProfile", launch, ProfileSpec::SnapshotFile { path: file.into(), root: Some(dir.to_path_buf().into()) })
+    (launch.command, launch.args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec())).unwrap_or_default();
+    let spec = ProfileSpec::PythonRun {
+        profiler: s(profiler),
+        dir: out.to_path_buf().into(),
+        root: dir.to_path_buf().into(),
+        thread: None,
+    };
+    ready(profiler, launch, spec)
+}
+
+/// The named pipe a Windows Profile run waits on for Stop, one per profile directory.
+fn stop_pipe(out: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    out.hash(&mut hasher);
+    format!(r"\\.\pipe\openidea-profile-{:016x}", hasher.finish())
 }
 
 /// `libasyncProfiler.{so,dylib}` from `ASYNC_PROFILER_HOME` or next to `asprof` on the search path.
@@ -297,6 +491,19 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn dotnet_trace_needs_the_profiles_of_9_0_661903() {
+        for (version, ok) in [
+            ("10.0.750501+ad724c4b85e7ae775e42f393c6e95a7557a57954", true),
+            ("9.0.661903", true),
+            ("9.0.652701", false),
+            ("8.0.547301+abc", false),
+            ("10.0.0-preview.1", true),
+        ] {
+            assert_eq!(dotnet_trace_supported(version), ok, "{version}");
+        }
+    }
+
     fn cfg(kind: &str, command: &str, args: &[&str]) -> RunConfig {
         RunConfig {
             id: "t".into(),
@@ -376,15 +583,18 @@ mod tests {
         std::fs::write(&python, "").unwrap();
         let mut c = cfg("python", &python, &["-X", "utf8", "main.py", "--fast"]);
         c.env.insert("PATH".into(), dir.path().join("nothing").to_string_lossy().into_owned());
-        let file = dir.path().join("profile.pstats").to_string_lossy().into_owned();
-
         // Nothing installed: cProfile, whatever the platform.
         let (profiler, launch, spec) = python_plan(&c, dir.path(), "auto");
         assert_eq!(profiler, "cProfile");
         assert_eq!(launch.command, python);
-        assert_eq!(launch.args, ["-X", "utf8", "-m", "cProfile", "-o", &file, "main.py", "--fast"]);
-        let root = Some(dir.path().to_path_buf().into());
-        assert_eq!(spec, ProfileSpec::SnapshotFile { path: PathBuf::from(&file).into(), root });
+        assert_eq!(
+            launch.args,
+            [v(&["-X", "utf8"]), launcher_args(dir.path(), "cprofile"), v(&["main.py", "--fast"])].concat()
+        );
+        assert_eq!(std::fs::read_to_string(dir.path().join("python_profile.py")).unwrap(), PYTHON_LAUNCHER);
+        let (out, root) = (dir.path().to_path_buf().into(), dir.path().to_path_buf().into());
+        assert_eq!(spec, ProfileSpec::PythonRun { profiler: "cProfile".into(), dir: out, root, thread: None });
+        assert_eq!(launch.extras.stop_command.is_some(), cfg!(windows));
 
         // py-spy installed: Automatic takes it except on macOS, where it would need root.
         std::fs::write(bin.join(if cfg!(windows) { "py-spy.exe" } else { "py-spy" }), "").unwrap();
@@ -395,20 +605,97 @@ mod tests {
     }
 
     #[test]
+    fn choosing_yappi_without_it_offers_to_install_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("python").to_string_lossy().into_owned();
+        std::fs::write(&python, "").unwrap();
+        let c = cfg("python", &python, &["main.py"]);
+        match prepare(dir.path(), &c, dir.path(), ProfileMode::Cpu, "yappi") {
+            ProfilePrepared::MissingTool { tool, install: Some(i), .. } => {
+                assert_eq!(tool, "yappi");
+                assert_eq!((i.command, i.args), (python, v(&["-m", "pip", "install", "yappi"])));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Under uv the project's manager owns the environment: no pip command.
+        let uv = cfg("python", "uv", &["run", "python", "main.py"]);
+        assert!(matches!(
+            prepare(dir.path(), &uv, dir.path(), ProfileMode::Cpu, "yappi"),
+            ProfilePrepared::MissingTool { install: None, .. }
+        ));
+    }
+
+    #[test]
     fn cprofile_keeps_the_configurations_interpreter() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("profile.pstats").to_string_lossy().into_owned();
         let launch = |c: RunConfig| python_plan(&c, dir.path(), "cprofile").1;
+        let profiled = launcher_args(dir.path(), "cprofile");
 
         let uv = launch(cfg("python", "uv", &["run", "--frozen", "python", "-m", "app.cli", "serve"]));
         assert_eq!(uv.command, "uv");
-        assert_eq!(uv.args, ["run", "--frozen", "python", "-m", "cProfile", "-o", &file, "-m", "app.cli", "serve"]);
+        assert_eq!(
+            uv.args,
+            [v(&["run", "--frozen", "python"]), profiled.clone(), v(&["-m", "app.cli", "serve"])].concat()
+        );
 
         let bin = dir.path().join(".venv/bin");
         std::fs::create_dir_all(&bin).unwrap();
         let pytest = launch(cfg("pytest", &bin.join("pytest").to_string_lossy(), &["tests", "-k", "slow"]));
         assert!(Path::new(&pytest.command).starts_with(&bin), "{}", pytest.command);
-        assert_eq!(pytest.args, ["-m", "cProfile", "-o", &file, "-m", "pytest", "tests", "-k", "slow"]);
+        assert_eq!(pytest.args, [profiled.clone(), v(&["-m", "pytest", "tests", "-k", "slow"])].concat());
+
+        // `-c` code is what runs, not an interpreter option.
+        let code = launch(cfg("python", "python3", &["-u", "-c", "print(1)", "x"]));
+        assert_eq!(code.args, [v(&["-u"]), profiled, v(&["-c", "print(1)", "x"])].concat());
+    }
+
+    #[test]
+    fn python_allocations_use_memray() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = |c: &RunConfig, mode| prepare(dir.path(), c, dir.path(), mode, "auto");
+        let missing = dir.path().join("venv/bin/python").to_string_lossy().into_owned();
+        let c = cfg("python", &missing, &["main.py"]);
+        assert!(matches!(plan(&c, ProfileMode::LiveObjects), ProfilePrepared::Unsupported { .. }));
+        assert!(matches!(
+            plan(&cfg("node", "node", &["a.js"]), ProfileMode::Allocations),
+            ProfilePrepared::Unsupported { .. }
+        ));
+        match plan(&c, ProfileMode::Allocations) {
+            ProfilePrepared::Unsupported { reason } if cfg!(windows) => assert!(reason.contains("Windows"), "{reason}"),
+            // No such interpreter: it cannot import memray, so the notice offers pip.
+            ProfilePrepared::MissingTool { tool, install: Some(i), .. } => {
+                assert_eq!((tool.as_str(), i.command.as_str()), ("memray", missing.as_str()));
+                assert_eq!(i.args, ["-m", "pip", "install", "memray"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        if cfg!(windows) {
+            return;
+        }
+        // A run target, or pytest-memray already tracking: refused before anything is probed.
+        let mut remote = c.clone();
+        remote.extras.target = Some("ssh:prod".into());
+        assert!(matches!(plan(&remote, ProfileMode::Allocations), ProfilePrepared::Unsupported { .. }));
+        let tracked = cfg("pytest", "pytest", &["--memray", "tests"]);
+        assert!(matches!(plan(&tracked, ProfileMode::Allocations), ProfilePrepared::Unsupported { .. }));
+        // No script to run.
+        assert!(matches!(
+            plan(&cfg("python", "python3", &[]), ProfileMode::Allocations),
+            ProfilePrepared::Unsupported { .. }
+        ));
+    }
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| s(a)).collect()
+    }
+
+    /// `python_profile.py <mode> <out> [--stop <pipe>]`, as the launch passes them.
+    fn launcher_args(out: &Path, mode: &str) -> Vec<String> {
+        let mut args = vec![path(&out.join("python_profile.py")), s(mode), path(out)];
+        if cfg!(windows) {
+            args.extend([s("--stop"), stop_pipe(out)]);
+        }
+        args
     }
 
     #[test]

@@ -2,6 +2,7 @@
 import { create } from "zustand";
 import { executeAction, getAction } from "@/platform/actions";
 import {
+  call,
   commands,
   IpcError,
   isCancelled,
@@ -11,7 +12,7 @@ import {
   type RecentProjectGroup,
   type RemoteTarget,
 } from "@/platform/ipc";
-import { openProject, useProject } from "@/platform/project";
+import { closeProject, confirmLeaveProject, openProject, useProject } from "@/platform/project";
 import {
   connectRemote,
   forgetRemote,
@@ -24,7 +25,7 @@ import {
 } from "@/platform/remote";
 import { tx } from "@/platform/i18n";
 import { fuzzyMatch } from "@/ui";
-import { notifications } from "@/workbench/contributions";
+import { maybeEditorService, notifications } from "@/workbench/contributions";
 import { confirm } from "@/workbench/messages";
 import { openRemoteProject, type ProjectWindowOverride } from "@/workbench/projectWindow";
 
@@ -62,7 +63,12 @@ const SAMPLE: RecentProject[] = [
 
 export async function loadRecent() {
   if (!isTauri()) {
-    useRecent.setState({ projects: SAMPLE, loaded: true, home: "/Users/dev", version: "0.1.0-dev" });
+    useRecent.setState({
+      projects: SAMPLE,
+      loaded: true,
+      home: "/Users/dev",
+      version: "0.1.0-dev",
+    });
     return;
   }
   const [projects, groups, info, home] = await Promise.all([
@@ -96,6 +102,7 @@ const REMOTE_KIND_LABEL: Record<RemoteTarget["kind"], string> = {
   ssh: "SSH",
   wsl: "WSL",
   devContainer: "Dev Container",
+  iroh: "P2P",
 };
 
 function remoteDetails(
@@ -162,6 +169,30 @@ async function openRecentNow(
     });
     return false;
   }
+  if (import.meta.env.VITE_OPENIDEA_PHONE) {
+    const { directPhoneProject, forgetPhoneProject, lastPhoneProject, openPhoneProject } =
+      await import("@/phone/project");
+    const direct = directPhoneProject(project.path);
+    if (!direct && lastPhoneProject() === project.path) return true;
+    if (!(await confirmLeaveProject(false))) return false;
+    useRecent.setState({ opening: project.path });
+    try {
+      if (direct) {
+        await closeProject();
+        forgetPhoneProject();
+        return await direct();
+      }
+      const next = await openPhoneProject(project.path);
+      useProject.setState({ project: next, settings: next.settings, lightEdit: false });
+      return true;
+    } catch (e) {
+      maybeEditorService()?.cancelClose?.();
+      notifications().notify({ level: "error", title: tx`Cannot open ${project.name}`, body: failure(e).message });
+      return false;
+    } finally {
+      useRecent.setState({ opening: null });
+    }
+  }
   const remote = await resolveRemoteLocation(project.path);
   if (remote) return openRemote(project, remote, override);
   const current = useProject.getState().project;
@@ -173,10 +204,18 @@ async function openRecentNow(
     return true;
   }
   useRecent.setState({ opening: project.path });
+  let preparedClose = false;
   try {
+    const outcome = await call(commands.windowOpenProject(project.path, false, [], false));
+    if (outcome.kind !== "current") return true;
+    if (current || useProject.getState().lightEdit) {
+      if (!(await confirmLeaveProject())) return false;
+      preparedClose = true;
+    }
     await openProject(project.path);
     return true;
   } catch (e) {
+    if (preparedClose) maybeEditorService()?.cancelClose?.();
     if (isCancelled(e)) return false;
     const error = failure(e);
     const { message } = error;
@@ -271,6 +310,8 @@ export function filterRecent(projects: readonly RecentProject[], query: string, 
   if (!q) return all;
   const byName: RecentMatch[] = [];
   const byPath: RecentMatch[] = [];
+  const byKind: RecentMatch[] = [];
+  const qLower = q.toLowerCase();
   for (const m of all) {
     const name = fuzzyMatch(m.project.name, q);
     if (name) {
@@ -278,9 +319,15 @@ export function filterRecent(projects: readonly RecentProject[], query: string, 
       continue;
     }
     const path = fuzzyMatch(m.displayPath, q);
-    if (path && isCompactMatch(path)) byPath.push({ ...m, pathMatch: path });
+    if (path && isCompactMatch(path)) {
+      byPath.push({ ...m, pathMatch: path });
+      continue;
+    }
+    if (m.remote && m.remote.kindLabel.toLowerCase().includes(qLower)) {
+      byKind.push(m);
+    }
   }
-  return [...byName, ...byPath];
+  return [...byName, ...byPath, ...byKind];
 }
 
 /** Rejects very scattered subsequence matches over long paths (noise). */
@@ -353,8 +400,9 @@ export type RecentRow =
   | { kind: "project"; m: RecentMatch; group: string | null };
 
 /**
- * The rows of the list: without a query, groups first (their projects under the expanded
- * ones, most recent first), then the ungrouped projects; while searching, the matches only.
+ * The rows of the list: without a query, custom groups first (their projects under the expanded
+ * ones, most recent first), then all remaining local and remote projects in recency order.
+ * While searching, the matches only.
  */
 export function recentRows(
   projects: readonly RecentProject[],
@@ -363,15 +411,19 @@ export function recentRows(
   home?: string | null,
 ): RecentRow[] {
   const matches = filterRecent(projects, query, home);
-  if (query.trim() || groupList.length === 0) return matches.map((m) => ({ kind: "project", m, group: null }));
+  if (query.trim()) return matches.map((m) => ({ kind: "project", m, group: null }));
   const rows: RecentRow[] = [];
   const grouped = new Set<string>();
   for (const group of groupList) {
     const members = matches.filter((m) => group.paths.includes(m.project.path));
     members.forEach((m) => grouped.add(m.project.path));
     rows.push({ kind: "group", group, count: members.length });
-    if (group.expanded) rows.push(...members.map((m): RecentRow => ({ kind: "project", m, group: group.name })));
+    if (group.expanded) {
+      rows.push(...members.map((m): RecentRow => ({ kind: "project", m, group: group.name })));
+    }
   }
-  for (const m of matches) if (!grouped.has(m.project.path)) rows.push({ kind: "project", m, group: null });
+  for (const m of matches) {
+    if (!grouped.has(m.project.path)) rows.push({ kind: "project", m, group: null });
+  }
   return rows;
 }

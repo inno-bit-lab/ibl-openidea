@@ -14,6 +14,7 @@ export const changeLane: Extension = gutter({
 });
 
 const MAX_RENDERED = 4000;
+const MIN_MARK_HEIGHT = { line: 3, thin: 2, full: 2 };
 
 /** How far (px) a click may miss a mark on the overview lane. */
 const MARK_TOLERANCE = 6;
@@ -74,6 +75,7 @@ class OverviewLane {
    * press on this strip stays here instead of reaching the text layer as a text drag.
    */
   private thumb: HTMLElement;
+  private lastThumbHeight = -1;
   private endThumbDrag?: () => void;
 
   constructor(private view: EditorView) {
@@ -126,6 +128,7 @@ class OverviewLane {
       read: (view) => {
         this.scheduled = false;
         const laneHeight = this.scroller.clientHeight;
+        const bottomInset = Math.max(0, this.scroller.offsetHeight - laneHeight);
         const len = view.state.doc.length;
         // The document itself, without the scroll-past-end padding that follows the editor height.
         const contentHeight = Math.max(view.lineBlockAt(len).bottom, 1);
@@ -161,9 +164,11 @@ class OverviewLane {
           caret,
           unit,
           laneHeight,
+          bottomInset,
         };
       },
-      write: ({ rows, caret, unit, laneHeight }) => {
+      write: ({ rows, caret, unit, laneHeight, bottomInset }) => {
+        this.dom.style.bottom = `${bottomInset}px`;
         const key =
           rows.map((r) => `${r.top},${r.height},${r.mark.color},${r.mark.kind}`).join("|") +
           `#${caret}${unit}${laneHeight}`;
@@ -172,11 +177,13 @@ class OverviewLane {
         const frag = document.createDocumentFragment();
         for (const r of rows) {
           const el = document.createElement("div");
+          const kind = r.mark.kind ?? "line";
+          const minHeight = `${MIN_MARK_HEIGHT[kind]}px`;
           el.className =
-            r.mark.kind === "thin" || r.mark.kind === "full"
-              ? `cm-openidea-overviewMark cm-openidea-overviewMark-${r.mark.kind}`
-              : "cm-openidea-overviewMark";
-          el.style.top = `${r.top}${unit}`;
+            kind === "line" ? "cm-openidea-overviewMark" : `cm-openidea-overviewMark cm-openidea-overviewMark-${kind}`;
+          // Keep the minimum-height dash visible at the bottom, including during resize.
+          el.style.top = `clamp(0px, ${r.top}${unit}, calc(100% - ${minHeight}))`;
+          el.style.minHeight = minHeight;
           el.style.height = `${r.height}${unit}`;
           el.style.background = r.mark.color;
           el.dataset.pos = String(r.mark.from);
@@ -199,17 +206,39 @@ class OverviewLane {
       key: this.thumb,
       read: () => {
         const s = this.scroller;
+        const bottomInset = Math.max(0, s.offsetHeight - s.clientHeight);
         const thumb = scrollbarThumb(s.scrollTop, s.scrollHeight, s.clientHeight);
         // The lane starts at the top of the editor, the scrollbar at the top of the scroller.
-        const offset = s.getBoundingClientRect().top - this.dom.getBoundingClientRect().top;
+        const scrollerRect = s.getBoundingClientRect();
+        const laneRect = this.dom.getBoundingClientRect();
+        const offset = scrollerRect.top - laneRect.top;
+        const p = this.pointer;
+        const over =
+          !!p &&
+          !!thumb &&
+          !this.endThumbDrag &&
+          p.x >= laneRect.left + 6 &&
+          p.x <= laneRect.right &&
+          p.y - scrollerRect.top >= thumb.top &&
+          p.y - scrollerRect.top <= thumb.bottom;
         // The drawn thumb matches the geometry the drag maps onto, so the pointer keeps its grip.
-        return thumb && { top: thumb.top + offset, height: thumb.bottom - thumb.top };
+        return {
+          thumb: thumb && { top: thumb.top + offset, height: thumb.bottom - thumb.top },
+          over,
+          bottomInset,
+          checkPassThrough: !!p && !this.endThumbDrag,
+        };
       },
-      write: (thumb) => {
+      write: ({ thumb, over, bottomInset, checkPassThrough }) => {
+        this.dom.style.bottom = `${bottomInset}px`;
         this.thumb.style.display = thumb ? "" : "none";
+        if (checkPassThrough) this.dom.classList.toggle("cm-openidea-overview-onThumb", over);
         if (!thumb) return;
-        this.thumb.style.top = `${thumb.top}px`;
-        this.thumb.style.height = `${thumb.height}px`;
+        this.thumb.style.transform = `translateY(${thumb.top}px)`;
+        if (thumb.height !== this.lastThumbHeight) {
+          this.lastThumbHeight = thumb.height;
+          this.thumb.style.height = `${thumb.height}px`;
+        }
       },
     });
   }
@@ -226,7 +255,7 @@ class OverviewLane {
       const s = this.scroller;
       const thumb = scrollbarThumb(s.scrollTop, s.scrollHeight, s.clientHeight);
       const y = p.y - s.getBoundingClientRect().top;
-      over = !!thumb && p.x >= lane.left && p.x <= lane.right && y >= thumb.top && y <= thumb.bottom;
+      over = !!thumb && p.x >= lane.left + 6 && p.x <= lane.right && y >= thumb.top && y <= thumb.bottom;
     }
     this.dom.classList.toggle("cm-openidea-overview-onThumb", over);
   }
@@ -244,7 +273,6 @@ class OverviewLane {
 
   private onScroll = () => {
     this.scheduleThumb();
-    if (this.pointer) this.updateThumbPassThrough();
   };
 
   /** The thumb's own press: drag it, keeping the button state inside the lane. */
@@ -285,6 +313,24 @@ class OverviewLane {
 
   private onMouseDown = (e: MouseEvent) => {
     if (e.button !== 0) return;
+    const lane = this.dom.getBoundingClientRect();
+    const s = this.scroller;
+    const thumb = scrollbarThumb(s.scrollTop, s.scrollHeight, s.clientHeight);
+    // The right side of the lane is the dedicated vertical scrollbar track (#9729):
+    // pressing there either drags the thumb or pages the editor, never jumping to a mark.
+    if (e.clientX >= lane.left + 6) {
+      e.preventDefault();
+      if (!thumb) return;
+      const y = e.clientY - s.getBoundingClientRect().top;
+      if (y >= thumb.top && y <= thumb.bottom) {
+        this.onThumbMouseDown(e);
+      } else if (y < thumb.top) {
+        s.scrollTop -= s.clientHeight;
+      } else {
+        s.scrollTop += s.clientHeight;
+      }
+      return;
+    }
     const marks = [...this.dom.querySelectorAll<HTMLElement>(".cm-openidea-overviewMark")].map((el) => {
       const r = el.getBoundingClientRect();
       return { top: r.top, bottom: r.bottom, pos: Number(el.dataset.pos) };
@@ -292,8 +338,6 @@ class OverviewLane {
     const hit = nearestMark(marks, e.clientY);
     if (!hit) {
       // Above / below the thumb pages the editor, like the native track it replaces.
-      const s = this.scroller;
-      const thumb = scrollbarThumb(s.scrollTop, s.scrollHeight, s.clientHeight);
       e.preventDefault();
       if (!thumb) return;
       const y = e.clientY - s.getBoundingClientRect().top;

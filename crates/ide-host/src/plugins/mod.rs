@@ -16,6 +16,7 @@
 //! projects) and folders linked with `openidea-plugin link` (`links.json`).
 
 mod api;
+pub(crate) use api::net_runtime;
 mod auth;
 mod build_graph;
 pub mod commands;
@@ -23,13 +24,19 @@ pub mod commit;
 mod console_rules;
 mod database;
 mod dependencies;
+pub mod devices;
 pub(crate) mod diagnostics;
-pub mod endpoints;
+pub mod docs;
+mod endpoints;
 mod event_paths;
+mod event_wake;
 mod execution;
 mod external_watch;
 mod files_changed;
+mod git_actions;
 mod hover;
+mod http_secrets;
+mod http_stream;
 mod icon_extensions;
 mod icon_patterns;
 mod icon_settings;
@@ -42,11 +49,13 @@ pub mod intellij;
 mod ipc;
 mod java_agents;
 pub mod language_features;
+mod linked_watch;
 mod market;
 mod mcp;
 pub mod navigation;
 mod network_inbox;
 mod points;
+mod project_view;
 mod providers;
 pub mod remote;
 pub mod remote_host;
@@ -65,6 +74,9 @@ mod websocket;
 
 pub use api::{CredentialSecretStore, FileSecretStore, HostWorkspace, PluginWorkspace, SecretStore};
 pub use build_graph::{BuildGraph, GradleModule};
+pub use docs::{MAX_PLUGIN_DOC, PluginDocs, explain_capabilities, plugin_docs};
+pub use event_wake::EventWake;
+pub(crate) use execution::plugin_run_config_owner;
 pub(crate) use hover::merge as merge_hover;
 pub use icons::{
     MAX_PLUGIN_ICON, map_asset as icon_theme_map_asset, plugin_icon, sanitize_svg, svg_prefix as icon_theme_svg_prefix,
@@ -76,7 +88,7 @@ pub use market::{
 };
 pub use points::{COMMANDS, CommandDecl, register_builtin_points};
 pub use providers::{ProviderKind, set_editor_providers};
-pub(crate) use providers::{editor_plugin_host, editor_providers as editor_providers_for};
+pub(crate) use providers::{RenameEdits, editor_plugin_host, editor_providers as editor_providers_for};
 pub(crate) use semantic_tokens::merge as merge_semantic_tokens;
 pub use theme::{ThemeDef, ThemeKind};
 pub use types::*;
@@ -93,7 +105,7 @@ use ide_plugin::{
     Actor, ActorError, CANCELLED, CallError, HostApi, HostError, Invocation, Limits, PluginEngine, Runtime,
     RuntimeSetup,
 };
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
@@ -128,7 +140,7 @@ struct ThemeRef {
     frame: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 struct Links {
     #[serde(default)]
     paths: Vec<PathBuf>,
@@ -227,14 +239,21 @@ const MAX_DEBOUNCE_WAIT: Duration = Duration::from_secs(5);
 
 struct LoadedPlugin {
     pkg: Package,
+    /// Cache-busting revision segment for `<plugin_id>/<revision>/<entry>` web URLs.
+    web_revision: String,
     /// Read at load so disabled and failed plugins show it too.
     icon: Option<ide_extension::package::PluginIcon>,
+    /// Resolved Overview / What's New docs and their locale variants.
+    docs: PluginDocs,
     /// The manifest failed to parse: `pkg` is a placeholder.
     invalid: bool,
     source: PluginSource,
     /// Project that owns a project plugin.
     dev_root: Option<PathBuf>,
     meta: Mutex<Meta>,
+    /// Serializes starting and stopping this plugin's instance so `runtime`
+    /// stays a leaf lock and never spans Wasm activation or host callbacks.
+    activating: Mutex<()>,
     /// The running instance, on its own thread.
     runtime: Mutex<Option<Arc<Actor>>>,
     /// Event batches handed to the actor and not finished yet.
@@ -374,12 +393,32 @@ pub struct InstallPreview {
 type ProjectPolicy = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 /// (plugin, window) of a batch of workbench events.
 type QueueKey = (String, Option<String>);
+
+/// One posted mode batch per plugin/window. The flag records whether a flush found
+/// more transitions while the actor was busy. Dropping a job also releases its slot.
+type ModeSlots = Arc<Mutex<HashMap<QueueKey, bool>>>;
+
+struct ModeDelivery {
+    slots: ModeSlots,
+    key: QueueKey,
+    wake: Arc<EventWake>,
+}
+
+impl Drop for ModeDelivery {
+    fn drop(&mut self) {
+        if self.slots.lock().remove(&self.key) == Some(true) {
+            self.wake.notify();
+        }
+    }
+}
+
 type PathVar = Arc<dyn Fn() -> Option<OsString> + Send + Sync>;
 
 pub struct PluginHost {
     project_policy: RwLock<ProjectPolicy>,
     engine: PluginEngine,
     plugins_dir: PathBuf,
+    unpacked_packages: Mutex<HashMap<PathBuf, Arc<tempfile::TempDir>>>,
     sink: Arc<dyn PluginEventSink>,
     limits: Limits,
     registry: Arc<ExtensionRegistry>,
@@ -392,6 +431,8 @@ pub struct PluginHost {
     java_agents: Arc<java_agents::JavaAgents>,
     /// `[[contributes.skills]]` of enabled plugins.
     skills: Arc<skills::PluginSkills>,
+    /// `[[contributes.devices]]` of enabled plugins.
+    devices: Arc<devices::Devices>,
     /// `[[contributes.providers]]` of enabled plugins.
     providers: Arc<providers::Providers>,
     navigation: Mutex<navigation::NavigationIndex>,
@@ -408,12 +449,19 @@ pub struct PluginHost {
     shared: Arc<api::Shared>,
     /// Workbench events waiting for delivery: (plugin, window) → batch.
     queues: Mutex<BTreeMap<QueueKey, EventQueue>>,
+    mode_slots: ModeSlots,
     /// Serializes loading / unloading so concurrent windows can't race.
-    lifecycle: Mutex<()>,
+    lifecycle: ReentrantMutex<()>,
+    /// Watches of the linked plugins' folders: their changes reload them.
+    linked_watches: linked_watch::LinkedWatches,
     /// Set once the first [`load_all`](Self::load_all) has finished.
     initial_load: (Mutex<bool>, Condvar),
     /// `on-startup-finished` has fired.
     startup_finished: AtomicBool,
+    /// Language, file and view activation events fired so far (with their project), so a plugin
+    /// installed or synced afterwards (a remote server gets its packages after the window opened
+    /// files) still activates for a Twig file that is already open.
+    fired_activations: Mutex<Vec<(ActivationEvent, Option<PathBuf>)>>,
     /// The theme last announced with `ThemeChanged`.
     announced_theme: Mutex<Option<ActiveTheme>>,
     /// [`PluginLanguages::revision`] last announced with `LanguagesChanged`.
@@ -426,7 +474,7 @@ pub struct PluginHost {
     /// language store's policy (plugin language servers and debug adapters).
     pins: Arc<RwLock<HashMap<(String, String), ProgramPin>>>,
     /// The last marketplace index read: trust root for signatures, revocations.
-    market: RwLock<Option<ide_extension::package::Index>>,
+    market: RwLock<Option<Arc<market::CachedMarketIndex>>>,
     /// The official publisher's keys the index is pinned to (none: as listed).
     official_keys: RwLock<Vec<String>>,
     /// `id@version` of the updates last announced.
@@ -440,8 +488,9 @@ pub struct PluginHost {
     updates: Mutex<HashMap<String, PendingUpdate>>,
 }
 
+#[derive(Clone)]
 struct PendingUpdate {
-    previous: String,
+    previous: install::PreviousPackage,
     grant: Option<ledger::Grant>,
 }
 
@@ -454,6 +503,11 @@ impl PluginHost {
     /// Every plugin's console highlight rules, for windows opening after they were set.
     pub fn console_rules(&self) -> std::collections::BTreeMap<String, Vec<ide_plugin::ConsoleRule>> {
         self.shared.console_rules()
+    }
+
+    /// Every plugin's clickable console link rules, for windows opening after they were set (API 1.21).
+    pub fn console_links(&self) -> std::collections::BTreeMap<String, Vec<ide_plugin::ConsoleLinkRule>> {
+        self.shared.console_links()
     }
 
     /// Creates the host; call [`load_all`](Self::load_all) to load installed plugins.
@@ -482,8 +536,18 @@ impl PluginHost {
         let providers: Arc<providers::Providers> = Arc::default();
         let java_agents: Arc<java_agents::JavaAgents> = Arc::default();
         let skills: Arc<skills::PluginSkills> = Arc::default();
-        register_builtin_points(&registry, &ui, &languages, &run_detectors, &java_agents, &providers, &skills)
-            .map_err(IdeError::internal)?;
+        let devices: Arc<devices::Devices> = Arc::default();
+        register_builtin_points(
+            &registry,
+            &ui,
+            &languages,
+            &run_detectors,
+            &java_agents,
+            &providers,
+            &skills,
+            &devices,
+        )
+        .map_err(IdeError::internal)?;
         let pins: Arc<RwLock<HashMap<(String, String), ProgramPin>>> = Arc::default();
         let policy_pins = pins.clone();
         languages.set_process_policy(Arc::new(move |plugin, cap| {
@@ -499,7 +563,7 @@ impl PluginHost {
             registry.clone(),
         );
         let official_keys = market::built_in_official_keys();
-        let market = RwLock::new(Self::load_market_index(&plugins_dir, &official_keys));
+        let market = RwLock::new(Self::load_market_index(&plugins_dir, &official_keys).map(Arc::new));
         let host = Self {
             market,
             official_keys: RwLock::new(official_keys),
@@ -511,6 +575,7 @@ impl PluginHost {
             engine: PluginEngine::new().map_err(IdeError::internal)?,
             ledger,
             plugins_dir,
+            unpacked_packages: Mutex::default(),
             sink,
             limits,
             registry,
@@ -520,6 +585,7 @@ impl PluginHost {
             run_detectors,
             java_agents,
             skills,
+            devices,
             providers,
             navigation: Mutex::default(),
             endpoints: Mutex::default(),
@@ -530,9 +596,12 @@ impl PluginHost {
             state: Mutex::new(state),
             shared,
             queues: Mutex::default(),
-            lifecycle: Mutex::new(()),
+            mode_slots: Default::default(),
+            lifecycle: ReentrantMutex::new(()),
+            linked_watches: Default::default(),
             initial_load: (Mutex::new(false), Condvar::new()),
             startup_finished: AtomicBool::new(false),
+            fired_activations: Mutex::new(Vec::new()),
             announced_theme: Mutex::new(None),
             announced_languages: AtomicU64::new(0),
             announced_skills: AtomicU64::new(0),
@@ -588,15 +657,21 @@ impl PluginHost {
             meta.error = Some(
                 pending.error.unwrap_or_else(|| "Uninstall incomplete; retry Uninstall to finish cleanup.".into()),
             );
+            let docs = PluginDocs::from_manifest(&manifest);
+            let pkg = Package::new(manifest, dir);
+            let web_revision = web::make_web_revision(&pkg, false);
             self.plugins.write().insert(
                 pending.id,
                 Arc::new(LoadedPlugin {
-                    pkg: Package::new(manifest, dir),
+                    docs,
+                    pkg,
+                    web_revision,
                     icon: None,
                     invalid: false,
                     source: PluginSource::Installed,
                     dev_root: None,
                     meta: Mutex::new(meta),
+                    activating: Mutex::new(()),
                     batches: Arc::default(),
                     runtime: Mutex::new(None),
                 }),
@@ -618,8 +693,9 @@ impl PluginHost {
             }
         }
         for plugin in self.in_start_order(to_start) {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
+        self.watch_linked();
         let (done, cv) = &self.initial_load;
         *done.lock() = true;
         cv.notify_all();
@@ -689,6 +765,16 @@ impl PluginHost {
 
     /// Fires an activation event from the UI (`on-language:rust`, `on-file:…`, `on-view:…`).
     pub fn activation_event(&self, event: &ActivationEvent, project: Option<&Path>) {
+        {
+            let mut fired = self.fired_activations.lock();
+            let entry = (event.clone(), project.map(Path::to_path_buf));
+            if !fired.contains(&entry) {
+                if fired.len() >= MAX_FIRED_ACTIVATIONS {
+                    fired.remove(0);
+                }
+                fired.push(entry);
+            }
+        }
         let targets: Vec<_> = self
             .plugins
             .read()
@@ -735,6 +821,11 @@ impl PluginHost {
             .filter(|(_, p)| p.dev_root.as_deref() == Some(root))
             .map(|(id, _)| id.clone())
             .collect();
+        // Nothing to unload, nothing to announce: `CommandsChanged` makes every window list the
+        // plugins again, and listing restricts an untrusted project again, which looped while idle.
+        if ids.is_empty() {
+            return;
+        }
         for id in ids {
             self.unload(&id);
         }
@@ -799,32 +890,41 @@ impl PluginHost {
             self.reconcile();
             self.changed();
         }
+        self.watch_linked();
     }
 
-    /// Links a development plugin folder (loaded until unlinked; granted by path).
-    pub fn link(&self, dir: &Path) -> IdeResult<PluginInfo> {
-        let dir = dunce::canonicalize(dir)?;
-        Manifest::load(&dir).map_err(IdeError::invalid)?;
-        let mut links = self.links();
-        if !links.paths.contains(&dir) {
-            links.paths.push(dir.clone());
-            self.save_links(&links)?;
-        }
-        self.sync_links();
-        let id = self.plugins.read().values().find(|p| p.dir() == dir).map(|p| p.id().to_owned());
-        self.info_of(&id.ok_or_else(|| IdeError::invalid("the linked plugin's id is already in use"))?)
+    /// Watches the folders of the loaded linked plugins and no others.
+    fn watch_linked(&self) {
+        let dirs = self
+            .plugins
+            .read()
+            .values()
+            .filter(|p| p.source == PluginSource::Linked)
+            .map(|p| p.dir().to_path_buf())
+            .collect();
+        self.linked_watches.sync(&dirs);
     }
 
-    pub fn unlink(&self, id: &str) -> IdeResult<()> {
-        let plugin = self.get(id)?;
-        if plugin.source != PluginSource::Linked {
-            return Err(IdeError::invalid(format!("plugin {id:?} is not linked")));
+    /// Wakes the event pump when a linked plugin changes or an input mode event
+    /// needs prompt delivery through [`flush_events`](Self::flush_events).
+    /// Hold it rather than the host, which the pump must be able to let go of.
+    pub fn event_wake(&self) -> Arc<EventWake> {
+        self.linked_watches.wake()
+    }
+
+    /// Reloads the linked plugins whose files changed. A plugin that no longer loads
+    /// shows its error like after Reload; the next valid write loads it again.
+    fn reload_changed_links(&self) {
+        for dir in self.linked_watches.take_changed() {
+            let id = {
+                let plugins = self.plugins.read();
+                plugins.values().find(|p| p.source == PluginSource::Linked && p.dir() == dir).map(|p| p.id().to_owned())
+            };
+            let Some(id) = id else { continue };
+            if let Err(e) = self.reload(&id) {
+                tracing::info!(plugin = %id, "reload after a file change: {}", e.message);
+            }
         }
-        let mut links = self.links();
-        links.paths.retain(|p| p != plugin.dir());
-        self.save_links(&links)?;
-        self.sync_links();
-        Ok(())
     }
 
     /// Installed and linked plugins plus the project plugins of `project`.
@@ -892,7 +992,7 @@ impl PluginHost {
         self.save_state();
         self.stop(&plugin);
         if enabled {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         } else {
             plugin.meta.lock().status = PluginStatus::Disabled;
         }
@@ -912,7 +1012,7 @@ impl PluginHost {
         self.check_not_uninstalling(&plugin)?;
         let (dir, source, root) = (plugin.dir().to_path_buf(), plugin.source, plugin.dev_root.clone());
         self.unload(id);
-        let new_id = self.load_dir(&dir, source, root);
+        let new_id = self.load_dir_with_reload(&dir, source, root, true);
         self.settle_dependents(&new_id);
         self.changed();
         self.info_of(&new_id)
@@ -920,6 +1020,7 @@ impl PluginHost {
 
     /// Validates a package for the install page: nothing is copied or run.
     pub fn preview_install(&self, src: &Path) -> IdeResult<InstallPreview> {
+        let _preview = self.unpacked_packages.lock().get(src).cloned();
         let (pkg, set) = self.validate_package(src)?;
         if let Some(problem) = self.signature_problem(src) {
             return Err(IdeError::invalid(format!("refusing {}: {problem}", pkg.id())));
@@ -933,14 +1034,12 @@ impl PluginHost {
             .and_then(|_| self.ledger.lock().get(&Subject::Installed(m.id.clone())).cloned())
             .filter(|g| g.confirmed);
         let granted = |c: &Capability| grant.as_ref().is_some_and(|g| g.has(c));
-        let mut capabilities: Vec<CapabilityInfo> =
-            m.capabilities.all().map(|c| CapabilityInfo::new(c, m.capabilities.is_optional(c), granted(c))).collect();
-        for extra in &set.capabilities {
-            if !m.declares(extra) {
-                capabilities.push(CapabilityInfo::new(extra, true, granted(extra)));
-            }
-        }
+        let mut capabilities: Vec<_> = m
+            .capabilities_with_contributions(&set.capabilities)
+            .map(|(c, optional)| CapabilityInfo::new(c, optional, granted(c)))
+            .collect();
         annotate_java_agent_vm_options(&mut capabilities, m);
+        explain_capabilities(&mut capabilities, &pkg);
         capabilities.sort_by(|a, b| b.risk.cmp(&a.risk).then(a.id.cmp(&b.id)));
         let signer_changed = self.signer_changed(&m.id, src);
         let answered = |c: &CapabilityInfo| {
@@ -948,11 +1047,12 @@ impl PluginHost {
         };
         let needs_consent =
             grant.is_none() || publisher.is_none() || signer_changed || !capabilities.iter().all(answered);
+        let docs = plugin_docs(&pkg).unwrap_or_else(|_| PluginDocs::from_manifest(m));
         Ok(InstallPreview {
             id: m.id.clone(),
             name: m.name.clone(),
             version: m.version.clone(),
-            description: m.description.clone(),
+            description: docs.description,
             authors: m.authors.clone(),
             has_code: m.wasm.is_some(),
             capabilities,
@@ -970,6 +1070,7 @@ impl PluginHost {
     /// reference) with the user's `consent`, replacing an installed version
     /// with the same id atomically.
     pub fn install_from_dir(&self, src: &Path, consent: &Consent) -> IdeResult<PluginInfo> {
+        let _preview = self.unpacked_packages.lock().get(src).cloned();
         let _guard = self.lifecycle.lock();
         let (pkg, set) = self.validate_package(src)?;
         let id = pkg.id().to_owned();
@@ -996,7 +1097,7 @@ impl PluginHost {
             )));
         }
         let version = pkg.manifest.version.clone();
-        if let Some(r) = self.market.read().as_ref().and_then(|i| i.revocation(&id, &version)) {
+        if let Some(r) = self.market.read().as_ref().and_then(|cache| cache.index.revocation(&id, &version)) {
             return Err(IdeError::invalid(format!("{id} {version} was revoked: {}", r.reason)));
         }
         let mut files = set.files.clone();
@@ -1011,38 +1112,52 @@ impl PluginHost {
         let subject = Subject::Installed(id.clone());
         let old_grant = self.ledger.lock().get(&subject).cloned();
         self.unload(&id);
-        let previous = if same_dir {
-            std::fs::write(current.as_ref().expect("same dir").join(install::HASH_FILE), &hash)?;
-            None
+        let installed = if same_dir {
+            std::fs::write(current.as_ref().expect("same dir").join(install::HASH_FILE), &hash).map(|()| None)
         } else {
             let version_of = |d: &Path| Manifest::load(d).ok().map(|m| m.version);
-            let previous = install::install_version(src, &root, &version, &files, &hash, version_of)?;
-            market::copy_signature(src, &root.join(&version));
-            previous
+            install::install_version(src, &root, &version, &files, &hash, version_of)
+        };
+        let previous = match installed {
+            Ok(previous) => previous,
+            Err(error) => {
+                tracing::warn!(plugin = %id, %version, path = %root.display(), %error, "plugin installation failed");
+                if let Some(dir) = install::active_dir(&root) {
+                    self.load_dir(&dir, PluginSource::Installed, None);
+                    self.settle_dependents(&id);
+                }
+                self.changed();
+                return Err(error.into());
+            }
         };
         // Consent covers what the install page showed.
         let request = request_for(&subject, &pkg.manifest, &hash, &set.capabilities);
         let dir = install::active_dir(&root).ok_or_else(|| IdeError::internal("the installed version is missing"))?;
+        if !same_dir {
+            let mut updates = self.updates.lock();
+            let pending = updates.remove(&id);
+            if let Some(previous) = previous {
+                let grant = pending.filter(|pending| pending.previous == previous).map_or(old_grant, |p| p.grant);
+                updates.insert(id.clone(), PendingUpdate { previous, grant });
+            }
+        }
+        let has_fallback = self.updates.lock().contains_key(&id);
         self.record_consent(&request, consent, agent_jar_grant(&pkg.manifest, &dir));
-        self.load_dir(&dir, PluginSource::Installed, None);
-        if let Some(previous) = previous {
-            let failed = self
-                .get(&id)
-                .ok()
-                .filter(|p| p.status() == PluginStatus::Failed)
-                .map(|p| p.meta.lock().error.clone().unwrap_or_else(|| "it failed to load".into()));
-            if let Some(reason) = failed {
-                self.roll_back(&id, &previous, &version, old_grant);
+        let (_, to_start) = self.register_dir(&dir, PluginSource::Installed, None);
+        let startup_error = to_start.and_then(|plugin| self.start(&plugin));
+        if has_fallback {
+            let error = startup_error.or_else(|| {
+                let plugin = self.get(&id).ok()?;
+                if plugin.status() != PluginStatus::Failed {
+                    return None;
+                }
+                let reason = plugin.meta.lock().error.clone().unwrap_or_else(|| "it failed to load".into());
+                self.roll_back_failed_update(&plugin, &reason, None)
+            });
+            if let Some(error) = error {
                 self.settle_dependents(&id);
                 self.changed();
-                return Err(IdeError::invalid(format!(
-                    "{} {version} could not start ({reason}); version {previous} was restored",
-                    pkg.manifest.name
-                )));
-            }
-            // Confirmed once the new version's code has started (or right away without code).
-            if pkg.manifest.wasm.is_some() {
-                self.updates.lock().insert(id.clone(), PendingUpdate { previous, grant: old_grant });
+                return Err(error);
             }
         }
         install::prune(&root);
@@ -1053,50 +1168,56 @@ impl PluginHost {
 
     /// Makes `previous` the active version of `id` again and drops `failed`
     /// (its directory, its consent). Called with the plugin unloaded or not.
-    fn roll_back(&self, id: &str, previous: &str, failed: &str, grant: Option<ledger::Grant>) {
-        let ready = match self.get(id) {
+    fn roll_back(&self, id: &str, previous: &install::PreviousPackage, grant: Option<ledger::Grant>) -> IdeResult<()> {
+        match self.get(id) {
             Ok(plugin) => self.check_not_uninstalling(&plugin),
             Err(_) => self.check_uninstall_pending(id),
-        };
-        if ready.is_err() {
-            return;
-        }
+        }?;
         let root = self.plugins_dir.join(id);
+        let dir = install::activate_previous(&root, previous).map_err(|e| {
+            let mut error = IdeError::from(e);
+            error.message = format!("could not roll back {id} to version {}: {}", previous.version, error.message);
+            error
+        })?;
         self.unload(id);
-        if let Err(e) = install::activate_version(&root, previous) {
-            tracing::warn!("plugin {id}: rolling back to {previous}: {e}");
-            return;
-        }
-        if failed != previous {
-            let _ = std::fs::remove_dir_all(root.join(failed));
-        }
+        install::prune(&root);
         {
             let mut ledger = self.ledger.lock();
             ledger.restore(&Subject::Installed(id.to_owned()), grant);
             self.save_ledger(&ledger);
         }
         self.updates.lock().remove(id);
-        if let Some(dir) = install::active_dir(&root) {
-            self.load_dir(&dir, PluginSource::Installed, None);
-        }
+        self.load_dir(&dir, PluginSource::Installed, None);
+        Ok(())
     }
 
     /// An update whose code failed to start: back to the previous version.
-    /// Returns the message for the user when it rolled back.
+    /// Returns the activation error, including the result of attempting rollback.
     fn roll_back_failed_update(
         &self,
         plugin: &Arc<LoadedPlugin>,
         reason: &str,
         client: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<IdeError> {
         let id = plugin.id().to_owned();
-        let pending = self.updates.lock().remove(&id)?;
+        if !self.updates.lock().contains_key(&id) {
+            return None;
+        }
         let version = plugin.manifest().version.clone();
         let name = plugin.manifest().name.clone();
-        // The caller may hold the lifecycle lock (activation during start-up): don't wait for it forever.
-        let _guard = self.lifecycle.try_lock_for(Duration::from_secs(5));
-        self.roll_back(&id, &pending.previous, &version, pending.grant);
-        let message = format!("{name} {version} failed to start ({reason}); version {} was restored", pending.previous);
+        // An eager activation may already hold the lifecycle lock on this thread.
+        let _guard = self.lifecycle.lock();
+        if !self.plugins.read().get(&id).is_some_and(|current| Arc::ptr_eq(current, plugin)) {
+            return Some(IdeError::not_found(format!("no plugin {id:?}")));
+        }
+        let pending = self.updates.lock().get(&id).cloned()?;
+        let failure = format!("{name} {version} failed to start ({reason})");
+        if let Err(mut error) = self.roll_back(&id, &pending.previous, pending.grant) {
+            error.message = format!("{failure}; {}", error.message);
+            self.fail(plugin, &error.message, client);
+            return Some(error);
+        }
+        let message = format!("{failure}; version {} was restored", pending.previous.version);
         self.emit(
             client,
             PluginEvent::Notification {
@@ -1108,10 +1229,10 @@ impl PluginHost {
             },
         );
         self.changed();
-        Some(message)
+        Some(IdeError::unavailable(message))
     }
 
-    /// Settings › Plugins › Roll Back: the version the last update replaced.
+    /// Settings › Plugins › Roll Back: the last confirmed package available for rollback.
     pub fn roll_back_update(&self, id: &str) -> IdeResult<PluginInfo> {
         let _guard = self.lifecycle.lock();
         let plugin = self.get(id)?;
@@ -1120,12 +1241,13 @@ impl PluginHost {
             return Err(IdeError::invalid("only installed plugins have versions to roll back to"));
         }
         let root = self.plugins_dir.join(id);
-        let previous = install::previous_version(&root)
+        let previous = install::previous_package(&root)
             .ok_or_else(|| IdeError::not_found(format!("{id} has no earlier version to roll back to")))?;
-        let current = plugin.manifest().version.clone();
-        // The earlier version's consent: what it declared, as granted now where it overlaps.
-        let grant = self.ledger.lock().get(&Subject::Installed(id.to_owned())).cloned();
-        self.roll_back(id, &previous, &current, grant);
+        // A pending update retains the exact earlier grant. Otherwise use the current overlaps.
+        let pending = self.updates.lock().get(id).filter(|p| p.previous == previous).cloned();
+        let grant =
+            pending.map_or_else(|| self.ledger.lock().get(&Subject::Installed(id.to_owned())).cloned(), |p| p.grant);
+        self.roll_back(id, &previous, grant)?;
         self.changed();
         self.info_of(id)
     }
@@ -1144,7 +1266,7 @@ impl PluginHost {
         self.record_consent(&request, consent, agent_jar_grant(plugin.manifest(), plugin.dir()));
         self.stop(&plugin);
         if !self.state.lock().disabled.contains(id) {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
         // Plugins that need this one follow it: running again, or blocked while it can't run.
         self.settle_dependents(id);
@@ -1166,7 +1288,7 @@ impl PluginHost {
         }
         self.stop(&plugin);
         if !self.state.lock().disabled.contains(id) {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
         // Plugins that need this one follow it: running again, or blocked while it can't run.
         self.settle_dependents(id);
@@ -1213,7 +1335,7 @@ impl PluginHost {
             self.shared.session_setting_hosts.lock().entry(id.to_owned()).or_default().insert(cap.to_string(), host);
         }
         if !self.state.lock().disabled.contains(id) {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
         // Plugins that need this one follow it: running again, or blocked while it can't run.
         self.settle_dependents(id);
@@ -1252,7 +1374,7 @@ impl PluginHost {
         self.shared.session_setting_hosts.lock().get_mut(id).map(|hosts| hosts.remove(&cap.to_string()));
         self.stop(&plugin);
         if !self.state.lock().disabled.contains(id) {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
         // Plugins that need this one follow it: running again, or blocked while it can't run.
         self.settle_dependents(id);
@@ -1299,7 +1421,7 @@ impl PluginHost {
         }
         self.stop(&plugin);
         if !self.state.lock().disabled.contains(id) {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
         // Plugins that need this one follow it: running again, or blocked while it can't run.
         self.settle_dependents(id);
@@ -1372,7 +1494,7 @@ impl PluginHost {
         }
         self.stop(&plugin);
         if !self.state.lock().disabled.contains(id) {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
         // Plugins that need this one follow it: running again, or blocked while it can't run.
         self.settle_dependents(id);
@@ -1410,6 +1532,12 @@ impl PluginHost {
             name: plugin.manifest().name.clone(),
             version: plugin.manifest().version.clone(),
             flat: plugin.dir() == self.plugins_dir.join(id),
+            directory: plugin
+                .dir()
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| name.contains('~'))
+                .map(str::to_owned),
             secrets: secrets.clone(),
             error: None,
         };
@@ -1418,8 +1546,9 @@ impl PluginHost {
             install::remember_uninstall(&self.plugins_dir, &pending, plugin.dir())?;
         }
         // Retain registration for retry, but prevent concurrent on-demand activation.
+        self.shared.block_prompts(id);
         {
-            let _runtime = plugin.runtime.lock();
+            let _activating = plugin.activating.lock();
             let mut meta = plugin.meta.lock();
             meta.uninstalling = true;
             meta.status = PluginStatus::Disabled;
@@ -1800,7 +1929,12 @@ impl PluginHost {
                 client.as_deref(),
                 PluginEvent::ConsentRequested {
                     plugin_id: id.to_owned(),
-                    capabilities: pending.iter().map(|c| CapabilityInfo::new(c, false, false)).collect(),
+                    capabilities: {
+                        let mut caps: Vec<CapabilityInfo> =
+                            pending.iter().map(|c| CapabilityInfo::new(c, false, false)).collect();
+                        explain_capabilities(&mut caps, &plugin.pkg);
+                        caps
+                    },
                 },
             );
             return Err(IdeError::new(
@@ -1932,6 +2066,22 @@ impl PluginHost {
         Arc::new(java_agents::PluginJavaAgents { store: self.java_agents.clone(), pins: self.pins.clone() })
     }
 
+    /// Device providers (`[[contributes.devices]]`) whose programs are granted.
+    pub fn device_providers(&self) -> Vec<devices::DeviceProvider> {
+        devices::DeviceRunner { store: &self.devices, pins: &self.pins }.providers()
+    }
+
+    /// Runs a device provider's list command in `cwd` (blocking, up to [`devices::LIST_TIMEOUT`]).
+    pub fn list_devices(&self, plugin: &str, provider: &str, cwd: Option<&Path>) -> IdeResult<Vec<devices::Device>> {
+        devices::DeviceRunner { store: &self.devices, pins: &self.pins }.list(plugin, provider, cwd)
+    }
+
+    /// Gets a device ready (boots an emulator) and returns the id to run with
+    /// (blocking, up to [`devices::PREPARE_TIMEOUT`]).
+    pub fn prepare_device(&self, plugin: &str, provider: &str, device: &str, cwd: Option<&Path>) -> IdeResult<String> {
+        devices::DeviceRunner { store: &self.devices, pins: &self.pins }.prepare(plugin, provider, device, cwd)
+    }
+
     /// The syntax of plugin languages, for [`ide_language::set_external_syntax`].
     pub fn syntax_provider(self: &Arc<Self>) -> Arc<dyn ide_language::ExternalSyntax> {
         Arc::new(PluginSyntax(Arc::downgrade(self)))
@@ -1996,6 +2146,11 @@ impl PluginHost {
         self.shared.status_snapshot(client)
     }
 
+    /// Active plugin view stripe badges for window `client` (API 1.21).
+    pub fn view_badges_snapshot(&self, client: &str) -> Vec<PluginViewBadge> {
+        self.shared.view_badges_snapshot(client)
+    }
+
     pub fn context_keys(&self, client: Option<&str>) -> Vec<PluginContextKey> {
         self.shared.context_keys(client)
     }
@@ -2021,6 +2176,10 @@ impl PluginHost {
     pub fn project_closed(&self, root: &Path, window: &str) {
         self.shared.close_project_generation(root);
         self.shared.external_watches.remove_project(root);
+        // Timers set for the window's project don't outlive it.
+        for timers in self.shared.timers.lock().values_mut() {
+            timers.retain(|t| t.client.as_deref() != Some(window));
+        }
         self.withdraw_project_run_targets(root);
         self.shared.run_configurations.write().retain(|(_, r), _| r != root);
 
@@ -2187,9 +2346,12 @@ impl PluginHost {
                 .filter(|e| {
                     !matches!(
                         e,
-                        WorkbenchEvent::RunExited(_)
+                        WorkbenchEvent::RunStarted(_)
+                            | WorkbenchEvent::RunOutput(_)
+                            | WorkbenchEvent::RunExited(_)
                             | WorkbenchEvent::TerminalExited(_)
                             | WorkbenchEvent::ContentTabAction(_)
+                            | WorkbenchEvent::AgentLimitsChanged(_)
                     )
                 })
                 .collect(),
@@ -2204,8 +2366,9 @@ impl PluginHost {
             return;
         }
         let subs = self.shared.subscriptions.lock().clone();
-        let plugins = self.plugins.read();
-        let mut queues = self.queues.lock();
+        let plugins: HashMap<String, Arc<LoadedPlugin>> =
+            self.plugins.read().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut accepted = Vec::new();
         for change in changes {
             let Some(p) = plugins.get(&change.plugin) else { continue };
             if self.shared.project_of(&change.client).as_deref() != Some(change.project.as_path())
@@ -2215,14 +2378,43 @@ impl PluginHost {
             }
             let batch =
                 ide_plugin::FilesChanged { project: Some(ide_core::ipc_path::to_ipc(&change.project)), ..change.batch };
-            let queue = queues.entry((change.plugin, Some(change.client))).or_insert_with(|| EventQueue {
+            accepted.push(((change.plugin, Some(change.client)), WorkbenchEvent::WatchedFilesChanged(batch)));
+        }
+        if accepted.is_empty() {
+            return;
+        }
+        let mut queues = self.queues.lock();
+        for (key, event) in accepted {
+            let queue = queues.entry(key).or_insert_with(|| EventQueue {
                 since: now,
                 last_event: now,
                 events: Vec::new(),
                 files_source: None,
             });
             queue.last_event = now;
-            files_changed::append(&mut queue.events, vec![WorkbenchEvent::WatchedFilesChanged(batch)]);
+            files_changed::append(&mut queue.events, vec![event]);
+        }
+    }
+
+    /// Queues the `events.schedule` timers due at `now` for their plugin and window.
+    fn queue_due_timers(&self, now: Instant) {
+        let due = self.shared.take_due_timers(now);
+        if due.is_empty() {
+            return;
+        }
+        let mut queues = self.queues.lock();
+        for (plugin, client, id) in due {
+            if client.as_deref().is_some_and(|c| self.shared.client_closed(c)) {
+                continue;
+            }
+            let queue = queues.entry((plugin, client)).or_insert_with(|| EventQueue {
+                since: now,
+                last_event: now,
+                events: Vec::new(),
+                files_source: None,
+            });
+            queue.last_event = now;
+            queue.events.push(WorkbenchEvent::Timer(id));
         }
     }
 
@@ -2236,15 +2428,14 @@ impl PluginHost {
         events: Vec<WorkbenchEvent>,
         source: Option<files_changed::Source>,
     ) {
+        let mut events = events;
+        files_changed::retain_live(&mut events, source.as_ref());
         if events.is_empty() {
             return;
         }
         let subs = self.shared.subscriptions.lock().clone();
         let plugins: Vec<_> = self.plugins.read().values().cloned().collect();
-        let now = Instant::now();
-        let mut queues = self.queues.lock();
-        let mut events = events;
-        files_changed::retain_live(&mut events, source.as_ref());
+        let mut per_plugin = Vec::new();
         for p in plugins {
             let wanted: Vec<WorkbenchEvent> = events
                 .iter()
@@ -2274,16 +2465,32 @@ impl PluginHost {
                 })
                 .collect();
             let wanted = Self::filter_path_events(&self.shared, &p, client, &wanted, &subs);
+            if !wanted.is_empty() {
+                per_plugin.push((p.id().to_owned(), wanted));
+            }
+        }
+        if per_plugin.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut queues = self.queues.lock();
+        let mut wake = false;
+        for (plugin_id, mut wanted) in per_plugin {
+            files_changed::retain_live(&mut wanted, source.as_ref());
             if wanted.is_empty() {
                 continue;
             }
-            let queue = queues.entry((p.id().to_owned(), client.map(str::to_owned))).or_insert_with(|| EventQueue {
+            let queue = queues.entry((plugin_id, client.map(str::to_owned))).or_insert_with(|| EventQueue {
                 since: now,
                 last_event: now,
                 events: Vec::new(),
                 files_source: None,
             });
-            queue.last_event = now;
+            let modes = wanted.iter().filter(|e| matches!(e, WorkbenchEvent::InputModeChanged(_))).count();
+            wake |= modes > 0;
+            if modes != wanted.len() {
+                queue.last_event = now;
+            }
             if let Some(source) = &source {
                 if !queue.files_source.as_ref().is_some_and(|old| old.same(source)) {
                     queue.events.retain(|e| !matches!(e, WorkbenchEvent::FilesChanged(_)));
@@ -2291,17 +2498,30 @@ impl PluginHost {
                 queue.files_source = Some(source.clone());
             }
             files_changed::append(&mut queue.events, wanted);
-            let excess = queue.events.len().saturating_sub(MAX_QUEUED_EVENTS);
-            let mut remaining = excess;
+            let mut remaining = queue.events.len().saturating_sub(MAX_QUEUED_EVENTS);
+            if remaining == 0 {
+                continue;
+            }
+            // Even when ordinary events fill the queue, the plugin must learn the final mode.
+            let mut modes = queue.events.iter().filter(|e| matches!(e, WorkbenchEvent::InputModeChanged(_))).count();
             queue.events.retain(|event| {
+                if matches!(event, WorkbenchEvent::InputModeChanged(_)) {
+                    modes -= 1;
+                    if modes == 0 {
+                        return true;
+                    }
+                }
                 if remaining > 0
                     && !matches!(
                         event,
                         WorkbenchEvent::FilesChanged(_)
                             | WorkbenchEvent::WatchedFilesChanged(_)
+                            | WorkbenchEvent::RunStarted(_)
                             | WorkbenchEvent::RunExited(_)
                             | WorkbenchEvent::TerminalExited(_)
                             | WorkbenchEvent::ContentTabAction(_)
+                            | WorkbenchEvent::AgentLimitsChanged(_)
+                            | WorkbenchEvent::Timer(_)
                     )
                 {
                     remaining -= 1;
@@ -2311,98 +2531,106 @@ impl PluginHost {
                 }
             });
         }
+        drop(queues);
+        if wake {
+            self.event_wake().notify();
+        }
+    }
+
+    fn start_mode_delivery(&self, key: &QueueKey) -> Option<ModeDelivery> {
+        let mut slots = self.mode_slots.lock();
+        if let Some(waiting) = slots.get_mut(key) {
+            *waiting = true;
+            return None;
+        }
+        slots.insert(key.clone(), false);
+        Some(ModeDelivery { slots: self.mode_slots.clone(), key: key.clone(), wake: self.event_wake() })
     }
 
     /// Delivers queued events: to running plugins right away, to idle ones
     /// (which must be activated) after [`IDLE_BATCH`], so frequent events
-    /// don't keep waking them. Filesystem events are already debounced by
-    /// the watcher and bypass that delay. Call it a few times a second.
+    /// don't keep waking them. Mode changes, timers and already debounced
+    /// filesystem events bypass that delay. Call it a few times a second, and
+    /// whenever [`event_wake`](Self::event_wake) is signalled.
     pub fn flush_events(&self) {
         self.flush_events_at(Instant::now());
     }
 
     #[doc(hidden)]
     pub fn flush_events_at(&self, now: Instant) {
+        self.reload_changed_links();
         self.queue_watched_changes(now);
-        let due: Vec<(QueueKey, EventQueue)> = {
+        self.queue_due_timers(now);
+        let running: BTreeSet<String> = self
+            .plugins
+            .read()
+            .values()
+            .filter(|p| p.runtime.lock().as_ref().is_some_and(|a| a.is_alive()))
+            .map(|p| p.id().to_owned())
+            .collect();
+        let debounces: HashMap<String, Duration> = self
+            .shared
+            .subscriptions
+            .lock()
+            .paths
+            .iter()
+            .filter_map(|(id, p)| Some((id.clone(), p.get("files-changed")?.debounce?)))
+            .collect();
+        let due = {
             let mut queues = self.queues.lock();
-            let plugins = self.plugins.read();
-            let subs = self.shared.subscriptions.lock();
             let mut due = Vec::new();
-            let mut keys_to_remove = Vec::new();
-
-            for (key, q) in queues.iter_mut() {
+            queues.retain(|key, q| {
                 let (id, _client) = key;
-                let running = plugins.get(id).is_some_and(|p| p.runtime.lock().as_ref().is_some_and(|a| a.is_alive()));
                 let has_files = q.events.iter().any(|e| matches!(e, WorkbenchEvent::FilesChanged(_)));
-                let has_scheduled = q.events.iter().any(|e| matches!(e, WorkbenchEvent::Scheduled));
-                // Already debounced by the watcher, like project file changes.
-                let has_watched = q.events.iter().any(|e| matches!(e, WorkbenchEvent::WatchedFilesChanged(_)));
-                let debounce = subs.paths.get(id).and_then(|p| p.get("files-changed")).and_then(|f| f.debounce);
-
-                let (files_due, files_debouncing) = if has_files {
-                    if let Some(debounce) = debounce {
-                        let elapsed = now.saturating_duration_since(q.last_event) >= debounce
-                            || now.saturating_duration_since(q.since) >= MAX_DEBOUNCE_WAIT;
-                        (elapsed, !elapsed)
-                    } else {
-                        (true, false)
-                    }
+                let files_due = has_files
+                    && debounces.get(id).is_none_or(|debounce| {
+                        now.saturating_duration_since(q.last_event) >= *debounce
+                            || now.saturating_duration_since(q.since) >= MAX_DEBOUNCE_WAIT
+                    });
+                let has_mode = q.events.iter().any(|e| matches!(e, WorkbenchEvent::InputModeChanged(_)));
+                let mode = if has_mode { self.start_mode_delivery(key) } else { None };
+                // Keep subsequent transitions ordered in the capped host queue, not in the
+                // actor's unbounded job channel. File deltas have their own deadline.
+                let other_due = if has_mode {
+                    mode.is_some()
                 } else {
-                    (false, false)
-                };
-
-                let other_events_due = (running
-                    || has_watched
-                    || now.saturating_duration_since(q.since) >= IDLE_BATCH
-                    || q.events.len() >= MAX_QUEUED_EVENTS / 2
-                    || has_scheduled)
-                    && q.events.iter().any(|e| !matches!(e, WorkbenchEvent::FilesChanged(_)));
-
-                if files_debouncing {
-                    if other_events_due {
-                        let mut other_events = Vec::new();
-                        q.events.retain(|e| {
-                            if matches!(e, WorkbenchEvent::FilesChanged(_)) {
-                                true
-                            } else {
-                                other_events.push(e.clone());
-                                false
-                            }
-                        });
-                        due.push((
-                            key.clone(),
-                            EventQueue {
-                                since: q.since,
-                                last_event: q.last_event,
-                                events: other_events,
-                                files_source: None,
-                            },
-                        ));
-                    }
-                } else {
-                    let is_due = files_due
-                        || has_watched
-                        || running
+                    files_due
+                        || running.contains(id)
                         || now.saturating_duration_since(q.since) >= IDLE_BATCH
                         || q.events.len() >= MAX_QUEUED_EVENTS / 2
-                        || has_scheduled;
-                    if is_due {
-                        keys_to_remove.push(key.clone());
-                    }
+                        || q.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                WorkbenchEvent::Scheduled
+                                    | WorkbenchEvent::Timer(_)
+                                    | WorkbenchEvent::WatchedFilesChanged(_)
+                            )
+                        })
+                };
+                if !files_due && !other_due {
+                    return true;
                 }
-            }
-
-            for k in keys_to_remove {
-                if let Some(q) = queues.remove(&k) {
-                    due.push((k, q));
+                let events = if !has_files || (files_due && other_due) {
+                    std::mem::take(&mut q.events)
+                } else {
+                    q.events.extract_if(.., |e| matches!(e, WorkbenchEvent::FilesChanged(_)) == files_due).collect()
+                };
+                if !events.is_empty() {
+                    let batch = EventQueue {
+                        since: q.since,
+                        last_event: q.last_event,
+                        events,
+                        files_source: if files_due { q.files_source.take() } else { None },
+                    };
+                    due.push((key.clone(), batch, mode));
                 }
-            }
+                !q.events.is_empty()
+            });
             due
         };
         let mut changed = false;
-        for ((id, client), queue) in due {
-            changed |= self.deliver(&id, client, queue);
+        for ((id, client), queue, mode) in due {
+            changed |= self.deliver(&id, client, queue, mode);
         }
         // Batches that crashed since.
         let plugins: Vec<_> = self.plugins.read().values().cloned().collect();
@@ -2454,12 +2682,34 @@ impl PluginHost {
             .collect()
     }
 
+    /// Whether a running event batch with `running` kinds should be soft-cancelled
+    /// when a new batch with `kinds` is queued.
+    fn should_soft_cancel(running: Option<&BTreeSet<EventKind>>, kinds: &BTreeSet<EventKind>) -> bool {
+        running == Some(kinds)
+            // A mode handler can be saving the prior IME state for the next transition.
+            && !kinds.contains(&EventKind::InputModeChanged)
+            && !kinds.contains(&EventKind::Scheduled)
+            && !kinds.contains(&EventKind::FilesChanged)
+            && !kinds.iter().any(|k| {
+                matches!(
+                    k,
+                    EventKind::RunStarted
+                        | EventKind::RunOutput
+                        | EventKind::RunExited
+                        | EventKind::TerminalExited
+                        | EventKind::ContentTabAction
+                        | EventKind::AgentLimitsChanged
+                        | EventKind::Timer
+                )
+            })
+    }
+
     /// Hands one batch to the plugin's `event-handler.handle` without waiting
     /// for it. A newer batch of the same kinds cooperatively cancels the one
     /// being handled (a save while the previous save is still being checked).
     /// Filesystem deltas must all run: a newer delta cannot replace an older one.
     /// Returns whether the plugin was activated.
-    fn deliver(&self, id: &str, client: Option<String>, mut queue: EventQueue) -> bool {
+    fn deliver(&self, id: &str, client: Option<String>, mut queue: EventQueue, mode: Option<ModeDelivery>) -> bool {
         files_changed::retain_live(&mut queue.events, queue.files_source.as_ref());
         if queue.events.is_empty() {
             return false;
@@ -2472,6 +2722,7 @@ impl PluginHost {
                 id,
                 client.clone(),
                 EventQueue { since: queue.since, last_event: queue.last_event, events: other, files_source: None },
+                mode,
             );
             return self.deliver(
                 id,
@@ -2482,6 +2733,7 @@ impl PluginHost {
                     events: files,
                     files_source: queue.files_source,
                 },
+                None,
             ) | changed;
         }
         let Ok(plugin) = self.get(id) else { return false };
@@ -2501,6 +2753,7 @@ impl PluginHost {
             selected_paths: Vec::new(),
             global_settings: false,
             command_chain: Vec::new(),
+            git_action: None,
         };
         let kinds: BTreeSet<EventKind> = queue.events.iter().map(WorkbenchEvent::kind).collect();
         let filesystem = kinds.contains(&EventKind::FilesChanged);
@@ -2509,13 +2762,7 @@ impl PluginHost {
         let token = Arc::new(());
         {
             let mut batches = plugin.batches.lock();
-            if batches.running.as_ref() == Some(&kinds)
-                && !kinds.contains(&EventKind::Scheduled)
-                && !kinds.contains(&EventKind::FilesChanged)
-                && !kinds.iter().any(|k| {
-                    matches!(k, EventKind::RunExited | EventKind::TerminalExited | EventKind::ContentTabAction)
-                })
-            {
+            if Self::should_soft_cancel(batches.running.as_ref(), &kinds) {
                 actor.cancel_soft();
             }
             if filesystem {
@@ -2559,6 +2806,7 @@ impl PluginHost {
         let shared = self.shared.clone();
         actor.post(
             move |rt| {
+                let _mode = mode;
                 let _ticket = ticket;
                 let mut queue = {
                     let mut batches = start.lock();
@@ -2678,13 +2926,14 @@ impl PluginHost {
     /// Plugin languages for a remote project's server, with the programs each
     /// plugin was granted ([`remote::RemotePluginLanguages::sync`]).
     pub fn remote_languages(&self) -> Vec<remote::RemoteLanguage> {
-        let plugins = self.plugins.read();
+        let subjects: HashMap<String, Subject> =
+            self.plugins.read().iter().map(|(id, p)| (id.clone(), p.subject())).collect();
         let ledger = self.ledger.lock();
         self.languages
             .with_owners()
             .into_iter()
             .map(|(plugin, language)| {
-                let grant = plugins.get(&plugin).and_then(|p| ledger.get(&p.subject()).cloned());
+                let grant = subjects.get(&plugin).and_then(|subject| ledger.get(subject).cloned());
                 let granted = ide_language::plugin_point::required_capabilities(&language)
                     .into_iter()
                     .filter(|cap| grant.as_ref().is_some_and(|g| g.confirmed && g.has(cap)))
@@ -2721,21 +2970,23 @@ impl PluginHost {
                     .filter(|w| !dir.join(w).is_file())
                     .map(|w| format!("{} is missing; build the plugin first", w.display())),
             };
+            let docs = plugin_docs(&pkg).unwrap_or_else(|_| PluginDocs::from_manifest(&m));
+            let mut capabilities: Vec<CapabilityInfo> =
+                m.capabilities.all().map(|c| CapabilityInfo::new(c, m.capabilities.is_optional(c), false)).collect();
+            explain_capabilities(&mut capabilities, &pkg);
             out.push(CatalogPlugin {
                 has_code: m.wasm.is_some(),
-                capabilities: m
-                    .capabilities
-                    .all()
-                    .map(|c| CapabilityInfo::new(c, m.capabilities.is_optional(c), false))
-                    .collect(),
+                capabilities,
                 contributions: counts(&m),
                 id: m.id,
                 name: m.name,
                 version: m.version,
-                description: m.description,
+                description: docs.description,
+                description_locales: docs.description_locales,
                 authors: m.authors,
                 homepage: m.homepage,
-                change_notes: m.change_notes,
+                change_notes: docs.change_notes,
+                change_notes_locales: docs.change_notes_locales,
                 icon: plugin_icon(&pkg).ok().flatten(),
                 path: dir.into(),
                 problem,
@@ -2747,8 +2998,14 @@ impl PluginHost {
 
     /// Deactivates every plugin (also done on drop).
     pub fn shutdown(&self) {
-        let actors: Vec<_> = self.plugins.read().values().filter_map(|p| p.runtime.lock().take()).collect();
-        for id in self.plugins.read().keys() {
+        self.linked_watches.clear();
+        let (ids, actors): (Vec<String>, Vec<_>) = {
+            let plugins = self.plugins.read();
+            let ids = plugins.keys().cloned().collect();
+            let actors = plugins.values().filter_map(|p| p.runtime.lock().take()).collect();
+            (ids, actors)
+        };
+        for id in &ids {
             self.shared.block_prompts(id);
             self.stop_web_ptys(id);
         }
@@ -2839,15 +3096,16 @@ impl PluginHost {
         self.plugins.read().values().any(|p| p.dir() == dir)
     }
 
-    /// Validates the manifest's icon and every declaration of `pkg`; the
-    /// icon files join the package files the declarations reference.
+    /// Validates the manifest's icon, docs and every declaration of `pkg`; the
+    /// icon and doc files join the package files the declarations reference.
     fn prepare(&self, pkg: &Package) -> Result<ide_extension::PreparedSet, String> {
         plugin_icon(pkg)?;
+        let docs = plugin_docs(pkg)?;
         let mut set = self.registry.prepare(pkg)?;
         check_setting_grants(pkg)?;
-        for icon in [&pkg.manifest.icon, &pkg.manifest.icon_dark].into_iter().flatten() {
-            if !set.files.contains(icon) {
-                set.files.push(icon.clone());
+        for file in [&pkg.manifest.icon, &pkg.manifest.icon_dark].into_iter().flatten().chain(&docs.files) {
+            if !set.files.contains(file) {
+                set.files.push(file.clone());
             }
         }
         Ok(set)
@@ -2875,9 +3133,19 @@ impl PluginHost {
 
     /// Loads one package and starts it unless disabled. Returns the plugin id.
     fn load_dir(&self, dir: &Path, source: PluginSource, dev_root: Option<PathBuf>) -> String {
-        let (id, to_start) = self.register_dir(dir, source, dev_root);
+        self.load_dir_with_reload(dir, source, dev_root, false)
+    }
+
+    fn load_dir_with_reload(
+        &self,
+        dir: &Path,
+        source: PluginSource,
+        dev_root: Option<PathBuf>,
+        reloaded: bool,
+    ) -> String {
+        let (id, to_start) = self.register_dir_with_reload(dir, source, dev_root, reloaded);
         if let Some(plugin) = to_start {
-            self.start(&plugin);
+            let _ = self.start(&plugin);
         }
         id
     }
@@ -2889,6 +3157,16 @@ impl PluginHost {
         dir: &Path,
         source: PluginSource,
         dev_root: Option<PathBuf>,
+    ) -> (String, Option<Arc<LoadedPlugin>>) {
+        self.register_dir_with_reload(dir, source, dev_root, false)
+    }
+
+    fn register_dir_with_reload(
+        &self,
+        dir: &Path,
+        source: PluginSource,
+        dev_root: Option<PathBuf>,
+        reloaded: bool,
     ) -> (String, Option<Arc<LoadedPlugin>>) {
         let (manifest, error) = match Manifest::load(dir) {
             Ok(m) => (m, None),
@@ -2914,27 +3192,44 @@ impl PluginHost {
             // Installed copies don't change: their validated UI declarations are indexed.
             pkg = pkg.with_digest(digest.trim());
         }
+        let web_revision = web::make_web_revision(&pkg, reloaded);
+        let docs = plugin_docs(&pkg).unwrap_or_else(|_| PluginDocs::from_manifest(&pkg.manifest));
         let plugin = Arc::new(LoadedPlugin {
             icon: plugin_icon(&pkg).ok().flatten(),
+            docs,
             pkg,
+            web_revision,
             invalid,
             source,
             dev_root,
             meta: Mutex::new(Meta::new()),
+            activating: Mutex::new(()),
             batches: Arc::default(),
             runtime: Mutex::new(None),
         });
         {
             let mut plugins = self.plugins.write();
             if let Some(existing) = plugins.get(&id) {
-                tracing::warn!(
-                    "plugin {id:?} at {} ignored: already loaded from {}",
-                    dir.display(),
-                    existing.dir().display()
-                );
+                // Every rescan meets the same duplicate again: say it once per directory, not on each scan.
+                static WARNED: std::sync::LazyLock<Mutex<std::collections::HashSet<(String, PathBuf)>>> =
+                    std::sync::LazyLock::new(Default::default);
+                if WARNED.lock().insert((id.clone(), dir.to_path_buf())) {
+                    tracing::warn!(
+                        "plugin {id:?} at {} ignored: already loaded from {}",
+                        dir.display(),
+                        existing.dir().display()
+                    );
+                }
                 return (id, None);
             }
             plugins.insert(id.clone(), plugin.clone());
+        }
+        if source == PluginSource::Installed
+            && install::awaiting_start(dir).unwrap_or(false)
+            && let Some(previous) = install::previous_package(&self.plugins_dir.join(&id))
+        {
+            let grant = self.ledger.lock().get(&plugin.subject()).cloned();
+            self.updates.lock().entry(id.clone()).or_insert(PendingUpdate { previous, grant });
         }
         if let Some(e) = error {
             tracing::warn!("plugin {}: {e}", dir.display());
@@ -2964,22 +3259,24 @@ impl PluginHost {
 
     /// Validates, checks grants and commits the contributions; activates code
     /// whose activation event already fired.
-    fn start(&self, plugin: &Arc<LoadedPlugin>) {
+    fn start(&self, plugin: &Arc<LoadedPlugin>) -> Option<IdeError> {
         if let Err(e) = self.check_not_uninstalling(plugin) {
             if !plugin.meta.lock().uninstalling {
                 self.set_failed(plugin, e.message);
             }
-            return;
+            return None;
         }
         if let Some(reason) = self.blocked_reason(plugin) {
-            return self.set_blocked(plugin, &reason);
+            self.set_blocked(plugin, &reason);
+            return None;
         }
         self.registry.dispose_plugin(plugin.id());
         self.clear_provider_diagnostics(plugin.id());
         if plugin.source == PluginSource::Installed
             && let Some(reason) = self.revoked_reason(plugin.id(), &plugin.manifest().version, plugin.dir())
         {
-            return self.set_failed(plugin, format!("revoked: {reason}"));
+            self.set_failed(plugin, format!("revoked: {reason}"));
+            return None;
         }
         if plugin.source == PluginSource::Installed {
             let publisher = self.verified_publisher(plugin.dir());
@@ -2987,7 +3284,10 @@ impl PluginHost {
         }
         let set = match self.prepare(&plugin.pkg) {
             Ok(set) => set,
-            Err(e) => return self.set_failed(plugin, e),
+            Err(e) => {
+                self.set_failed(plugin, e);
+                return None;
+            }
         };
         let hash = self.package_hash_of(plugin);
         let request = request_for(&plugin.subject(), plugin.manifest(), &hash, &set.capabilities);
@@ -3010,11 +3310,12 @@ impl PluginHost {
                 meta.status = PluginStatus::NeedsConsent;
                 meta.pending = new;
                 meta.granted.clear();
-                return;
+                return None;
             }
         };
         if let Err(e) = self.registry.commit(set) {
-            return self.set_failed(plugin, e);
+            self.set_failed(plugin, e);
+            return None;
         }
         // Setting-derived network grants materialize their approved host while
         // the setting holds it: `net:setting:server` acts as `net:<host>`, so
@@ -3029,115 +3330,153 @@ impl PluginHost {
                 }
             }
         }
+        if plugin.manifest().wasm.is_none() {
+            self.confirm_install(plugin);
+        }
         {
             let mut meta = plugin.meta.lock();
             meta.granted = granted;
             meta.pending = pending;
             meta.status = if plugin.manifest().wasm.is_some() { PluginStatus::Inactive } else { PluginStatus::Static };
         }
-        let eager = plugin.manifest().activation.contains(&ActivationEvent::StartupFinished)
-            && self.startup_finished.load(Ordering::Acquire);
-        if eager {
-            let _ = self.ensure_active(plugin, None);
+        let eager = (plugin.manifest().activation.contains(&ActivationEvent::StartupFinished)
+            && self.startup_finished.load(Ordering::Acquire))
+            || self.fired_activations.lock().iter().any(|(event, project)| {
+                (plugin.dev_root.is_none() || plugin.dev_root == *project)
+                    && plugin.manifest().activation.iter().any(|a| activation_matches(a, event))
+            });
+        if eager && plugin.manifest().wasm.is_some() {
+            return self.ensure_active(plugin, None).err();
+        }
+        None
+    }
+
+    fn confirm_install(&self, plugin: &LoadedPlugin) {
+        if plugin.source == PluginSource::Installed {
+            match install::confirm_start(plugin.dir()) {
+                Ok(()) => {
+                    self.updates.lock().remove(plugin.id());
+                }
+                Err(error) => tracing::warn!(plugin = %plugin.id(), %error, "cannot confirm plugin startup"),
+            }
         }
     }
 
     /// The plugin's running instance, instantiating and activating its code
     /// first if needed. Returns whether it was activated now.
     fn ensure_active(&self, plugin: &Arc<LoadedPlugin>, client: Option<&str>) -> IdeResult<(Arc<Actor>, bool)> {
-        let mut runtime = plugin.runtime.lock();
-        self.check_not_uninstalling(plugin)?;
-        if let Some(actor) = runtime.as_ref() {
-            if actor.is_alive() {
-                return Ok((actor.clone(), false));
-            }
-            // Crashed while nobody was waiting for it.
-            let actor = actor.clone();
-            drop(runtime);
-            self.reap(plugin, &actor, client);
-            runtime = plugin.runtime.lock();
-            if let Some(actor) = runtime.as_ref().filter(|a| a.is_alive()) {
-                return Ok((actor.clone(), false));
-            }
-        }
-        if plugin.status() != PluginStatus::Inactive {
-            return Err(IdeError::unavailable(format!("plugin {:?} cannot be activated", plugin.id())));
-        }
-        if let Some(wait) = plugin.meta.lock().retry_at.map(|at| at.saturating_duration_since(Instant::now()))
-            && !wait.is_zero()
-        {
-            return Err(IdeError::unavailable(format!(
-                "plugin {:?} crashed and restarts in {:.1}s",
-                plugin.id(),
-                wait.as_secs_f64()
-            )));
-        }
-        let Some(wasm) = plugin.manifest().wasm.clone() else {
-            return Err(IdeError::unavailable(format!("plugin {:?} has no code", plugin.id())));
-        };
-        let started = Instant::now();
-        let granted = plugin.meta.lock().granted.clone();
-        let api: Arc<dyn HostApi> = Arc::new(api::PluginApi { pkg: plugin.pkg.clone(), shared: self.shared.clone() });
-        let setup = RuntimeSetup {
-            plugin_id: plugin.id().to_owned(),
-            version: plugin.manifest().version.clone(),
-            granted,
-            subject: plugin.subject(),
-            host: api,
-            limits: self.limits,
-        };
-        let instance = self
-            .engine
-            .compile_cached(&plugin.dir().join(wasm), &self.component_cache())
-            .and_then(|component| Runtime::instantiate(&self.engine, &component, setup));
-        let mut rt = match instance {
-            Ok(rt) => rt,
-            Err(e) => {
-                drop(runtime);
-                if let Some(message) = self.roll_back_failed_update(plugin, &e, client) {
-                    return Err(IdeError::unavailable(message));
+        for _ in 0..2 {
+            self.check_not_uninstalling(plugin)?;
+            let current = plugin.runtime.lock().clone();
+            if let Some(actor) = current {
+                if actor.is_alive() {
+                    return Ok((actor, false));
                 }
-                self.fail(plugin, &e, client);
+                // Crashed while nobody was waiting for it.
+                self.reap(plugin, &actor, client);
+            }
+            let activating = plugin.activating.lock();
+            self.check_not_uninstalling(plugin)?;
+            if !self.plugins.read().get(plugin.id()).is_some_and(|p| Arc::ptr_eq(p, plugin)) {
+                return Err(IdeError::not_found(format!("no plugin {:?}", plugin.id())));
+            }
+            let current = plugin.runtime.lock().clone();
+            if let Some(actor) = current {
+                if actor.is_alive() {
+                    return Ok((actor, false));
+                }
+                drop(activating);
+                self.reap(plugin, &actor, client);
+                continue;
+            }
+            if plugin.status() != PluginStatus::Inactive {
+                return Err(IdeError::unavailable(format!("plugin {:?} cannot be activated", plugin.id())));
+            }
+            if let Some(wait) = plugin.meta.lock().retry_at.map(|at| at.saturating_duration_since(Instant::now()))
+                && !wait.is_zero()
+            {
+                return Err(IdeError::unavailable(format!(
+                    "plugin {:?} crashed and restarts in {:.1}s",
+                    plugin.id(),
+                    wait.as_secs_f64()
+                )));
+            }
+            let Some(wasm) = plugin.manifest().wasm.clone() else {
+                return Err(IdeError::unavailable(format!("plugin {:?} has no code", plugin.id())));
+            };
+            let started = Instant::now();
+            let granted = plugin.meta.lock().granted.clone();
+            let api: Arc<dyn HostApi> =
+                Arc::new(api::PluginApi { pkg: plugin.pkg.clone(), shared: self.shared.clone() });
+            let setup = RuntimeSetup {
+                plugin_id: plugin.id().to_owned(),
+                version: plugin.manifest().version.clone(),
+                granted,
+                subject: plugin.subject(),
+                host: api,
+                limits: self.limits,
+            };
+            let instance = self
+                .engine
+                .compile_cached(&plugin.dir().join(wasm), &self.component_cache())
+                .and_then(|component| Runtime::instantiate(&self.engine, &component, setup));
+            let mut rt = match instance {
+                Ok(rt) => rt,
+                Err(e) => {
+                    drop(activating);
+                    if let Some(error) = self.roll_back_failed_update(plugin, &e, client) {
+                        return Err(error);
+                    }
+                    self.fail(plugin, &e, client);
+                    return Err(IdeError::internal(format!("plugin {:?} {e}", plugin.id())));
+                }
+            };
+            plugin.meta.lock().has_run_target_validation = rt.has_run_target_validation();
+            let crash = match rt.activate() {
+                Ok(_) => None,
+                Err(CallError::Trap(e)) => Some(format!("activation {e}")),
+                Err(CallError::Guest(e)) => {
+                    drop(activating);
+                    let e = format!("activation failed: {e}");
+                    if let Some(error) = self.roll_back_failed_update(plugin, &e, client) {
+                        return Err(error);
+                    }
+                    self.fail(plugin, &e, client);
+                    return Err(IdeError::internal(format!("plugin {:?} {e}", plugin.id())));
+                }
+            };
+            if let Some(e) = crash {
+                drop(activating);
+                if let Some(error) = self.roll_back_failed_update(plugin, &e, client) {
+                    return Err(error);
+                }
+                self.crashed(plugin, &e, client);
                 return Err(IdeError::internal(format!("plugin {:?} {e}", plugin.id())));
             }
-        };
-        plugin.meta.lock().has_run_target_validation = rt.has_run_target_validation();
-        let crash = match rt.activate() {
-            Ok(_) => None,
-            Err(CallError::Trap(e)) => Some(format!("activation {e}")),
-            Err(CallError::Guest(e)) => {
-                drop(runtime);
-                let e = format!("activation failed: {e}");
-                if let Some(message) = self.roll_back_failed_update(plugin, &e, client) {
-                    return Err(IdeError::unavailable(message));
+            let has_syntax = rt.has_syntax();
+            let actor = match Actor::spawn(plugin.id(), rt) {
+                Ok(a) => Arc::new(a),
+                Err(e) => {
+                    drop(activating);
+                    let e = e.to_string();
+                    if let Some(error) = self.roll_back_failed_update(plugin, &e, client) {
+                        return Err(error);
+                    }
+                    self.fail(plugin, &e, client);
+                    return Err(IdeError::internal(format!("plugin {:?}: {e}", plugin.id())));
                 }
-                self.fail(plugin, &e, client);
-                return Err(IdeError::internal(format!("plugin {:?} {e}", plugin.id())));
-            }
-        };
-        if let Some(e) = crash {
-            drop(runtime);
-            if let Some(message) = self.roll_back_failed_update(plugin, &e, client) {
-                return Err(IdeError::unavailable(message));
-            }
-            self.crashed(plugin, &e, client);
-            return Err(IdeError::internal(format!("plugin {:?} {e}", plugin.id())));
+            };
+            self.confirm_install(plugin);
+            *plugin.runtime.lock() = Some(actor.clone());
+            self.shared.allow_prompts(plugin.id());
+            let mut meta = plugin.meta.lock();
+            meta.status = PluginStatus::Active;
+            meta.has_syntax = has_syntax;
+            meta.stats.activations += 1;
+            meta.stats.activation_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok((actor, true));
         }
-        // An update's first start: confirmed.
-        self.updates.lock().remove(plugin.id());
-        let has_syntax = rt.has_syntax();
-        let actor = match Actor::spawn(plugin.id(), rt) {
-            Ok(a) => Arc::new(a),
-            Err(e) => return Err(IdeError::internal(format!("plugin {:?}: {e}", plugin.id()))),
-        };
-        *runtime = Some(actor.clone());
-        self.shared.allow_prompts(plugin.id());
-        let mut meta = plugin.meta.lock();
-        meta.status = PluginStatus::Active;
-        meta.has_syntax = has_syntax;
-        meta.stats.activations += 1;
-        meta.stats.activation_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok((actor, true))
+        Err(IdeError::unavailable(format!("plugin {:?} stopped while activating; try again", plugin.id())))
     }
 
     fn record_call(&self, plugin: &LoadedPlugin, elapsed: Duration, ok: bool, healthy: bool) {
@@ -3213,6 +3552,9 @@ impl PluginHost {
 
     /// Ends an idle instance; the plugin activates again on its next event.
     fn reclaim(&self, plugin: &LoadedPlugin, actor: &Arc<Actor>) -> bool {
+        let Some(_activating) = plugin.activating.try_lock() else {
+            return false;
+        };
         {
             let mut runtime = plugin.runtime.lock();
             if !runtime.as_ref().is_some_and(|r| Arc::ptr_eq(r, actor)) || actor.is_busy() {
@@ -3238,7 +3580,17 @@ impl PluginHost {
         self.clear_plugin_endpoints(plugin.id());
         // A call waiting on the user would keep the join below waiting.
         self.shared.block_prompts(plugin.id());
-        if let Some(actor) = plugin.runtime.lock().take() {
+        let actor = {
+            let _activating = plugin.activating.lock();
+            self.shared.block_prompts(plugin.id());
+            let mut meta = plugin.meta.lock();
+            if matches!(meta.status, PluginStatus::Active | PluginStatus::Inactive) {
+                meta.status = PluginStatus::Disabled;
+            }
+            drop(meta);
+            plugin.runtime.lock().take()
+        };
+        if let Some(actor) = actor {
             actor.stop(true);
         }
         self.registry.dispose_plugin(plugin.id());
@@ -3382,12 +3734,6 @@ impl PluginHost {
             .unwrap_or_default()
     }
 
-    fn save_links(&self, links: &Links) -> IdeResult<()> {
-        let json = serde_json::to_string_pretty(links).map_err(|e| IdeError::internal(e.to_string()))?;
-        std::fs::write(self.plugins_dir.join(LINKS_FILE), json)?;
-        Ok(())
-    }
-
     /// The installed package's recorded hash; development plugins are granted by path.
     fn package_hash_of(&self, plugin: &LoadedPlugin) -> String {
         if plugin.source != PluginSource::Installed {
@@ -3466,17 +3812,27 @@ impl PluginHost {
         let m = p.manifest();
         // The ledger before a plugin's `meta`, as everywhere (`refresh_pins` holds the
         // ledger and locks each plugin's): the other order deadlocks.
+        // `meta` is copied out and released at once: the net settings and the Java
+        // agent below lock the ledger again.
         let grant = self.ledger.lock().get(&p.subject()).cloned();
-        let meta = p.meta.lock();
+        let (declared_extra, status, error, warnings, stats, publisher) = {
+            let meta = p.meta.lock();
+            (
+                meta.declared_extra.clone(),
+                meta.status,
+                meta.error.clone(),
+                meta.warnings.clone(),
+                PluginStats { p95_call_ms: meta.p95(), ..meta.stats },
+                meta.publisher.clone(),
+            )
+        };
         let granted = |c: &Capability| grant.as_ref().is_some_and(|g| g.confirmed && g.has(c));
-        let mut capabilities: Vec<CapabilityInfo> =
-            m.capabilities.all().map(|c| CapabilityInfo::new(c, m.capabilities.is_optional(c), granted(c))).collect();
-        for extra in &meta.declared_extra {
-            if !m.declares(extra) {
-                capabilities.push(CapabilityInfo::new(extra, true, granted(extra)));
-            }
-        }
+        let mut capabilities: Vec<_> = m
+            .capabilities_with_contributions(&declared_extra)
+            .map(|(c, optional)| CapabilityInfo::new(c, optional, granted(c)))
+            .collect();
         annotate_java_agent_vm_options(&mut capabilities, m);
+        explain_capabilities(&mut capabilities, &p.pkg);
         // Hosts remembered through `net:ask` are grants of their own: listed
         // separately so the user can revoke them one by one.
         let net_hosts = grant
@@ -3503,10 +3859,12 @@ impl PluginHost {
             id: m.id.clone(),
             name: m.name.clone(),
             version: m.version.clone(),
-            description: m.description.clone(),
+            description: p.docs.description.clone(),
+            description_locales: p.docs.description_locales.clone(),
             authors: m.authors.clone(),
             homepage: m.homepage.clone(),
-            change_notes: m.change_notes.clone(),
+            change_notes: p.docs.change_notes.clone(),
+            change_notes_locales: p.docs.change_notes_locales.clone(),
             icon: p.icon.clone(),
             java_agent: self.java_agents.for_plugin(&m.id).map(|agent| {
                 let pin = self
@@ -3534,17 +3892,17 @@ impl PluginHost {
             source: p.source,
             path: p.dir().to_path_buf().into(),
             enabled: !self.state.lock().disabled.contains(&m.id),
-            status: meta.status,
-            error: meta.error.clone(),
+            status,
+            error,
             has_code: m.wasm.is_some(),
             capabilities,
             net_hosts,
             net_settings,
             contributions: self.registry.contributions(&m.id),
             activation: m.activation.iter().map(ToString::to_string).collect(),
-            warnings: meta.warnings.clone(),
-            stats: PluginStats { p95_call_ms: meta.p95(), ..meta.stats },
-            publisher: meta.publisher.clone(),
+            warnings,
+            stats,
+            publisher,
             previous_version: (p.source == PluginSource::Installed)
                 .then(|| install::previous_version(&self.plugins_dir.join(&m.id)))
                 .flatten(),
@@ -3636,6 +3994,9 @@ fn counts(m: &Manifest) -> Vec<ContributionCount> {
     m.declaration_counts().into_iter().map(|(point, count)| ContributionCount { point, count }).collect()
 }
 
+/// How many fired activation events [`PluginHost::activation_event`] remembers (oldest dropped first).
+const MAX_FIRED_ACTIVATIONS: usize = 512;
+
 fn activation_matches(declared: &ActivationEvent, fired: &ActivationEvent) -> bool {
     match (declared, fired) {
         (ActivationEvent::Language(a), ActivationEvent::Language(b)) => a == b || a == "*",
@@ -3692,10 +4053,12 @@ fn placeholder_manifest(dir: &Path) -> Manifest {
         name,
         version: "0.0.0".into(),
         description: String::new(),
+        description_file: None,
         authors: Vec::new(),
         homepage: None,
         license: None,
         change_notes: None,
+        change_notes_file: None,
         declared_categories: Vec::new(),
         icon: None,
         icon_dark: None,
@@ -3834,6 +4197,151 @@ mod tests {
         }
     }
 
+    struct TestWorkspace(PathBuf);
+    impl PluginWorkspace for TestWorkspace {
+        fn projects(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn buffer_text(&self, _: &Path) -> Option<String> {
+            None
+        }
+        fn document(&self, _: &Path) -> Option<(u64, String)> {
+            None
+        }
+        fn apply_edits(&self, _: &Path, _: u64, _: &[ide_core::TextEdit], _: bool) -> Result<u64, HostError> {
+            Err(HostError::Failed("unused".into()))
+        }
+        fn trusted(&self, _: &Path) -> bool {
+            true
+        }
+        fn project_of(&self, _: &str) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+        fn publish_diagnostics(&self, _: &str, _: &Path, _: Vec<ide_core::Diagnostic>) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    fn input_host(root: &Path) -> PluginHost {
+        let host = PluginHost::new(root.join("plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default()).unwrap();
+        host.set_workspace(Some(Arc::new(TestWorkspace(root.to_owned()))));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/api14");
+        host.install_from_dir(&fixture, &Consent::all()).unwrap();
+        host
+    }
+
+    fn input_mode(mode: &str) -> WorkbenchEvent {
+        WorkbenchEvent::InputModeChanged(ide_plugin::InputMode {
+            path: "/work/sample.txt".into(),
+            mode: mode.into(),
+            sub: None,
+        })
+    }
+
+    #[test]
+    fn input_mode_changed_bounds_actor_jobs_and_resumes_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = input_host(tmp.path());
+        let plugin = host.get("api14").unwrap();
+        let (actor, _) = host.ensure_active(&plugin, Some("main")).unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        actor.post(
+            move |_| {
+                entered.send(()).unwrap();
+                released.recv_timeout(timeout).unwrap();
+                Ok(())
+            },
+            |_| {},
+        );
+        waiting.recv_timeout(timeout).unwrap();
+        let modes = ["normal", "insert", "visual", "normal", "insert"];
+        for mode in modes {
+            host.post_events(Some("main"), vec![input_mode(mode)]);
+            host.flush_events();
+        }
+        let pending = plugin.batches.lock().pending;
+        let wake = host.event_wake();
+        wake.wait(Duration::ZERO);
+        release.send(()).unwrap();
+        actor.call(Some(timeout), |_| Ok(())).unwrap();
+        assert_eq!(pending, 1, "a busy actor must not accumulate one job per transition");
+        assert!(wake.wait(Duration::ZERO), "completion must wake the pump for queued transitions");
+        host.flush_events();
+        assert!(host.wait_events(timeout));
+        assert_eq!(delivered_modes(&host), modes);
+    }
+
+    fn delivered_modes(host: &PluginHost) -> Vec<String> {
+        let data = host.run_command("api14", "events", None, Default::default()).unwrap().unwrap();
+        let events: Vec<serde_json::Value> = serde_json::from_str(&data).unwrap();
+        events
+            .iter()
+            .filter(|event| event["kind"] == "input-mode-changed")
+            .map(|event| serde_json::from_str::<ide_plugin::InputMode>(event["data"].as_str().unwrap()).unwrap().mode)
+            .collect()
+    }
+
+    #[test]
+    fn input_mode_changed_retains_the_final_mode_at_the_queue_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = input_host(tmp.path());
+        let caret = WorkbenchEvent::CaretMoved(ide_plugin::CaretMoved {
+            path: "/work/sample.txt".into(),
+            line: 1,
+            col: 0,
+            settled: true,
+        });
+        let mut batch = vec![input_mode("insert"), input_mode("normal")];
+        batch.extend(std::iter::repeat_n(caret, MAX_QUEUED_EVENTS));
+        host.post_events(Some("main"), batch);
+        let queues = host.queues.lock();
+        let queue = queues.values().next().unwrap();
+        assert_eq!(queue.events.len(), MAX_QUEUED_EVENTS);
+        assert_eq!(queue.events.first(), Some(&input_mode("normal")));
+        drop(queues);
+        host.flush_events();
+        assert!(host.wait_events(Duration::from_secs(5)));
+        assert_eq!(delivered_modes(&host), ["normal"]);
+    }
+
+    #[test]
+    fn input_mode_changed_does_not_restart_filesystem_debounce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let host = input_host(&root);
+        let delay = Duration::from_secs(1);
+        let filter = event_paths::PathFilter::with_debounce("files-changed", vec!["**/*".into()], Some(delay)).unwrap();
+        host.shared.subscriptions.lock().set_paths("api14", "files-changed", filter);
+        let files = WorkbenchEvent::FilesChanged(ide_plugin::FilesChanged {
+            created: vec![ide_core::ipc_path::to_ipc(&root.join("sample.txt"))],
+            ..Default::default()
+        });
+        host.post_events(Some("main"), vec![files.clone()]);
+        let key = ("api14".to_owned(), Some("main".to_owned()));
+        let posted = Instant::now() - delay / 4;
+        host.queues.lock().get_mut(&key).unwrap().last_event = posted;
+        host.post_events(Some("main"), vec![input_mode("insert")]);
+        host.flush_events_at(posted + delay / 2);
+        assert_eq!(host.instances(), 1);
+        assert_eq!(host.queues.lock()[&key].events, [files]);
+        host.flush_events_at(posted + delay);
+        assert!(host.queues.lock().is_empty(), "the original file deadline must still apply");
+        assert!(host.wait_events(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn input_mode_changed_is_exempt_from_soft_cancellation() {
+        let mode = BTreeSet::from([EventKind::InputModeChanged]);
+        let mixed = BTreeSet::from([EventKind::FileSaved, EventKind::InputModeChanged]);
+        let caret = BTreeSet::from([EventKind::CaretMoved]);
+        assert!(!PluginHost::should_soft_cancel(Some(&mode), &mode));
+        assert!(!PluginHost::should_soft_cancel(Some(&mixed), &mixed));
+        assert!(PluginHost::should_soft_cancel(Some(&caret), &caret));
+        assert!(!PluginHost::should_soft_cancel(Some(&caret), &mode));
+    }
+
     #[test]
     fn globs() {
         assert!(glob_match("**/*Mapper.xml", "src/main/UserMapper.xml"));
@@ -3842,5 +4350,70 @@ mod tests {
         assert!(glob_match("pom.xml", "pom.xml"));
         assert!(glob_match("src/**", "src/a/b"));
         assert!(glob_match("a?c", "abc") && !glob_match("a?c", "a/c"));
+    }
+
+    #[test]
+    fn event_dispatch_does_not_deadlock_with_concurrent_activation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let yaml = root.join("config/app.yaml");
+        std::fs::write(&yaml, "a: 1\n").unwrap();
+
+        let host = Arc::new(
+            PluginHost::new(root.join("plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default()).unwrap(),
+        );
+        host.set_workspace(Some(Arc::new(TestWorkspace(root.clone()))));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/path-events");
+        host.install_from_dir(&fixture, &Consent::all()).unwrap();
+
+        let plugin = host.get("test.path-events").unwrap();
+        let (actor, _) = host.ensure_active(&plugin, Some("main")).unwrap();
+        assert!(host.reclaim(&plugin, &actor));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let runner_host = host.clone();
+        std::thread::spawn(move || {
+            let file = ide_core::ipc_path::to_ipc(&yaml);
+            for _ in 0..20 {
+                runner_host.post_window_events("main", vec![WorkbenchEvent::FileOpened(file.clone())], None);
+                let barrier = std::sync::Barrier::new(3);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let (actor, _) = runner_host.ensure_active(&plugin, Some("main")).unwrap();
+                        let _ = actor;
+                    });
+                    s.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..50 {
+                            runner_host.flush_events();
+                            std::thread::yield_now();
+                        }
+                    });
+                    s.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..20 {
+                            runner_host.post_window_events(
+                                "main",
+                                vec![WorkbenchEvent::FileOpened(file.clone())],
+                                None,
+                            );
+                            std::thread::yield_now();
+                        }
+                    });
+                });
+                assert!(runner_host.wait_events(Duration::from_secs(5)));
+                let actor = plugin.runtime.lock().clone();
+                if let Some(actor) = actor {
+                    let _ = runner_host.reclaim(&plugin, &actor);
+                }
+            }
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent ensure_active, flush_events, and post_window_events deadlocked");
     }
 }

@@ -58,16 +58,34 @@ afterEach(async () => {
 
 function Probe({ name }: { name: string }) {
   const text = useGitLog((s) => s.filters.text);
-  const hash = useLogOptions((s) => s.showHash);
-  return <button onClick={() => setLogFilters({ text: `${name} edited` })}>{`${name}: ${text} / hash ${hash}`}</button>;
+  const longEdges = useLogOptions((s) => s.longEdges);
+  return (
+    <button
+      onClick={() => setLogFilters({ text: `${name} edited` })}
+    >{`${name}: ${text} / long edges ${longEdges}`}</button>
+  );
 }
 
 describe("independent log views", () => {
+  it("shows only affected changes in new history tabs and keeps the choice when reused", () => {
+    const file = openLogTab("history", "/repo/src/a.ts");
+    expect(useLogOptions.getState().showOnlyAffected).toBe(true);
+    updateLogOptions({ showOnlyAffected: false });
+
+    openLogTab("history", "/repo/src");
+    expect(useLogOptions.getState().showOnlyAffected).toBe(true);
+    selectGitTab("log");
+    expect(useLogOptions.getState().showOnlyAffected).toBe(false);
+
+    expect(openLogTab("history", "/repo/src/a.ts")).toBe(file);
+    expect(useLogOptions.getState().showOnlyAffected).toBe(false);
+  });
+
   it("keeps both scopes visible and activates the target before applying an edit", async () => {
     setLogFilters({ text: "main" });
     const other = openLogTab("log", "Other");
     setLogFilters({ text: "other" });
-    updateLogOptions({ showHash: true });
+    updateLogOptions({ longEdges: true });
     selectGitTab("log");
     render(
       <>
@@ -79,16 +97,16 @@ describe("independent log views", () => {
         </LogScope>
       </>,
     );
-    expect(screen.getByText("main: main / hash false")).toBeInTheDocument();
-    expect(screen.getByText("other: other / hash true")).toBeInTheDocument();
-    const button = screen.getByText("other: other / hash true");
+    expect(screen.getByText("main: main / long edges false")).toBeInTheDocument();
+    expect(screen.getByText("other: other / long edges true")).toBeInTheDocument();
+    const button = screen.getByText("other: other / long edges true");
     await act(async () => {
       fireEvent.pointerDown(button);
       fireEvent.click(button);
     });
     expect(useGitLog.getState().shownLog).toBe(other);
-    expect(screen.getByText("main: main / hash false")).toBeInTheDocument();
-    expect(screen.getByText("other: other edited / hash true")).toBeInTheDocument();
+    expect(screen.getByText("main: main / long edges false")).toBeInTheDocument();
+    expect(screen.getByText("other: other edited / long edges true")).toBeInTheDocument();
   });
 
   it("restores each tab's filters and options after leaving and reopening the project", async () => {
@@ -105,8 +123,9 @@ describe("independent log views", () => {
       selected: "/repo\0expanded",
       selection: ["/repo\0expanded"],
     });
-    updateLogOptions({ showHash: true, diffLocation: "bottom" });
+    updateLogOptions({ longEdges: true, diffLocation: "bottom" });
     selectGitTab("log");
+    expect(useLogOptions.getState()).toMatchObject({ longEdges: false, diffLocation: "bottom" });
     await reloadLog();
     useVcs.setState({ root: "/another", repo: "/another", roots: ["/another"] });
     useVcs.setState({ root: "/repo", repo: "/repo", roots: ["/repo"] });
@@ -114,7 +133,7 @@ describe("independent log views", () => {
     expect(useGitLog.getState().fragments.expanded.size).toBe(0);
     selectGitTab(other);
     expect(useGitLog.getState().filters).toMatchObject({ paths: ["/repo/src"], branches: ["feature/.*"] });
-    expect(useLogOptions.getState()).toMatchObject({ showHash: true, diffLocation: "bottom" });
+    expect(useLogOptions.getState()).toMatchObject({ longEdges: true, diffLocation: "bottom" });
     expect([...useGitLog.getState().fragments.expanded]).toEqual(["/repo\0expanded"]);
     expect([...useGitLog.getState().fragments.collapsed]).toEqual(["/repo\0collapsed"]);
     expect([...useGitLog.getState().fragments.merges]).toEqual(["/repo\0merge"]);

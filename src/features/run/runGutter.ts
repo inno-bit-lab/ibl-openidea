@@ -7,7 +7,10 @@
 import { RangeSet, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
 import { EditorView, GutterMarker, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { iconAreaSource, mapLineStart, type EditorDocContext } from "@/editor/api";
-import { editorPrefs } from "@/platform/editorSettings";
+import { gutterIconsOn } from "@/editor/core/cm/localAppearance";
+import { useAndroidModules } from "@/platform/android";
+import { useBuildModel } from "@/platform/buildModel";
+import type { BuildModel } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { shortcutLabel } from "@/platform/keymap";
@@ -23,6 +26,7 @@ import {
   produceResolved,
   projectContext,
 } from "./contextRun";
+import { watchCargoTargets } from "./cargoTargets";
 import { loadGoModules } from "./goModules";
 import { onServerSettled } from "@/editor/lsp/availability";
 import { resolveCandidates, retryNegativeInheritedMain, unresolvedCandidates } from "./inheritedMain";
@@ -32,7 +36,7 @@ import { targetLanguage, type RunTarget } from "./targets";
 import { onTestStatesChanged, testState, testStatesVersion, type StateQuery, type TestState } from "./testing/states";
 
 /** Languages with gutter run targets (C / C++ `main` included). */
-const hasGutterTargets = (path: string) => !!targetLanguage(path) || /\.(c|cpp|cc|cxx|zig)$/.test(path);
+const hasGutterTargets = (path: string) => !!targetLanguage(path) || /\.(c|cpp|cc|cxx|zig|swift)$/.test(path);
 import styles from "./Run.module.css";
 import { tx } from "@/platform/i18n";
 
@@ -158,6 +162,7 @@ const fileRootedResults = (path: string) => /\.(py|[cm]?[jt]sx?|zig)$/.test(path
 const stateQuery = (target: RunTarget, path: string): StateQuery => ({
   path: target.path,
   file: fileRootedResults(path) ? path : undefined,
+  jvm: targetLanguage(path) === "jvm",
 });
 
 export function gutterTestState(target: RunTarget, path: string): TestState | null {
@@ -200,9 +205,8 @@ class RunMarker extends GutterMarker {
 }
 
 /** Settings › Editor › General › Gutter Icons › Run icons (on with the gutter icons). */
-export function runIconsShown(): boolean {
-  const prefs = editorPrefs();
-  return prefs.showGutterIcons && !prefs.gutterIconsDisabled.includes("run");
+export function runIconsShown(state: EditorState): boolean {
+  return gutterIconsOn(state, "run");
 }
 
 /** The gutter asks for markers on every update: rebuild only when targets or test results changed. */
@@ -225,18 +229,33 @@ const testStatesChanged = StateEffect.define<null>();
 
 const DEBOUNCE = 350;
 
+const hasAndroidModule = (model: BuildModel | null) => !!model?.gradle?.some((g) => g.projects.some((p) => p.android));
+
 export function runGutter(ctx: EditorDocContext): Extension {
   const path = ctx.path;
   if (!useProject.getState().project?.root || isVirtualUri(path) || !hasGutterTargets(path)) return [];
   if (/\.go$/.test(path))
     void loadGoModules(useProject.getState().project?.root ?? null, useRun.getState().configs).catch(() => {});
   const detect = (text: string) => fileTargets({ ...projectContext(), path }, text);
+  // Whether `fn main` of Cargo's `<name>/main.rs` binary or example gets an icon depends on the detected packages.
+  const cargoDirMain = /\/(?:src\/bin|examples)\/[^/]+\/main\.rs$/.test(path);
+  const hasMain = () => detect("fn main() {}").length > 0;
 
   const detector = ViewPlugin.fromClass(
     class {
       timer: ReturnType<typeof setTimeout> | undefined;
+      // The build model tells which tests of an Android module have a task, and the chosen variant
+      // whether the device tests do: others have no Run icon.
+      readonly offModel = /\.(java|kt)$/.test(path)
+        ? useBuildModel.subscribe((s, prev) => {
+            if (s.model !== prev.model && (hasAndroidModule(s.model) || hasAndroidModule(prev.model))) this.schedule(0);
+          })
+        : () => {};
+      readonly offVariants = /\.(java|kt)$/.test(path) ? useAndroidModules.subscribe(() => this.schedule(0)) : () => {};
       readonly unsubscribe: () => void;
       readonly offServers: () => void;
+      readonly offConfigs: () => void;
+      readonly offCargoTargets: () => void;
       resolving = false;
       destroyed = false;
       constructor(readonly view: EditorView) {
@@ -245,6 +264,17 @@ export function runGutter(ctx: EditorDocContext): Extension {
           retryNegativeInheritedMain();
           this.schedule(0);
         });
+        // The packages may load after the editor: rescan once that icon appears or goes.
+        let main = cargoDirMain && hasMain();
+        this.offConfigs = cargoDirMain
+          ? useRun.subscribe((s, prev) => {
+              if (s.configs === prev.configs) return;
+              const was = main;
+              main = hasMain();
+              if (main !== was) this.schedule(0);
+            })
+          : () => {};
+        this.offCargoTargets = path.endsWith(".rs") ? watchCargoTargets(path, () => this.schedule(0)) : () => {};
         // Redraw the markers with the new results (the gutter recomputes them on any update).
         this.unsubscribe = onTestStatesChanged(() => {
           if (view.state.field(targetsField).length) view.dispatch({ effects: testStatesChanged.of(null) });
@@ -280,9 +310,13 @@ export function runGutter(ctx: EditorDocContext): Extension {
           .finally(() => (this.resolving = false));
       }
       destroy() {
+        this.offModel();
+        this.offVariants();
         clearTimeout(this.timer);
         this.destroyed = true;
         this.offServers();
+        this.offConfigs();
+        this.offCargoTargets();
         this.unsubscribe();
       }
     },
@@ -294,11 +328,11 @@ export function runGutter(ctx: EditorDocContext): Extension {
     // In the shared icon area, beside the inheritance icons and the rendered-doc toggle.
     iconAreaSource.of({
       order: 10,
-      markers: (view) => (runIconsShown() ? markers(view.state, path) : RangeSet.empty),
+      markers: (view) => (runIconsShown(view.state) ? markers(view.state, path) : RangeSet.empty),
       // One icon of width while the file has run targets, so icons don't shift the text as they load.
-      reserve: (state) => runIconsShown() && state.field(targetsField).length > 0,
+      reserve: (state) => runIconsShown(state) && state.field(targetsField).length > 0,
       mousedown: (view, block, event) => {
-        if (event.button !== 0 || !runIconsShown()) return false;
+        if (event.button !== 0 || !runIconsShown(view.state)) return false;
         const el = (event.target as HTMLElement).closest?.(`.${styles.runMarker}`) as HTMLElement | null;
         const target = el && view.state.field(targetsField).find((t) => t.pos === block.from);
         if (!el || !target) return false;

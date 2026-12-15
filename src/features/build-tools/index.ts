@@ -7,30 +7,38 @@ import { onEditorEvent, registerEditorContribution } from "@/editor/api";
 import { executeAction, registerActions } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { isGradleBuildInput } from "@/platform/buildFiles";
+import { registerBuildToolLaunch } from "@/platform/buildModel";
 import { onIdeEvent, type BuildModel, type BuildTool } from "@/platform/ipc";
+import { validateLanguages } from "@/platform/languageSettings";
 import { useProject } from "@/platform/project";
+import { projectSession } from "@/platform/projectSession";
+import { useRemote } from "@/platform/remote";
 import {
   registerEditorKind,
   registerMenuGroup,
   registerOverlay,
   registerRunAnythingProvider,
+  notifications,
   registerToolWindow,
   toolWindowService,
 } from "@/workbench/contributions";
 import { lazyComponent } from "@/ui";
 import { GradleView, MavenView } from "./BuildToolView";
 import { SbtView, sbtExpandableKeys, useSbtTree } from "./SbtView";
+import { EditStartersHost, springPom } from "./EditStarters";
 import { ExecutePopupHost } from "./ExecutePopup";
 import { pomCompletionExtension } from "./pomCompletion";
 import { pomNavigationExtension } from "./pomNavigation";
-import { buildToolsRunAnything } from "./runAnything";
+import { beforeLaunchBuildConfig, buildToolsRunAnything } from "./runAnything";
 import { versionCatalogExtension } from "./versionCatalog";
+import { registerBuildReloadBanner } from "./reloadBanner";
 import { registerUnlinkedPom } from "./unlinkedPom";
 import {
   expandableKeys,
   gradleChildren,
   gradleRoots,
   mavenChildren,
+  mavenGoalConfig,
   mavenRoots,
   mavenPomAtPath,
   gradleProjectKey,
@@ -38,18 +46,24 @@ import {
 import {
   ANALYZER_KIND,
   addProjects,
+  createRunConfig,
   importModuleFromExistingSources,
+  linkedByUser,
   linkGradleProjects,
+  linkSbtProjects,
   unlinkGradleProjects,
+  unlinkSbtProjects,
   requestSync,
   unlinkProjects,
   cancelSync,
   loadModel,
+  syncSbt,
   changedOutsideIde,
   noteExternalBuildChange,
   noteIdeSave,
   openAnalyzer,
   resetBuild,
+  runConfig,
   setExpanded,
   setCurrentProject,
   generateSources,
@@ -68,7 +82,12 @@ const SBT_WHEN = "projectOpen && build.sbt";
 /** Build files whose creation / change / removal re-reads the model. */
 const isBuildFile = (path: string) =>
   isGradleBuildInput(path) ||
-  /(?:^|[\\/])(?:pom\.xml|mvnw(?:\.cmd)?|gradlew(?:\.bat)?|build\.sbt|project[\\/]build\.properties)$/.test(path);
+  /(?:^|[\\/])(?:pom\.xml|mvnw(?:\.cmd)?|gradlew(?:\.bat)?|build\.sbt|project[\\/]build\.properties)$/.test(path) ||
+  isSbtDefinition(path);
+
+/** sbt's other build definition files; not the plugin file Metals writes there. */
+const isSbtDefinition = (path: string) =>
+  /(?:^|[\\/])project[\\/][^\\/]+\.(?:sbt|scala)$/.test(path) && !/[\\/]metals\.sbt$/.test(path);
 
 function expandAll(tool: BuildTool) {
   const { model, configs } = useBuild.getState();
@@ -125,7 +144,12 @@ function analyzerGradle(arg: unknown): string | null {
   return null;
 }
 
-const synced = new Set<string>();
+const syncedMaven = new Set<string>();
+const syncedGradle = new Set<string>();
+
+function listed(paths: string[]): string {
+  return paths.length > 3 ? `${paths.slice(0, 3).join(", ")}, …` : paths.join(", ");
+}
 
 /** Registers / unregisters the tool windows to match the model; first sync of a never-synced build. */
 type Registered = Partial<Record<BuildTool | "sbt", () => void>>;
@@ -176,21 +200,57 @@ function apply(model: BuildModel | null, registered: Registered) {
     delete registered.sbt;
   }
   // Import each independent build once; linking another build must not be hidden by the first sync.
+  // Like IDEA, only a build at the project root or one the user linked loads on its own; builds found
+  // in subfolders (samples, fixtures) are offered instead, so opening a folder never starts a build
+  // tool nobody asked for.
   const root = useBuild.getState().root;
+  const { settings, project } = useProject.getState();
+  const { maven, gradle } = validateLanguages(settings?.languages).java;
+  // In a workspace each member folder is a project root; its builds carry absolute paths.
+  const members = new Set(project?.workspace?.projects ?? []);
+  const offered = { maven: [] as Array<string | null>, gradle: [] as string[] };
   for (const member of new Set(model?.maven?.projects.map((p) => p.projectRoot ?? null))) {
-    const key = JSON.stringify(["maven", root, member]);
-    if (model?.maven?.syncedAt == null && !synced.has(key)) {
-      synced.add(key);
-      requestSync("maven", member);
+    const key = JSON.stringify([root, member]);
+    if (model?.maven?.syncedAt == null && !syncedMaven.has(key)) {
+      syncedMaven.add(key);
+      const atRoot = model?.maven?.projects.some(
+        (p) => (p.projectRoot ?? null) === member && (p.dir === "" || p.dir === member),
+      );
+      if (atRoot || maven.linkedProjects.length > 0 || linkedByUser.has("maven")) requestSync("maven", member);
+      else offered.maven.push(member);
     }
   }
   for (const build of model?.gradle ?? []) {
     const key = JSON.stringify([root, build.dir]);
-    if (build.syncedAt == null && !synced.has(key)) {
-      synced.add(key);
-      requestSync("gradle", build.dir);
+    if (build.syncedAt == null && !syncedGradle.has(key)) {
+      syncedGradle.add(key);
+      const linked = gradle.linkedProjects?.includes(build.dir) || linkedByUser.has(`gradle:${build.dir}`);
+      if (build.dir === "" || members.has(build.dir) || linked) requestSync("gradle", build.dir);
+      else offered.gradle.push(build.dir);
     }
   }
+  if (offered.maven.length)
+    notifications().notify({
+      group: "tools",
+      level: "info",
+      title: "Maven build scripts found",
+      body: listed(
+        (model?.maven?.projects ?? [])
+          .filter((p) => !p.aggregated && offered.maven.includes(p.projectRoot ?? null))
+          .map((p) => p.pom),
+      ),
+      actions: [{ label: "Load Maven Project", run: () => offered.maven.forEach((m) => requestSync("maven", m)) }],
+      key: "build-found-maven",
+    });
+  if (offered.gradle.length)
+    notifications().notify({
+      group: "tools",
+      level: "info",
+      title: "Gradle build scripts found",
+      body: listed(offered.gradle),
+      actions: [{ label: "Load Gradle Project", run: () => offered.gradle.forEach((d) => requestSync("gradle", d)) }],
+      key: "build-found-gradle",
+    });
 }
 
 export function activate(): () => void {
@@ -206,18 +266,35 @@ export function activate(): () => void {
     });
     toolWindowService().show("gradle", true);
   };
+  const showSbt = () => {
+    registered.sbt ??= registerToolWindow({
+      id: "sbt",
+      title: "sbt",
+      icon: "toolwindow-sbt",
+      anchor: "right",
+      order: 12,
+      component: SbtView,
+    });
+    toolWindowService().show("sbt", true);
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const scheduleLoad = () => {
     clearTimeout(timer);
     timer = setTimeout(() => void loadModel(), 300);
   };
   const disposers: Array<() => void> = [
+    registerOverlay({ id: "spring.editStarters", component: EditStartersHost }),
+    useRemote.subscribe((s, prev) => {
+      if (s.session !== prev.session && useBuild.getState().starters) useBuild.setState({ starters: null });
+    }),
     registerOverlay({ id: "build-tools.execute", component: ExecutePopupHost }),
     registerEditorContribution({ id: "build-tools.versionCatalog", extensions: versionCatalogExtension }),
     registerEditorContribution({ id: "build-tools.pomNavigation", extensions: pomNavigationExtension }),
     registerEditorContribution({ id: "build-tools.pomCompletion", extensions: pomCompletionExtension }),
     registerRunAnythingProvider(buildToolsRunAnything),
+    registerBuildToolLaunch(beforeLaunchBuildConfig),
     registerUnlinkedPom(),
+    registerBuildReloadBanner(),
     registerEditorKind({
       kind: ANALYZER_KIND,
       component: lazyComponent(() => import("./DependencyAnalyzer").then((m) => m.DependencyAnalyzer)),
@@ -252,12 +329,23 @@ export function activate(): () => void {
         return [{ kind: "action", action: "maven.analyzeDependencies", arg: { pom }, label: "Analyze Dependencies…" }];
       },
     }),
+    registerMenuGroup({
+      id: "spring.editStarters",
+      menus: ["editor", "editorTab", "projectView"],
+      order: 31,
+      items: (_menu, { paths, dirs }) => {
+        if (paths.length !== 1 || dirs?.[0]) return [];
+        const path = springPom({ path: paths[0] });
+        return path ? [{ kind: "action", action: "spring.editStarters", arg: { path }, label: "Edit Starters…" }] : [];
+      },
+    }),
     useBuild.subscribe((s, prev) => {
       if (s.model !== prev.model || s.root !== prev.root) apply(s.root ? s.model : null, registered);
     }),
     useProject.subscribe((s, prev) => {
       if (s.project?.root === prev.project?.root && s.project?.trusted === prev.project?.trusted) return;
-      synced.clear();
+      syncedGradle.clear();
+      syncedMaven.clear();
       resetBuild();
       useSbtTree.setState({ expanded: null });
       if (s.project) void loadModel();
@@ -274,9 +362,21 @@ export function activate(): () => void {
       scheduleLoad();
     }),
     onIdeEvent("projectRootsChanged", scheduleLoad),
-    // Project JDK / Maven home and options are applied to the model's launchers.
+    // Launch settings affect the model's commands and file exclusions affect Maven discovery.
     onIdeEvent("settingsChanged", (e) => {
-      if (e.key === "languages" || e.key.startsWith("languages.java")) scheduleLoad();
+      if (e.key === "languages.java.maven.autoDiscover") {
+        notifications().expire?.("build-found-maven");
+        linkedByUser.delete("maven");
+        syncedMaven.clear();
+      }
+      if (
+        e.key === "languages" ||
+        e.key.startsWith("languages.java") ||
+        e.key === "files" ||
+        e.key === "files.exclude" ||
+        e.key === "files.ignoredNames"
+      )
+        scheduleLoad();
     }),
     registerActions([
       {
@@ -300,7 +400,7 @@ export function activate(): () => void {
           const dir = (arg as { buildDir?: unknown } | undefined)?.buildDir;
           const root = useBuild.getState().root;
           if (await unlinkGradleProjects(typeof dir === "string" ? dir : null))
-            synced.delete(JSON.stringify([root, dir]));
+            syncedGradle.delete(JSON.stringify([root, dir]));
         },
       },
       {
@@ -317,10 +417,10 @@ export function activate(): () => void {
         id: "maven.importExternal",
         title: "Import Module from Existing Sources",
         description:
-          "Choose a module directory. A pom.xml is linked as a Maven project and a Gradle settings or build script as a Gradle build; a folder with neither is attached as another root. The opened folder stays the project root, and no build file is edited.",
+          "Choose a module directory. A pom.xml is linked as a Maven project and a Gradle settings or build script as a Gradle build; a folder with neither is attached as another root. In a window with several projects, the directory is attached as another project. The opened folder stays the project root, and no build file is edited.",
         category: "Maven",
         icon: "plus",
-        when: "projectOpen && !workspaceOpen",
+        when: "projectOpen",
         keywords: ["import", "module", "existing", "sources", "external", "maven", "pom", "gradle"],
         run: () => importModuleFromExistingSources(),
       },
@@ -375,6 +475,49 @@ export function activate(): () => void {
         run: () => openExecute("maven"),
       },
       {
+        id: "maven.pluginRun",
+        title: "Run Plugin Maven Goal",
+        category: "Maven",
+        hidden: true,
+        when: MAVEN_WHEN,
+        run: async ({ arg }) => {
+          const req = arg as {
+            pom?: unknown;
+            goals?: unknown;
+            debug?: unknown;
+            name?: unknown;
+            saveConfiguration?: unknown;
+          } | null;
+          if (!req || typeof req.pom !== "string" || !Array.isArray(req.goals)) {
+            throw new Error("Invalid Maven run request");
+          }
+          const goals = req.goals.filter((g): g is string => typeof g === "string" && g.trim().length > 0);
+          if (!goals.length) throw new Error("Maven goals must not be empty");
+          const { model, settings } = useBuild.getState();
+          const maven = model?.maven;
+          const normPom = (p: string) =>
+            p
+              .replace(/\\/g, "/")
+              .replace(/^(\.\/)+/, "")
+              .replace(/\/+$/, "");
+          const wantedPom = normPom(req.pom);
+          const fallbackRoot = useProject.getState().project?.root ?? "";
+          const project = maven?.projects.find((p) => {
+            if (normPom(p.pom) === wantedPom) return true;
+            const base = normPom(p.projectRoot ?? fallbackRoot);
+            return Boolean(base && normPom(`${base}/${p.pom}`) === wantedPom);
+          });
+          if (!maven || !project) throw new Error(`Maven module not found: ${req.pom}`);
+          const config = mavenGoalConfig(project, goals, maven, settings.maven);
+          if (typeof req.name === "string" && req.name.trim()) config.name = req.name.trim();
+          if (req.saveConfiguration === true) {
+            await createRunConfig(config);
+          } else {
+            runConfig(config, req.debug === true ? "debug" : "run");
+          }
+        },
+      },
+      {
         id: "maven.analyzeDependencies",
         title: "Analyze Dependencies…",
         description: "Shows a Maven module's dependency tree, version conflicts and where each library comes from",
@@ -383,6 +526,18 @@ export function activate(): () => void {
         when: MAVEN_WHEN,
         keywords: ["maven", "dependency", "dependencies", "conflict", "tree", "exclude", "analyzer"],
         run: ({ arg }) => openAnalyzer(analyzerPom(arg)),
+      },
+      {
+        id: "spring.editStarters",
+        title: "Edit Starters…",
+        category: "Maven",
+        when: MAVEN_WHEN,
+        keywords: ["spring", "boot", "dependencies"],
+        enabled: ({ arg }) => !useBuild.getState().starters && !!springPom(arg),
+        run: ({ arg }) => {
+          const path = springPom(arg);
+          if (path) useBuild.setState({ starters: { path, session: projectSession() } });
+        },
       },
       {
         id: "maven.toggleOffline",
@@ -523,12 +678,12 @@ export function activate(): () => void {
       {
         id: "sbt.reload",
         title: "Reload sbt Projects",
-        description: "Re-reads the projects of build.sbt",
+        description: "Evaluates the sbt projects and their source roots",
         category: "sbt",
         icon: "refresh",
         when: SBT_WHEN,
         keywords: ["sbt", "scala", "refresh"],
-        run: () => loadModel(),
+        run: () => syncSbt(),
       },
       {
         id: "sbt.expandAll",
@@ -548,6 +703,40 @@ export function activate(): () => void {
         when: SBT_WHEN,
         run: () => useSbtTree.setState({ expanded: new Set() }),
       },
+      {
+        id: "sbt.linkProjects",
+        title: "Link sbt Projects",
+        description:
+          "Choose one or more build.sbt files inside or outside the opened project. The opened folder stays the project root.",
+        category: "sbt",
+        icon: "plus",
+        when: "projectOpen && !workspaceOpen",
+        run: async () => {
+          showSbt();
+          await linkSbtProjects();
+        },
+      },
+      {
+        id: "sbt.unlinkProjects",
+        title: "Unlink sbt Project",
+        category: "sbt",
+        hidden: true,
+        when: `${SBT_WHEN} && !workspaceOpen`,
+        run: async ({ arg }) => {
+          const dir = (arg as { buildDir?: unknown } | undefined)?.buildDir;
+          await unlinkSbtProjects(typeof dir === "string" ? dir : null);
+        },
+      },
+      {
+        id: "sbt.settings",
+        title: "sbt Settings…",
+        description: "Opens Settings › Build, Execution, Deployment › sbt",
+        category: "sbt",
+        icon: "settings",
+        when: SBT_WHEN,
+        keywords: ["sbt home", "launcher", "settings", "preferences"],
+        run: () => void executeAction("file.settings", "build.sbt"),
+      },
     ]),
   ];
   if (useProject.getState().project) void loadModel();
@@ -559,7 +748,8 @@ export function activate(): () => void {
     setContext("build.gradle", false);
     setContext("build.sbt", false);
     useSbtTree.setState({ expanded: null });
-    synced.clear();
+    syncedGradle.clear();
+    syncedMaven.clear();
     resetBuild();
   };
 }

@@ -248,6 +248,30 @@ describe("context actions a feature finds through the language server", () => {
     expect(labels()).toEqual(["Enable exception breakpoint on Failure"]);
     error.mockRestore();
   });
+
+  it("drops a fallback the server's own fix supersedes, and lists a preferred one first", async () => {
+    const fallback = {
+      ...intention("Import 'Widget' from 'lib'"),
+      quickFix: true,
+      emphasis: true,
+      supersededBy: (a: CodeAction) => a.title.startsWith("Import"),
+    };
+    const create = { ...intention("Create class 'Widget'"), quickFix: true };
+    const view = editor(async () => [create, fallback]);
+    const fix = (title: string) => ({ ...resolved, title, kind: "quickfix", edit: null });
+    lspCodeActions.mockResolvedValue({ status: "ok", data: [fix("Ignore 'Widget'")] });
+    await showIntentions(view);
+    expect(labels().slice(0, 3)).toEqual(["Import 'Widget' from 'lib'", "Create class 'Widget'", "Ignore 'Widget'"]);
+
+    closePopup();
+    lspCodeActions.mockResolvedValue({
+      status: "ok",
+      data: [fix("Ignore 'Widget'"), fix("Import 'Widget' from 'own'")],
+    });
+    await showIntentions(view);
+    expect(labels()).not.toContain("Import 'Widget' from 'lib'");
+    expect(labels()).toContain("Import 'Widget' from 'own'");
+  });
 });
 
 describe("inspection controls in ⌥↵ (issue #42)", () => {
@@ -437,6 +461,32 @@ describe("intention preview", () => {
     expect(await intentionPreview(view, { ...resolved, server: 0 }, cache, new AbortController().signal)).toMatchObject(
       { kind: "diff" },
     );
+  });
+
+  it("tells which rows have a preview without asking for one", async () => {
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "f(1);",
+        extensions: [
+          lspDoc.of({ doc: 1, path: "/p/a.ts", language: "typescript", uiMode: null, readOnly: false }),
+          asyncIntentionProviders.of(async () => [{ id: "local", label: "Local", run: () => {} }]),
+        ],
+      }),
+    });
+    views.push(view);
+    lspCodeActions.mockResolvedValue({ status: "ok", data: [{ ...resolved, edit: null }] });
+    await showIntentions(view);
+    const popup = useLspPopup.getState().popup;
+    if (popup?.kind !== "list") throw new Error("no popup");
+    expect(popup.items.map((item) => [item.label, popup.hasPreview?.(item)])).toEqual([
+      ["Local", false],
+      ["Introduce local variable", true],
+    ]);
+    const source = popup.previewSource?.();
+    expect(popup.previewSource?.()).toBe(source);
+    view.dispatch({ changes: { from: 0, insert: "g();" } });
+    expect(popup.previewSource?.()).not.toBe(source);
+    expect(lspResolveCodeAction).not.toHaveBeenCalled();
   });
 
   it("resolves the action once and shows its diff for this file", async () => {

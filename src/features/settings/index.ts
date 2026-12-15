@@ -12,6 +12,7 @@
  * `file.newProjectsSettings` (IDEA's Settings for New Projects) edits the
  * global layer only, which new projects inherit.
  */
+import { hasMachineRoute } from "@/platform/tauriCore";
 import { registerActions } from "@/platform/actions";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { isWebMode } from "@/platform/webBridge";
@@ -26,7 +27,13 @@ import {
   loadBuiltinPages,
   unloadBuiltinPages,
 } from "./dialog/LazySettingsDialog";
-import { openProjectStructure, openSettings, trackPageHistoryActions, useSettingsDialog } from "./model/staging";
+import {
+  openModuleSettings,
+  openProjectStructure,
+  openSettings,
+  trackPageHistoryActions,
+  useSettingsDialog,
+} from "./model/staging";
 import {
   appearanceToggleActions,
   navigationBarActions,
@@ -50,7 +57,7 @@ const separateWindow = () => useProject.getState().settings?.appearance?.setting
 
 /** The native Settings window when it is enabled and the backend can make one, else the dialog. */
 async function showSettings(page?: string, newProjects = false) {
-  if (isTauri() && !isWebMode() && separateWindow()) {
+  if (isTauri() && !isWebMode() && !hasMachineRoute() && separateWindow()) {
     try {
       await call(commands.windowOpenSettings(page ?? null, newProjects, windowBackgroundHex()));
       return;
@@ -69,7 +76,7 @@ const useAssignShortcutOpen = () => useAssignShortcut((s) => s.actionId !== null
 
 export function activate(): () => void {
   const disposers = [
-    trackRuntimeSettings(),
+    trackRuntimeSettings({ probeSystemHotkeys: true }),
     trackIconThemePages(),
     activatePythonStatus(),
     activatePhpStatus(),
@@ -94,9 +101,20 @@ export function activate(): () => void {
         id: "file.projectStructure",
         title: "Project Structure…",
         category: "File",
-        icon: "folder",
+        icon: "project-structure",
         keywords: ["project structure", "sdk", "jdk", "modules", "libraries", "facets", "artifacts", "sources"],
         run: ({ arg }) => openProjectStructure(typeof arg === "string" ? arg : undefined),
+      },
+      {
+        // IDEA's Open Module Settings (F4 / ⌘↓ on a module in the Project view): Project
+        // Structure › Modules with the module holding `arg` (a path) selected.
+        id: "project.openModuleSettings",
+        title: "Open Module Settings",
+        category: "Project View",
+        icon: "project-structure",
+        when: "projectOpen",
+        keywords: ["module settings", "project structure", "module"],
+        run: ({ arg }) => openModuleSettings(typeof arg === "string" ? arg : undefined),
       },
       {
         // Search Everywhere's ⌥↵ on an action (arg: the action id).

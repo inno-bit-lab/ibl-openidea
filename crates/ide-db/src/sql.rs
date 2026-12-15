@@ -22,10 +22,6 @@ pub fn quote_literal(driver: DbDriver, value: &str) -> String {
     format!("'{s}'")
 }
 
-fn literal_or_null(driver: DbDriver, v: Option<&str>) -> String {
-    v.map_or_else(|| "NULL".to_owned(), |v| quote_literal(driver, v))
-}
-
 pub fn qualified(driver: DbDriver, schema: &str, table: &str) -> String {
     if schema.is_empty() {
         quote_ident(driver, table)
@@ -151,6 +147,25 @@ const SNOWFLAKE_TYPE: &str = "CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || n
      WHEN data_type = 'TEXT' THEN 'VARCHAR(' || character_maximum_length || ')' \
      WHEN data_type LIKE 'TIME%' THEN data_type || '(' || datetime_precision || ')' ELSE data_type END";
 
+/// One schema's storage figures. PostgreSQL returns total + index bytes; MySQL returns data + index bytes.
+pub(crate) fn table_sizes(driver: DbDriver, schema: &str) -> Option<String> {
+    match driver {
+        DbDriver::Postgres => Some(format!(
+            "SELECT c.relname, pg_total_relation_size(c.oid), pg_indexes_size(c.oid) \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = {} AND c.relkind IN ('r', 'm') ORDER BY c.relname",
+            quote_literal(driver, schema)
+        )),
+        DbDriver::Mysql => Some(format!(
+            "SELECT table_name, data_length, index_length FROM information_schema.tables \
+             WHERE table_schema = {} AND table_type = 'BASE TABLE' \
+             AND data_length IS NOT NULL ORDER BY table_name",
+            quote_literal(driver, schema)
+        )),
+        _ => None,
+    }
+}
+
 /// Rows: `name, type, nullable (YES/NO or 0/1), default, is_pk (0/1)`, and the column's
 /// comment on the engines that keep one (PostgreSQL, MySQL, Oracle, ClickHouse).
 pub fn columns(driver: DbDriver, schema: &str, table: &str) -> String {
@@ -232,6 +247,29 @@ pub fn table_comment(driver: DbDriver, schema: &str, table: &str) -> Option<Stri
             Some(format!("SELECT comments FROM all_tab_comments WHERE owner = {s} AND table_name = {t}"))
         }
         DbDriver::Clickhouse => Some(format!("SELECT comment FROM system.tables WHERE database = {s} AND name = {t}")),
+        _ => None,
+    }
+}
+
+/// One row: `owner, tablespace, access method, storage options (name=value per line),
+/// partition key, persistence (p/u/t)` of a table. `None` for the engines whose tables have none
+/// of these the IDE reads (all but PostgreSQL).
+pub fn table_properties(driver: DbDriver, schema: &str, table: &str) -> Option<String> {
+    let (s, t) = (quote_literal(driver, schema), quote_literal(driver, table));
+    match driver {
+        // `reltablespace` 0 is the database's default tablespace; the TOAST table's options are
+        // set as `toast.name`.
+        DbDriver::Postgres => Some(format!(
+            "SELECT pg_get_userbyid(c.relowner), COALESCE(ts.spcname, (SELECT dt.spcname FROM pg_database d \
+             JOIN pg_tablespace dt ON dt.oid = d.dattablespace WHERE d.datname = current_database())), \
+             am.amname, array_to_string(array_cat(c.reloptions, \
+             (SELECT array_agg('toast.' || o) FROM unnest(tc.reloptions) o)), chr(10)), \
+             pg_get_partkeydef(c.oid), c.relpersistence, obj_description(c.oid, 'pg_class') \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_class tc ON tc.oid = c.reltoastrelid \
+             LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace LEFT JOIN pg_am am ON am.oid = c.relam \
+             WHERE n.nspname = {s} AND c.relname = {t} AND c.relkind IN ('r', 'p')"
+        )),
         _ => None,
     }
 }
@@ -603,19 +641,56 @@ pub enum DbRowEdit {
     Delete { key: Vec<CellValue> },
 }
 
-fn where_key(driver: DbDriver, key: &[CellValue]) -> String {
+/// Whether a column of type `data_type` (as [`columns`] lists it) holds bytes that the grid
+/// shows as `0x…` hex. PostgreSQL shows `bytea` as its own `\x…` input text.
+pub fn binary_column(driver: DbDriver, data_type: &str) -> bool {
+    let t = data_type.to_ascii_lowercase();
+    match driver {
+        DbDriver::Sqlite => t.contains("blob"),
+        DbDriver::Mysql => t.contains("blob") || t.contains("binary"),
+        DbDriver::SqlServer => matches!(t.as_str(), "binary" | "varbinary" | "image" | "timestamp" | "rowversion"),
+        _ => false,
+    }
+}
+
+/// The literal of `value` for a column: the bytes of a `0x…` hex value in a binary column, else text.
+fn column_literal(driver: DbDriver, column: &str, value: &str, binary: &[String]) -> String {
+    let hex = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"));
+    match hex {
+        Some(hex)
+            if hex.len() % 2 == 0
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && binary.iter().any(|b| b.eq_ignore_ascii_case(column)) =>
+        {
+            if driver == DbDriver::SqlServer {
+                format!("0x{hex}")
+            } else {
+                format!("X'{hex}'")
+            }
+        }
+        _ => quote_literal(driver, value),
+    }
+}
+
+fn where_key(driver: DbDriver, key: &[CellValue], binary: &[String]) -> String {
     key.iter()
         .map(|c| match &c.value {
-            Some(v) => format!("{} = {}", quote_ident(driver, &c.column), quote_literal(driver, v)),
+            Some(v) => format!("{} = {}", quote_ident(driver, &c.column), column_literal(driver, &c.column, v, binary)),
             None => format!("{} IS NULL", quote_ident(driver, &c.column)),
         })
         .collect::<Vec<_>>()
         .join(" AND ")
 }
 
-/// The DML statement for `edit`. Values are written as quoted literals, which
-/// every supported database coerces to the column type.
-pub fn edit_statement(driver: DbDriver, schema: &str, table: &str, edit: &DbRowEdit) -> Result<String, String> {
+/// The DML statement for `edit`. Values are written as quoted literals, which every supported
+/// database coerces to the column type, except the `0x…` hex of the `binary` columns: their bytes.
+pub fn edit_statement(
+    driver: DbDriver,
+    schema: &str,
+    table: &str,
+    edit: &DbRowEdit,
+    binary: &[String],
+) -> Result<String, String> {
     if driver == DbDriver::Jdbc {
         return Err("Custom JDBC table editing is unsupported".into());
     }
@@ -623,6 +698,9 @@ pub fn edit_statement(driver: DbDriver, schema: &str, table: &str, edit: &DbRowE
         return Err("ClickHouse table editing is unsupported: primary keys do not uniquely identify rows and edits require transactions".into());
     }
     let target = qualified(driver, schema, table);
+    let literal = |c: &CellValue| {
+        c.value.as_deref().map_or_else(|| "NULL".to_owned(), |v| column_literal(driver, &c.column, v, binary))
+    };
     match edit {
         DbRowEdit::Update { key, values } => {
             if key.is_empty() {
@@ -631,13 +709,9 @@ pub fn edit_statement(driver: DbDriver, schema: &str, table: &str, edit: &DbRowE
             if values.is_empty() {
                 return Err("nothing to update".into());
             }
-            let set: Vec<String> = values
-                .iter()
-                .map(|c| {
-                    format!("{} = {}", quote_ident(driver, &c.column), literal_or_null(driver, c.value.as_deref()))
-                })
-                .collect();
-            Ok(format!("UPDATE {target} SET {} WHERE {}", set.join(", "), where_key(driver, key)))
+            let set: Vec<String> =
+                values.iter().map(|c| format!("{} = {}", quote_ident(driver, &c.column), literal(c))).collect();
+            Ok(format!("UPDATE {target} SET {} WHERE {}", set.join(", "), where_key(driver, key, binary)))
         }
         DbRowEdit::Insert { values } => {
             if values.is_empty() {
@@ -652,14 +726,14 @@ pub fn edit_statement(driver: DbDriver, schema: &str, table: &str, edit: &DbRowE
                 });
             }
             let cols: Vec<String> = values.iter().map(|c| quote_ident(driver, &c.column)).collect();
-            let vals: Vec<String> = values.iter().map(|c| literal_or_null(driver, c.value.as_deref())).collect();
+            let vals: Vec<String> = values.iter().map(literal).collect();
             Ok(format!("INSERT INTO {target} ({}) VALUES ({})", cols.join(", "), vals.join(", ")))
         }
         DbRowEdit::Delete { key } => {
             if key.is_empty() {
                 return Err("rows can only be deleted in tables with a primary key".into());
             }
-            Ok(format!("DELETE FROM {target} WHERE {}", where_key(driver, key)))
+            Ok(format!("DELETE FROM {target} WHERE {}", where_key(driver, key, binary)))
         }
     }
 }
@@ -674,40 +748,70 @@ pub fn sqlite_ddl(schema: &str, name: &str) -> String {
     )
 }
 
-/// Rows: `oid, relkind, owner, comment` of a PostgreSQL relation.
+/// Rows: `oid, relkind, owner, comment, persistence, partition key, parent schema, parent name, bound`.
 pub fn postgres_relation(schema: &str, name: &str) -> String {
     format!(
-        "SELECT c.oid::text, c.relkind::text, pg_get_userbyid(c.relowner), obj_description(c.oid, 'pg_class') \
+        "SELECT c.oid::text, c.relkind::text, pg_get_userbyid(c.relowner), obj_description(c.oid, 'pg_class'), \
+         c.relpersistence::text, pg_get_partkeydef(c.oid), pn.nspname, p.relname, pg_get_expr(c.relpartbound, c.oid) \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_inherits i ON i.inhrelid = c.oid AND c.relispartition \
+         LEFT JOIN pg_class p ON p.oid = i.inhparent LEFT JOIN pg_namespace pn ON pn.oid = p.relnamespace \
          WHERE n.nspname = {} AND c.relname = {}",
         quote_literal(DbDriver::Postgres, schema),
         quote_literal(DbDriver::Postgres, name)
     )
 }
 
-/// Rows: `name, type, not null (0/1), default, comment` of relation `oid`.
-pub fn postgres_ddl_columns(oid: u32) -> String {
+/// Rows: `name, type, not null (0/1), expression, comment, identity, generated` of relation `oid`.
+/// On a partition, the not-null flag and expression describe overrides of the parent column.
+///
+/// Read from `pg_attribute` with `format_type` rather than from `information_schema.columns`:
+/// that view reports `character varying` without the length, `numeric` without the precision,
+/// `ARRAY` for every array and `USER-DEFINED` for an enum, so a script built from it would not
+/// recreate the table. It also lists only the columns the current role holds privileges on.
+pub fn postgres_ddl_columns(oid: u32, partition: bool) -> String {
+    // Generated clauses add their own parentheses. Keep the original deparser style for defaults.
+    let pretty = "(a.attgenerated::text = 's') IS TRUE";
+    let expression = format!("pg_get_expr(d.adbin, d.adrelid, {pretty})");
+    let (not_null, expression, identity, parent_join) = if partition {
+        let parent_expression = format!("pg_get_expr(pd.adbin, pd.adrelid, {pretty})");
+        (
+            "a.attnotnull AND NOT pa.attnotnull",
+            format!(
+                "CASE WHEN {expression} IS DISTINCT FROM {parent_expression} THEN COALESCE({expression}, 'NULL') END"
+            ),
+            "NULL",
+            "JOIN pg_inherits i ON i.inhrelid = a.attrelid \
+             JOIN pg_attribute pa ON pa.attrelid = i.inhparent AND pa.attname = a.attname AND NOT pa.attisdropped \
+             LEFT JOIN pg_attrdef pd ON pd.adrelid = pa.attrelid AND pd.adnum = pa.attnum",
+        )
+    } else {
+        ("a.attnotnull", expression, "a.attidentity::text", "")
+    };
     format!(
-        "SELECT a.attname, format_type(a.atttypid, a.atttypmod), CASE WHEN a.attnotnull THEN 1 ELSE 0 END, \
-         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum) FROM pg_attribute a \
-         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod), CASE WHEN {not_null} THEN 1 ELSE 0 END, \
+         {expression}, col_description(a.attrelid, a.attnum), {identity}, a.attgenerated::text FROM pg_attribute a \
+         LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum {parent_join} \
          WHERE a.attrelid = {oid} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
     )
 }
 
 /// Rows: `name, definition` of the constraints of relation `oid` (primary key first).
-pub fn postgres_ddl_constraints(oid: u32) -> String {
+pub fn postgres_ddl_constraints(oid: u32, partition: bool) -> String {
+    let local = if partition { " AND conislocal AND coninhcount = 0" } else { "" };
     format!(
-        "SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = {oid} \
+        "SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = {oid}{local} \
          ORDER BY CASE contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'c' THEN 2 WHEN 'f' THEN 3 ELSE 4 END, conname"
     )
 }
 
 /// Rows: `CREATE INDEX …` of relation `oid`, except the indexes behind constraints.
-pub fn postgres_ddl_indexes(oid: u32) -> String {
+pub fn postgres_ddl_indexes(oid: u32, partition: bool) -> String {
+    let local =
+        if partition { " AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = i.indexrelid)" } else { "" };
     format!(
         "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i WHERE i.indrelid = {oid} \
-         AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid AND c.conrelid = i.indrelid) \
+         AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid AND c.conrelid = i.indrelid){local} \
          ORDER BY 1"
     )
 }
@@ -726,9 +830,10 @@ pub fn postgres_ddl_grants(oid: u32) -> String {
 }
 
 /// Rows: `CREATE TRIGGER …` of the user triggers of relation `oid`.
-pub fn postgres_ddl_triggers(oid: u32) -> String {
+pub fn postgres_ddl_triggers(oid: u32, partition: bool) -> String {
+    let local = if partition { " AND tgparentid = 0" } else { "" };
     format!(
-        "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgrelid = {oid} AND NOT tgisinternal \
+        "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger t WHERE tgrelid = {oid} AND NOT tgisinternal{local} \
          ORDER BY tgname"
     )
 }
@@ -812,7 +917,18 @@ pub fn sqlite_trigger_event(sql: &str) -> (String, String) {
 pub fn postgres_legacy(sql: &str) -> Option<String> {
     let legacy = sql
         .replace("CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END", "'function'")
-        .replace("p.prokind IN ('f', 'p')", "NOT p.proisagg AND NOT p.proiswindow");
+        .replace("p.prokind IN ('f', 'p')", "NOT p.proisagg AND NOT p.proiswindow")
+        // Table access methods (PostgreSQL 12) and partitioned tables (10).
+        .replace(" LEFT JOIN pg_am am ON am.oid = c.relam", "")
+        .replace("am.amname", "NULL")
+        .replace("pg_get_partkeydef(c.oid)", "NULL")
+        .replace("c.relispartition", "false")
+        .replace("pg_get_expr(c.relpartbound, c.oid)", "NULL")
+        // These flags entered the catalog in different releases. Keep whichever ones exist.
+        .replace("a.attidentity::text", "to_jsonb(a)->>'attidentity'")
+        .replace("a.attgenerated::text", "to_jsonb(a)->>'attgenerated'")
+        .replace("tgparentid = 0", "COALESCE(to_jsonb(t)->>'tgparentid', '0') = '0'")
+        .replace("c.relkind IN ('r', 'p')", "c.relkind = 'r'");
     (legacy != sql).then_some(legacy)
 }
 
@@ -917,7 +1033,8 @@ pub fn object_ddl(driver: DbDriver, schema: &str, kind: crate::DbObjectKind, nam
         (DbDriver::Postgres, K::Function | K::Procedure) => (
             format!(
                 "SELECT pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE n.nspname = {s} AND p.proname = {n} ORDER BY pg_get_function_identity_arguments(p.oid)"
+    \
+             WHERE n.nspname = {s} AND p.proname = {n} ORDER BY pg_get_function_identity_arguments(p.oid)"
             ),
             0,
         ),
@@ -971,8 +1088,40 @@ pub struct DdlColumn {
     pub name: String,
     pub data_type: String,
     pub not_null: bool,
-    pub default: Option<String>,
+    pub value: Option<DdlColumnValue>,
     pub comment: Option<String>,
+}
+
+pub enum DdlColumnValue {
+    Default(String),
+    IdentityByDefault,
+    IdentityAlways,
+    GeneratedStored(String),
+}
+
+impl DdlColumnValue {
+    pub fn from_catalog(identity: Option<&str>, generated: Option<&str>, expression: Option<String>) -> Option<Self> {
+        match (identity, generated) {
+            (Some("d"), _) => Some(Self::IdentityByDefault),
+            (Some("a"), _) => Some(Self::IdentityAlways),
+            (_, Some("s")) => expression.map(Self::GeneratedStored),
+            (_, None | Some("")) => expression.map(Self::Default),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DdlTableOptions {
+    pub unlogged: bool,
+    pub partition_key: Option<String>,
+    pub partition: Option<DdlPartition>,
+}
+
+pub struct DdlPartition {
+    pub parent_schema: String,
+    pub parent_table: String,
+    pub bound: String,
 }
 
 /// What [`postgres_table_ddl`] adds after `create table` so the script rebuilds the table.
@@ -993,17 +1142,30 @@ pub fn postgres_table_ddl(
     columns: &[DdlColumn],
     constraints: &[(String, String)],
     indexes: &[String],
+    options: &DdlTableOptions,
     extras: &DdlExtras,
 ) -> String {
     let d = DbDriver::Postgres;
+    let partition = options.partition.as_ref();
     let mut items: Vec<String> = columns
         .iter()
+        .filter(|c| partition.is_none() || c.not_null || c.value.is_some())
         .map(|c| {
-            let mut s = format!("    {} {}", quote_ident(d, &c.name), c.data_type);
-            if let Some(v) = &c.default {
-                s.push_str(&format!(" default {v}"));
+            let mut s = format!("    {}", quote_ident(d, &c.name));
+            if partition.is_none() {
+                s.push(' ');
+                s.push_str(&c.data_type);
             }
-            if c.not_null {
+            match &c.value {
+                Some(DdlColumnValue::Default(v)) => s.push_str(&format!(" default {v}")),
+                Some(DdlColumnValue::IdentityByDefault) => s.push_str(" generated by default as identity"),
+                Some(DdlColumnValue::IdentityAlways) => s.push_str(" generated always as identity"),
+                Some(DdlColumnValue::GeneratedStored(v)) => s.push_str(&format!(" generated always as ({v}) stored")),
+                None => {}
+            }
+            if c.not_null
+                && !matches!(c.value, Some(DdlColumnValue::IdentityByDefault | DdlColumnValue::IdentityAlways))
+            {
                 s.push_str(" not null");
             }
             s
@@ -1011,7 +1173,35 @@ pub fn postgres_table_ddl(
         .collect();
     items.extend(constraints.iter().map(|(name, def)| format!("    constraint {} {def}", quote_ident(d, name))));
     let target = qualified(d, schema, table);
-    let mut out = format!("create table {target}\n(\n{}\n);\n", items.join(",\n"));
+    let persistence = if options.unlogged { "unlogged " } else { "" };
+    let mut out = format!("create {persistence}table {target}");
+    if let Some(partition) = partition {
+        let parent = qualified(d, &partition.parent_schema, &partition.parent_table);
+        out.push_str(&format!(" partition of {parent}"));
+    }
+    if partition.is_none() || !items.is_empty() {
+        out.push_str(&format!("\n(\n{}\n)", items.join(",\n")));
+    }
+    if let Some(partition) = partition {
+        out.push_str("\n    ");
+        // pg_get_expr deparses bounds as keywords and constants. Preserve quoted constants,
+        // including doubled quotes, while matching the casing of the generated DDL.
+        for (i, part) in partition.bound.split('\'').enumerate() {
+            if i != 0 {
+                out.push('\'');
+            }
+            if i % 2 == 0 {
+                out.push_str(&part.to_ascii_lowercase());
+            } else {
+                out.push_str(part);
+            }
+        }
+    }
+    if let Some(key) = &options.partition_key {
+        let (method, expression) = key.split_at(key.find(' ').unwrap_or(key.len()));
+        out.push_str(&format!("\n    partition by {}{expression}", method.to_ascii_lowercase()));
+    }
+    out.push_str(";\n");
     // The order a script runs in: comments, owner and privileges, then indexes and triggers.
     if let Some(comment) = &extras.comment {
         out.push_str(&format!("\ncomment on table {target} is {};\n", quote_literal(d, comment)));
@@ -1045,6 +1235,13 @@ mod tests {
 
     fn cv(c: &str, v: Option<&str>) -> CellValue {
         CellValue { column: c.into(), value: v.map(Into::into) }
+    }
+
+    #[test]
+    fn mysql_table_sizes_require_only_data_length() {
+        let sql = table_sizes(DbDriver::Mysql, "shop").unwrap();
+        assert!(sql.contains("data_length IS NOT NULL"));
+        assert!(!sql.contains("index_length IS NOT NULL"));
     }
 
     #[test]
@@ -1150,7 +1347,7 @@ mod tests {
             DbRowEdit::Insert { values: vec![cv("name", Some("new"))] },
             DbRowEdit::Insert { values: vec![] },
         ] {
-            let error = edit_statement(DbDriver::Clickhouse, "default", "events", &edit).unwrap_err();
+            let error = edit_statement(DbDriver::Clickhouse, "default", "events", &edit, &[]).unwrap_err();
             assert!(error.contains("primary keys do not uniquely identify rows"));
         }
     }
@@ -1177,21 +1374,74 @@ mod tests {
                 DbDriver::Sqlite,
                 "main",
                 "t",
-                &DbRowEdit::Update { key: key.clone(), values: vec![cv("name", Some("O'Brien")), cv("note", None)] }
+                &DbRowEdit::Update { key: key.clone(), values: vec![cv("name", Some("O'Brien")), cv("note", None)] },
+                &[]
             )
             .unwrap(),
             "UPDATE \"main\".\"t\" SET \"name\" = 'O''Brien', \"note\" = NULL WHERE \"id\" = '1'"
         );
         assert_eq!(
-            edit_statement(DbDriver::Mysql, "db", "t", &DbRowEdit::Insert { values: vec![cv("a", Some("x"))] })
+            edit_statement(DbDriver::Mysql, "db", "t", &DbRowEdit::Insert { values: vec![cv("a", Some("x"))] }, &[])
                 .unwrap(),
             "INSERT INTO `db`.`t` (`a`) VALUES ('x')"
         );
         assert_eq!(
-            edit_statement(DbDriver::Postgres, "s", "t", &DbRowEdit::Delete { key: vec![cv("k", None)] }).unwrap(),
+            edit_statement(DbDriver::Postgres, "s", "t", &DbRowEdit::Delete { key: vec![cv("k", None)] }, &[]).unwrap(),
             "DELETE FROM \"s\".\"t\" WHERE \"k\" IS NULL"
         );
-        assert!(edit_statement(DbDriver::Postgres, "s", "t", &DbRowEdit::Delete { key: vec![] }).is_err());
+        assert!(edit_statement(DbDriver::Postgres, "s", "t", &DbRowEdit::Delete { key: vec![] }, &[]).is_err());
+    }
+
+    #[test]
+    fn edits_write_the_bytes_of_the_hex_a_binary_cell_shows() {
+        let binary = ["id".to_owned(), "data".to_owned()];
+        let update = DbRowEdit::Update {
+            key: vec![cv("id", Some("0x0102"))],
+            values: vec![cv("DATA", Some("0xcaff")), cv("name", Some("0xCAFF"))],
+        };
+        assert_eq!(
+            edit_statement(DbDriver::Sqlite, "main", "files", &update, &binary).unwrap(),
+            "UPDATE \"main\".\"files\" SET \"DATA\" = X'caff', \"name\" = '0xCAFF' WHERE \"id\" = X'0102'"
+        );
+        assert_eq!(
+            edit_statement(DbDriver::Mysql, "db", "files", &update, &binary).unwrap(),
+            "UPDATE `db`.`files` SET `DATA` = X'caff', `name` = '0xCAFF' WHERE `id` = X'0102'"
+        );
+        assert_eq!(
+            edit_statement(DbDriver::SqlServer, "dbo", "files", &update, &binary).unwrap(),
+            "UPDATE [dbo].[files] SET [DATA] = 0xcaff, [name] = '0xCAFF' WHERE [id] = 0x0102"
+        );
+        // Empty bytes, NULL, and text that is not whole bytes of hex.
+        let insert = DbRowEdit::Insert {
+            values: vec![cv("id", Some("0x")), cv("data", None), cv("data", Some("0xCAF")), cv("data", Some("plain"))],
+        };
+        assert_eq!(
+            edit_statement(DbDriver::SqlServer, "dbo", "files", &insert, &binary).unwrap(),
+            "INSERT INTO [dbo].[files] ([id], [data], [data], [data]) VALUES (0x, NULL, '0xCAF', 'plain')"
+        );
+        let delete = DbRowEdit::Delete { key: vec![cv("id", Some("0X0A0B"))] };
+        assert_eq!(
+            edit_statement(DbDriver::Mysql, "db", "files", &delete, &binary).unwrap(),
+            "DELETE FROM `db`.`files` WHERE `id` = X'0A0B'"
+        );
+    }
+
+    #[test]
+    fn binary_columns_by_dialect() {
+        for (driver, binary, text) in [
+            (DbDriver::Sqlite, &["BLOB", "blob"][..], &["TEXT", "", "INTEGER"][..]),
+            (DbDriver::Mysql, &["binary(16)", "varbinary(8)", "tinyblob", "longblob"], &["varchar(16)", "bit(1)"]),
+            (
+                DbDriver::SqlServer,
+                &["binary", "varbinary", "image", "timestamp"],
+                &["varchar", "nvarchar", "uniqueidentifier"],
+            ),
+            (DbDriver::Postgres, &[], &["bytea", "text"]),
+            (DbDriver::Oracle, &[], &["RAW", "BLOB"]),
+        ] {
+            assert!(binary.iter().all(|t| binary_column(driver, t)), "{driver:?} {binary:?}");
+            assert!(!text.iter().any(|t| binary_column(driver, t)), "{driver:?} {text:?}");
+        }
     }
 
     #[test]
@@ -1325,12 +1575,13 @@ mod tests {
                 DbDriver::Oracle,
                 "hr",
                 "t",
-                &DbRowEdit::Update { key: key.clone(), values: vec![cv("n", Some("x"))] }
+                &DbRowEdit::Update { key: key.clone(), values: vec![cv("n", Some("x"))] },
+                &[]
             )
             .unwrap(),
             "UPDATE \"hr\".\"t\" SET \"n\" = 'x' WHERE \"id\" = '1'"
         );
-        assert!(edit_statement(DbDriver::Oracle, "hr", "t", &DbRowEdit::Insert { values: vec![] }).is_err());
+        assert!(edit_statement(DbDriver::Oracle, "hr", "t", &DbRowEdit::Insert { values: vec![] }, &[]).is_err());
         use crate::DbObjectKind as K;
         let (q, col) = object_ddl(DbDriver::Oracle, "hr", K::Procedure, "p").unwrap();
         assert!(q.contains("DBMS_METADATA.GET_DDL('PROCEDURE'") && col == 0);
@@ -1389,14 +1640,30 @@ mod tests {
     }
 
     #[test]
+    fn postgres_ddl_columns_reads_pg_attribute_not_information_schema() {
+        // `information_schema.columns.data_type` loses what a script needs to recreate the table:
+        // `character varying` without the length, `numeric` without the precision, `ARRAY` for
+        // every array and `USER-DEFINED` for an enum. It also lists only the columns the current
+        // role holds privileges on. The DDL must therefore read `pg_attribute` with
+        // `format_type(atttypid, atttypmod)`, which is what makes `varchar(255)`, `numeric(10,2)`,
+        // `text[]` and an enum name come out as written.
+        let q = postgres_ddl_columns(42, false);
+        assert!(q.contains("format_type(a.atttypid, a.atttypmod)"), "{q}");
+        assert!(q.contains("FROM pg_attribute a"), "{q}");
+        assert!(q.contains("left join pg_attrdef") || q.contains("LEFT JOIN pg_attrdef"), "{q}");
+        assert!(q.contains("attrelid = 42"), "{q}");
+        assert!(!q.contains("information_schema"), "{q}");
+    }
+
+    #[test]
     fn postgres_ddl() {
         let cols = [
-            DdlColumn { name: "id".into(), data_type: "integer".into(), not_null: true, default: None, comment: None },
+            DdlColumn { name: "id".into(), data_type: "integer".into(), not_null: true, value: None, comment: None },
             DdlColumn {
                 name: "name".into(),
                 data_type: "character varying(40)".into(),
                 not_null: false,
-                default: Some("'x'::character varying".into()),
+                value: Some(DdlColumnValue::Default("'x'::character varying".into())),
                 comment: None,
             },
         ];
@@ -1407,6 +1674,7 @@ mod tests {
                 &cols,
                 &[("t_pkey".into(), "PRIMARY KEY (id)".into())],
                 &["CREATE INDEX t_name ON public.t USING btree (name)".into()],
+                &DdlTableOptions::default(),
                 &DdlExtras::default(),
             ),
             "create table \"public\".\"t\"\n(\n    \"id\" integer not null,\n    \"name\" character varying(40) default 'x'::character varying,\n    constraint \"t_pkey\" PRIMARY KEY (id)\n);\n\nCREATE INDEX t_name ON public.t USING btree (name);\n"
@@ -1414,14 +1682,86 @@ mod tests {
     }
 
     #[test]
+    fn postgres_ddl_renders_identity_and_stored_columns() {
+        let columns = [
+            ("id_default", "bigint", true, "d", "", Some("ignored()")),
+            ("id_always", "bigint", true, "a", "", None),
+            ("total", "integer", true, "", "s", Some("qty * price")),
+        ]
+        .map(|(name, data_type, not_null, identity, generated, expression)| DdlColumn {
+            name: name.into(),
+            data_type: data_type.into(),
+            not_null,
+            value: DdlColumnValue::from_catalog(Some(identity), Some(generated), expression.map(Into::into)),
+            comment: None,
+        });
+        let ddl =
+            postgres_table_ddl("public", "t", &columns, &[], &[], &DdlTableOptions::default(), &DdlExtras::default());
+        assert_eq!(
+            ddl,
+            concat!(
+                "create table \"public\".\"t\"\n(\n",
+                "    \"id_default\" bigint generated by default as identity,\n",
+                "    \"id_always\" bigint generated always as identity,\n",
+                "    \"total\" integer generated always as (qty * price) stored not null\n",
+                ");\n",
+            )
+        );
+    }
+
+    #[test]
+    fn postgres_ddl_renders_unlogged_partitioned_parent() {
+        let columns =
+            [DdlColumn { name: "Day".into(), data_type: "date".into(), not_null: true, value: None, comment: None }];
+        let options =
+            DdlTableOptions { unlogged: true, partition_key: Some("RANGE (\"Day\")".into()), partition: None };
+        assert_eq!(
+            postgres_table_ddl("public", "events", &columns, &[], &[], &options, &DdlExtras::default()),
+            "create unlogged table \"public\".\"events\"\n(\n    \"Day\" date not null\n)\n    partition by range (\"Day\");\n"
+        );
+    }
+
+    #[test]
+    fn postgres_ddl_renders_partitions_and_preserves_bound_literals() {
+        let columns = [DdlColumn {
+            name: "region".into(),
+            data_type: "text".into(),
+            not_null: false,
+            value: None,
+            comment: None,
+        }];
+        for (bound, rendered) in [
+            ("FOR VALUES FROM (MINVALUE) TO ('A) TO (B')", "for values from (minvalue) to ('A) TO (B')"),
+            ("FOR VALUES IN ('East''s', 'SOUTH', NULL)", "for values in ('East''s', 'SOUTH', null)"),
+            ("FOR VALUES WITH (modulus 2, remainder 0)", "for values with (modulus 2, remainder 0)"),
+            ("DEFAULT", "default"),
+        ] {
+            let options = DdlTableOptions {
+                partition: Some(DdlPartition {
+                    parent_schema: "other".into(),
+                    parent_table: "Parent\"Table".into(),
+                    bound: bound.into(),
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                postgres_table_ddl("public", "child", &columns, &[], &[], &options, &DdlExtras::default()),
+                format!(
+                    "create table \"public\".\"child\" partition of \"other\".\"Parent\"\"Table\"\n    {rendered};\n"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn postgres_ddl_rebuilds_comments_owner_grants_and_triggers() {
         let cols = [
-            DdlColumn { name: "id".into(), data_type: "integer".into(), not_null: true, default: None, comment: None },
+            DdlColumn { name: "id".into(), data_type: "integer".into(), not_null: true, value: None, comment: None },
             DdlColumn {
                 name: "note".into(),
                 data_type: "text".into(),
                 not_null: false,
-                default: None,
+                value: None,
                 comment: Some("what's this".into()),
             },
         ];
@@ -1440,6 +1780,7 @@ mod tests {
                 &cols,
                 &[],
                 &["CREATE INDEX t_note ON public.t USING btree (note)".into()],
+                &DdlTableOptions::default(),
                 &extras
             ),
             "create table \"public\".\"t\"\n(\n    \"id\" integer not null,\n    \"note\" text\n);\n\
@@ -1474,7 +1815,7 @@ mod tests {
             table_page(driver, "PUBLIC", "ORDERS", None, &[], 50, 25),
             "SELECT * FROM \"PUBLIC\".\"ORDERS\" LIMIT 26 OFFSET 50"
         );
-        assert!(edit_statement(driver, "PUBLIC", "T", &DbRowEdit::Insert { values: vec![] }).is_err());
+        assert!(edit_statement(driver, "PUBLIC", "T", &DbRowEdit::Insert { values: vec![] }, &[]).is_err());
         assert_eq!(crate::conn::begin_statement(driver), "BEGIN");
         assert_eq!(crate::plan::explain_statement(driver, "select 1;"), "EXPLAIN USING TABULAR select 1");
     }
@@ -1534,5 +1875,7 @@ mod tests {
         let routines = postgres_legacy(&routines(pg, "s").unwrap()).unwrap();
         assert!(!routines.contains("prokind") && routines.contains("NOT p.proisagg"));
         assert_eq!(postgres_legacy(&indexes(pg, "s", "t")), None);
+        let properties = postgres_legacy(&table_properties(pg, "s", "t").unwrap()).unwrap();
+        assert!(!properties.contains("relam") && !properties.contains("partkeydef"), "{properties}");
     }
 }

@@ -1,6 +1,7 @@
 import { useBuildModel } from "@/platform/buildModel";
 import { useBuildPresentation } from "@/platform/projectPresentation";
 import { useProject } from "@/platform/project";
+import { usePlatform } from "@/platform/platformInfo";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { registerActions } from "@/platform/actions";
@@ -220,6 +221,16 @@ describe("configuration types", () => {
     fireEvent.click(screen.getByRole("button", { name: "Build" }));
     fireEvent.click(await screen.findByRole("option", { name: "Rebuild" }));
     expect(changed).toHaveBeenCalledWith(expect.objectContaining({ buildPolicy: "rebuild" }));
+  });
+
+  it("labels a checkbox field once, on the checkbox", () => {
+    const type = typeFor("celery")!;
+    const config = newConfigOfType(type, []);
+    const changed = vi.fn();
+    render(<ConfigForm config={config} all={[config]} type={type} errors={{}} onChange={changed} modifyRequest={0} />);
+    expect(screen.getAllByText("Run Beat scheduler")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Run Beat scheduler" }));
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ args: expect.arrayContaining(["-B"]) }));
   });
 
   it.each(["spring-boot", "tomcat"])("edits shared update policies in the %s form", async (kind) => {
@@ -514,6 +525,112 @@ describe("configuration types", () => {
     ).toBeNull();
   });
 
+  it("Flask and FastAPI round-trip commandLine / paramsFrom", () => {
+    const flask = typeFor("flask")!;
+    const fastapi = typeFor("fastapi")!;
+    // FLASK_APP / FLASK_DEBUG, which every Flask reads; `--app` and `--debug` need Flask 2.2.
+    expect(newConfigOfType(flask, [])).toMatchObject({
+      kind: "flask",
+      command: "python3",
+      args: ["-m", "flask", "run"],
+      env: { FLASK_DEBUG: "1" },
+      debugAdapter: "debugpy",
+    });
+    expect(newConfigOfType(fastapi, [])).toMatchObject({
+      kind: "fastapi",
+      args: ["-m", "uvicorn", "main:app", "--reload"],
+      debugAdapter: "debugpy",
+    });
+    const cases: Array<{
+      kind: string;
+      command: string;
+      args: string[];
+      env?: Record<string, string>;
+      params: Record<string, string>;
+    }> = [
+      {
+        kind: "flask",
+        command: "python3",
+        args: ["-m", "flask", "run"],
+        env: { FLASK_APP: "app", FLASK_DEBUG: "1" },
+        params: { command: "python3", runnerArgs: "", app: "app", debug: "true", host: "", port: "", options: "" },
+      },
+      {
+        kind: "flask",
+        command: "uv",
+        args: ["run", "python", "-m", "flask", "run", "--host", "0.0.0.0", "--port", "8080", "--cert", "adhoc"],
+        env: { FLASK_APP: "hello:create_app()" },
+        params: {
+          command: "uv",
+          runnerArgs: "run python",
+          app: "hello:create_app()",
+          host: "0.0.0.0",
+          port: "8080",
+          options: "--cert adhoc",
+        },
+      },
+      {
+        kind: "fastapi",
+        command: ".venv/bin/python",
+        args: ["-m", "uvicorn", "app.main:api", "--reload", "--port", "8001", "--log-level", "debug"],
+        params: {
+          command: ".venv/bin/python",
+          runnerArgs: "",
+          app: "app.main:api",
+          reload: "true",
+          host: "",
+          port: "8001",
+          options: "--log-level debug",
+        },
+      },
+    ];
+    for (const { kind, command, args, env = {}, params } of cases) {
+      const type = kind === "flask" ? flask : fastapi;
+      const c = cfg(kind, { kind, command, args, env: { PATH: "/bin", ...env }, detected: true });
+      expect(type.paramsFrom!(c)).toEqual(params);
+      expect(type.commandLine(params)).toMatchObject({ command, args });
+      // Saved from the form, the variables the fields set follow them; others stay.
+      expect(withParams(c, params).env).toEqual({ PATH: "/bin", ...env });
+    }
+    // Clearing a field removes its variable.
+    const app = cfg("f", { kind: "flask", command: "python3", args: ["-m", "flask", "run"], env: { FLASK_APP: "a" } });
+    expect(withParams(app, { command: "python3", app: "" }).env).toEqual({});
+    // `-h` is `flask run`'s host, but uvicorn's help; `--port=…` is read too.
+    expect(
+      flask.paramsFrom!(cfg("f", { kind: "flask", command: "python3", args: ["-m", "flask", "run", "-h", "0.0.0.0"] })),
+    ).toMatchObject({ host: "0.0.0.0", options: "" });
+    expect(
+      fastapi.paramsFrom!(cfg("u", { kind: "fastapi", command: "python3", args: ["-m", "uvicorn", "m:a", "-h"] })),
+    ).toMatchObject({ host: "", options: "-h" });
+    expect(
+      flask.paramsFrom!(cfg("f", { kind: "flask", command: "python3", args: ["-m", "flask", "run", "--port=5001"] })),
+    ).toMatchObject({ port: "5001", options: "" });
+    // An option of the `flask` group (`--app`, `--env-file`) has no field: edited as a plain command.
+    for (const group of [
+      ["--app", "app"],
+      ["--env-file", ".env"],
+    ])
+      expect(
+        flask.paramsFrom!(cfg("f", { kind: "flask", command: "python3", args: ["-m", "flask", ...group, "run"] })),
+      ).toBeNull();
+  });
+
+  it("parses Windows paths in the options on Windows", () => {
+    const os = usePlatform.getState().os;
+    usePlatform.setState({ os: "windows" } as never);
+    try {
+      expect(typeFor("fastapi")!.commandLine({ app: "m:a", options: "--reload-dir C:\\proj\\app" })!.args).toEqual([
+        "-m",
+        "uvicorn",
+        "m:a",
+        "--reload-dir",
+        "C:\\proj\\app",
+      ]);
+    } finally {
+      usePlatform.setState({ os } as never);
+    }
+  });
+
   it("pytest round-trips commandLine / paramsFrom and opens implicit context configs in the form", () => {
     const pytest = typeFor("pytest")!;
     expect(pytest.debugAdapter).toBe("debugpy");
@@ -678,6 +795,20 @@ describe("configuration types", () => {
     );
     expect(typeRows(types, "grad").map((r) => r.key)).toEqual(["gradle"]);
     expect(typeRows(types, "dock").map((r) => r.key)).toEqual(["group:Docker", "docker-image"]);
+  });
+
+  it("Add New Configuration shows, sorts and searches types in the UI language", () => {
+    const zh: Record<string, string> = { Compound: "复合", "Docker Image": "Docker 镜像", Docker: "Docker 组" };
+    const translate = (text: string) => zh[text] ?? text;
+    const types = [
+      ...runConfigTypes(),
+      { ...BUILTIN_TYPES[0]!, id: "docker-image", label: "Docker Image", group: "Docker" },
+    ];
+    const rows = typeRows(types, "", translate);
+    expect(rows.find((r) => r.kind === "type" && r.type.id === "compound")).toMatchObject({ label: "复合" });
+    expect(rows.find((r) => r.kind === "group")).toMatchObject({ label: "Docker 组" });
+    expect(typeRows(types, "复合", translate).map((r) => r.key)).toEqual(["compound"]);
+    expect(typeRows(types, "镜像", translate).map((r) => r.key)).toEqual(["group:Docker", "docker-image"]);
   });
 });
 
@@ -911,6 +1042,25 @@ describe("Run/Debug Configurations tree", () => {
     expect(moveConfig(configs, "b", -1).map((c) => c.id)).toEqual(["a", "b", "c", "d"]);
   });
 
+  it("expands and collapses folders with one click on the disclosure area", () => {
+    useRun.setState({ configs: [cfg("foldered", { kind: "npm", folder: "Web" })], loaded: true, editorOpen: true });
+    render(<EditConfigsOverlay />);
+    const folder = screen.getByRole("treeitem", { name: "Web" });
+    const disclosure = folder.querySelector("[aria-hidden='true']")!;
+    expect(folder).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(folder);
+    expect(folder).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(disclosure, { clientX: 0, detail: 1 });
+    expect(screen.getByRole("treeitem", { name: "Web" })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("treeitem", { name: "Web" }).querySelector("[aria-hidden='true']")!, {
+      clientX: 0,
+      detail: 1,
+    });
+    expect(screen.getByRole("treeitem", { name: "Web" })).toHaveAttribute("aria-expanded", "true");
+    fireEvent.doubleClick(screen.getByRole("treeitem", { name: "Web" }), { clientX: 100 });
+    expect(screen.getByRole("treeitem", { name: "Web" })).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("adds a configuration of the picked type and edits it", async () => {
     useRun.setState({ configs: [], loaded: true, editorOpen: true });
     render(<EditConfigsOverlay />);
@@ -968,6 +1118,8 @@ describe("debug-only types (Remote JVM Debug)", () => {
     useRun.setState({ configs: [], loaded: true, editorOpen: true });
     render(<EditConfigsOverlay />);
     fireEvent.click(screen.getByRole("button", { name: "Add New Configuration" }));
+    // The list only renders the rows in view: find the type first.
+    fireEvent.change(await screen.findByLabelText("Search configuration types"), { target: { value: "Test Remote" } });
     fireEvent.click(await screen.findByText("Test Remote"));
     expect((screen.getByLabelText("Agent") as HTMLTextAreaElement).value).toBe("address=*:5005");
     fireEvent.change(screen.getByLabelText("Port"), { target: { value: "6006" } });
@@ -1088,5 +1240,36 @@ describe("detected plugin configurations in ConfigForm", () => {
     expect(termItem.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(termItem);
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ emulateTerminal: false }));
+  });
+});
+
+describe("Run/Debug Configuration pointer drag", () => {
+  it("moves a configuration between folders and the top level", () => {
+    const boot = cfg("boot", { kind: "spring-boot" });
+    const maven = cfg("maven", { kind: "maven" });
+    useRun.setState({ configs: [boot, maven], loaded: true, editorOpen: true });
+    render(<EditConfigsOverlay />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Create New Folder" }));
+
+    const drag = (source: HTMLElement, target: HTMLElement, pointerId: number) => {
+      fireEvent.pointerDown(source, { button: 0, pointerId, clientX: 5, clientY: 5 });
+      fireEvent.pointerMove(target, { buttons: 1, pointerId, clientX: 20, clientY: 20 });
+      if (target.dataset.runConfigDrop === "folder") expect(target.className).toContain("editItemDropTarget");
+      fireEvent.pointerUp(target, { button: 0, pointerId, clientX: 20, clientY: 20 });
+    };
+    const bootItem = screen.getByRole("treeitem", { name: /boot/ });
+    const tree = screen.getByRole("tree", { name: "Run configurations" });
+    drag(bootItem, tree, 1);
+    expect(screen.getByRole("treeitem", { name: /boot/ })).toHaveStyle({ paddingLeft: "34px" });
+
+    const topLevelBoot = screen.getByRole("treeitem", { name: /boot/ });
+    const folder = screen.getByRole("treeitem", { name: "New Folder" });
+    drag(topLevelBoot, folder, 2);
+    expect(screen.getByRole("treeitem", { name: /boot/ })).toHaveStyle({ paddingLeft: "50px" });
+
+    const mavenGroup = screen.getByRole("treeitem", { name: "Maven" });
+    drag(screen.getByRole("treeitem", { name: /boot/ }), mavenGroup, 3);
+    expect(screen.getByRole("treeitem", { name: /boot/ })).toHaveStyle({ paddingLeft: "34px" });
   });
 });

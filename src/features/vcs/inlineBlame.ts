@@ -16,6 +16,7 @@ import { tx, useI18n } from "@/platform/i18n";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
 import { isUncommitted } from "./blame";
+import { committedPath } from "./changes";
 import { repoOf, statusOf, useVcs } from "./store";
 
 export function relativeBlameDate(timeMs: number | null, now = Date.now()): string {
@@ -113,6 +114,8 @@ class BlameWidget extends WidgetType {
     readonly blank: boolean,
     /** Version Control › Git › Open the commit when the inline blame is clicked. */
     readonly clickable: boolean,
+    /** The annotated file, for opening the commit with its changes preselected. */
+    readonly path: string,
   ) {
     super();
   }
@@ -190,7 +193,12 @@ class BlameWidget extends WidgetType {
       // The inner box is the visible, pointer-hit region; the anchor is zero-width.
       inner.setAttribute("role", "button");
       inner.tabIndex = 0;
-      const open = () => void executeAction("vcs.showCommit", this.line.commit);
+      const open = () =>
+        void executeAction("vcs.showCommit", {
+          id: this.line.commit,
+          path: this.path,
+          file: this.line.originPath ?? this.path,
+        });
       inner.addEventListener("mousedown", (e) => e.preventDefault());
       inner.addEventListener("click", open);
       inner.addEventListener("keydown", (e) => {
@@ -242,6 +250,9 @@ export const inlineBlameTheme = {
     fontWeight: "var(--git-blame-author-bold, inherit)",
     fontStyle: "var(--git-blame-author-italic, inherit)",
     textDecoration: "var(--git-blame-author-effect, none)",
+    // WebKit takes a decoration with a style or colour only through the prefixed property.
+    WebkitTextDecoration: "var(--git-blame-author-effect, none)",
+    textDecorationThickness: "var(--git-blame-author-effect-thickness, auto)",
   },
   ".cm-vcs-inline-blame-date": {
     color: "var(--git-blame-date, var(--fg-inlay))",
@@ -249,6 +260,8 @@ export const inlineBlameTheme = {
     fontWeight: "var(--git-blame-date-bold, inherit)",
     fontStyle: "var(--git-blame-date-italic, inherit)",
     textDecoration: "var(--git-blame-date-effect, none)",
+    WebkitTextDecoration: "var(--git-blame-date-effect, none)",
+    textDecorationThickness: "var(--git-blame-date-effect-thickness, auto)",
   },
   ".cm-vcs-inline-blame-subject": {
     color: "var(--git-blame-subject, var(--fg-inlay))",
@@ -256,6 +269,8 @@ export const inlineBlameTheme = {
     fontWeight: "var(--git-blame-subject-bold, inherit)",
     fontStyle: "var(--git-blame-subject-italic, inherit)",
     textDecoration: "var(--git-blame-subject-effect, none)",
+    WebkitTextDecoration: "var(--git-blame-subject-effect, none)",
+    textDecorationThickness: "var(--git-blame-subject-effect-thickness, auto)",
   },
   ".cm-vcs-inline-blame-issue": {
     color: "var(--git-blame-issue, var(--fg-inlay))",
@@ -263,6 +278,8 @@ export const inlineBlameTheme = {
     fontWeight: "var(--git-blame-issue-bold, inherit)",
     fontStyle: "var(--git-blame-issue-italic, inherit)",
     textDecoration: "var(--git-blame-issue-effect, none)",
+    WebkitTextDecoration: "var(--git-blame-issue-effect, none)",
+    textDecorationThickness: "var(--git-blame-issue-effect-thickness, auto)",
   },
   // An empty line has no code to separate from: the label sits at the line start, so the
   // caret stays at column 0 instead of jumping past the gap (`stepPastLineEnd` sets left:0).
@@ -404,7 +421,8 @@ export function inlineBlame(ctx: EditorDocContext): Extension {
         try {
           const lines = await this.cache.get(doc, async () => {
             // Blame also returns synthetic entries for paths absent from HEAD (ignored / new files).
-            if ((await call(commands.vcsFileAt(ctx.path, "HEAD"))) === null) return [];
+            const head = committedPath(statusOf(ctx.path), ctx.path);
+            if ((await call(commands.vcsFileAt(head, "HEAD"))) === null) return [];
             return call(commands.vcsBlame(ctx.path, doc.toString(), null));
           });
           if (this.destroyed || generation !== this.generation || doc !== this.view.state.doc || !this.enabled())
@@ -416,6 +434,7 @@ export function inlineBlame(ctx: EditorDocContext): Extension {
                 this.line,
                 caret.text.trim().length === 0,
                 workflowSettings().vcs.git.inlineBlameClickable,
+                ctx.path,
               ),
               // After a plugin's line-end message (side 1): git hint | lens | blame.
               side: 2,

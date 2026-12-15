@@ -3,6 +3,7 @@ import type { Branch } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { useProject } from "@/platform/project";
 import { showContextMenu, useContextMenuStore, type MenuItem } from "@/ui";
+import { isGitActionArgument } from "@/workbench/gitActions";
 import { isFavoriteBranch } from "./branches";
 import {
   branchRef,
@@ -17,24 +18,35 @@ import {
   mergeInRepos,
   newBranchInRepos,
   renameInRepos,
-  loadFavoriteBranches,
+  favoriteBranches,
   mergeIntoCurrent,
   newBranch,
   renameBranch,
-  toggleFavoriteBranch,
+  setFavoriteBranch,
   configuredRemoteNames,
   type BranchUpdateTarget,
-  useFavoriteBranches,
 } from "./branchOps";
 import { branchRebaseProblem } from "./branchRebase";
+import { gitBranchContextActions } from "./gitPluginActions";
 import { showDiffWithWorkingTree } from "./operations";
 import type { CommonBranch } from "./repoBranches";
 import { saveAll } from "./ops";
-import { currentRepo, currentRepoRoot, focusRepo, useVcs } from "./store";
+import { currentRepo, currentRepoRoot, focusRepo, useVcs, vcsKindOf } from "./store";
 import { openWorktree } from "./openWorktree";
 import { tx } from "@/platform/i18n";
 
 type Run = (fn: () => unknown) => () => void;
+
+function copyBranchNameItem(name: string, selected: readonly BranchUpdateTarget[], done: () => void): MenuItem {
+  const names = selected.flatMap(({ branch }) => (branch ? [branch.name] : []));
+  return {
+    kind: "action",
+    action: "vcs.copySelectedBranchName",
+    label: "Copy Branch Name",
+    arg: names.length ? names : name,
+    before: done,
+  };
+}
 
 function pullBranchItems(branch: string, cur: string | null, run: Run, repositories?: readonly string[]): MenuItem[] {
   return [
@@ -66,13 +78,18 @@ function updateSelection(targets: readonly BranchUpdateTarget[]) {
   );
 }
 
-function favoriteMenuItem(b: Branch, run: Run): MenuItem {
-  loadFavoriteBranches();
-  const favorite = isFavoriteBranch(b, useFavoriteBranches.getState().names);
+/** `b` in each of `repos`: a favorite when it is one in any of them, and set in all of them (IDEA). */
+function favoriteMenuItem(
+  b: Branch,
+  run: Run,
+  repos: readonly (string | null)[],
+  branches?: readonly Branch[],
+): MenuItem {
+  const favorite = repos.some((repo) => isFavoriteBranch(b, favoriteBranches(repo)));
   return {
     label: favorite ? "Remove from Favorites" : "Add to Favorites",
     icon: "star",
-    run: run(() => toggleFavoriteBranch(b)),
+    run: run(() => Promise.all(repos.map((repo) => setFavoriteBranch(b, !favorite, repo, branches)))),
   };
 }
 
@@ -219,12 +236,16 @@ export function branchMenu(
   {
     selected = [],
     existingWorktree,
-    branches = useVcs.getState().branches,
+    branches: repoBranches,
+    repo = currentRepoRoot(),
     headCommit = useVcs.getState().branch?.headCommit,
   }: {
     selected?: readonly { repo?: string; branch?: Branch }[];
     existingWorktree?: string;
+    /** The branches of `repo`. */
     branches?: readonly Branch[];
+    /** The repository of `b`, whose favorites the menu reads and edits. */
+    repo?: string | null;
     headCommit?: string | null;
   } = {},
 ): MenuItem[] {
@@ -234,7 +255,13 @@ export function branchMenu(
   };
   const cur = current ?? "HEAD";
   const rebaseBase = current ?? headCommit?.slice(0, 8);
-  const favoriteItem = favoriteMenuItem(b, run);
+  const branches = repoBranches ?? useVcs.getState().branches;
+  const favoriteItem = favoriteMenuItem(b, run, [repo], repoBranches);
+  // A Subversion line of development: switch to it; nothing to merge, rebase, rename or push.
+  if (vcsKindOf(repo) !== "git") {
+    return b.current ? [favoriteItem] : [{ label: "Switch", run: run(() => checkoutBranch(b)) }, favoriteItem];
+  }
+  const extensionItems = gitBranchContextActions(b, repo ? [repo] : [], done);
   const newWorktree = worktreeMenuItem(b, run);
   // Update Selected acts on every selected local branch, each in its own repository.
   const updating = !!useVcs.getState().remoteBusy;
@@ -258,7 +285,12 @@ export function branchMenu(
   const selectionCompare = selectionCompareItem(b, common, run);
   const upstream = !b.remote && b.upstream ? branches.find((ref) => ref.remote && ref.name === b.upstream) : undefined;
   const trackedActions: MenuItem[] = upstream
-    ? [{ label: tx`Tracked Branch '${upstream.name}'`, submenu: branchMenu(upstream, current, done, { branches }) }]
+    ? [
+        {
+          label: tx`Tracked Branch '${upstream.name}'`,
+          submenu: branchMenu(upstream, current, done, { branches: repoBranches, repo }),
+        },
+      ]
     : [];
   if (b.current) {
     // The selected repository's branch (`inRepo` selects it first): Update and Push act on that repository.
@@ -274,8 +306,10 @@ export function branchMenu(
       ...trackedActions,
       { kind: "separator" },
       { label: "Rename…", run: run(() => renameBranch(b)) },
+      copyBranchNameItem(b.name, selected, done),
       favoriteItem,
       history,
+      ...extensionItems,
     ];
   }
   const items: MenuItem[] = [
@@ -290,7 +324,7 @@ export function branchMenu(
           },
         ]),
     ...(existingWorktree && !b.remote
-      ? [{ label: "Open Existing Worktree", icon: "folder", run: run(() => openWorktree(existingWorktree, true)) }]
+      ? [{ label: "Open Existing Worktree", icon: "folder", run: run(() => openWorktree(existingWorktree)) }]
       : []),
     { label: tx`New Branch from '${b.name}'…`, icon: "branch", run: run(() => newBranch(b)) },
     newWorktree,
@@ -328,6 +362,7 @@ export function branchMenu(
   items.push(
     { kind: "separator" },
     ...(b.remote ? [] : [{ label: "Rename…", run: run(() => renameBranch(b)) }]),
+    copyBranchNameItem(b.name, selected, done),
     favoriteItem,
     {
       label: "Delete",
@@ -338,7 +373,7 @@ export function branchMenu(
       ),
     },
   );
-  return items;
+  return [...items, ...extensionItems];
 }
 
 /** Tag entries of the Branches popup. */
@@ -413,11 +448,15 @@ export function showTagContextMenu(at: { clientX: number; clientY: number }, tag
  */
 export function commonBranchMenu(
   b: CommonBranch,
-  roots: readonly string[],
+  all: readonly string[],
   current: string | null = null,
   done: () => void = () => {},
   checkedOutInWorktree = false,
+  selected: readonly BranchUpdateTarget[] = [],
 ): MenuItem[] {
+  // A Git branch: a working copy among the roots takes no part.
+  const roots = all.filter((root) => vcsKindOf(root) === "git");
+  const extensionItems = gitBranchContextActions(b, roots, done);
   const run = (fn: () => unknown) => () => {
     done();
     void fn();
@@ -448,6 +487,8 @@ export function commonBranchMenu(
       pushBranchItem(b.name, run, roots),
       { kind: "separator" },
       rename,
+      copyBranchNameItem(b.name, selected, done),
+      ...extensionItems,
     ];
   const { heads } = useVcs.getState();
   const selectedHeads = roots.map((root) => heads[root]);
@@ -507,17 +548,26 @@ export function commonBranchMenu(
     },
   ];
   if (!b.remote)
-    items.push({ kind: "separator" }, update, pushBranchItem(b.name, run, roots), { kind: "separator" }, rename, {
-      label: "Delete",
-      danger: true,
-      icon: "trash",
-      run: run(() => deleteInRepos(b.name, roots)),
-    });
+    items.push(
+      { kind: "separator" },
+      update,
+      pushBranchItem(b.name, run, roots),
+      { kind: "separator" },
+      rename,
+      copyBranchNameItem(b.name, selected, done),
+      {
+        label: "Delete",
+        danger: true,
+        icon: "trash",
+        run: run(() => deleteInRepos(b.name, roots)),
+      },
+    );
   else
     items.push(
       { kind: "separator" },
       ...pullBranchItems(b.name, current, run, roots),
       { kind: "separator" },
+      copyBranchNameItem(b.name, selected, done),
       {
         label: "Delete",
         danger: true,
@@ -525,7 +575,7 @@ export function commonBranchMenu(
         run: run(() => deleteBranches(roots.map((repo) => ({ repo, branch: b })))),
       },
     );
-  return items;
+  return [...items, ...extensionItems];
 }
 
 /** `items` acting on repository `root`: it is selected (with its branches loaded) before each entry runs. */
@@ -536,13 +586,15 @@ export function inRepo(root: string, items: MenuItem[]): MenuItem[] {
     });
   return items.map((item): MenuItem => {
     if (item.kind === "separator" || item.kind === "header") return item;
-    if (item.kind === "action")
+    if (item.kind === "action") {
+      if (item.action === "vcs.copySelectedBranchName" || isGitActionArgument(item.arg)) return item;
       return {
         label: item.label ?? item.action,
         icon: item.icon ?? undefined,
         disabled: item.disabled,
         run: runInRepo(() => executeAction(item.action, item.arg)),
       };
+    }
     const run = item.run;
     return {
       ...item,
@@ -575,8 +627,14 @@ export function mergedBranchMenu(
   // Fork: with several branches selected, Push… (all current) and Show Diff with Working Tree act on each of them.
   const selectionPush = several ? selectionPushItem(selected, run) : undefined;
   const selectionDiff = several ? selectionDiffItem(selected, run) : undefined;
-  const own = commonBranchMenu(common, roots, current, done, checkedOutInWorktree)
-    .filter((item) => !several || !("label" in item) || (item.label !== "Update" && item.label !== "Delete"))
+  const own = commonBranchMenu(common, roots, current, done, checkedOutInWorktree, selected)
+    .filter(
+      (item) =>
+        !several ||
+        item.kind === "action" ||
+        !("label" in item) ||
+        (item.label !== "Update" && item.label !== "Delete"),
+    )
     .map((item) =>
       "label" in item && item.label === "Push…" && selectionPush
         ? selectionPush
@@ -609,7 +667,7 @@ export function mergedBranchMenu(
   return tidySeparators([
     ...own,
     { kind: "separator" },
-    favoriteMenuItem(b, run),
+    favoriteMenuItem(b, run, roots),
     historyMenuItem(b.name, run),
     { kind: "separator" },
     ...selection,

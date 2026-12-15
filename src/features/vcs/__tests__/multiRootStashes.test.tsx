@@ -33,7 +33,7 @@ vi.mock("@/ui", async (original) => ({
 import { StashesPanel } from "../StashesPanel";
 import { useProject } from "@/platform/project";
 import { useCommit } from "../commitStore";
-import { focusedStashDiff } from "../stashDiff";
+import { focusedDiffSource } from "../diffSource";
 import { useVcs } from "../store";
 
 beforeEach(() => {
@@ -71,6 +71,17 @@ it("lists stashes from every root and applies the selected row in its own reposi
   await screen.findByText("First");
   fireEvent.click(screen.getByRole("button", { name: "Apply Stash" }));
   expect(apply).toHaveBeenCalledWith(expect.objectContaining({ index: 0, id: "/p/front-stash" }), false, "/p/front");
+});
+
+it("marks each repository's stashes with the repository's colour", async () => {
+  const { container } = render(<StashesPanel />);
+  await screen.findByText("Second");
+  const colours = [...container.querySelectorAll<HTMLElement>("[data-repo-color]")];
+  // Roots in project order: front, then back.
+  expect(colours.map((c) => [c.closest('[role="treeitem"]')?.textContent, c.style.background])).toEqual([
+    ["front1", "var(--repo-color-1)"],
+    ["back1", "var(--repo-color-2)"],
+  ]);
 });
 
 it("keeps the selected stash when a refresh inserts a new entry above it", async () => {
@@ -159,11 +170,17 @@ it("routes Show Diff to the selected stash file while its tree has focus", async
   render(<StashesPanel />);
   const file = await screen.findByText("app.ts");
   const tree = screen.getByRole("tree", { name: "Changed files" });
-  fireEvent.focus(tree);
   fireEvent.mouseDown(file, { button: 0 });
-  expect(focusedStashDiff()).toMatchObject({ index: 0, changes: [{ repo: "/p/front", after: "/p/front-stash" }] });
-  fireEvent.blur(tree, { relatedTarget: document.body });
-  expect(focusedStashDiff()).toBeNull();
+  tree.focus();
+  await focusedDiffSource()!.show!();
+  expect(action).toHaveBeenLastCalledWith("vcs.stash.showDiff", {
+    index: 0,
+    changes: [expect.objectContaining({ repo: "/p/front", after: "/p/front-stash" })],
+    chain: expect.any(Array),
+    dialogLifetime: undefined,
+  });
+  tree.blur();
+  expect(focusedDiffSource()).toBeNull();
 });
 
 it("passes a multi-file selection to diff, compare and apply actions", async () => {

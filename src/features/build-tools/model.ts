@@ -108,18 +108,34 @@ export function profileKey(profile: MavenProfile): string {
   return profile.projectRoot ? JSON.stringify([profile.projectRoot, profile.id]) : profile.id;
 }
 
-/** Whether a profile is active for runs: the explicit choice, else `activeByDefault`. */
-export function profileChecked(profile: MavenProfile, choices: Record<string, boolean>): boolean {
-  return choices[profileKey(profile)] ?? profile.activeByDefault;
+/** How a Maven profile shows: active by default (grey check), explicitly enabled or disabled, or off. */
+type MavenProfileState = "default" | "enabled" | "disabled" | "unchecked";
+
+export function profileState(profile: MavenProfile, choices: Record<string, boolean>): MavenProfileState {
+  const choice = choices[profileKey(profile)];
+  if (choice === true) return "enabled";
+  if (choice === false) return profile.activeByDefault ? "disabled" : "unchecked";
+  return profile.activeByDefault ? "default" : "unchecked";
 }
 
-/** `-P` value for the choices that differ from the defaults (`a,!b`), or null. */
+/**
+ * The choice a click stores: explicitly disabled → enabled → default, as IDEA's Toggle Profile. From
+ * the default, an active profile becomes explicitly disabled and an inactive one explicitly enabled.
+ */
+export function nextProfileChoice(profile: MavenProfile, choices: Record<string, boolean>): boolean | undefined {
+  const choice = choices[profileKey(profile)];
+  if (choice === false) return true;
+  if (choice === true) return undefined;
+  return !profile.activeByDefault;
+}
+
+/** `-P` value for explicit profile choices (`a,!b`), or null. Explicitly enabled default profiles are included so `-P` does not deactivate them. */
 export function profilesArg(profiles: readonly MavenProfile[], choices: Record<string, boolean>): string | null {
   const ids: string[] = [];
   for (const p of profiles) {
-    const checked = profileChecked(p, choices);
-    if (checked && !p.activeByDefault) ids.push(p.id);
-    else if (!checked && p.activeByDefault) ids.push(`!${p.id}`);
+    const choice = choices[profileKey(p)];
+    if (choice === true) ids.push(p.id);
+    else if (choice === false && p.activeByDefault) ids.push(`!${p.id}`);
   }
   return ids.length ? ids.join(",") : null;
 }
@@ -258,9 +274,20 @@ function dependencyNodes(parent: string, deps: readonly MavenDependency[]): Buil
 // ---------------------------------------------------------------------------
 // Gradle tree
 
-export function gradleTaskGroups(project: GradleProject): Array<{ group: string; tasks: GradleTask[] }> {
+export function gradleTaskGroups(
+  project: GradleProject,
+  build?: GradleModel,
+): Array<{ group: string; tasks: GradleTask[] }> {
+  // A bare task name runs across the main build's projects. Included builds require a qualified path.
+  const all =
+    build && project.path === ":"
+      ? [project, ...build.projects.filter((p) => p.path !== ":" && !p.build)].flatMap((p) => p.tasks)
+      : project.tasks;
+  const seen = new Set<string>();
   const groups = new Map<string, GradleTask[]>();
-  for (const t of project.tasks) {
+  for (const t of all) {
+    if (seen.has(t.name)) continue;
+    seen.add(t.name);
     const g = t.group || "other";
     groups.set(g, [...(groups.get(g) ?? []), t]);
   }
@@ -322,7 +349,7 @@ export function gradleChildren(
       return out;
     }
     case "tasks":
-      return gradleTaskGroups(node.project).map(({ group, tasks }) => ({
+      return gradleTaskGroups(node.project, node.build).map(({ group, tasks }) => ({
         kind: "taskGroup",
         key: `${node.key}:${group}`,
         build: node.build,
@@ -367,17 +394,17 @@ export function nodeLabel(node: BuildNode): string {
     case "goal":
       return `${node.plugin.prefix}:${node.goal}`;
     case "dependencies":
-      return "Dependencies";
+      return tx("Dependencies");
     case "dependency":
       return dependencyLabel(node.dependency);
     case "runConfigs":
-      return "Run Configurations";
+      return tx("Run Configurations");
     case "runConfig":
       return node.config.name;
     case "gradleProject":
       return node.project.name;
     case "tasks":
-      return "Tasks";
+      return tx("Tasks");
     case "taskGroup":
       return node.group;
     case "task":
@@ -392,14 +419,14 @@ export function nodeIcon(node: BuildNode): string {
     case "profile":
       return "maven-profiles";
     case "mavenProject":
-      return node.project.aggregated ? "maven-module" : "maven-project";
+      // Every Maven module shows the Maven logo, including aggregated submodules.
+      return "maven-project";
     case "lifecycle":
     case "plugins":
-    case "runConfigs":
     case "tasks":
       return "folder";
-    case "phase":
-      return "maven-goal";
+    case "runConfigs":
+      return node.configs[0]?.kind === "maven" ? "build-task" : "folder";
     case "plugin":
       return "maven-plugin";
     case "goal":
@@ -408,12 +435,13 @@ export function nodeIcon(node: BuildNode): string {
       return "folder-library";
     case "dependency":
       return "library";
-    case "runConfig":
-      return node.config.kind === "gradle" ? "build-task" : "maven-goal";
     case "gradleProject":
       return "file-gradle";
     case "taskGroup":
       return "build-task-group";
+    case "runConfig":
+      return node.config.kind === "maven" ? "file-maven" : "build-task";
+    case "phase":
     case "task":
       return "build-task";
   }
@@ -484,6 +512,64 @@ export function mavenArgs(
   return args;
 }
 
+/** Maven CLI flags whose value is the next argument (never rewritten as a plugin goal). */
+const MAVEN_FLAGS_WITH_VALUE = new Set([
+  "-f",
+  "--file",
+  "-s",
+  "--settings",
+  "-gs",
+  "--global-settings",
+  "-P",
+  "--activate-profiles",
+  "-pl",
+  "--projects",
+  "-rf",
+  "--resume-from",
+  "-l",
+  "--log-file",
+  "-T",
+  "--threads",
+  "-t",
+  "--toolchains",
+  "-gt",
+  "--global-toolchains",
+  "-b",
+  "--builder",
+  "-emp",
+  "--encrypt-master-password",
+  "-ep",
+  "--encrypt-password",
+]);
+
+/**
+ * Rewrites `prefix:goal` (and `prefix:goal@execution`) to the plugin's coordinates
+ * (`groupId:artifactId[:version]:goal`) when the project's effective model (inherited
+ * plugins included) has a plugin with that prefix: Maven itself only finds prefixes of
+ * its default plugin groups when the plugin's metadata isn't in the repositories.
+ */
+export function resolveMavenGoals(goals: readonly string[], project: MavenProject): string[] {
+  let skipNext = false;
+  return goals.map((token) => {
+    if (skipNext) {
+      skipNext = false;
+      return token;
+    }
+    if (MAVEN_FLAGS_WITH_VALUE.has(token)) {
+      skipNext = true;
+      return token;
+    }
+    if (token.startsWith("-") || token.includes("/") || token.includes("\\")) return token;
+    const colon = token.indexOf(":");
+    if (colon <= 0 || colon !== token.lastIndexOf(":")) return token;
+    const prefix = token.slice(0, colon);
+    const goal = token.slice(colon + 1);
+    if (!goal) return token;
+    const plugin = project.plugins.find((p) => p.prefix === prefix && p.groupId && p.artifactId);
+    return plugin ? `${pluginCoordinates(plugin)}:${goal}` : token;
+  });
+}
+
 /** IDEA names Maven configurations `<project> [goal1,goal2]`. */
 export function mavenConfigName(project: MavenProject, goals: readonly string[]): string {
   return `${project.displayName} [${goals.filter((g) => !g.startsWith("-")).join(",")}]`;
@@ -496,7 +582,7 @@ export function mavenGoalConfig(
   options: MavenRunOptions,
 ): RunConfig {
   const args = mavenArgs(
-    goals,
+    resolveMavenGoals(goals, project),
     { profiles: model.profiles.filter((p) => p.projectRoot === project.projectRoot) },
     options,
   );
@@ -555,6 +641,9 @@ export function gradleTaskConfig(
   // Typed task names are project-path prefixed above, so the typed line is the one to inspect.
   if (options.skipTests && gradleHasTestTask([model]) && !excludesTest(tasks)) args.push("-x", "test");
   const names = tasks.filter((t) => !t.startsWith("-"));
+  const android = model.projects.some((p) => p.android);
+  const isTest = (t: string) =>
+    /(^|:)(test|check|build|integrationTest)$/.test(t) || (android && /(^|:)test\w+UnitTest$/.test(t));
   return {
     id: `gradle:task:${JSON.stringify([model.dir, project.path])}:${tasks.join(" ")}`,
     name: `${project.name} [${names.join(",")}]`,
@@ -565,7 +654,7 @@ export function gradleTaskConfig(
     // As for Maven: the Gradle JVM / `JAVA_HOME` is derived from Settings at launch, not frozen here.
     env: {},
     detected: false,
-    isTest: !options.skipTests && names.some((t) => /(^|:)(test|check|build|integrationTest)$/.test(t)),
+    isTest: !options.skipTests && names.some(isTest),
     debugAdapter: null,
   };
 }

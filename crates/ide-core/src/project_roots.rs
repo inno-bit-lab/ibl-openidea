@@ -5,6 +5,29 @@ use std::path::{Component, Path, PathBuf};
 
 pub const SEARCH_DEPTH: usize = 3;
 
+/// Folders that hold dependencies or build output rather than the project's own builds: hidden
+/// folders (`.build`, `.git`), package checkouts (`node_modules`, `SourcePackages`, `Pods`,
+/// `Carthage`) and build products (`target`, `build`, `DerivedData`, …).
+pub fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "build"
+                | "dist"
+                | "vendor"
+                | "out"
+                | "bin"
+                | "obj"
+                | "venv"
+                | "SourcePackages"
+                | "Pods"
+                | "Carthage"
+                | "DerivedData"
+        )
+}
+
 pub fn children(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut dirs: Vec<_> = entries
@@ -13,13 +36,7 @@ pub fn children(dir: &Path) -> Vec<PathBuf> {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 return false;
             }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            !name.starts_with('.')
-                && !matches!(
-                    name.as_ref(),
-                    "node_modules" | "target" | "build" | "dist" | "vendor" | "out" | "bin" | "obj" | "venv"
-                )
+            !is_skipped_dir(&entry.file_name().to_string_lossy())
         })
         .map(|entry| entry.path())
         .collect();
@@ -29,6 +46,37 @@ pub fn children(dir: &Path) -> Vec<PathBuf> {
 
 pub fn discover(root: &Path, markers: &[&str]) -> Vec<PathBuf> {
     discover_matching(root, SEARCH_DEPTH, true, |dir| markers.iter().any(|marker| dir.join(marker).is_file()))
+}
+
+pub fn discover_skipping(root: &Path, markers: &[&str], skip_dir: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    discover_matching_skipping(root, SEARCH_DEPTH, true, &crate::CancellationToken::new(), skip_dir, |dir| {
+        markers.iter().any(|marker| dir.join(marker).is_file())
+    })
+}
+
+/// Whether `dir` is a linked Git worktree: its `.git` is a file pointing at a gitdir with a
+/// `commondir` (or, when that gitdir is unavailable, at `…/worktrees/<name>`). Java build
+/// discovery treats it as a copy of the project. Submodules (`…/modules/<name>`) and regular
+/// repositories (a `.git` directory) remain discoverable.
+pub fn is_linked_worktree(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    if !git.is_file() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&git) else { return false };
+    let Some(gitdir) = text.lines().find_map(|line| line.strip_prefix("gitdir:")).map(str::trim) else {
+        return false;
+    };
+    let gitdir = dir.join(gitdir);
+    if gitdir.is_dir() {
+        return gitdir.join("commondir").is_file();
+    }
+    gitdir.parent().and_then(Path::file_name).is_some_and(|name| name == "worktrees")
+}
+
+/// The opened folder may itself be a worktree. Only prune nested checkouts.
+pub fn discover_jvm(root: &Path, markers: &[&str], skip_dir: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    discover_skipping(root, markers, |dir| skip_dir(dir) || is_linked_worktree(dir))
 }
 
 pub fn discover_matching(
@@ -47,6 +95,17 @@ pub fn discover_matching_cancellable(
     cancel: &crate::CancellationToken,
     marked: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
+    discover_matching_skipping(root, max_depth, stop_at_match, cancel, |_| false, marked)
+}
+
+pub fn discover_matching_skipping(
+    root: &Path,
+    max_depth: usize,
+    stop_at_match: bool,
+    cancel: &crate::CancellationToken,
+    skip_dir: impl Fn(&Path) -> bool,
+    marked: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = pending.pop() {
@@ -62,7 +121,7 @@ pub fn discover_matching_cancellable(
         // A source folder may itself be a build root (e.g. src/pom.xml), but
         // source trees without their own build marker are never searched.
         let source = dir.join("src");
-        if source.is_dir() && !source.is_symlink() && marked(&source) {
+        if source.is_dir() && !source.is_symlink() && !skip_dir(&source) && marked(&source) {
             found.push(source);
         }
         if depth < max_depth {
@@ -70,7 +129,7 @@ pub fn discover_matching_cancellable(
                 children(&dir)
                     .into_iter()
                     .rev()
-                    .filter(|child| !child.ends_with("src"))
+                    .filter(|child| !child.ends_with("src") && !skip_dir(child))
                     .map(|child| (child, depth + 1)),
             );
         }
@@ -271,5 +330,29 @@ mod tests {
         assert_eq!(relative(&root, &root.join("apps/../api")), Path::new("api"));
         assert_eq!(relative(&root, &temp.path().join("workspace-other")), temp.path().join("workspace-other"));
         assert_eq!(resolve(&root, Path::new("./api/../web")), root.join("web"));
+    }
+}
+
+#[cfg(test)]
+mod linked_worktree_tests {
+    use super::is_linked_worktree;
+
+    #[test]
+    fn tells_linked_worktrees_from_submodules_and_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["repo/.git/worktrees/wt", "repo/.git/modules/lib", "repo/wt", "repo/lib", "repo/gone", "plain/.git"]
+        {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("repo/.git/worktrees/wt/commondir"), "../..").unwrap();
+        std::fs::write(root.join("repo/wt/.git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+        std::fs::write(root.join("repo/lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        std::fs::write(root.join("repo/gone/.git"), "gitdir: /nowhere/.git/worktrees/gone\n").unwrap();
+        assert!(is_linked_worktree(&root.join("repo/wt")));
+        assert!(is_linked_worktree(&root.join("repo/gone")));
+        assert!(!is_linked_worktree(&root.join("repo/lib")));
+        assert!(!is_linked_worktree(&root.join("plain")));
+        assert!(!is_linked_worktree(&root.join("repo")));
     }
 }

@@ -45,6 +45,7 @@ import {
 import {
   age,
   appendEntry,
+  appendEntryInPlace,
   branchLabel,
   entriesKey,
   findSubagent,
@@ -72,7 +73,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
 // `vi.resetModules()` in every test; none of them opens a dialog.
 vi.mock("@/workbench/messages", () => ({ confirm: vi.fn(async () => true), showError: vi.fn() }));
 
-function task(id: string, status: AgentStatus, updatedMs: number): AgentTask {
+function task(id: string, status: AgentStatus, createdMs: number, updatedMs = createdMs): AgentTask {
   return {
     id,
     title: id,
@@ -85,7 +86,7 @@ function task(id: string, status: AgentStatus, updatedMs: number): AgentTask {
     base: "main",
     baseCommit: "abc",
     error: null,
-    createdMs: 0,
+    createdMs,
     updatedMs,
     config: [],
     commands: [],
@@ -117,6 +118,13 @@ describe("providerIcon", () => {
 
   it("falls back to the generic agents icon", () => {
     expect(providerIcon("my-agent")).toBe("toolwindow-agents");
+    expect(providerIcon("my-agent", null)).toBe("toolwindow-agents");
+  });
+
+  it("shows a copy of a built-in agent with the logo of the agent it copies", () => {
+    expect(providerIcon("claude-work", "claude")).toBe("agent-claude");
+    expect(providerIcon("copilot-2", "copilot")).toBe("agent-copilot");
+    expect(providerIcon("claude-acp-2", "claude-acp")).toBe("agent-claude");
   });
 });
 
@@ -491,6 +499,14 @@ describe("agent composer", () => {
     });
   });
 
+  it("does not apply the global bypass default to task-only client approvals", () => {
+    const clientApproval = {
+      ...option("openidea.approval", ["ask", "bypass"], "ask"),
+      category: "approval",
+    };
+    expect(approvalDefaults([clientApproval], "bypass")).toEqual({});
+  });
+
   it("picks the main settings and cycles the mode", () => {
     const config = [option("fast", ["on"], null), option("mode", ["ask", "code"], "code"), option("model", ["m"], "m")];
     expect(mainOptions(config).map((o) => o.id)).toEqual(["model", "mode", "fast"]);
@@ -525,11 +541,12 @@ describe("agent composer", () => {
         "bypassPermissions",
         "auto_edit",
         "read-only",
+        "auto-review",
         "x",
         "https://agentclientprotocol.com/protocol/session-modes#agent",
         "https://agentclientprotocol.com/protocol/session-modes#autopilot",
       ].map(modeIcon),
-    ).toEqual(["lock", "edit", "todo", "run", "unlock", "edit", "eye", "lock", "run", "run"]);
+    ).toEqual(["lock", "edit", "todo", "run", "unlock", "edit", "eye", "toolwindow-inspection", "lock", "run", "run"]);
     expect(bypassDefaults([...config, permissions])).toEqual({
       allow_all: "on",
     });
@@ -544,6 +561,26 @@ describe("agent composer", () => {
       name: "a.png",
     });
     expect(imageFromDataUrl("data:text/plain;base64,AAA")).toBeNull();
+  });
+
+  it("renders an ACP boolean config option as a two-state setting", () => {
+    // What `config::parse_options` makes of a `type: "boolean"` option.
+    const thinking: AgentConfigOption = {
+      id: "show_thinking",
+      name: "Show thinking",
+      description: null,
+      category: "model_config",
+      current: "true",
+      defaultValue: "false",
+      values: [
+        { value: "false", name: "Off", description: null },
+        { value: "true", name: "On", description: null },
+      ],
+      via: "option",
+    };
+    // `model_config` puts it in the composer's settings popup, next to `fast` and `context`.
+    expect(modelConfigOptions([thinking]).map((o) => o.id)).toEqual(["show_thinking"]);
+    expect(nextValue(thinking)).toBe("false");
   });
 });
 
@@ -649,18 +686,21 @@ describe("usage meters", () => {
 });
 
 describe("agents model", () => {
-  it("groups tasks by what they need, newest first", () => {
+  it("groups tasks by what they need, keeping active groups in creation order and archived by last update", () => {
     const groups = groupTasks([
-      task("a", "ready", 1),
-      task("b", "needsInput", 2),
-      task("c", "running", 3),
-      task("d", "starting", 4),
-      task("e", "ready", 5),
+      task("a", "ready", 1, 90),
+      task("b", "needsInput", 2, 2),
+      task("c", "running", 3, 100),
+      task("d", "starting", 4, 4),
+      task("e", "ready", 5, 5),
+      task("arch-old-created-recent-archived", "archived", 1, 200),
+      task("arch-new-created-older-archived", "archived", 50, 100),
     ]);
     expect(groups.map((g) => [g.status, g.tasks.map((t) => t.id)])).toEqual([
       ["needsInput", ["b"]],
       ["running", ["d", "c"]],
       ["ready", ["e", "a"]],
+      ["archived", ["arch-old-created-recent-archived", "arch-new-created-older-archived"]],
     ]);
   });
 
@@ -686,6 +726,19 @@ describe("agents model", () => {
     expect(appendEntry([u, { type: "agent", text: "H" }], 1, 2, "llo")).toBeNull();
     expect(appendEntry([u, a], 0, 0, "x")).toBeNull();
     expect(appendEntry([u, a], 2, 0, "x")).toBeNull();
+  });
+
+  it("grows streamed text in place, keeping the conversation's identity", () => {
+    const u: AgentEntry = { type: "user", text: "q", attachments: [] };
+    const entries: AgentEntry[] = [u, { type: "agent", text: "He" }];
+    expect(appendEntryInPlace(entries, 1, 2, "llo")).toBe(true);
+    expect(entries).toEqual([u, { type: "agent", text: "Hello" }]);
+    // Already holds the text: nothing to write, no revision needed.
+    expect(appendEntryInPlace(entries, 1, 2, "llo")).toBe(false);
+    // Can't take it: the caller reloads the conversation.
+    expect(appendEntryInPlace(entries, 1, 6, "!")).toBeNull();
+    expect(appendEntryInPlace(entries, 2, 0, "x")).toBeNull();
+    expect(entries).toHaveLength(2);
   });
 
   it("finds subagent cards and keys their conversations apart", () => {
@@ -1165,6 +1218,25 @@ describe("fork agent selections and arguments", () => {
 });
 
 describe("new task defaults", () => {
+  it("lets only the draft opt in to task-only approvals", async () => {
+    const { draftConfig } = await import("./store");
+    const { defaultOptions } = await import("./AgentList");
+    const approval = {
+      id: "openidea.approval",
+      name: "Approvals",
+      category: "approval",
+      current: "ask",
+      values: [{ value: "ask" }, { value: "bypass" }],
+    } as AgentConfigOption;
+    const provider = { id: "triage-acp", config: [approval] } as AgentProvider;
+    const defaults = { [approval.id]: "bypass" };
+    expect(defaultOptions(provider, defaults)).toEqual([]);
+    expect(draftConfig(provider, [], defaults, "bypass")[0]?.current).toBe("ask");
+    expect(draftConfig(provider, [{ id: approval.id, value: "bypass" }], defaults, "bypass")[0]?.current).toBe(
+      "bypass",
+    );
+  });
+
   it("start a draft with the agent's defaults until the draft picks", async () => {
     const { draftConfig } = await import("./store");
     const option = (id: string, current: string, values: string[]) =>

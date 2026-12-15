@@ -1,12 +1,15 @@
+import { gzipSync } from "node:zlib";
+import * as phoneRoute from "@/phone/route";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { registerActions } from "@/platform/actions";
 import { commands, emitLocalIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
+import { setContext } from "@/platform/context";
 import { deferred } from "@/test/deferred";
 import { EditorShownProvider } from "@/workbench/contributions";
 import { hideContextMenu, useContextMenuStore } from "@/ui";
-import type { AgentChange, AgentCommit, AgentEntry, AgentTask } from "@/bindings";
+import type { AgentProvider, AgentChange, AgentCommit, AgentEntry, AgentTask } from "@/bindings";
 import { AgentsView } from "./AgentsView";
 import { SessionEditor } from "./SessionEditor";
 import { conversationRows } from "./session/conversationRows";
@@ -14,7 +17,11 @@ import { CHANGES_KIND, changesKey, entriesKey, SESSION_KIND, sessionKey, type Su
 import { ChangesTab } from "./session/ChangesTab";
 import {
   acceptChanges,
+  loadEarlierEntries,
   disconnect,
+  updateComposer,
+  cancelQueuedEdit,
+  replySettings,
   forkExternalSession,
   hideImportSessions,
   importExternalSessions,
@@ -55,9 +62,13 @@ const backend = vi.hoisted(() => ({
     title: string;
     cwd: string | null;
     updatedMs: number;
+    createdMs?: number | null;
+    inUse?: boolean;
   }>,
   imported: [] as Array<[string, string]>,
   forked: [] as Array<[string, string, string]>,
+  retryPrompt: vi.fn(),
+  forkTask: vi.fn(),
   importError: null as string | null,
   importErrors: new Map<string, string>(),
   importWait: null as Promise<void> | null,
@@ -77,6 +88,9 @@ const backend = vi.hoisted(() => ({
 vi.mock("@/platform/ipc", async (original) => ({
   ...(await original<typeof import("@/platform/ipc")>()),
   commands: {
+    agentEntriesMobile: vi.fn(),
+    agentPrompt: backend.retryPrompt,
+    agentFork: backend.forkTask,
     fsProbe: async () => ({
       status: "ok",
       data: { size: 1, binary: false, tooLarge: false },
@@ -242,6 +256,30 @@ const renderChanges = (id: string) =>
 /** The Changes tab's file tree (the diff beside it names the files too). */
 const changedFiles = () => screen.findByRole("tree", { name: "Changed files" });
 const stream = () => document.querySelector<HTMLDivElement>(`.${styles.stream}`)!;
+
+const claudeProvider: AgentProvider = {
+  id: "claude",
+  name: "Claude Code",
+  command: "claude",
+  program: "claude",
+  args: [],
+  defaultProgram: null,
+  defaultArgs: [],
+  loginHint: null,
+  commandOverridden: false,
+  commandEditable: true,
+  commandReadOnlyReason: null,
+  installed: true,
+  canSignIn: false,
+  canCheckCliUpdate: false,
+  canDuplicate: false,
+  env: {},
+  commands: [],
+  source: { kind: "builtin" },
+  config: [],
+  thoughtLevels: {},
+};
+
 const tool = (id: string, overrides: Partial<Extract<AgentEntry, { type: "tool" }>> = {}): AgentEntry => ({
   type: "tool",
   id,
@@ -283,6 +321,8 @@ beforeEach(() => {
   useChangesOptions.setState({ groupByCommit: false, scope: "task" });
   backend.imported = [];
   backend.forked = [];
+  backend.retryPrompt.mockReset().mockResolvedValue({ status: "ok", data: null });
+  backend.forkTask.mockReset().mockResolvedValue({ status: "ok", data: task("forked") });
   backend.importError = null;
   backend.importErrors = new Map();
   backend.importWait = null;
@@ -312,6 +352,78 @@ beforeEach(() => {
     external: [],
     externalError: null,
   });
+});
+
+it("offers recovery for a Codex writer conflict and keeps the failed message in a fork", async () => {
+  const message = "thread s1 already has an active writer";
+  const failed: AgentTask = { ...task("A"), status: "failed", error: message };
+  const entries: AgentEntry[] = [
+    { type: "user", text: "Please continue", attachments: [], images: [], steered: false, sentMs: null, doneMs: null },
+    { type: "error", message },
+  ];
+  backend.entries.set("A", entries);
+  useAgents.setState({ tasks: new Map([["A", failed]]), entries: new Map(backend.entries) });
+  render(<SessionEditor input={input("A")} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await waitFor(() =>
+    expect(backend.retryPrompt).toHaveBeenCalledWith("A", expect.objectContaining({ text: "Please continue" }), false),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Fork" }));
+  await waitFor(() => expect(backend.forkTask).toHaveBeenCalledWith("A", null));
+  await waitFor(() => expect(useAgents.getState().composers.get("forked")?.text).toBe("Please continue"));
+});
+
+it("queues the next message for the chosen agent and preserves earlier reply authors", async () => {
+  setContext("projectOpen", true);
+  try {
+    const active = { ...task("A"), status: "running" as const, previousAgents: [{ provider: "claude", endEntry: 1 }] };
+    const providers = ["claude", "codex"].map((id) => ({ id, name: id, installed: true }) as AgentProvider);
+    backend.entries.set("A", [{ type: "agent", text: "First agent's answer" }]);
+    useAgents.setState({ providers, tasks: new Map([["A", active]]), entries: new Map(backend.entries) });
+    render(<SessionEditor input={input("A")} />);
+    expect((await screen.findByText("First agent's answer")).closest("[data-author]")).toHaveTextContent("claude");
+    fireEvent.click(screen.getByRole("button", { name: "Choose Agent for Next Message" }));
+    fireEvent.click(screen.getByRole("option", { name: "claude" }));
+    const editor = screen.getByRole("textbox", { name: /message/i });
+    await act(async () => typeIn(editor, "Continue the fix"));
+    fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+    await waitFor(() =>
+      expect(backend.retryPrompt).toHaveBeenCalledWith(
+        "A",
+        expect.objectContaining({
+          text: "Continue the fix",
+          targetProvider: "claude",
+        }),
+        false,
+      ),
+    );
+  } finally {
+    setContext("projectOpen", false);
+  }
+});
+
+it("restores the recipient when cancelling an edit of a queued handoff", async () => {
+  const active = task("A");
+  const original = { id: "queued", prompt: { text: "For Claude", files: [], images: [], targetProvider: "claude" } };
+  const stashed = { text: "For Codex", files: [], images: [] };
+  useAgents.setState({ queuedEdits: new Map([["A", { original, stashed }]]) });
+  updateComposer("A", {
+    text: original.prompt.text,
+    targetProvider: "claude",
+    targetConfig: [{ id: "effort", value: "high" }],
+  });
+  await cancelQueuedEdit("A");
+  const restored = useAgents.getState().composers.get("A")!;
+  expect(restored.text).toBe(stashed.text);
+  expect(replySettings(active, restored)).toMatchObject({ recipient: "codex", handoff: false, choices: [] });
+});
+
+it("shows the original provider on an archived subagent's reply", async () => {
+  const active = { ...task("A"), previousAgents: [{ provider: "claude", endEntry: 2 }] };
+  useAgents.setState({ tasks: new Map([["A", active]]), providers: [] });
+  render(<SessionEditor input={input("A")} />);
+  fireEvent.click(screen.getByRole("button", { name: /Explore task A/ }));
+  expect((await screen.findByText("Child answer")).closest("[data-author]")).toHaveTextContent("claude");
 });
 
 describe("conversation rows", () => {
@@ -441,6 +553,23 @@ describe("conversation rows", () => {
     ).not.toBeNull();
   });
 
+  it("ends a multi-click selection in the reply text before its footer", async () => {
+    backend.entries.set("A", [
+      { type: "user", text: "Question", attachments: [], steered: false, sentMs: 1, doneMs: 2 },
+      { type: "agent", text: "Final reply" },
+    ]);
+    useAgents.setState({ entries: new Map(backend.entries) });
+    render(<SessionEditor input={input("A")} />);
+    const reply = await screen.findByText("Final reply");
+    const text = reply.firstChild!;
+    const footer = stream().querySelector(`.${styles.messageFooter}`)!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(text, 0, footer, 0);
+    fireEvent.mouseUp(reply, { detail: 3 });
+    expect(selection.focusNode).toBe(text);
+    expect(selection.toString()).toBe("Final reply");
+  });
+
   it("builds only the requested tail, with absolute indexes", () => {
     const entries = Array.from({ length: 45 }, (_, i) => ({ type: "agent", text: `reply ${i}` }) as AgentEntry);
     const rows = conversationRows(entries, 40);
@@ -501,7 +630,7 @@ describe("tool result images", () => {
     fireEvent.click(preview.closest("button")!);
     const dialog = await screen.findByRole("dialog", { name: "Image" });
     expect(within(dialog).getByRole("img")).toHaveAttribute("src", "data:image/png;base64,aW1hZ2U=");
-    fireEvent.click(within(dialog).getByText("Close", { selector: "button" }));
+    fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getAllByRole("img", { name: "Image" })).toHaveLength(1);
   });
@@ -578,6 +707,23 @@ describe("working status", () => {
       }),
     });
   };
+
+  it("names a running program and shows its late description on the closed command card", async () => {
+    const command = "cd /tmp/cache-test\nMODE='cache'\npython3 check.py";
+    const entry = { kind: "execute", status: "running", command } as const;
+    running([tool("Bash", entry)]);
+    render(<SessionEditor input={input("A")} />);
+    const summary = (await screen.findByRole("button", { name: "Copy Command" })).closest("summary")!;
+    expect(summary).toHaveTextContent("python3 check.py");
+    expect(stream().querySelector(`.${styles.working}`)).toHaveTextContent("Running python3");
+    act(() => running([tool("Bash", { ...entry, description: "Check cache fields" })]));
+    expect(summary).toHaveTextContent("Check cache fields");
+    expect(summary).not.toHaveTextContent("python3");
+    expect(summary.closest("details")!.open).toBe(false);
+    fireEvent.click(summary);
+    expect(stream().querySelector(`.${styles.terminalCommand}`)).toHaveTextContent("python3 check.py");
+    expect(stream().querySelector(`.${styles.terminalOutput}`)).toBeNull();
+  });
 
   it("says what the agent does", async () => {
     running([tool("one", { status: "running" })]);
@@ -689,6 +835,9 @@ describe("folded content", () => {
       expect(thoughtDetails.open).toBe(true);
       await waitFor(() => expect([...(registry.get("agent-find") ?? [])]).toHaveLength(2));
       expect([...(registry.get("agent-find-current") ?? [])]).toHaveLength(1);
+      fireEvent.keyDown(findBox, { key: "Escape" });
+      await waitFor(() => expect(registry.has("agent-find")).toBe(false));
+      expect(registry.has("agent-find-current")).toBe(false);
     } finally {
       rectSpy.mockRestore();
       (globalThis as { CSS?: unknown }).CSS = prevCss;
@@ -909,6 +1058,36 @@ describe("scrolling", () => {
     expect(el.scrollTop).toBe(1000);
   });
 
+  it.each(["wheel", "touch", "End"])("clears fold space when scrolling down again with %s", async (method) => {
+    backend.entries.set("A", [
+      { type: "thought", text: "Weighing it" },
+      { type: "agent", text: "Answer A" },
+    ]);
+    useAgents.setState({ entries: new Map(backend.entries) });
+    render(<SessionEditor input={input("A")} />);
+    await screen.findByText("Answer A");
+    const { el, summary, slack } = foldingStream(60);
+    summary.getBoundingClientRect = () => ({ top: 900 - el.scrollTop }) as DOMRect;
+    fireEvent.click(summary);
+    el.scrollTop = 660;
+    fireEvent.scroll(el);
+    fireEvent.click(summary);
+    expect(slack()).toBe(60);
+    // Space on the fold header activates it; only scroll input should release the spacer.
+    fireEvent.keyDown(summary, { key: " " });
+    expect(slack()).toBe(60);
+
+    if (method === "wheel") fireEvent.wheel(el, { deltaY: 12 });
+    else if (method === "touch") {
+      fireEvent.touchStart(el, { touches: [{ clientY: 100 }] });
+      fireEvent.touchMove(el, { touches: [{ clientY: 88 }] });
+    } else fireEvent.keyDown(el, { key: "End" });
+
+    expect(slack()).toBe(0);
+    expect(el.scrollTop).toBe(el.scrollHeight - el.clientHeight);
+    expect(useAgents.getState().scrollPositions.get("A")?.stick).toBe(true);
+  });
+
   it("scrolls the innermost container under the wheel and never hands it to the conversation", () => {
     const transcript: AgentEntry[] = [tool("live", { status: "running", output: "Tool output" })];
     useAgents.setState({ entries: new Map([["A", transcript]]) });
@@ -931,6 +1110,11 @@ describe("scrolling", () => {
     output.scrollTop = 100;
     expect(fireEvent.wheel(output, { deltaY: -4 })).toBe(true);
     expect(screen.queryByRole("button", { name: "Jump to Latest" })).toBeNull();
+    // A large pixel delta stops at the output boundary in either direction.
+    expect(fireEvent.wheel(output, { deltaY: 150 })).toBe(false);
+    expect(output.scrollTop).toBe(200);
+    expect(fireEvent.wheel(output, { deltaY: -250 })).toBe(false);
+    expect(output.scrollTop).toBe(0);
     // A gesture that started in the conversation stays there when the output slides under it.
     now = 2000;
     expect(fireEvent.wheel(el, { deltaY: -4 })).toBe(true);
@@ -1246,6 +1430,28 @@ describe("scrolling", () => {
 });
 
 describe("tool calls", () => {
+  it("summarizes a finished Codex command and expands to the exact script", () => {
+    const command = "cat docs/ARCHITECTURE.md; cat Cargo.toml; git status --short";
+    const entry = tool("command", { kind: "execute", command, output: "done" });
+    useAgents.setState({ entries: new Map([["A", [entry]]]) });
+    render(<SessionEditor input={input("A")} />);
+    const summary = screen.getByText("Read docs/ARCHITECTURE.md, Cargo.toml · Check Git status").closest("summary")!;
+    expect(summary.closest("details")!.open).toBe(false);
+    fireEvent.click(summary);
+    expect(stream().querySelector(`.${styles.terminalCommand}`)).toHaveTextContent(command);
+  });
+
+  it.each(["pnpm dev:app", null])("renders ANSI diagnostics with command %s", (command) => {
+    const output = "\x1b[1m\x1b[33mwarning\x1b[0m: 未使用的字段\n\x1b[94m12 |\x1b[0m authors";
+    const entry = tool("cargo", { kind: "execute", status: "running", command, output });
+    useAgents.setState({ entries: new Map([["A", [entry]]]) });
+    render(<SessionEditor input={input("A")} />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy Command" }).closest("summary")!);
+    const warning = screen.getByText("warning");
+    expect(warning.style.color).toBe("var(--ansi-yellow)");
+    expect(warning.closest("pre")?.textContent).toBe("warning: 未使用的字段\n12 | authors");
+  });
+
   it.each(["pending", "running"] as const)("keeps %s tools in their run, named on its summary", async (status) => {
     backend.entries.set("A", [tool("done one"), tool("done two"), tool("live", { status, output: "Reading files…" })]);
     useAgents.setState({ entries: new Map(backend.entries) });
@@ -1273,7 +1479,7 @@ describe("tool calls", () => {
     ]);
     useAgents.setState({ entries: new Map(backend.entries) });
     render(<SessionEditor input={input("A")} />);
-    const summary = await screen.findByText("Edited 1 file · Ran 1 command · Read 1 file · Searched once");
+    const summary = await screen.findByText("Edited 1 file · Ran 1 command · 2 other actions");
     const fold = summary.closest("details")!;
     expect(fold).toHaveClass(styles.processRun!);
     expect(fold.open).toBe(false);
@@ -1348,6 +1554,7 @@ describe("an asynchronous Codex question", () => {
   it("accepts a typed answer without suggested choices", async () => {
     const answerKey = freeQuestion();
     const card = await screen.findByRole("form", { name: "What deadline?" });
+    expect(within(card).queryByRole("radio")).toBeNull();
     const submit = within(card).getByRole("button", { name: "Submit" });
     expect(submit).toBeDisabled();
     fireEvent.change(within(card).getByPlaceholderText("Type your answer"), { target: { value: "Tomorrow" } });
@@ -1371,6 +1578,21 @@ describe("an asynchronous Codex question", () => {
     } as AgentEntry;
     act(() => useAgents.setState({ entries: new Map([["A", [blocking]]]) }));
     expect(await screen.findByRole("form", { name: "Blocking question" })).not.toHaveClass(styles.questionCardPinned!);
+  });
+
+  it("uses the same pinned container for ACP forms as asynchronous questions", async () => {
+    const entry: AgentEntry = {
+      type: "permission",
+      id: 101,
+      title: "Project details",
+      options: [],
+      chosen: null,
+      form: { fields: [{ name: "project", title: "Project name", kind: "text", required: true }] },
+    };
+    backend.entries.set("A", [entry]);
+    useAgents.setState({ entries: new Map(backend.entries) });
+    render(<SessionEditor input={input("A")} />);
+    expect(await screen.findByRole("form", { name: "Project details" })).toHaveClass(styles.questionCardPinned!);
   });
 
   it("skips without submitting an answer", async () => {
@@ -1459,7 +1681,205 @@ describe("an asynchronous Codex question", () => {
   });
 });
 
+describe("a settled question or form record", () => {
+  it("wraps long choices inline and folds long or multi-question context", async () => {
+    const longQuestion =
+      "When creating a worktree for a nested repository inside an open parent folder, where should new worktrees be placed by default?";
+    const longChoice = "Keep current default location; rely on auto-exclusion (Recommended)";
+    const shortQuestion = "Update existing workspace settings?";
+    const shortChoice = "Yes, migrate open projects automatically on startup";
+    const asyncQuestion = "How should retries handle stale snapshots?";
+    const asyncChoice = "Read latest content from disk and re-verify checksums before retrying";
+
+    backend.entries.set("A", [
+      {
+        type: "permission",
+        id: 21,
+        title: longQuestion,
+        options: [
+          { id: "submit", name: "Submit", kind: "allow_once" },
+          { id: "cancel", name: "Cancel", kind: "reject_once" },
+        ],
+        questions: [{ header: "Worktree location", question: longQuestion, multiSelect: false, options: [] }],
+        chosen: longChoice,
+      },
+      {
+        type: "permission",
+        id: 22,
+        title: shortQuestion,
+        options: [{ id: "submit", name: "Submit", kind: "allow_once" }],
+        questions: [{ header: "", question: shortQuestion, multiSelect: false, options: [] }],
+        chosen: shortChoice,
+      },
+      {
+        type: "permission",
+        id: 23,
+        title: "Please answer the following questions.",
+        options: [],
+        questions: [
+          { header: "Layout", question: "Which layout should we use?", multiSelect: false, options: [] },
+          { header: "Checks", question: "Which checks should run?", multiSelect: true, options: [] },
+        ],
+        chosen: "Compact table; Verify clean index and validate git version",
+      },
+      {
+        type: "question",
+        id: "async-24",
+        title: asyncQuestion,
+        questions: [{ answerKey: "q1", header: "", question: asyncQuestion, multiSelect: false, options: [] }],
+        chosen: `${asyncQuestion}: ${asyncChoice}`,
+      },
+      {
+        type: "question",
+        id: "async-25",
+        title: "Include optional benchmarks?",
+        questions: [
+          { answerKey: "q2", header: "", question: "Include optional benchmarks?", multiSelect: false, options: [] },
+        ],
+        chosen: "Skipped",
+      },
+    ]);
+    useAgents.setState({ entries: new Map(backend.entries) });
+    render(<SessionEditor input={input("A")} />);
+
+    // Long single question: choice rendered inline in full, question folded until expanded.
+    const longRegion = await screen.findByRole("region", { name: longQuestion });
+    const longAnswer = within(longRegion).getByText(longChoice);
+    expect(longAnswer).toHaveClass(styles.questionRecordAnswer!);
+    expect(longAnswer).not.toHaveClass(styles.questionRecordDismissed!);
+    const longDetails = longRegion.querySelector("details")!;
+    expect(longDetails).not.toBeNull();
+    expect(longDetails.open).toBe(false);
+    expect(longRegion.querySelector(`.${styles.questionRecordContext}`)).toBeNull();
+    fireEvent.click(longDetails.querySelector("summary")!);
+    expect(longDetails.open).toBe(true);
+    expect(
+      within(longRegion.querySelector<HTMLElement>(`.${styles.questionRecordContext}`)!).getByText(longQuestion),
+    ).toBeInTheDocument();
+
+    // Short single question: question sits inline above choice without a fold.
+    const shortRegion = within(stream()).getByRole("region", { name: shortQuestion });
+    expect(shortRegion.querySelector("details")).toBeNull();
+    expect(
+      within(shortRegion).getByText(shortQuestion).closest(`.${styles.questionRecordInlinePrompt}`),
+    ).not.toBeNull();
+    expect(within(shortRegion).getByText(shortChoice)).toHaveClass(styles.questionRecordAnswer!);
+
+    // Multi-question record: folds all questions under a count + headers summary.
+    const multiRegion = within(stream()).getByRole("region", { name: "Please answer the following questions." });
+    expect(within(multiRegion).getByText("2 questions · Layout, Checks")).toBeInTheDocument();
+    expect(within(multiRegion).getByText("Compact table; Verify clean index and validate git version")).toHaveClass(
+      styles.questionRecordAnswer!,
+    );
+    fireEvent.click(multiRegion.querySelector("summary")!);
+    expect(within(multiRegion).getByText("Which layout should we use?")).toBeInTheDocument();
+    expect(within(multiRegion).getByText("Which checks should run?")).toBeInTheDocument();
+
+    // Async single question: strips the duplicated "${question}: " prefix and wraps the choice.
+    const asyncRegion = within(stream()).getByRole("region", { name: asyncQuestion });
+    expect(
+      within(asyncRegion).getByText(asyncQuestion).closest(`.${styles.questionRecordInlinePrompt}`),
+    ).not.toBeNull();
+    expect(within(asyncRegion).getByText(asyncChoice)).toHaveClass(styles.questionRecordAnswer!);
+
+    // Skipped async question: marked dismissed.
+    const skippedRegion = within(stream()).getByRole("region", { name: "Include optional benchmarks?" });
+    expect(within(skippedRegion).getByText("Skipped")).toHaveClass(styles.questionRecordDismissed!);
+  });
+
+  it("renders Markdown tables and inline code in settled question records", async () => {
+    const tableQuestion = ["Re-scanned `acme-api`.", "", "| # | Branch |", "|---:|---|", "| 1 | `fix/scroll` |"].join(
+      "\n",
+    );
+    const inlineCodeQuestion = "Update `tsconfig.json`?";
+    backend.entries.set("A", [
+      {
+        type: "permission",
+        id: 26,
+        title: tableQuestion,
+        options: [{ id: "submit", name: "Submit", kind: "allow_once" }],
+        questions: [{ header: "Question", question: tableQuestion, multiSelect: false, options: [] }],
+        chosen: "Cancel (delete nothing)",
+      },
+      {
+        type: "permission",
+        id: 27,
+        title: inlineCodeQuestion,
+        options: [{ id: "submit", name: "Submit", kind: "allow_once" }],
+        questions: [{ header: "", question: inlineCodeQuestion, multiSelect: false, options: [] }],
+        chosen: "Yes",
+      },
+    ]);
+    useAgents.setState({ entries: new Map(backend.entries) });
+    render(<SessionEditor input={input("A")} />);
+
+    const tableRegion = await screen.findByRole("region", { name: /Re-scanned `acme-api`\./ });
+    fireEvent.click(tableRegion.querySelector("summary")!);
+    const context = tableRegion.querySelector<HTMLElement>(`.${styles.questionRecordContext}`)!;
+    expect(context.querySelector("table")).not.toBeNull();
+    expect([...context.querySelectorAll("th")].map((th) => th.textContent)).toEqual(["#", "Branch"]);
+    expect([...context.querySelectorAll("td")].map((td) => td.textContent)).toEqual(["1", "fix/scroll"]);
+    expect(context.querySelector("td code")?.textContent).toBe("fix/scroll");
+
+    const inlineRegion = within(stream()).getByRole("region", { name: inlineCodeQuestion });
+    expect(inlineRegion.querySelector(`.${styles.questionRecordInlinePrompt} code`)?.textContent).toBe("tsconfig.json");
+  });
+});
+
 describe("a pending AskUserQuestion", () => {
+  it("renders Markdown tables, inline code, and emphasis in pending question prompts", async () => {
+    const prompt = [
+      "Re-scanned `acme-api` for merged branches.",
+      "",
+      "| # | Branch | PR |",
+      "|---:|---|---:|",
+      "| 1 | `fix/scroll` | #412 |",
+      "",
+      "**#1** is dirty. What would you like to do?",
+    ].join("\n");
+    backend.entries.set("A", [
+      {
+        type: "permission",
+        id: 12,
+        title: prompt,
+        chosen: null,
+        options: [
+          { id: "submit", name: "Submit", kind: "allow_once" },
+          { id: "cancel", name: "Cancel", kind: "reject_once" },
+        ],
+        questions: [
+          {
+            header: "Question",
+            question: prompt,
+            multiSelect: false,
+            options: [
+              { label: "Cancel (delete nothing) (Recommended)", description: "", preview: null },
+              { label: "Delete anyway", description: "", preview: null },
+            ],
+          },
+        ],
+      },
+    ]);
+    backend.answers = [];
+    useAgents.setState({ entries: new Map(backend.entries) });
+    render(<SessionEditor input={input("A")} />);
+
+    const card = await screen.findByRole("form", { name: /Re-scanned `acme-api` for merged branches\./ });
+    const table = card.querySelector("table")!;
+    expect(table).not.toBeNull();
+    expect([...table.querySelectorAll("th")].map((th) => th.textContent)).toEqual(["#", "Branch", "PR"]);
+    expect([...table.querySelectorAll("td")].map((td) => td.textContent)).toEqual(["1", "fix/scroll", "#412"]);
+    expect([...card.querySelectorAll("code")].map((code) => code.textContent)).toEqual(["acme-api", "fix/scroll"]);
+    expect(card.querySelector("strong")?.textContent).toBe("#1");
+
+    fireEvent.click(within(card).getByRole("radio", { name: /^Cancel \(delete nothing\)/ }));
+    fireEvent.click(within(card).getByRole("button", { name: "Submit" }));
+    await waitFor(() =>
+      expect(backend.answers).toEqual([
+        ["A", 12, JSON.stringify({ [prompt]: ["Cancel (delete nothing) (Recommended)"] })],
+      ]),
+    );
+  });
   it("keeps separate answers for Codex question ids with identical wording", async () => {
     backend.entries.set("A", [
       {
@@ -1742,7 +2162,7 @@ describe("a pending permission request above the composer", () => {
     expect(screen.getAllByRole("region", { name: "codex wants to run a command" })).toHaveLength(1);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(stream()).not.toContainElement(card);
-    expect(card.closest(`.${styles.tray}`)).not.toBeNull();
+    expect(card.closest(`.${styles.activityBar}`)).not.toBeNull();
     expect(card.querySelector("pre")?.textContent).toBe(command);
     const buttons = within(card).getAllByRole("button");
     expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual([
@@ -1870,6 +2290,32 @@ describe("a pending permission request above the composer", () => {
 
 describe("conversation loading", () => {
   beforeEach(() => useAgents.setState({ entries: new Map() }));
+
+  it("opens just the latest phone page and prepends an earlier page once", async () => {
+    vi.spyOn(phoneRoute, "phoneServes").mockReturnValue(true);
+    const history = backend.entries.get("A")!;
+    const page = (start: number, entries: AgentEntry[]) => ({
+      status: "ok" as const,
+      data: { start, earlier: [], entries: gzipSync(JSON.stringify(entries)).toString("base64"), images: [] },
+    });
+    const older: AgentEntry[] = [{ type: "agent", text: "Earlier answer" }];
+    const request = vi
+      .mocked(commands.agentEntriesMobile)
+      .mockResolvedValueOnce(page(1, history))
+      .mockResolvedValueOnce(page(0, older));
+    render(<SessionEditor input={input("A")} />);
+    expect(await screen.findByText("Answer A")).toBeInTheDocument();
+    expect(request).toHaveBeenCalledExactlyOnceWith("A", null, null, null);
+    const answer = screen.getByText("Answer A");
+    await act(async () => {
+      await Promise.all([loadEarlierEntries("A", null), loadEarlierEntries("A", null)]);
+    });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenLastCalledWith("A", null, 1, null);
+    expect(screen.getByText("Answer A")).toBe(answer);
+    expect(useAgents.getState().entries.get("A")).toEqual([...older, ...history]);
+    expect(await screen.findByText("Earlier answer")).toBeInTheDocument();
+  });
 
   it.each(["Remote host disconnected", ""])(
     "shows load errors (%s) in the conversation and retries the same task",
@@ -2068,7 +2514,10 @@ describe("session state across tasks and hosts", () => {
     const message = screen.getByRole("textbox", { name: "Message" });
     typeIn(message, "Draft to keep");
     editors.openInput.mockClear();
+    // Clicking the changed files chip toggles the inline drawer; clicking Review opens the Changes tab.
     fireEvent.click(await screen.findByRole("button", { name: /1 changed file/ }));
+    expect(screen.getByText("very-long-file-name.ts")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
     expect(editors.openInput).toHaveBeenCalledWith(
       { kind: CHANGES_KIND, key: changesKey("A"), data: { task: "A" } },
       { focus: true },
@@ -2583,6 +3032,55 @@ describe("sessions from other apps", () => {
     expect(state.external.map((e) => e.sessionId)).toEqual(["thread-1"]);
   });
 
+  it("windows the history popup's sessions behind a Show more button", async () => {
+    backend.external = Array.from({ length: 120 }, (_, i) => ({
+      provider: "claude",
+      sessionId: `s${i}`,
+      title: `Session ${i}`,
+      cwd: "/work/app",
+      updatedMs: 0,
+    }));
+    await openHistory();
+    expect(screen.getByText("Session 49")).toBeInTheDocument();
+    expect(screen.queryByText("Session 50")).toBeNull();
+    const more = screen.getByRole("button", { name: "Show more" });
+    await act(async () => {
+      fireEvent.click(more);
+    });
+    expect(screen.getByText("Session 50")).toBeInTheDocument();
+    expect(document.activeElement?.parentElement).toContainElement(screen.getByText("Session 50"));
+    expect(screen.getByText("Session 99")).toBeInTheDocument();
+    expect(screen.queryByText("Session 100")).toBeNull();
+    await act(async () => {
+      fireEvent.click(more);
+    });
+    expect(screen.getByText("Session 100")).toBeInTheDocument();
+    expect(document.activeElement?.parentElement).toContainElement(screen.getByText("Session 100"));
+    expect(screen.getByText("Session 119")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+  });
+
+  it("lists where and when a session ran in its row tooltip", async () => {
+    const created = Date.parse("2026-01-02T03:04:05Z");
+    const updated = Date.parse("2026-02-03T06:07:08Z");
+    backend.external = [
+      {
+        provider: "claude",
+        sessionId: "abc",
+        title: "Login fix",
+        cwd: "/work/app",
+        updatedMs: updated,
+        createdMs: created,
+      },
+    ];
+    await openHistory();
+    const row = screen.getByText("Login fix").closest("[data-tooltip]")!;
+    expect(row.getAttribute("data-tooltip")).toContain("Login fix");
+    expect(row.getAttribute("data-tooltip")).toContain("/work/app");
+    expect(row.getAttribute("data-tooltip")).toContain(new Date(created).toLocaleString());
+    expect(row.getAttribute("data-tooltip")).toContain(new Date(updated).toLocaleString());
+  });
+
   it("shows listing errors instead of the section", async () => {
     backend.externalError = "no home";
     await openHistory();
@@ -2679,6 +3177,9 @@ describe("batch import", () => {
     title,
     cwd: null,
     updatedMs: 0,
+    createdMs: null,
+    inUse: false,
+    forkable: true,
   });
   const a = session("a", "First");
   const b = session("b", "Second");
@@ -2795,10 +3296,27 @@ describe("fork external session", () => {
 
 describe("import sessions dialog", () => {
   const sessions = [
-    { provider: "claude", sessionId: "abc", title: "Login fix", cwd: "/work/app", updatedMs: 0 },
-    { provider: "codex", sessionId: "thread-1", title: "Add tests", cwd: null, updatedMs: 0 },
+    { provider: "claude", sessionId: "abc", title: "Login fix", cwd: "/work/app", updatedMs: 0, forkable: true },
+    { provider: "codex", sessionId: "thread-1", title: "Add tests", cwd: null, updatedMs: 0, forkable: true },
+    {
+      provider: "jcode",
+      sessionId: "session_one",
+      title: "Parser fix",
+      cwd: "/work/app",
+      updatedMs: 0,
+      forkable: true,
+    },
   ];
-  const third = { provider: "claude", sessionId: "c3", title: "Fix flaky test", cwd: "/work/api", updatedMs: 0 };
+  const third = {
+    provider: "claude",
+    sessionId: "c3",
+    title: "Fix flaky test",
+    cwd: "/work/api",
+    updatedMs: 0,
+    createdMs: null,
+    inUse: false,
+    forkable: true,
+  };
   const open = () => {
     render(<ImportSessionsOverlay />);
     act(() => showImportSessions());
@@ -2812,6 +3330,18 @@ describe("import sessions dialog", () => {
     open();
     await listed("Login fix");
     expect(screen.getByRole("dialog", { name: "Import Sessions" })).toBeInTheDocument();
+  });
+
+  it("labels a jcode session with its provider name", async () => {
+    backend.external = sessions;
+    useAgents.setState({ providers: [{ ...claudeProvider, id: "jcode", name: "Jcode" }] });
+    try {
+      open();
+      await listed("Parser fix");
+      expect(within(row(/Parser fix/)).getByLabelText("Jcode")).toBeInTheDocument();
+    } finally {
+      useAgents.setState({ providers: [] });
+    }
   });
 
   it("imports the selected session and opens it", async () => {
@@ -2876,7 +3406,7 @@ describe("import sessions dialog", () => {
     await listed("Login fix");
     fireEvent.click(row(/Login fix/));
     fireEvent.click(row(/Fix flaky test/), { shiftKey: true });
-    expect(screen.getByRole("button", { name: "Import 3" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Import 4" })).toBeEnabled();
   });
 
   it("selects only the visible rows with ⌘A and Select All", async () => {
@@ -2885,14 +3415,14 @@ describe("import sessions dialog", () => {
     await listed("Login fix");
     fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "fix" } });
     fireEvent.keyDown(screen.getByRole("listbox"), { key: "a", ...primary });
-    expect(screen.getByRole("button", { name: "Import 2" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Import 3" })).toBeEnabled();
     fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "" } });
-    expect(screen.getByRole("button", { name: "Import 2" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Import 3" })).toBeEnabled();
     fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "fix" } });
     fireEvent.click(row(/Login fix/));
     expect(screen.getByRole("button", { name: "Import" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Select All" }));
-    expect(screen.getByRole("button", { name: "Import 2" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Import 3" })).toBeEnabled();
   });
 
   it("closes before showing the batch's errors", async () => {
@@ -2903,7 +3433,7 @@ describe("import sessions dialog", () => {
     await listed("Login fix");
     fireEvent.click(screen.getByRole("button", { name: "Select All" }));
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Import 2" }));
+      fireEvent.click(screen.getByRole("button", { name: "Import 3" }));
     });
     await waitFor(() => expect(backend.errors).toHaveLength(1));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -2939,16 +3469,29 @@ describe("import sessions dialog", () => {
     expect(box.getAttribute("aria-activedescendant")).toBe(row(/Add tests/).id);
   });
 
-  it("filters by title and folder", async () => {
-    backend.external = [...sessions, third];
+  it("filters by title, folder, and session id, including past the first 50 sessions", async () => {
+    const older = Array.from({ length: 55 }, (_, i) => ({
+      provider: "copilot",
+      sessionId: `older-${i}`,
+      title: i === 53 ? "Storage team work summary" : `Routine sync ${i}`,
+      cwd: "/work",
+      updatedMs: 0,
+    }));
+    backend.external = [...sessions, third, ...older];
     open();
     await listed("Login fix");
+    expect(screen.queryByText("Storage team work summary")).toBeNull();
     fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "work/api" } });
     expect(screen.queryByText("Login fix")).toBeNull();
     expect(screen.getByText("Fix flaky test")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "ADD" } });
     expect(screen.getByText("Add tests")).toBeInTheDocument();
     expect(screen.queryByText("Fix flaky test")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "THREAD-1" } });
+    expect(screen.getByText("Add tests")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "Storage team" } });
+    expect(screen.getByText("Storage team work summary")).toBeInTheDocument();
+    expect(screen.queryByText("Only the 50 most recent sessions are shown.")).toBeNull();
   });
 
   it("does not import a session that the filter hides", async () => {
@@ -3003,9 +3546,9 @@ describe("import sessions dialog", () => {
     await listed("Login fix");
     fireEvent.click(screen.getByRole("button", { name: "Select All" }));
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Import 3" }));
+      fireEvent.click(screen.getByRole("button", { name: "Import 4" }));
     });
-    expect(highlighted()).toHaveLength(3);
+    expect(highlighted()).toHaveLength(4);
     expect(screen.queryByText("No sessions from other apps")).toBeNull();
     await act(async () => release());
   });
@@ -3031,34 +3574,56 @@ describe("import sessions dialog", () => {
     await listed("Add tests");
   });
 
+  it("forks by default when another app has a chosen session open", async () => {
+    backend.external = [...sessions, { ...third, inUse: true }];
+    open();
+    await listed("Fix flaky test");
+    expect(row(/Login fix/)).not.toHaveTextContent("In use");
+    expect(row(/Fix flaky test/)).toHaveTextContent("In use");
+    expect(screen.getByRole("button", { name: "Import" })).toHaveAttribute("data-dialog-default");
+    fireEvent.click(row(/Login fix/));
+    fireEvent.click(row(/Fix flaky test/), primary);
+    expect(screen.getByText(/Another app has this session open/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Fork 2" })).toHaveAttribute("data-dialog-default");
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole("listbox"), { key: "Enter" });
+    });
+    expect(backend.imported).toEqual([]);
+    expect(backend.forked.map(([provider, id]) => [provider, id])).toEqual([
+      ["claude", "abc"],
+      ["claude", "c3"],
+    ]);
+  });
+
   it("shows the full title and folder as a row tooltip", async () => {
     backend.external = sessions;
     open();
     await listed("Login fix");
     expect(
       row(/Login fix/)
-        .querySelector("[title]")
-        ?.getAttribute("title"),
+        .querySelector("[data-tooltip]")
+        ?.getAttribute("data-tooltip"),
     ).toBe("Login fix\n/work/app");
   });
 
-  it("tells when only the 50 most recent are shown", async () => {
+  it("lists every session and filters all of them, not only the 50 newest", async () => {
     const many = (n: number) =>
       Array.from({ length: n }, (_, i) => ({
         provider: "claude",
         sessionId: `s${i}`,
-        title: `Session ${i}`,
+        title: i === 115 ? "Storage team work summary" : `Routine sync ${i}`,
         cwd: null,
         updatedMs: 0,
       }));
-    backend.external = many(50);
+    backend.external = many(120);
     open();
-    await waitFor(() => expect(screen.getByText("Only the 50 most recent sessions are shown.")).toBeInTheDocument());
-    act(() => hideImportSessions());
-    backend.external = many(49);
-    act(() => showImportSessions());
-    await listed("Session 0");
-    expect(screen.queryByText("Only the 50 most recent sessions are shown.")).toBeNull();
+    await listed("Routine sync 0");
+    expect(screen.queryByText(/most recent sessions are shown/)).toBeNull();
+    // Select All covers every session, not a first page of them.
+    fireEvent.click(screen.getByRole("button", { name: "Select All" }));
+    expect(screen.getByRole("button", { name: /^Import/ })).toHaveTextContent("120");
+    fireEvent.change(screen.getByLabelText("Filter sessions"), { target: { value: "Storage team" } });
+    expect(await screen.findByRole("option", { name: /Storage team work summary/ })).toBeInTheDocument();
   });
 
   it("never shows rows from before the scan", async () => {

@@ -27,7 +27,7 @@ test("Maven groups environment and runner settings while keeping paths and threa
   await search.clear();
 
   const threads = settings.getByRole("textbox", { name: "Thread count", exact: true });
-  const maven = settings.getByRole("button", { name: "Maven home path", exact: true });
+  const maven = settings.getByRole("combobox", { name: "Maven home path", exact: true });
   const user = settings.getByRole("textbox", { name: /^User settings file:?$/ });
   const repository = settings.getByRole("textbox", { name: /^Local repository:?$/ });
   const userBrowse = user.locator("..").getByRole("button", { name: /^Browse/ });
@@ -41,7 +41,7 @@ test("Maven groups environment and runner settings while keeping paths and threa
   const environment = settings.getByRole("region", { name: "Environment", exact: true });
   const importing = settings.getByRole("region", { name: "Importing", exact: true });
   const runner = settings.getByRole("region", { name: "Runner", exact: true });
-  await expect(environment.getByRole("button", { name: "Maven home path", exact: true })).toBeVisible();
+  await expect(environment.getByRole("combobox", { name: "Maven home path", exact: true })).toBeVisible();
   await expect(importing.getByRole("checkbox", { name: "Automatically download sources", exact: true })).toBeVisible();
   await expect(runner.getByRole("button", { name: "JRE", exact: true })).toBeVisible();
   for (const width of [1120, 580, 520]) {
@@ -65,6 +65,9 @@ test("Maven groups environment and runner settings while keeping paths and threa
     await expect(userBrowse).toBeInViewport({ ratio: 1 });
   }
 
+  const discover = importing.getByRole("checkbox", { name: "Discover Maven projects automatically", exact: true });
+  await expect(discover).toBeChecked();
+  await discover.click();
   await userBrowse.click();
   await expect(user).toHaveValue(settingsPath);
   await java.click();
@@ -80,6 +83,7 @@ test("Maven groups environment and runner settings while keeping paths and threa
   await expect
     .poll(async () => (await ipcCalls(page, "settings_set")).sort((a, b) => String(a.key).localeCompare(String(b.key))))
     .toEqual([
+      { scope: "project", key: "languages.java.maven.autoDiscover", value: "false" },
       { scope: "project", key: "languages.java.maven.runnerJre", value: JSON.stringify(jdk) },
       { scope: "project", key: "languages.java.maven.threads", value: JSON.stringify("2.5C") },
       { scope: "project", key: "languages.java.maven.userSettings", value: JSON.stringify(settingsPath) },

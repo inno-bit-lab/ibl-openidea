@@ -67,6 +67,8 @@ describe("Git Log commit actions", () => {
     const items = commitMenu(c);
     expect(menuOrder(items)).toEqual([
       "vcs.log.copyRevision",
+      "vcs.log.maximizeCommitMessage",
+      "vcs.log.copyCommitMessage",
       "vcs.log.createPatch",
       "vcs.log.cherryPick",
       "-",
@@ -111,10 +113,12 @@ describe("Git Log commit actions", () => {
     expect(icons).not.toHaveProperty("vcs.log.openInBrowser");
   });
 
-  it("keeps read-only commits to copying, the revision and navigation", () => {
+  it("keeps read-only commits to copying, the message popup, the revision and navigation", () => {
     const c = { ...commit("Read-only"), readOnly: true };
     expect(menuOrder(commitMenu(c, [c], "/repo/file.ts"))).toEqual([
       "vcs.log.copyRevision",
+      "vcs.log.maximizeCommitMessage",
+      "vcs.log.copyCommitMessage",
       "-",
       "Show Repository at Revision",
       "vcs.log.showFileAtRevision",
@@ -193,6 +197,8 @@ describe("Git Log commit actions", () => {
     const order = (selection: Commit[]) => menuOrder(commitMenu(a, selection));
     const multi = (compare: string[]) => [
       "vcs.log.copyRevision",
+      "vcs.log.maximizeCommitMessage",
+      "vcs.log.copyCommitMessage",
       "vcs.log.createPatch",
       "vcs.log.cherryPick",
       "-",
@@ -222,6 +228,8 @@ describe("Git Log commit actions", () => {
       .map((i) => (i.kind === "action" ? i.action : ""));
     expect(enabled).toEqual([
       "vcs.log.copyRevision",
+      "vcs.log.maximizeCommitMessage",
+      "vcs.log.copyCommitMessage",
       "vcs.log.createPatch",
       "vcs.log.cherryPick",
       "vcs.log.compareVersions",
@@ -304,6 +312,13 @@ describe("Git Log commit actions", () => {
       "Fix_crash_on_start.patch",
     );
     expect(suggestedPatchName({ kind: "commits", commits: [commit("a"), commit("b")] }, "x")).toBe("2_commits.patch");
+    expect(
+      suggestedPatchName({ kind: "logChanges", changes: [], commits: [commit("Fix: historical file!")] }, "x"),
+    ).toBe("Fix_historical_file.patch");
+    expect(suggestedPatchName({ kind: "logChanges", changes: [], commits: [commit("a"), commit("b")] }, "x")).toBe(
+      "2_commits.patch",
+    );
+    expect(suggestedPatchName({ kind: "logChanges", changes: [], commits: [] }, "Changes")).toBe("0_files.patch");
     expect(suggestedPatchName({ kind: "changes", files: [] }, "///")).toBe("changes.patch");
   });
 });

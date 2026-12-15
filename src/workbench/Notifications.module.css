@@ -22,6 +22,18 @@
   max-height: min(320px, calc(100vh - var(--h-titlebar, 40px) - var(--h-statusbar, 30px) - 28px));
   animation: slideIn var(--dur) var(--ease);
 }
+/* The phone stack lives in the page so it clears the tab bar and the keyboard. */
+:global([data-mobile-shell]) .stack {
+  position: absolute;
+  inset: auto var(--space-2) var(--space-2);
+  align-items: center;
+  max-height: calc(100% - var(--space-4));
+  overflow-y: auto;
+}
+:global([data-mobile-shell]) .balloon {
+  flex: none;
+  --size-icon-button-small: var(--h-list-row);
+}
 @keyframes slideIn {
   from {
     opacity: 0;

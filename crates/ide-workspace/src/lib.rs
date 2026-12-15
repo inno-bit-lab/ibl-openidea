@@ -16,6 +16,7 @@ pub mod project_discovery;
 pub mod recent;
 pub mod roots;
 pub mod settings;
+pub mod settings_sync;
 pub mod system;
 pub mod text_refs;
 pub mod unity;
@@ -30,7 +31,7 @@ pub use file_moves::{FileMove, FileMoves, UndoOutcome};
 pub use history::{DeletionUndo, DirectoryHistory, HistoryEntry, HistoryKind, LocalHistory, Retention};
 pub use recent::{RecentProject, RecentProjectGroup, RecentProjects};
 pub use roots::{ProjectRoots, RootKind, SourceFolder};
-pub use settings::{SettingsScope, SettingsStore};
+pub use settings::{ProjectSettingsReader, SettingsScope, SettingsStore};
 
 #[cfg(test)]
 mod assertions {

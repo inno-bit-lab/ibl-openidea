@@ -9,8 +9,10 @@ import {
   type MouseEvent,
 } from "react";
 import clsx from "clsx";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, type Range } from "@tanstack/react-virtual";
+import { isImeKey } from "@/platform/ime";
 import { copySelectionOnKeyDown, copyText } from "@/ui/selectableText";
+import { useConsoleVirtualizer } from "@/ui/useConsoleVirtualizer";
 import { EmptyState, IconButton, showContextMenu, T, type MenuItem } from "@/ui";
 import { formatBinding, hasPrimaryModifier, hostBinding, registerKeyClaim } from "@/platform/keymap";
 import { tx } from "@/platform/i18n";
@@ -18,8 +20,17 @@ import { setConsoleSoftWrap, useWorkflowSettings } from "@/platform/workflowSett
 import { useConsoleFont } from "@/platform/consoleFont";
 import { spanStyle } from "@/ui/ansi";
 import { logLineColor } from "@/ui/logColors";
-import { compileConsoleRules, matchConsoleRules, styleSpans, type ConsoleRuleMatch } from "@/ui/consoleRules";
-import { useConsoleRules } from "@/workbench/contributions";
+import { executeAction } from "@/platform/actions";
+import {
+  compileConsoleLinks,
+  compileConsoleRules,
+  matchConsoleLinks,
+  matchConsoleRules,
+  styleSpans,
+  type ConsoleRuleMatch,
+  type PluginConsoleLinkMatch,
+} from "@/ui/consoleRules";
+import { useConsoleLinks, useConsoleRules } from "@/workbench/contributions";
 import { ConsoleFindBar } from "@/ui/ConsoleFindBar";
 import { DEFAULT_FIND_OPTIONS, findInCutLines, marksByRow, type FindOptions, type FindResult } from "@/ui/consoleFind";
 import {
@@ -36,12 +47,21 @@ import {
 } from "../state";
 import { pushHistory, readHistory, setConsoleHistoryBrowser } from "./expressionHistory";
 import { useExpressionCompletion } from "./ExpressionCompletion";
-import { findOutputLinks, type OutputLink } from "@/features/run/links";
+import { findOutputLinks } from "@/features/run/links";
 import { debugConsoleUrl, openTarget, openUrl, runDirectory } from "@/features/run/navigate";
-import { segmentLine, type SegmentMark } from "@/features/run/segments";
+import { containerTarget } from "@/features/run/remote";
+import { mergeSegmentLinks, segmentLine, type SegmentLink, type SegmentMark } from "@/features/run/segments";
 import styles from "./DebugToolWindow.module.css";
-import { WidestColumns } from "@/platform/consoleColumns";
+import { textColumns, WidestColumns } from "@/platform/consoleColumns";
 
+// Keep the native field mounted (including its selection and IME composition) while scrolling.
+function includePrompt(range: Range) {
+  const rows = defaultRangeExtractor(range);
+  if (rows.at(-1) !== range.count - 1) rows.push(range.count - 1);
+  return rows;
+}
+
+const EMPTY_LINE: ConsoleLine = { id: -1, category: "", text: "", spans: [] };
 const EMPTY_FIND: FindResult = { matches: [], overflow: false, invalid: false };
 /** A full row without a line break was cut at MAX_LINE_LENGTH: the next row continues its line. */
 const cut = (line: ConsoleLine) => line.text.length >= MAX_LINE_LENGTH && !line.text.endsWith("\n");
@@ -54,42 +74,56 @@ const DebugLine = memo(
     line,
     marks,
     rules,
+    pluginLinks,
     cwd,
     module,
+    container,
   }: {
     line: ConsoleLine;
     marks?: readonly SegmentMark[];
     rules?: ConsoleRuleMatch;
+    pluginLinks: readonly PluginConsoleLinkMatch[];
     length: number;
     cwd: string;
     /** The run's owning module, which picks between same-named files of a multi-module build. */
     module?: string | null;
+    /** The Docker / Compose run target the run is in: its absolute paths are the container's. */
+    container?: string | null;
   }) {
     const spans = rules ? styleSpans(line.spans, rules) : line.spans;
-    const segments = segmentLine(spans, line.category === "system" ? [] : findOutputLinks(line.text), marks);
-    const activate = (e: MouseEvent, link: OutputLink) => {
+    const links = line.category === "system" ? [] : mergeSegmentLinks(findOutputLinks(line.text), pluginLinks);
+    const segments = segmentLine(spans, links, marks);
+    const activate = (e: MouseEvent, link: SegmentLink) => {
       e.preventDefault();
-      if (window.getSelection()?.toString()) return;
-      if (link.kind !== "url") void openTarget(link.target, cwd, true, module);
+      if (e.currentTarget.ownerDocument.getSelection()?.toString()) return;
+      if (link.kind === "plugin") {
+        const text = line.text.slice(link.start, link.end);
+        void executeAction(
+          `plugin.${link.pluginId}.${link.command}`,
+          JSON.stringify({ text, line: line.text, argument: link.argument ?? null }),
+        );
+      } else if (link.kind !== "url") void openTarget(link.target, cwd, true, module, container);
       else if (!debugConsoleUrl(e, link.url)) void openUrl(link.url);
     };
     if (segments.length === 0) return <>{"\u200B"}</>;
     return (
       <>
         {segments.map((seg, i) => {
+          const base = seg.link?.kind === "plugin" && seg.link.style ? { ...seg.style, ...seg.link.style } : seg.style;
           const style = seg.mark
             ? {
-                ...spanStyle(seg.style),
+                ...spanStyle(base),
                 backgroundColor: seg.current ? CURRENT_MARK_COLOR : MARK_COLOR,
                 color: "var(--fg-search-match)",
               }
-            : spanStyle(seg.style);
+            : spanStyle(base);
           const marked = seg.mark ? { "data-find-match": "", "data-find-current": seg.current ? "" : undefined } : {};
           return seg.link ? (
             <a
               // oxlint-disable-next-line react/no-array-index-key -- segments repeat; position in an immutable line is stable
               key={i}
               href={seg.link.kind === "url" ? seg.link.url : undefined}
+              title={seg.link.kind === "plugin" ? (seg.link.tooltip ?? undefined) : undefined}
               className={styles.link}
               style={style}
               onClick={(e) => activate(e, seg.link!)}
@@ -119,8 +153,10 @@ const DebugLine = memo(
     a.length === b.length &&
     a.cwd === b.cwd &&
     a.module === b.module &&
+    a.container === b.container &&
     a.marks === b.marks &&
-    a.rules === b.rules,
+    a.rules === b.rules &&
+    a.pluginLinks === b.pluginLinks,
 );
 
 export function DebugServiceConsole({ sessionId }: { sessionId: number }) {
@@ -155,10 +191,17 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   const softWrap = useWorkflowSettings((s) => s.console.softWrap);
   const logColors = useWorkflowSettings((s) => s.console.logColors);
   const consoleRules = compileConsoleRules(useConsoleRules((s) => s.providers));
+  const consoleLinks = compileConsoleLinks(useConsoleLinks((s) => s.providers));
   const [widest] = useState(() => new WidestColumns());
   const columns = useMemo(() => widest.measure(lines ?? []), [widest, lines]);
   const programmatic = useRef(false);
   const [input, setInput] = useState("");
+  const [pending, setPending] = useState("");
+  const [inline, setInline] = useState(false);
+  const prompt = useRef<HTMLInputElement>(null);
+  const program = interactive && readsProgramInput(session);
+  const last = lines?.at(-1);
+  const rowCount = (lines?.length ?? 0) + (program && (!last || last.text.endsWith("\n")) ? 1 : 0);
   const history = useRef<string[]>(readHistory("console"));
   const historyPos = useRef(-1);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -172,13 +215,21 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   /** Line the next search starts from (the top of the viewport when the query changed). */
   const findAnchor = useRef(0);
   const scrolledMatch = useRef<string | null>(null);
+  /** Row whose current match still has to be scrolled into view sideways, once it renders. */
+  const revealRow = useRef<number | null>(null);
+  /** Set while the reveal scrolls sideways, so that scroll is not taken for reaching the end. */
+  const revealing = useRef(false);
+  const lastScrollTop = useRef(0);
 
-  const virtualizer = useVirtualizer({
-    count: lines?.length ?? 0,
+  const virtualizer = useConsoleVirtualizer({
+    following: () => follow,
+    count: rowCount,
+    ...(program && { rangeExtractor: includePrompt }),
     getScrollElement: () => scroller.current,
     estimateSize: () => rowHeight,
     overscan: 30,
-    getItemKey: (i) => lines?.[i]?.id ?? i,
+    // Move the same input with the last row when output arrives, without losing focus.
+    getItemKey: (i) => (program && i === rowCount - 1 ? "prompt" : (lines?.[i]?.id ?? i)),
   });
 
   // Wrapping changes every row's height; the end is pinned again below.
@@ -186,22 +237,23 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
 
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!el || !stick.current || !lines?.length) return;
+    if (!el || !stick.current || !rowCount) return;
     programmatic.current = true;
-    virtualizer.scrollToIndex(lines.length - 1, { align: "end" });
+    virtualizer.scrollToIndex(rowCount - 1, { align: "end" });
     el.scrollTop = el.scrollHeight;
     // Rows measured after this frame grow the content: pin the end once more.
     requestAnimationFrame(() => {
       if (stick.current) el.scrollTop = el.scrollHeight;
       requestAnimationFrame(() => (programmatic.current = false));
     });
-  }, [lines, virtualizer, follow, softWrap]);
+  }, [lines, rowCount, virtualizer, follow, softWrap]);
 
   const cwd = useMemo(
     () => runDirectory(session.launch?.cwd ?? session.runConfig?.cwd),
     [session.launch?.cwd, session.runConfig?.cwd],
   );
   const module = session.runConfig?.module;
+  const container = containerTarget(session.runConfig);
 
   // Find (⌘F): search the whole buffer, not just the rendered rows.
   const found = useMemo(
@@ -242,10 +294,13 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   };
   const changeQuery = (value: string) => {
     findAnchor.current = topLine();
+    // Typing on may grow the match from the same start: reveal it again.
+    scrolledMatch.current = null;
     setQuery(value);
   };
   const changeOptions = (next: FindOptions) => {
     findAnchor.current = topLine();
+    scrolledMatch.current = null;
     setFindOptions(next);
   };
   const goToMatch = (direction: 1 | -1) => {
@@ -289,14 +344,25 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
     if (scrolledMatch.current === key) return;
     virtualizer.scrollToIndex(current.line, { align: "center" });
     scrolledMatch.current = key;
+    revealRow.current = current.line;
   }, [findOpen, current, virtualizer]);
+  // A virtualized row may mount a render after the scroll above; then bring the match on a wide line into view.
+  useEffect(() => {
+    if (revealRow.current === null) return;
+    const mark = scroller.current?.querySelector(`[data-index="${revealRow.current}"] [data-find-current]`);
+    if (!mark) return;
+    revealRow.current = null;
+    revealing.current = true;
+    mark.scrollIntoView({ block: "nearest", inline: "nearest" });
+    requestAnimationFrame(() => (revealing.current = false));
+  });
 
   const submit = async () => {
-    if (readsProgramInput(session)) {
+    if (program) {
       // Like the Run console: the line as typed, empty or not, goes to the program.
-      setInput("");
+      setPending("");
       try {
-        await sendProgramInput(session, `${input}\n`);
+        await sendProgramInput(session, `${pending}\n`);
       } catch (err) {
         appendConsole(session.id, "stderr", `${err instanceof Error ? err.message : String(err)}\n`);
       }
@@ -337,11 +403,11 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (completion.onKeyDown(e)) return;
+    if (isImeKey(e.nativeEvent) || (!program && completion.onKeyDown(e))) return;
     if (e.key === "Enter") {
       e.preventDefault();
       void submit();
-    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    } else if (!program && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       const h = history.current;
       if (!h.length) return;
       e.preventDefault();
@@ -353,11 +419,11 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
 
   /** Rows are virtualized, so "everything" is a selection of the container, not of the mounted rows. */
   const selectAll = () => {
-    if (inner.current) window.getSelection()?.selectAllChildren(inner.current);
+    if (inner.current) inner.current.ownerDocument.getSelection()?.selectAllChildren(inner.current);
   };
   const allSelected = () => {
     const el = inner.current;
-    const s = window.getSelection();
+    const s = el?.ownerDocument.getSelection();
     return (
       !!el &&
       !!s &&
@@ -372,21 +438,22 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
   /** The selected text; after Select All the whole buffer, including rows that are not mounted. */
   const selectedOutput = () => {
     if (allSelected()) return bufferText();
-    const s = window.getSelection();
     const el = scroller.current;
+    const s = el?.ownerDocument.getSelection();
     if (!s || !el || !s.anchorNode || !el.contains(s.anchorNode)) return "";
     return s.toString();
   };
   const selectedText = () => {
     const el = scroller.current;
-    const selection = window.getSelection();
+    const selection = el?.ownerDocument.getSelection();
     if (!el || !selection || !selection.anchorNode || !el.contains(selection.anchorNode)) return "";
     const text = selection.toString();
     return text && !text.includes("\n") ? text.trim() : "";
   };
 
   const onOutputKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (isImeKey(e.nativeEvent)) return;
+    const editing = e.target === prompt.current;
     if (hasPrimaryModifier(e) && !e.altKey && !e.shiftKey) {
       const key = e.key.toLowerCase();
       if (key === "f") {
@@ -394,13 +461,20 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
         openFind();
         return;
       }
-      if (key === "a") {
+      if (!editing && key === "a") {
         e.preventDefault();
         selectAll();
         return;
       }
     }
-    copySelectionOnKeyDown(e, selectedOutput);
+    if (editing || copySelectionOnKeyDown(e, selectedOutput)) return;
+    if (!program || e.target !== e.currentTarget || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Enter" || e.key.length === 1) {
+      e.preventDefault();
+      prompt.current?.focus();
+      if (e.key === "Enter") void submit();
+      else setPending(pending + e.key);
+    }
   };
 
   const onContextMenu = (e: MouseEvent) => {
@@ -412,10 +486,10 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
         icon: "copy",
         shortcut: formatBinding(hostBinding("Meta+C")),
         disabled: !selection,
-        run: () => void copyText(selection),
+        run: () => void copyText(selection, scroller.current?.ownerDocument),
       },
       { label: "Select All", shortcut: formatBinding(hostBinding("Meta+A")), run: selectAll },
-      { label: "Copy All", run: () => void copyText(bufferText()) },
+      { label: "Copy All", run: () => void copyText(bufferText(), scroller.current?.ownerDocument) },
       { label: "Find…", icon: "search", shortcut: formatBinding(hostBinding("Meta+F")), run: openFind },
       { kind: "separator" },
       { label: "Clear All", icon: "trash", run: () => clearConsole(session.id) },
@@ -469,12 +543,20 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
           className={clsx(styles.consoleOutput, !softWrap && styles.noWrap)}
           style={{ ...fontStyle, lineHeight: `${rowHeight}px` }}
           onScroll={(e) => {
-            if (programmatic.current) return;
             const el = e.currentTarget;
+            const sideways = el.scrollTop === lastScrollTop.current;
+            lastScrollTop.current = el.scrollTop;
+            if (programmatic.current || (revealing.current && sideways)) return;
             const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
             if (atEnd !== stick.current) setFollow(atEnd);
           }}
-          onContextMenu={onContextMenu}
+          onClick={(e) => {
+            if (!program || e.defaultPrevented || e.detail > 1 || selectedOutput()) return;
+            prompt.current?.focus();
+          }}
+          onContextMenu={(e) => {
+            if (e.target !== prompt.current) onContextMenu(e);
+          }}
           role="log"
           onKeyDown={onOutputKeyDown}
           aria-label={tx("Debug console")}
@@ -489,10 +571,12 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
             style={{ height: virtualizer.getTotalSize(), minWidth: softWrap ? undefined : `${columns}ch` }}
           >
             {virtualizer.getVirtualItems().map((item) => {
-              const l = lines?.[item.index];
+              const atPrompt = program && item.index === rowCount - 1;
+              const l = lines?.[item.index] ?? (atPrompt ? EMPTY_LINE : undefined);
               if (!l) return null;
               // As in the Run console: a whole-line rule replaces the level colour.
               const ruled = matchConsoleRules(l.text, l.category, consoleRules);
+              const pluginLinks = matchConsoleLinks(l.text, l.category, consoleLinks);
               const color = ruled?.line ? ruled.line.fg : logLineColor(l.text, l.category, logColors);
               return (
                 <span
@@ -506,10 +590,26 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
                     line={l}
                     marks={marksByLine.get(item.index)}
                     rules={ruled}
+                    pluginLinks={pluginLinks}
                     length={l.text.length}
                     cwd={cwd}
                     module={module}
+                    container={container}
                   />
+                  {atPrompt && (
+                    <input
+                      ref={prompt}
+                      className={styles.programInput}
+                      style={{ width: `${inline ? textColumns(pending, 4) + 2 : 2}ch` }}
+                      value={inline ? pending : ""}
+                      onFocus={() => setInline(true)}
+                      onChange={(e) => setPending(e.target.value)}
+                      onKeyDown={onKeyDown}
+                      aria-label={tx("Input for the program (pause to evaluate)")}
+                      spellCheck={false}
+                      autoComplete="off"
+                    />
+                  )}
                 </span>
               );
             })}
@@ -525,22 +625,28 @@ export function DebugConsole({ session, interactive = true }: { session: DebugSe
                 ref={inputRef}
                 className={styles.evalInput}
                 style={fontStyle}
-                onFocus={() => setConsoleHistoryBrowser(browseHistory)}
+                onFocus={() => {
+                  setInline(false);
+                  if (!program) setConsoleHistoryBrowser(browseHistory);
+                }}
                 onBlur={() => {
                   setConsoleHistoryBrowser(null);
                   completion.close();
                 }}
-                value={input}
+                value={program ? (inline ? "" : pending) : input}
                 onChange={(e) => {
-                  setInput(e.target.value);
-                  if (!readsProgramInput(session)) completion.onInput();
+                  if (program) setPending(e.target.value);
+                  else {
+                    setInput(e.target.value);
+                    completion.onInput();
+                  }
                 }}
                 onKeyDown={onKeyDown}
                 placeholder={
                   !isLive(session)
                     ? "Session finished"
-                    : readsProgramInput(session)
-                      ? "Input for the program (pause to evaluate)"
+                    : program
+                      ? tx("Input for the program (pause to evaluate)")
                       : "Evaluate in the debug console"
                 }
                 disabled={!isLive(session)}

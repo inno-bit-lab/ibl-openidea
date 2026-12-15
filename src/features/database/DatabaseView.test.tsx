@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseView } from "./DatabaseView";
 import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
+import { setLocale } from "@/platform/i18n";
+import { commands } from "@/platform/ipc";
 import { registerDatabaseTreeActions } from "./treeActions";
 import { schemasKey, tablesKey, useDatabase } from "./store";
 import { databaseKey, schemaNodeKey, treeIdentifier } from "./model";
@@ -29,6 +31,7 @@ beforeEach(() => {
     loaded: true,
     foldersLoaded: true,
     folders: [],
+    connected: new Set(),
     sources: [{ id: "pg", name: "PostgreSQL", driver: "postgres", options: { singleDatabase: true } }],
     schemas: { pg: { status: "ok", value: ["public"] } },
     tables: { [tablesKey("pg", "public")]: { status: "ok", value: [] } },
@@ -45,6 +48,8 @@ beforeEach(() => {
     },
     separateProceduresAndFunctions: false,
     showTableComments: true,
+    showTableSizes: false,
+    tableSizes: {},
     treeExpanded: new Set(["pg", "pg/public", "pg/public/routines"]),
   });
 });
@@ -66,9 +71,66 @@ describe("data source folders", () => {
     expect(tree.getByText("PostgreSQL").closest('[role="treeitem"]')).toHaveAttribute("aria-level", "2");
     expect(tree.getByText("SQLite").closest('[role="treeitem"]')).toHaveAttribute("aria-level", "1");
   });
+
+  it("lists sources alphabetically at the root and inside folders, like IntelliJ", () => {
+    useDatabase.setState({
+      sources: [
+        { id: "pg", name: "PostgreSQL", driver: "postgres" },
+        { id: "lite", name: "SQLite", driver: "sqlite" },
+        { id: "mysql", name: "MySQL", driver: "mysql" },
+        { id: "prod1", name: "zeta-prod", driver: "postgres" },
+        { id: "prod2", name: "alpha-prod", driver: "postgres" },
+      ],
+      folders: [{ id: "prod", name: "Production", order: 0, sources: ["prod1", "prod2"] }],
+      treeExpanded: new Set(["source-folder:prod"]),
+    });
+    render(<DatabaseView />);
+    const tree = within(screen.getByRole("tree", { name: "Data sources" }));
+    const namesOf = (level: number) =>
+      tree
+        .getAllByRole("treeitem")
+        .filter((item) => item.getAttribute("aria-level") === String(level))
+        .map((item) => item.textContent?.split("\n")[0] ?? "");
+    expect(namesOf(2).slice(0, 2)).toEqual(["alpha-prod", "zeta-prod"]);
+    expect(namesOf(1)).toEqual(["Production2", "MySQL", "PostgreSQL", "SQLite", "Query Workspace"]);
+  });
 });
 
-afterEach(() => dispose());
+afterEach(async () => {
+  dispose();
+  await setLocale("en");
+});
+
+it("keeps Show Only Matches active when selecting a matching table", () => {
+  useDatabase.setState({
+    schemas: { lite: { status: "ok", value: ["main"] } },
+    sources: [{ id: "lite", name: "SQLite", driver: "sqlite" }],
+    tables: {
+      [tablesKey("lite", "main")]: {
+        status: "ok",
+        value: [
+          { name: "orders", kind: "table" },
+          { name: "customers", kind: "table" },
+        ],
+      },
+    },
+    treeExpanded: new Set(["lite", "lite/main", "lite/main/tables"]),
+  });
+  render(<DatabaseView />);
+  const tree = screen.getByRole("tree", { name: "Data sources" });
+  expect(within(tree).getByText("customers")).toBeInTheDocument();
+  for (const key of "orders") fireEvent.keyDown(tree, { key });
+  fireEvent.click(screen.getByRole("button", { name: "Show Only Matches" }));
+  expect(within(tree).queryByText("customers")).toBeNull();
+  const orders = within(tree).getByRole("treeitem", { name: "orders" });
+  fireEvent.mouseDown(orders, { button: 0 });
+  fireEvent.click(orders);
+  expect(useDatabase.getState().selectedNode).toMatchObject({ table: { name: "orders" } });
+  expect(within(tree).queryByText("customers")).toBeNull();
+  expect(screen.getByRole("button", { name: "Show Only Matches" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.keyDown(tree, { key: "Escape" });
+  expect(within(tree).getByText("customers")).toBeInTheDocument();
+});
 
 describe("routine grouping", () => {
   it("keeps an existing expanded routines folder and both overloads by default", () => {
@@ -91,6 +153,7 @@ describe("routine grouping", () => {
     expect(JSON.parse(localStorage.getItem("openidea.database.viewOptions")!)).toEqual({
       separateProceduresAndFunctions: true,
       showTableComments: true,
+      showTableSizes: false,
     });
     expect(tree.queryByText("routines")).toBeNull();
     const procedures = tree.getByText("procedures").closest('[role="treeitem"]')!;
@@ -108,6 +171,7 @@ describe("routine grouping", () => {
     expect(JSON.parse(localStorage.getItem("openidea.database.viewOptions")!)).toEqual({
       separateProceduresAndFunctions: false,
       showTableComments: true,
+      showTableSizes: false,
     });
   });
 
@@ -125,6 +189,37 @@ describe("routine grouping", () => {
     expect(tree.getAllByText("calculate")).toHaveLength(2);
     const folder = tree.getByText(separate ? "functions" : "routines").closest('[role="treeitem"]')!;
     expect(within(folder as HTMLElement).getByText("2")).toBeInTheDocument();
+  });
+});
+
+describe("localized folders", () => {
+  it("shows schema and table folder labels in Simplified Chinese", async () => {
+    await setLocale("zh");
+    useDatabase.setState({
+      tables: {
+        [tablesKey("pg", "public")]: {
+          status: "ok",
+          value: [
+            { name: "orders", kind: "table" },
+            { name: "order_view", kind: "view" },
+            { name: "order_summary", kind: "materializedView" },
+          ],
+        },
+      },
+      objects: {
+        [tablesKey("pg", "public")]: {
+          routines: [{ name: "refresh_data", kind: "procedure", arguments: "", returns: null }],
+          packages: [],
+          sequences: [{ name: "orders_seq", dataType: "bigint" }],
+        },
+      },
+      treeExpanded: new Set(["pg", "pg/public"]),
+    });
+    render(<DatabaseView />);
+    const tree = within(screen.getByRole("tree"));
+    for (const label of ["表", "视图", "物化视图", "例程", "序列"]) {
+      expect(tree.getByText(label)).toBeInTheDocument();
+    }
   });
 });
 
@@ -150,7 +245,75 @@ describe("table comments", () => {
     expect(JSON.parse(localStorage.getItem("openidea.database.viewOptions")!)).toEqual({
       separateProceduresAndFunctions: false,
       showTableComments: false,
+      showTableSizes: false,
     });
+  });
+});
+
+describe("table sizes", () => {
+  it.each([
+    [null, "Data 4 KiB"],
+    [0, "Data 4 KiB · Indexes 0 B"],
+  ] as const)("shows the known data size for indexBytes = %s", (indexBytes, title) => {
+    const key = tablesKey("ob", "public");
+    useDatabase.setState({
+      sources: [{ id: "ob", name: "OceanBase", driver: "mysql", options: { singleDatabase: true } }],
+      connected: new Set(["ob"]),
+      schemas: { ob: { status: "ok", value: ["public"] } },
+      showTableSizes: true,
+      tables: { [key]: { status: "ok", value: [{ name: "orders", kind: "table" }] } },
+      tableSizes: {
+        [key]: {
+          status: "ok",
+          value: new Map([["orders", { name: "orders", dataBytes: 4096, indexBytes, totalBytes: 4096 }]]),
+        },
+      },
+      treeExpanded: new Set(["ob", "ob/public", "ob/public/tables"]),
+    });
+    render(<DatabaseView />);
+    const row = screen.getByText("orders").closest('[role="treeitem"]');
+    expect(row).toHaveTextContent("4 KiB");
+    expect(row).toHaveAttribute("title", title);
+  });
+
+  it.each(["postgres", "mysql"] as const)("loads %s sizes once per expanded schema on demand", async (driver) => {
+    const stats = vi.spyOn(commands, "dbTableSizes").mockResolvedValue({
+      status: "ok",
+      data: [{ name: "orders", dataBytes: 4096, indexBytes: 1024, totalBytes: 5120 }],
+    });
+    try {
+      useDatabase.setState({
+        sources: [{ id: "pg", name: "Fixture", driver, options: { singleDatabase: true } }],
+        connected: new Set(["pg"]),
+        tables: {
+          [tablesKey("pg", "public")]: {
+            status: "ok",
+            value: [{ name: "orders", kind: "table", comment: "Customer orders" }],
+          },
+        },
+        treeExpanded: new Set(["pg"]),
+      });
+      expect(useDatabase.getInitialState().showTableSizes).toBe(false);
+      render(<DatabaseView />);
+      await act(() => executeAction("db.showTableSizes"));
+      expect(stats).not.toHaveBeenCalled();
+
+      await act(async () => useDatabase.setState({ treeExpanded: new Set(["pg", "pg/public", "pg/public/tables"]) }));
+      expect(stats).toHaveBeenCalledExactlyOnceWith("pg", "public");
+      const row = screen.getByText("orders").closest('[role="treeitem"]')!;
+      expect(row).toHaveTextContent("5 KiB · Customer orders");
+      const dataLabel = driver === "postgres" ? "Data (including TOAST)" : "Data";
+      expect(row).toHaveAttribute("title", `Customer orders\n${dataLabel} 4 KiB · Indexes 1 KiB`);
+      expect(JSON.parse(localStorage.getItem("openidea.database.viewOptions")!).showTableSizes).toBe(true);
+
+      await act(() => executeAction("db.showTableSizes"));
+      expect(row).not.toHaveTextContent("5 KiB");
+      await act(() => executeAction("db.showTableSizes"));
+      expect(row).toHaveTextContent("5 KiB");
+      expect(stats).toHaveBeenCalledTimes(1);
+    } finally {
+      stats.mockRestore();
+    }
   });
 });
 

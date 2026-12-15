@@ -17,6 +17,9 @@ pub(crate) enum Format {
     Maven,
     /// Gradle: javac's `A.java:12: error: msg` and Kotlin's `e: file:///p/A.kt:12:5 msg`.
     Gradle,
+    /// [`Format::Gradle`] for a build of Android modules, with the messages of AAPT2, the resource
+    /// and manifest mergers, KSP, R8 and D8 ([`super::android::Output`]).
+    AndroidGradle,
     /// `cargo --message-format=json`.
     Cargo,
     /// `tsc`: `a.ts(12,5): error TS2322: msg` or the pretty `a.ts:12:5 - error TS2322: msg`.
@@ -27,6 +30,12 @@ pub(crate) enum Format {
     Gcc,
     /// MSBuild (`dotnet build`): `C:\p\A.cs(12,5): error CS1002: msg [C:\p\App.csproj]`.
     Msbuild,
+    /// `dotnet-t4`: `/tmp/t4-x1y2/Model.tt(12,5): ERROR: msg`, with the template copied to a temp folder.
+    T4,
+    /// `xcodebuild`: swiftc / clang lines like [`Format::Gcc`], their notes (`path:3:6: note:` or
+    /// Swift's `` `- note: `` in the code excerpt), `App.xcodeproj: App: ld: warning: msg` and
+    /// `Undefined symbols for architecture arm64:` with its indented details.
+    Xcode,
 }
 
 /// What a printed column counts.
@@ -54,10 +63,12 @@ pub(crate) struct RawMessage {
     pub code: Option<String>,
     /// Directory relative paths resolve against first (cargo: the package of the message).
     pub base: Option<String>,
+    /// Android: the Gradle task that failed with the message, or a file of the module it is about.
+    pub origin: Option<String>,
 }
 
 impl RawMessage {
-    fn new(severity: Severity, text: impl Into<String>, unit: ColUnit) -> Self {
+    pub(super) fn new(severity: Severity, text: impl Into<String>, unit: ColUnit) -> Self {
         RawMessage {
             severity,
             text: text.into(),
@@ -69,10 +80,11 @@ impl RawMessage {
             unit,
             code: None,
             base: None,
+            origin: None,
         }
     }
 
-    fn at(mut self, path: &str, line: u32, col: Option<u32>) -> Self {
+    pub(super) fn at(mut self, path: &str, line: u32, col: Option<u32>) -> Self {
         self.path = Some(path.to_owned());
         self.line = Some(line);
         self.col = col;
@@ -99,6 +111,7 @@ struct Pending {
 pub(crate) struct OutputParser {
     format: Format,
     pending: Option<Pending>,
+    android: super::android::Output,
 }
 
 fn num(s: &str) -> Option<u32> {
@@ -106,7 +119,7 @@ fn num(s: &str) -> Option<u32> {
 }
 
 /// `path:12:5` / `path:12` at the start of `s` (path may contain `:` on Windows) → (path, line, col, rest).
-fn path_line_col(s: &str) -> Option<(&str, u32, Option<u32>, &str)> {
+pub(super) fn path_line_col(s: &str) -> Option<(&str, u32, Option<u32>, &str)> {
     // Scan `:` positions; the first one followed by digits and `:` / end is the line.
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -190,7 +203,7 @@ fn kotlin_location(s: &str, severity: Severity) -> Option<RawMessage> {
     Some(RawMessage::new(severity, msg, ColUnit::Char).at(&from_file_uri(path), line, col))
 }
 
-fn kotlin_line(line: &str) -> Option<RawMessage> {
+pub(super) fn kotlin_line(line: &str) -> Option<RawMessage> {
     let (severity, rest) = if let Some(r) = line.strip_prefix("e: ") {
         (Severity::Error, r)
     } else {
@@ -204,9 +217,11 @@ fn kotlin_line(line: &str) -> Option<RawMessage> {
 /// (and localized javac prefixes such as Chinese/Japanese `错误:` / `錯誤:` / `エラー:` / `警告:`).
 fn javac_header(line: &str) -> Option<RawMessage> {
     let (path, ln, col, rest) = path_line_col(line)?;
-    if !looks_like_source_path(path) {
-        return None;
-    }
+    looks_like_source_path(path).then(|| javac_message(path, ln, col, rest))?
+}
+
+/// The message after javac's `A.java:12`.
+pub(super) fn javac_message(path: &str, ln: u32, col: Option<u32>, rest: &str) -> Option<RawMessage> {
     let rest = rest.trim_start_matches(':').trim_start();
     let (severity, msg) = ["error:", "错误:", "錯誤:", "エラー:"]
         .into_iter()
@@ -310,6 +325,28 @@ fn msbuild_line(line: &str) -> Option<RawMessage> {
     Some(m)
 }
 
+/// dotnet-t4: `<path>(12,5): ERROR: msg` or `WARNING:`. `t4` runs a copy of the template in a `t4-*`
+/// folder under the temp directory, so a path there is reduced to the file name, which resolves against the
+/// template's folder (the step's working directory).
+fn t4_line(line: &str) -> Option<RawMessage> {
+    let line = line.trim();
+    let (head, severity, msg) = [(": ERROR: ", Severity::Error), (": WARNING: ", Severity::Warning)]
+        .into_iter()
+        .find_map(|(word, severity)| line.find(word).map(|i| (&line[..i], severity, &line[i + word.len()..])))?;
+    let (path, pos) = match head.strip_suffix(')').and_then(|h| h.rsplit_once('(')) {
+        Some((path, pos)) => (path, pos.split(',').map(num).collect::<Vec<_>>()),
+        None => (head, Vec::new()),
+    };
+    // The copy lives in a `t4-<random>` folder (its parent can be a short 8.3 path on Windows); split
+    // on both separators so the same line is read the same on every platform.
+    let mut parts = path.rsplit(['/', '\\']);
+    let (name, folder) = (parts.next().unwrap_or(path), parts.next().unwrap_or(""));
+    let mut m = RawMessage::new(severity, msg.trim(), ColUnit::Utf16);
+    m.path = Some(if folder.starts_with("t4-") { name } else { path }.to_owned());
+    (m.line, m.col) = (pos.first().copied().flatten(), pos.get(1).copied().flatten());
+    Some(m)
+}
+
 /// go: `./a.go:12:5: msg` (errors only; `go vet` style `a.go:12: msg` too).
 fn go_line(line: &str) -> Option<RawMessage> {
     let (path, ln, col, rest) = path_line_col(line)?;
@@ -329,6 +366,59 @@ fn gcc_line(line: &str) -> Option<RawMessage> {
             .into_iter()
             .find_map(|(prefix, severity)| rest.strip_prefix(prefix).map(|m| (severity, m.trim())))?;
     (!msg.is_empty()).then(|| RawMessage::new(severity, msg, ColUnit::Byte).at(path, ln, col))
+}
+
+const UNDEFINED_SYMBOLS: &str = "Undefined symbols";
+
+/// An `xcodebuild` message: a compiler line, a linker / build-system line without a location, or
+/// the start of an undefined symbols list. Its architecture is dropped: every one prints the same.
+fn xcode_line(line: &str) -> Option<RawMessage> {
+    if let Some(m) = gcc_line(line) {
+        return Some(m);
+    }
+    if line.starts_with("Undefined symbols for architecture ") {
+        return Some(RawMessage::new(Severity::Error, UNDEFINED_SYMBOLS, ColUnit::Byte));
+    }
+    // `/p/App.xcodeproj: App: ld: warning: msg`, `error: msg`, `xcodebuild: error: msg`.
+    let rest = [".xcodeproj: ", ".xcworkspace: "]
+        .into_iter()
+        .find_map(|c| line.find(c).map(|i| &line[i + c.len()..]))
+        .or_else(|| (!line.starts_with(char::is_whitespace)).then_some(line))?;
+    let (severity, msg) =
+        [("error: ", Severity::Error), ("warning: ", Severity::Warning)].into_iter().find_map(|(word, severity)| {
+            let at = rest.match_indices(word).map(|(i, _)| i).find(|&i| i == 0 || rest[..i].ends_with(": "))?;
+            // Only `tool: ` / `target: ` words may come before the severity, not a sentence.
+            rest[..at].split(": ").all(|w| !w.contains(' ')).then(|| (severity, rest[at + word.len()..].trim()))
+        })?;
+    (!msg.is_empty()).then(|| RawMessage::new(severity, msg, ColUnit::Byte))
+}
+
+/// Whether `line` belongs to the pending `xcodebuild` message (and is folded into it).
+fn xcode_detail(msg: &mut RawMessage, line: &str) -> bool {
+    let t = line.trim_start();
+    // A `note:` with a location, as clang and `-diagnostic-style llvm` print it.
+    if let Some((_, _, _, rest)) = path_line_col(line)
+        && let Some(note) = rest.strip_prefix(':').and_then(|r| r.trim_start().strip_prefix("note:"))
+    {
+        msg.text.push_str("\nnote: ");
+        msg.text.push_str(note.trim());
+        return true;
+    }
+    // The code excerpt: ` 9 |     switch s {`, `   |     `- note: add missing case`.
+    let excerpt = t.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start().starts_with('|');
+    if excerpt {
+        if let Some(i) = t.find("- note: ") {
+            msg.text.push_str("\nnote: ");
+            msg.text.push_str(t[i + "- note: ".len()..].trim());
+        }
+        return true;
+    }
+    if msg.text.starts_with(UNDEFINED_SYMBOLS) && t.len() < line.len() && !t.is_empty() {
+        msg.text.push('\n');
+        msg.text.push_str(t);
+        return true;
+    }
+    false
 }
 
 /// rustc's JSON diagnostic (`reason: compiler-message`) → message and its rendered text.
@@ -376,11 +466,13 @@ fn cargo_json(v: &Value) -> Option<(Option<RawMessage>, String)> {
 
 impl OutputParser {
     pub(crate) fn new(format: Format) -> Self {
-        OutputParser { format, pending: None }
+        OutputParser { format, pending: None, android: Default::default() }
     }
 
     fn flush(&mut self, out: &mut Vec<RawMessage>) {
-        if let Some(p) = self.pending.take() {
+        if let Some(p) = self.pending.take()
+            && !(self.format == Format::AndroidGradle && super::android::is_noise(&p.msg))
+        {
             out.push(p.msg);
         }
     }
@@ -389,6 +481,14 @@ impl OutputParser {
     fn continue_pending(&mut self, line: &str) -> bool {
         let format = self.format;
         let Some(p) = &mut self.pending else { return false };
+        // Gradle prints its task headers on the other stream: one may come between a message's lines.
+        if format == Format::AndroidGradle && line.starts_with("> Task ") {
+            return true;
+        }
+        // So may another tool's message, where javac's source line is expected.
+        if format == Format::AndroidGradle && super::android::starts_message(line) {
+            return false;
+        }
         if p.source_lines > 0 {
             let t = line.trim_end();
             if t.trim_start() == "^" {
@@ -412,11 +512,17 @@ impl OutputParser {
                 .map_or(line, |r| r.strip_prefix(' ').unwrap_or(r)),
             _ => line,
         };
-        if matches!(format, Format::Maven | Format::Gradle | Format::Tsc)
-            && body.starts_with("  ")
+        if format == Format::Xcode {
+            return xcode_detail(&mut p.msg, line);
+        }
+        if matches!(format, Format::Maven | Format::Gradle | Format::AndroidGradle | Format::Tsc)
+            && (body.starts_with("  ") || format == Format::AndroidGradle && body.starts_with('\t'))
             && !body.trim().is_empty()
         {
-            p.msg.text.push('\n');
+            // A manifest merger message has no text on its first line.
+            if !p.msg.text.is_empty() {
+                p.msg.text.push('\n');
+            }
             p.msg.text.push_str(body.trim());
             return true;
         }
@@ -440,17 +546,27 @@ impl OutputParser {
             return out;
         }
         self.flush(&mut out.messages);
+        if self.format == Format::AndroidGradle
+            && let Some(messages) = self.android.feed(&line)
+        {
+            out.messages.extend(messages);
+            return out;
+        }
         let parsed = match self.format {
             Format::Maven => maven_line(&line),
             Format::Gradle => javac_header(&line).or_else(|| kotlin_line(&line)),
+            Format::AndroidGradle => super::android::compiler_line(&line),
             Format::Tsc => tsc_line(&line),
             Format::Go => go_line(&line),
             Format::Gcc => gcc_line(&line),
             Format::Msbuild => msbuild_line(&line),
+            Format::T4 => t4_line(&line),
+            Format::Xcode => xcode_line(&line),
             Format::Cargo => None,
         };
         if let Some(msg) = parsed {
-            let javac = self.format == Format::Gradle
+            let javac = matches!(self.format, Format::Gradle | Format::AndroidGradle)
+                && !msg.text.is_empty()
                 && msg.unit == ColUnit::Char
                 && !line.starts_with("e: ")
                 && !line.starts_with("w: ");
@@ -462,6 +578,7 @@ impl OutputParser {
     pub(crate) fn finish(&mut self) -> Vec<RawMessage> {
         let mut out = Vec::new();
         self.flush(&mut out);
+        out.extend(self.android.finish());
         out
     }
 }
@@ -641,6 +758,22 @@ mod tests {
     }
 
     #[test]
+    fn t4_errors_name_the_template_not_its_temp_copy() {
+        let out = parse(
+            Format::T4,
+            "Processing 'Model.tt' failed.\n\
+             /var/folders/j2/T/t4-SMi5th/Model.tt(2,10): ERROR: Cannot implicitly convert type 'string' to 'int'\n\
+             /p/Shared.ttinclude(4,1): WARNING: Unused\n\
+             C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\t4-bt15h2yo.ixs\\Model.tt(3,1): ERROR: Windows copy\n",
+        );
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(pos(&out[2]), (Severity::Error, "Model.tt", 3, Some(1)));
+        assert_eq!(pos(&out[0]), (Severity::Error, "Model.tt", 2, Some(10)));
+        assert_eq!(out[0].text, "Cannot implicitly convert type 'string' to 'int'");
+        assert_eq!(pos(&out[1]), (Severity::Warning, "/p/Shared.ttinclude", 4, Some(1)));
+    }
+
+    #[test]
     fn tsc_plain_and_pretty() {
         let out = parse(
             Format::Tsc,
@@ -676,6 +809,103 @@ mod tests {
         assert_eq!(out[0].text, "use of undeclared identifier 'foo'");
         assert_eq!(out[1].severity, Severity::Warning);
         assert_eq!(out[2].text, "'missing.h' file not found");
+    }
+
+    // Real `xcodebuild build` output (Xcode 27.1, iOS Simulator, two architectures), paths shortened.
+    #[test]
+    fn xcodebuild_swift_error_warning_and_note() {
+        let out = parse(
+            Format::Xcode,
+            "SwiftCompile normal x86_64 Compiling\\ Warn.swift /p/Demo/Warn.swift (in target 'Demo' from project 'Demo')\n\
+             /p/Demo/Warn.swift:2:9: warning: variable 'count' was never mutated; consider changing to 'let' constant [#VariableNeverMutated]\n\
+             \x201 | func warnMe() -> Int {\n\
+             \x202 |     var count = 1\n\
+             \x20  |         `- warning: variable 'count' was never mutated; consider changing to 'let' constant [#VariableNeverMutated]\n\
+             \x203 |     return count\n\
+             \x204 | }\n\
+             \n\
+             /p/Demo/Warn.swift:9:5: error: switch must be exhaustive\n\
+             \x207 | \n\
+             \x208 | func name(_ s: Shade) -> String {\n\
+             \x209 |     switch s {\n\
+             \x20  |     |- error: switch must be exhaustive\n\
+             \x20  |     `- note: add missing case: '.dark'\n\
+             10 |     case .light: return \"light\"\n\
+             11 |     }\n\
+             \n\
+             [#VariableNeverMutated]: <https://docs.swift.org/compiler/documentation/diagnostics/variable-never-mutated>\n\
+             Failed frontend command:\n\
+             note: Removed stale file '/p/dd/Demo.swiftmodule'\n",
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].severity, Severity::Warning);
+        assert_eq!((out[0].path.as_deref(), out[0].line, out[0].col), (Some("/p/Demo/Warn.swift"), Some(2), Some(9)));
+        assert!(out[0].text.starts_with("variable 'count' was never mutated"), "{}", out[0].text);
+        assert_eq!(out[1].severity, Severity::Error);
+        assert_eq!(out[1].text, "switch must be exhaustive\nnote: add missing case: '.dark'");
+        assert_eq!((out[1].line, out[1].col), (Some(9), Some(5)));
+    }
+
+    #[test]
+    fn xcodebuild_clang_errors_with_note() {
+        let out = parse(
+            Format::Xcode,
+            "/p/Demo/Legacy.m:2:29: error: use of undeclared identifier 'undeclared_thing'\n\
+             \x20   2 | void legacy(void) { int x = undeclared_thing; }\n\
+             \x20     |                             ^~~~~~~~~~~~~~~~\n\
+             /p/Demo/Legacy.m:4:6: error: redefinition of 'twice'\n\
+             \x20   4 | void twice(void) {}\n\
+             \x20     |      ^\n\
+             /p/Demo/Legacy.m:3:6: note: previous definition is here\n\
+             \x20   3 | void twice(void) {}\n\
+             \x20     |      ^\n\
+             2 errors generated.\n",
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].text, "use of undeclared identifier 'undeclared_thing'");
+        assert_eq!((out[0].line, out[0].col), (Some(2), Some(29)));
+        assert_eq!(out[1].text, "redefinition of 'twice'\nnote: previous definition is here");
+        assert_eq!((out[1].line, out[1].col), (Some(4), Some(6)));
+    }
+
+    #[test]
+    fn xcodebuild_linker_errors_without_location() {
+        let out = parse(
+            Format::Xcode,
+            "Ld /p/dd/Demo.debug.dylib normal arm64 (in target 'Demo' from project 'Demo')\n\
+             \x20   cd /p/Demo\n\
+             \x20   /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -Xlinker -reproducible -target arm64-apple-ios16.0-simulator -ferror-limit 19\n\
+             /p/Demo/Demo.xcodeproj: Demo: ld: warning: Could not find or use auto-linked framework 'UIUtilities': framework 'UIUtilities' not found\n\
+             Undefined symbols for architecture arm64:\n\
+             \x20 \"_missing_symbol_xyz\", referenced from:\n\
+             \x20     Demo.callMissing() -> () in Missing.o\n\
+             ld: symbol(s) not found for architecture arm64\n\
+             /p/Demo/Demo.xcodeproj: Demo: clang: error: linker command failed with exit code 1 (use -v to see invocation)\n\
+             \n\
+             ** BUILD FAILED **\n\
+             \n\
+             The following build commands failed:\n\
+             \tLd /p/dd/Demo.debug.dylib normal arm64 (in target 'Demo' from project 'Demo')\n\
+             xcodebuild: error: Unable to find a destination matching the provided destination specifier\n",
+        );
+        let found: Vec<_> = out.iter().map(|m| (m.severity, m.text.as_str(), m.path.is_none())).collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    Severity::Warning,
+                    "Could not find or use auto-linked framework 'UIUtilities': framework 'UIUtilities' not found",
+                    true
+                ),
+                (
+                    Severity::Error,
+                    "Undefined symbols\n\"_missing_symbol_xyz\", referenced from:\nDemo.callMissing() -> () in Missing.o",
+                    true
+                ),
+                (Severity::Error, "linker command failed with exit code 1 (use -v to see invocation)", true),
+                (Severity::Error, "Unable to find a destination matching the provided destination specifier", true),
+            ]
+        );
     }
 
     #[test]

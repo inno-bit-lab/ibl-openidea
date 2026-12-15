@@ -13,7 +13,7 @@ import { docOf, lspRequest, reportLspError } from "../../lsp";
 import { readFileLines, withDocument } from "../../files";
 import { showHint } from "../../hint";
 import { chooseMembers } from "../../memberChooser";
-import { importLine, importedFrom, neededImports, placeImports, topLevelBindings } from "./imports";
+import { importChanges, importedFrom, neededImports, topLevelBindings } from "./imports";
 
 /** A Python identifier (letters of any script). */
 export const ID = "[\\p{L}_][\\p{L}\\p{N}_]*";
@@ -200,7 +200,7 @@ async function abstractMembersOfBases(view: EditorView, header: number): Promise
   const perBase = await Promise.all(
     classBases(view.state.doc.toJSON(), header).map(async (base) => {
       const pos = { line: base.line, col: base.col };
-      const [loc] = await lspRequest(() => commands.lspGoto(doc.doc, pos, "definition"));
+      const [loc] = await lspRequest(() => commands.lspGoto(doc.doc, pos, "definition", true));
       if (!loc) return [];
       const lines = await readFileLines(loc.path);
       if (!lines) return [];
@@ -285,17 +285,11 @@ export function insertMembers(
       : placeholder
         ? { from: state.doc.line(bodyLines[0]!).from, to: state.doc.line(end).to, insert: stubs }
         : { from: state.doc.line(end).to, insert: `\n\n${stubs}` };
-  const { appended, added } = placeImports(lines, imports);
-  const importChanges = [...appended].map(([n, text]) => ({ from: state.doc.line(n + 1).to, insert: text }));
-  if (added.length) {
-    const before = importLine(lines);
-    importChanges.push(
-      before < state.doc.lines
-        ? { from: state.doc.line(before + 1).from, insert: `${added.join("\n")}\n` }
-        : { from: state.doc.length, insert: `\n${added.join("\n")}` },
-    );
-  }
-  view.dispatch({ changes: [...importChanges, ...extra, changes], userEvent: "input.complete", scrollIntoView: true });
+  view.dispatch({
+    changes: [...importChanges(state.doc, imports), ...extra, changes],
+    userEvent: "input.complete",
+    scrollIntoView: true,
+  });
 }
 
 /** A base class of the class at the caret and the methods it declares. */
@@ -372,7 +366,7 @@ async function ancestors(view: EditorView, header: number): Promise<PythonBase[]
     parents.set(cls.key, direct);
     for (const base of classBases(cls.lines, cls.header)) {
       const pos = { line: base.line, col: base.col };
-      const goto = (id: number) => lspRequest(() => commands.lspGoto(id, pos, "definition"));
+      const goto = (id: number) => lspRequest(() => commands.lspGoto(id, pos, "definition", true));
       // oxlint-disable-next-line no-await-in-loop -- bases resolve breadth-first into shared found/parents MRO state
       const [loc] = cls.path ? await withDocument(cls.path, goto) : await goto(doc.doc);
       if (!loc) continue;

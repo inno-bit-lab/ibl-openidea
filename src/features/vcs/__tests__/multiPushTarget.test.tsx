@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   log: vi.fn(),
   changes: vi.fn(),
   ask: vi.fn(),
+  secondRemote: "fork",
 }));
 
 vi.mock("@/workbench/messages", async (importOriginal) => ({
@@ -64,7 +65,11 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       },
       vcsRemotes: (repo: string) =>
         ok(
-          mocks.unconfigured.has(repo) ? [] : repo === "/p/b" ? [remote("origin"), remote("fork")] : [remote("origin")],
+          mocks.unconfigured.has(repo)
+            ? []
+            : repo === "/p/b"
+              ? [remote("origin"), remote(mocks.secondRemote)]
+              : [remote("origin")],
         ),
       vcsEditRemote: (repo: string, operation: unknown) => {
         mocks.editRemote(repo, operation);
@@ -112,14 +117,18 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
 
 import { provideNotificationService } from "@/workbench/contributions";
 import { getContext, setContext } from "@/platform/context";
+import { useProject } from "@/platform/project";
 import { registerVcsActions } from "../actions";
 import { commonBranchMenu } from "../branchMenu";
 import { VcsDialogHost } from "../dialogs";
 import { showPushDialog } from "../remoteUi";
-import { useVcs } from "../store";
+import { repoColorOf } from "../repoBranches";
+import { repoName, useVcs } from "../store";
 
 type Note = { title: string; body?: string };
 let notes: Note[] = [];
+
+const initialProject = useProject.getState().project;
 
 beforeEach(() => {
   localStorage.clear();
@@ -138,8 +147,10 @@ beforeEach(() => {
   mocks.changes.mockReset();
   mocks.ask.mockReset();
   mocks.ask.mockResolvedValue({ button: "force", checked: false });
+  mocks.secondRemote = "fork";
   notes = [];
   useVcs.setState({ root: "/p", roots: ["/p/a", "/p/b", "/p/c"], repo: "/p/a", remoteBusy: null, available: false });
+  useProject.setState({ project: initialProject });
   provideNotificationService({ notify: (n) => void notes.push(n as Note), expire: () => {} });
 });
 
@@ -376,6 +387,17 @@ async function openPushDialog() {
   await screen.findByRole("combobox", { name: "Target branch of a" });
 }
 
+it("marks each repository row with the repository's colour from the branches popup", async () => {
+  await openPushDialog();
+  const { roots, branchRoots } = useVcs.getState();
+  for (const root of roots) {
+    const row = screen.getByTitle(repoName(root)).closest('[role="treeitem"]');
+    expect(row).not.toBeNull();
+    const slot = row?.querySelector("[data-repo-color]")?.getAttribute("data-repo-color");
+    expect(slot).toBe(String(repoColorOf(root, roots, branchRoots)));
+  }
+});
+
 it("lists every repository on Push all, checks those with commits, expands none and shows no files", async () => {
   mocks.upToDate.add("/p/c");
   render(<VcsDialogHost />);
@@ -446,6 +468,97 @@ it("pushes an up-to-date repository from its own Push… to another target branc
   expect(mocks.ops[0]?.repo).toBe("/p/b");
 });
 
+it.each([
+  { target: "refs/heads/master", edited: false },
+  { target: "refs/for/master", edited: true },
+])("preserves the reviewed target $target until it is explicitly edited ($edited)", async ({ target, edited }) => {
+  const a = { branch: "feat-x", revision: "selected-a", remote: "origin", target: "review/a" };
+  const b = { branch: "feat-x", revision: "selected-b", remote: "origin", target };
+  render(<VcsDialogHost />);
+  await act(() =>
+    showPushDialog({
+      review: [
+        { repo: "/p/a", selection: a },
+        { repo: "/p/b", selection: b },
+      ],
+    }),
+  );
+  const field = await screen.findByRole("combobox", { name: "Target branch of b" });
+  expect(field).toHaveValue(target);
+  if (edited) {
+    fireEvent.change(field, { target: { value: target.slice(0, -1) } });
+    fireEvent.change(field, { target: { value: target } });
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await waitFor(() => expect(mocks.ops).toHaveLength(2));
+  const op = mocks.ops.find(({ repo }) => repo === "/p/b")?.op;
+  expect(op).toMatchObject({ selection: edited ? { ...b, specialRef: true } : b });
+  if (!edited) expect(op).not.toHaveProperty("selection.specialRef");
+});
+
+it("pushes a typed Gerrit review ref as that ref", async () => {
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog({ repo: "/p/b" }));
+
+  fireEvent.change(await screen.findByRole("combobox", { name: "Target branch of b" }), {
+    target: { value: "refs/for/main" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await waitFor(() => expect(mocks.ops).toHaveLength(1));
+  expect(mocks.ops[0]?.op).toMatchObject({
+    op: "pushSelected",
+    selection: { target: "refs/for/main", specialRef: true },
+    force_with_lease: false,
+  });
+});
+
+it("shows the new remote branch hint for a typed branch but not for a typed ref", async () => {
+  mocks.detached.set("/p/b", "a".repeat(40));
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog({ repo: "/p/b" }));
+
+  const target = await screen.findByRole("combobox", { name: "Target branch of b" });
+  fireEvent.change(target, { target: { value: "release" } });
+  expect(screen.getByTitle("new remote branch")).toHaveTextContent("New");
+  fireEvent.change(target, { target: { value: "refs/for/main" } });
+  expect(screen.queryByTitle("new remote branch")).toBeNull();
+});
+
+it("normalizes a full branch ref for ordinary branch pushes", async () => {
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog({ repo: "/p/b" }));
+  fireEvent.change(await screen.findByRole("combobox", { name: "Target branch of b" }), {
+    target: { value: "refs/heads/review" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await waitFor(() => expect(mocks.ops).toHaveLength(1));
+  expect(mocks.ops[0]?.op).toMatchObject({ op: "pushSelected", selection: { target: "review" } });
+  expect(mocks.ops[0]?.op).not.toHaveProperty("selection.specialRef");
+});
+
+it("validates a typed ref and preserves an explicitly qualified branch name", async () => {
+  mocks.named.set("/p/b", {
+    name: "origin/refs/legacy",
+    remote: true,
+    current: false,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    lastCommitMs: null,
+  });
+  render(<VcsDialogHost />);
+  await act(() => showPushDialog({ repo: "/p/b" }));
+
+  const target = await screen.findByRole("combobox", { name: "Target branch of b" });
+  fireEvent.change(target, { target: { value: "refs/" } });
+  expect(screen.getByRole("button", { name: "Push" })).toBeDisabled();
+  fireEvent.change(target, { target: { value: "origin/refs/legacy" } });
+  fireEvent.click(screen.getByRole("button", { name: "Push" }));
+  await waitFor(() => expect(mocks.ops).toHaveLength(1));
+  expect(mocks.ops[0]?.op).toMatchObject({ op: "pushSelected", selection: { target: "refs/legacy" } });
+  expect(mocks.ops[0]?.op).not.toHaveProperty("selection.specialRef");
+});
+
 it("asks to confirm each forced target and pushes nothing when one is declined", async () => {
   mocks.ask.mockResolvedValueOnce({ button: "force", checked: false }).mockResolvedValueOnce({ button: null });
   await openPushDialog();
@@ -459,6 +572,22 @@ it("asks to confirm each forced target and pushes nothing when one is declined",
   // Declining keeps the dialog open, as in the single-repository dialog.
   expect(screen.getByRole("button", { name: "Force Push" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+});
+
+it("stops asking and pushes nothing when the project changes during a confirmation", async () => {
+  mocks.ask.mockImplementationOnce(async () => {
+    useProject.setState({ project: { root: "/q" } as never });
+    return { button: "force", checked: false };
+  });
+  await openPushDialog();
+  fireEvent.change(screen.getByRole("combobox", { name: "Target branch of a" }), { target: { value: "feat-a" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Force (with lease)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Force Push" }));
+
+  await waitFor(() => expect(mocks.ask).toHaveBeenCalledTimes(1));
+  await act(() => Promise.resolve());
+  expect(mocks.ask).toHaveBeenCalledTimes(1);
+  expect(mocks.ops).toEqual([]);
 });
 
 it("force pushes with lease once every target is confirmed", async () => {
@@ -497,6 +626,69 @@ it("does not ask without Force", async () => {
 
   await waitFor(() => expect(mocks.ops).toHaveLength(3));
   expect(mocks.ask).not.toHaveBeenCalled();
+});
+
+/** Force pushes `repo` alone, optionally to branch `target` of `remote`. */
+async function forcePushFrom(repo: string, remote?: string, target?: string) {
+  const view = render(<VcsDialogHost />);
+  await act(() => showPushDialog({ repo }));
+  const name = repo.slice(repo.lastIndexOf("/") + 1);
+  const branch = await screen.findByRole("combobox", { name: `Target branch of ${name}` });
+  if (remote) {
+    fireEvent.click(screen.getByRole("button", { name: `Remote of ${name}` }));
+    fireEvent.click(await screen.findByRole("option", { name: remote }));
+  }
+  if (target) fireEvent.change(branch, { target: { value: target } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Force (with lease)" }));
+  const before = mocks.ops.length;
+  fireEvent.click(screen.getByRole("button", { name: "Force Push" }));
+  await waitFor(() => expect(mocks.ops).toHaveLength(before + 1));
+  view.unmount();
+}
+
+it("remembers Don't warn about this target for the project it was ticked in", async () => {
+  mocks.ask.mockResolvedValue({ button: "force", checked: true });
+  await forcePushFrom("/p/a");
+  await forcePushFrom("/p/a");
+  expect(askedTargets()).toEqual(["origin/feat-x"]);
+
+  // origin/feat-x of another project is another branch: it still asks.
+  useVcs.setState({ root: "/q", roots: ["/q/a", "/q/b"], repo: "/q/a" });
+  await forcePushFrom("/q/a");
+  expect(askedTargets()).toEqual(["origin/feat-x", "origin/feat-x"]);
+});
+
+it("keeps a silenced target apart from another remote and branch that read the same", async () => {
+  // `origin` + `team/feature` and `origin/team` + `feature` both read `origin/team/feature`.
+  mocks.secondRemote = "origin/team";
+  mocks.ask.mockResolvedValue({ button: "force", checked: true });
+  await forcePushFrom("/p/b", "origin", "team/feature");
+  await forcePushFrom("/p/b", "origin", "team/feature");
+  expect(mocks.ask).toHaveBeenCalledTimes(1);
+
+  await forcePushFrom("/p/b", "origin/team", "feature");
+  expect(askedTargets()).toEqual(["origin/team/feature", "origin/team/feature"]);
+  expect(mocks.ops.at(-1)?.op).toMatchObject({ selection: { remote: "origin/team", target: "feature" } });
+});
+
+it("confirms two repositories' targets one by one when only their joined names are the same", async () => {
+  mocks.secondRemote = "origin/team";
+  await openPushDialog();
+  check("c");
+  fireEvent.change(screen.getByRole("combobox", { name: "Target branch of a" }), { target: { value: "team/feature" } });
+  fireEvent.click(screen.getByRole("button", { name: "Remote of b" }));
+  fireEvent.click(await screen.findByRole("option", { name: "origin/team" }));
+  fireEvent.change(screen.getByRole("combobox", { name: "Target branch of b" }), { target: { value: "feature" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Force (with lease)" }));
+  fireEvent.click(screen.getByRole("button", { name: "Force Push" }));
+  await waitFor(() => expect(mocks.ops).toHaveLength(2));
+  expect(askedTargets()).toEqual(["origin/team/feature", "origin/team/feature"]);
+});
+
+it("does not take the earlier app-wide silenced targets for this project", async () => {
+  localStorage.setItem("openidea.vcs.silentForcePushTargets", JSON.stringify(["origin/feat-x"]));
+  await forcePushFrom("/p/a");
+  expect(askedTargets()).toEqual(["origin/feat-x"]);
 });
 
 it("preselects the repositories that were committed before opening Push", async () => {

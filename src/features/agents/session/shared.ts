@@ -1,6 +1,7 @@
-import type { AgentEntry, AgentTask } from "@/bindings";
-import { useEffect, useState } from "react";
-import { splitLeadingCd } from "../shellCommand";
+import type { AgentCapabilities, AgentEntry, AgentTask } from "@/bindings";
+import { useEffect, useMemo, useState } from "react";
+import { commandPreview, splitLeadingCd } from "../shellCommand";
+import { shellSummary } from "../shellSummary";
 import { useAgents } from "../store";
 
 export function providerName(id: string) {
@@ -19,16 +20,94 @@ export function useNow(interval: number): number {
 
 export type UserEntry = Extract<AgentEntry, { type: "user" }>;
 
+/** The fields conversation rows read: usage, queue and settings updates must not render every row again. */
+export type RowTask = Pick<
+  AgentTask,
+  "id" | "provider" | "cwd" | "status" | "error" | "isolation" | "branch" | "base" | "expiredCheckpoints"
+> & {
+  projectRoot?: AgentTask["projectRoot"];
+  capabilities?: Pick<AgentCapabilities, "fork" | "rollback">;
+};
+
+export function useRowTask(task: AgentTask): RowTask {
+  const { id, provider, cwd, projectRoot, status, error, isolation, branch, base } = task;
+  const expiredTurns = task.expiredCheckpoints?.turns;
+  const expiredBaseline = task.expiredCheckpoints?.baseline;
+  const { fork, rollback } = task.capabilities ?? {};
+  return useMemo(
+    () => ({
+      id,
+      provider,
+      cwd,
+      projectRoot,
+      status,
+      error,
+      isolation,
+      branch,
+      base,
+      expiredCheckpoints: expiredTurns === undefined ? undefined : { turns: expiredTurns, baseline: !!expiredBaseline },
+      capabilities: { fork, rollback },
+    }),
+    [
+      id,
+      provider,
+      cwd,
+      projectRoot,
+      status,
+      error,
+      isolation,
+      branch,
+      base,
+      expiredTurns,
+      expiredBaseline,
+      fork,
+      rollback,
+    ],
+  );
+}
+
+/** A Windows path (`C:\\…`, `\\\\server\\…`): separators and letter case don't tell paths apart. */
+const windowsPath = (path: string) => /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
+
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
+
+/** Matches `dir` followed by a separator; on Windows either separator and any letter case. */
+function folderPrefix(dir: string): RegExp | null {
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  if (!windowsPath(trimmed)) return new RegExp(`${escape(trimmed)}/`, "g");
+  const parts = trimmed.split(/[\\/]+/).map((part) => escape(part));
+  return new RegExp(`${parts.join("[\\\\/]+")}[\\\\/]`, "gi");
+}
+
+/** Whether `a` and `b` name the same folder (Windows: either separator, any letter case). */
+function sameFolder(a: string, b: string): boolean {
+  const norm = (p: string) => (windowsPath(p) ? p.replace(/[\\/]+/g, "/").toLowerCase() : p).replace(/\/+$/, "");
+  return norm(a) === norm(b);
+}
+
 /** Agent-written titles with the task's own folder dropped from paths. */
-export const shortTitle = (task: AgentTask, title: string) => title.replaceAll(`${task.cwd}/`, "");
+export function shortTitle(task: Pick<AgentTask, "cwd">, title: string): string {
+  const prefix = task.cwd ? folderPrefix(task.cwd) : null;
+  return prefix ? title.replace(prefix, "") : title;
+}
 
 /**
  * A command's title without the `cd <dir> &&` agents put before every call, and the folder it
  * moved to when that is not the task's own: the command is what tells calls apart.
  */
-export function commandTitle(task: AgentTask, title: string): { title: string; dir: string | null } {
+export function commandTitle(
+  task: Pick<AgentTask, "cwd">,
+  title: string | null | undefined,
+  fallbackTitle = "",
+): { title: string; dir: string | null } {
+  if (!title) return { title: shortTitle(task, fallbackTitle), dir: null };
   const { command, dir } = splitLeadingCd(title);
-  return { title: shortTitle(task, command), dir: dir === task.cwd || dir === "." ? null : dir };
+  const preview = commandPreview(shortTitle(task, command));
+  return {
+    title: shellSummary(preview) ?? preview,
+    dir: dir === "." || (dir !== null && sameFolder(dir, task.cwd)) ? null : dir,
+  };
 }
 
 /**

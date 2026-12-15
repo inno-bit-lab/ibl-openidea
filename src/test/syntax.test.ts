@@ -8,6 +8,7 @@ import { completedSyntaxState, completedSyntaxTree } from "./syntax";
 const cases = [
   ["Python", "def f(self):\n    value = b'bytes'\n    self.run(whatever=1)\n"],
   ["ERB", "<div><%= user.name if user %></div>\n<% 42 %>"],
+  ["T4", '<#@ template language="C#" #>\n<# foreach (var x in items) { #><#= x #><# } #>'],
   ["CMake", "set(CMAKE_CXX_STANDARD 17)\nmessage(STATUS hello)"],
   ["Kotlin", 'val text = "${n + 1} tail"\nval after = 3'],
   ["Scala", 'val text = s"${n + 1} tail"\nval after = 3'],
@@ -23,6 +24,7 @@ const cases = [
   ["JSP", "<% if (ready) { %><p><%= value %></p><% } %>"],
   ["Angular Template", "@if (ready) {\n  <p>{{ value }}</p>\n}"],
   ["Django Template", "{% if ready %}\n  <p>{{ value|lower }}</p>\n{% endif %}"],
+  ["Jinja", "{% if ready %}\n  <p>{{ value|lower }}</p>\n{% endif %}"],
   ["Helm Template", "{{- range .Values.apps }}\napiVersion: v1\nmetadata:\n  name: {{ .name | quote }}\n{{- end }}"],
 ];
 

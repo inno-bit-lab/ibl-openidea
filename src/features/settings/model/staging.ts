@@ -4,11 +4,14 @@
  * IDEA's Configurable `isModified` / `apply` / `reset` cycle.
  */
 import { create } from "zustand";
-import { overrideActions } from "@/platform/actions";
+import { executeAction, overrideActions } from "@/platform/actions";
+import { setContext } from "@/platform/context";
 import { call, commands, isTauri, type Settings } from "@/platform/ipc";
 import { loadSettings, useProject } from "@/platform/project";
 import { lastSettingsPage, rememberSettingsPage } from "./lastPage";
 import { deepEqual, getAt, putAt, setAt, validateSettings, type ValidSettings } from "./schema";
+import { createWebDescriptors } from "@/platform/projectFacets";
+import { validateProjectStructure } from "@/platform/languageSettings";
 
 export type Scope = "global" | "project";
 
@@ -57,6 +60,12 @@ export interface SettingsDialogState {
   open: boolean;
   projectStructureOpen: boolean;
   projectStructureSection: ProjectStructureSection;
+  projectStructureQuery: string;
+  /**
+   * Project-relative path (`/`-separated, `""` for the project folder) Modules should select
+   * the module of, set by Open Module Settings; null keeps the page's own selection.
+   */
+  projectStructureModule: string | null;
   pageId: string;
   /** What the page should select when opened as `page#focus` (an inspection id). */
   focus: string | null;
@@ -94,6 +103,8 @@ export const useSettingsDialog = create<SettingsDialogState>(() => ({
   open: false,
   projectStructureOpen: false,
   projectStructureSection: "project",
+  projectStructureQuery: "",
+  projectStructureModule: null,
   pageId: DEFAULT_PAGE,
   focus: null,
   query: "",
@@ -113,10 +124,26 @@ export const useSettingsDialog = create<SettingsDialogState>(() => ({
 
 const stageKey = (scope: Scope, key: string) => `${scope}|${key}`;
 
+/** Legacy settings page ids redirected into their consolidated targets. */
+const PAGE_ALIASES: Record<string, string> = {
+  "agents.mcpServers": "agents.mcp.servers",
+  "agents.mcpServer": "agents.mcp.server",
+};
+
 /** `page#focus` → the page and what to select on it. */
 export function splitPageTarget(target: string): { pageId: string; focus: string | null } {
   const i = target.indexOf("#");
-  return i < 0 ? { pageId: target, focus: null } : { pageId: target.slice(0, i), focus: target.slice(i + 1) || null };
+  const rawId = i < 0 ? target : target.slice(0, i);
+  const rawFocus = i < 0 ? null : target.slice(i + 1) || null;
+  const alias = PAGE_ALIASES[rawId];
+  if (alias) {
+    const ai = alias.indexOf("#");
+    return {
+      pageId: ai < 0 ? alias : alias.slice(0, ai),
+      focus: rawFocus ?? (ai < 0 ? null : alias.slice(ai + 1) || null),
+    };
+  }
+  return { pageId: rawId, focus: rawFocus };
 }
 
 export function openSettings(pageId?: string, opts: { newProjects?: boolean; globalBase?: ValidSettings } = {}) {
@@ -142,13 +169,20 @@ export function openSettings(pageId?: string, opts: { newProjects?: boolean; glo
     saving: false,
     error: null,
   });
+  setContext("settingsOpen", true);
   if (!newProjects) rememberSettingsPage(target.pageId);
   if (!opts.globalBase) void loadGlobalBase();
 }
 
-export function openProjectStructure(section?: string) {
+export function openProjectStructure(section?: string, module: string | null = null) {
   if (useSettingsDialog.getState().projectStructureOpen) {
-    if (section) selectProjectStructureSection(parseProjectStructureSection(section));
+    if (section) {
+      useSettingsDialog.setState({
+        projectStructureSection: parseProjectStructureSection(section),
+        projectStructureQuery: "",
+      });
+    }
+    if (module !== null) useSettingsDialog.setState({ projectStructureModule: module });
     return;
   }
   const base = validateSettings(useProject.getState().settings);
@@ -156,6 +190,8 @@ export function openProjectStructure(section?: string) {
     open: false,
     projectStructureOpen: true,
     projectStructureSection: parseProjectStructureSection(section),
+    projectStructureQuery: "",
+    projectStructureModule: module,
     base,
     globalBase: base,
     newProjects: false,
@@ -166,12 +202,31 @@ export function openProjectStructure(section?: string) {
     saving: false,
     error: null,
   });
+  setContext("settingsOpen", false);
   void loadGlobalBase();
+}
+
+/**
+ * IDEA's Open Module Settings: Project Structure › Modules showing the module that holds
+ * `path` (absolute, inside the project); without one, the page's own selection.
+ */
+export function openModuleSettings(path?: string) {
+  const root = useProject.getState().project?.root;
+  let rel: string | null = null;
+  if (path && root) {
+    const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+    const [r, p] = [norm(root), norm(path)];
+    if (p === r) rel = "";
+    else if (p.startsWith(`${r}/`)) rel = p.slice(r.length + 1);
+  }
+  openProjectStructure("modules", rel);
 }
 
 export function closeProjectStructure() {
   useSettingsDialog.setState({
     projectStructureOpen: false,
+    projectStructureQuery: "",
+    projectStructureModule: null,
     staged: {},
     stagedSecrets: {},
     stagedExternal: {},
@@ -224,6 +279,7 @@ export function closeSettings() {
     saving: false,
     pagesLoading: false,
   });
+  setContext("settingsOpen", false);
 }
 
 let disposePageHistoryActions: (() => void) | null = null;
@@ -497,10 +553,28 @@ export async function applySettings(deps: PersistDeps = defaultDeps()): Promise<
   const external = Object.entries(initial.stagedExternal);
   if (!changes.length && !secrets.length && !external.length) return true;
   useSettingsDialog.setState({ saving: true, error: null });
+  const root = useProject.getState().project?.root;
+  if (
+    deps.backend &&
+    root &&
+    changes.some(
+      (c) => c.scope === "project" && (c.key === "projectStructure" || c.key.startsWith("projectStructure.facets")),
+    )
+  ) {
+    try {
+      const ps = validateProjectStructure(stagedValue(initial, "project", "projectStructure"));
+      await createWebDescriptors(root, ps.facets);
+    } catch (e) {
+      useSettingsDialog.setState({ saving: false, error: e instanceof Error ? e.message : String(e) });
+      return false;
+    }
+  }
   const result = await persistChanges(changes, deps);
   const { written } = result;
   let { error } = result;
   const done = new Set(written);
+  // 切换渠道后立即按新渠道检查更新，省去手动点「立即检查」
+  if (done.has(stageKey("global", "general.updateChannel"))) void executeAction("app.checkForUpdates");
   const base = validateSettings(useProject.getState().settings);
   useSettingsDialog.setState((st) => ({
     base,

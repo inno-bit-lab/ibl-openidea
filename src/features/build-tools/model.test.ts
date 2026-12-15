@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { GradleModel, MavenModel, MavenProject, RunConfig } from "@/platform/ipc";
+import type { GradleModel, MavenModel, MavenPlugin, MavenProject, RunConfig } from "@/platform/ipc";
+import { useProject } from "@/platform/project";
+import { beforeLaunchBuildConfig } from "./runAnything";
+import { useBuild } from "./store";
 import {
   expandableKeys,
   goalCompletions,
@@ -8,16 +11,19 @@ import {
   gradleRunConfigs,
   gradleProjectKey,
   gradleTaskConfig,
+  gradleTaskGroups,
   isRunnable,
   mavenChildren,
   mavenGoalConfig,
   mavenRoots,
   mavenPomAtPath,
+  nextProfileChoice,
   nodeIcon,
   nodeLabel,
   parseGoalLine,
   parseTaskLine,
   profilesArg,
+  profileState,
   splitArgs,
   taskCompletions,
   withGradleOptions,
@@ -41,6 +47,7 @@ function project(over: Partial<MavenProject>): MavenProject {
     dependencies: [],
     profiles: [],
     javaVersion: 21,
+    sourceEncoding: null,
     command: "/p/mvnw",
     options: [],
     env: { JAVA_HOME: "/jdk21" },
@@ -144,8 +151,11 @@ describe("Maven tree", () => {
       "site",
       "deploy",
     ]);
-    expect(nodeIcon(top[2]!)).toBe("maven-module");
+    expect(nodeIcon(top[2]!)).toBe("maven-project");
     expect(nodeIcon(roots[1]!)).toBe("maven-project");
+    // Lifecycle stays a folder; each phase is a gear.
+    expect(nodeIcon(top[0]!)).toBe("folder");
+    expect(nodeIcon(children(top[0]!)[0]!)).toBe("build-task");
   });
 
   it("sorts Maven profiles by ID ignoring case while preserving the order used for Maven arguments", () => {
@@ -173,6 +183,7 @@ describe("Maven tree", () => {
     const goals = children(plugin);
     expect(labels(goals)).toEqual(["surefire:help", "surefire:test"]);
     expect(isRunnable(goals[1]!)).toBe(true);
+    expect(nodeIcon(goals[1]!)).toBe("maven-plugin-goal");
     const deps = children(kids[2]!);
     expect(labels(deps)).toEqual(["org.junit.jupiter:junit-jupiter:5.10.2"]);
     expect(labels(children(deps[0]!))).toEqual(["org.junit.jupiter:junit-jupiter-api:5.10.2"]);
@@ -189,7 +200,11 @@ describe("Maven tree", () => {
     expect(labels(top)).toEqual(["Lifecycle", "Plugins", "Run Configurations", "core", "Demo App"]);
     expect(labels(mavenChildren(top[2]!, maven, configs)!)).toEqual(["root"]);
     const runs = mavenChildren(top[3]!, maven, configs)!.find((n) => n.kind === "runConfigs")!;
-    expect(labels(mavenChildren(runs, maven, configs)!)).toEqual(["core [test]"]);
+    const runItems = mavenChildren(runs, maven, configs)!;
+    expect(labels(runItems)).toEqual(["core [test]"]);
+    expect(nodeIcon(top[2]!)).toBe("build-task");
+    expect(nodeIcon(runs)).toBe("build-task");
+    expect(nodeIcon(runItems[0]!)).toBe("file-maven");
   });
 
   it("expand all opens folders but not dependency subtrees", () => {
@@ -219,6 +234,21 @@ describe("Maven runs", () => {
   it("passes goals, offline, skip tests and changed profiles", () => {
     expect(profilesArg(maven.profiles, {})).toBeNull();
     expect(profilesArg(maven.profiles, { ci: true, dev: false })).toBe("!dev,ci");
+    expect(profilesArg(maven.profiles, { dev: true, ci: true })).toBe("dev,ci");
+    expect(profilesArg(maven.profiles, { dev: true })).toBe("dev");
+
+    const def = { id: "test3", activeByDefault: true };
+    const opt = { id: "ci", activeByDefault: false };
+    expect(profileState(def, {})).toBe("default");
+    expect(nextProfileChoice(def, {})).toBe(false);
+    expect(profileState(def, { test3: false })).toBe("disabled");
+    expect(nextProfileChoice(def, { test3: false })).toBe(true);
+    expect(profileState(def, { test3: true })).toBe("enabled");
+    expect(nextProfileChoice(def, { test3: true })).toBeUndefined();
+    expect(profileState(opt, {})).toBe("unchecked");
+    expect(nextProfileChoice(opt, {})).toBe(true);
+    expect(nextProfileChoice(opt, { ci: true })).toBeUndefined();
+
     const config = mavenGoalConfig(core, ["clean", "test"], maven, {
       offline: true,
       skipTests: false,
@@ -287,6 +317,88 @@ describe("Maven runs", () => {
     expect(goal.env).toEqual({});
   });
 
+  // #5570: prefix goals of the project's effective plugins (inherited ones included) run under
+  // the plugin's coordinates, so plugins outside Maven's default groups resolve.
+  it("resolves plugin prefix goals from the project's effective plugins", () => {
+    const javaformat: MavenPlugin = {
+      groupId: "io.spring.javaformat",
+      artifactId: "spring-javaformat-maven-plugin",
+      version: "0.0.38",
+      prefix: "spring-javaformat",
+      goals: ["apply", "validate"],
+    };
+    const versionless: MavenPlugin = {
+      groupId: "com.acme",
+      artifactId: "demo-maven-plugin",
+      version: null,
+      prefix: "demo",
+      goals: ["run"],
+    };
+    const parentProj = project({
+      pom: "pom.xml",
+      dir: "",
+      groupId: "com.example",
+      artifactId: "parent",
+      version: "1.0.0-SNAPSHOT",
+      packaging: "pom",
+      displayName: "parent",
+      modules: ["child/pom.xml"],
+      plugins: [javaformat, versionless],
+    });
+    const childProj = project({
+      pom: "child/pom.xml",
+      dir: "child",
+      groupId: "com.example",
+      artifactId: "child",
+      version: "1.0.0-SNAPSHOT",
+      displayName: "child",
+      parent: "com.example:parent:1.0.0-SNAPSHOT",
+      aggregated: true,
+      // The effective model lists inherited plugins on the module too.
+      plugins: [javaformat, versionless],
+    });
+    const multi: MavenModel = { ...maven, projects: [parentProj, childProj] };
+    const opts = { offline: false, skipTests: false, profiles: {} };
+
+    const fromParent = mavenGoalConfig(parentProj, ["spring-javaformat:apply"], multi, opts);
+    expect(fromParent.name).toBe("parent [spring-javaformat:apply]");
+    expect(fromParent.args).toEqual(["io.spring.javaformat:spring-javaformat-maven-plugin:0.0.38:apply"]);
+
+    const fromChild = mavenGoalConfig(
+      childProj,
+      [
+        "-s",
+        "E:\\apache-maven-3.8.1\\conf\\settings.xml",
+        "spring-javaformat:apply",
+        "demo:run",
+        "spring-javaformat:validate@fmt",
+      ],
+      multi,
+      opts,
+    );
+    expect(fromChild.args).toEqual([
+      "-s",
+      "E:\\apache-maven-3.8.1\\conf\\settings.xml",
+      "io.spring.javaformat:spring-javaformat-maven-plugin:0.0.38:apply",
+      "com.acme:demo-maven-plugin:run",
+      "io.spring.javaformat:spring-javaformat-maven-plugin:0.0.38:validate@fmt",
+    ]);
+
+    // Unknown prefixes, full coordinates, lifecycle phases, and -D properties stay verbatim.
+    const unchanged = mavenGoalConfig(
+      childProj,
+      ["clean", "-Dfoo=bar:baz", "unknown:goal", "io.spring.javaformat:spring-javaformat-maven-plugin:0.0.38:validate"],
+      multi,
+      opts,
+    );
+    expect(unchanged.args).toEqual([
+      "clean",
+      "-Dfoo=bar:baz",
+      "unknown:goal",
+      "io.spring.javaformat:spring-javaformat-maven-plugin:0.0.38:validate",
+    ]);
+  });
+
   it("parses typed command lines", () => {
     expect(parseGoalLine("mvn clean install -Dmsg='a b'")).toEqual(["clean", "install", "-Dmsg=a b"]);
     expect(parseGoalLine("./mvnw -q verify")).toEqual(["-q", "verify"]);
@@ -348,11 +460,66 @@ describe("Gradle tree and runs", () => {
     const roots = gradleRoots([gradle]);
     expect(labels(roots)).toEqual(["gradle-demo"]);
     expect(labels(kids(roots[0]!))).toEqual(["Tasks", "Run Configurations", "app", "core"]);
+    const runs = kids(roots[0]!)[1]!;
+    expect(nodeIcon(runs)).toBe("folder");
+    expect(nodeIcon(kids(runs)[0]!)).toBe("build-task");
     const app = kids(roots[0]!)[2]!;
     const groups = kids(kids(app)[0]!);
     expect(labels(groups)).toEqual(["application", "build", "verification", "other"]);
-    expect(labels(kids(kids(kids(roots[0]!)[0]!)[0]!))).toEqual(["init", "wrapper"]);
+    const rootTasks = kids(kids(roots[0]!)[0]!);
+    expect(labels(rootTasks)).toEqual(["application", "build", "build setup", "verification", "other"]);
+    expect(labels(kids(rootTasks[2]!))).toEqual(["init", "wrapper"]);
     expect(nodeIcon(groups[0]!)).toBe("build-task-group");
+  });
+
+  it("lists each task of the whole build once at the root and runs it by plain name", () => {
+    const dupes: GradleModel = {
+      ...gradle,
+      projects: [
+        ...gradle.projects,
+        {
+          path: ":libs:dup",
+          name: "dup",
+          dir: "libs/dup",
+          buildFile: null,
+          tasks: [
+            { name: "build", group: "build", description: "Assembles and tests this project again." },
+            { name: "clean", group: "build", description: "Deletes the build directory." },
+          ],
+        },
+      ],
+    };
+    const root = gradleRoots([dupes])[0]!;
+    const tasksNode = gradleChildren(root, [dupes], [])![0]!;
+    const build = gradleChildren(tasksNode, [dupes], [])!.find(
+      (n) => n.kind === "taskGroup" && n.group === "build",
+    ) as Extract<BuildNode, { kind: "taskGroup" }>;
+    const tasks = gradleChildren(build, [dupes], []) as Extract<BuildNode, { kind: "task" }>[];
+    // `build` exists in :app and :libs:dup; the root shows it once (IDEA semantics) and every
+    // aggregated task belongs to the root, whose plain names run in every project that has it.
+    expect(tasks.map((n) => n.task.name)).toEqual(["build", "clean"]);
+    expect(tasks.every((n) => n.project.path === ":")).toBe(true);
+    expect(tasks[0]!.task.description).toBeNull();
+    const config = gradleTaskConfig(dupes, dupes.projects[0]!, ["clean"], { offline: false, skipTests: false });
+    expect(config.args).toEqual(["clean"]);
+    expect(config.cwd).toBeNull();
+  });
+
+  it("keeps included-build tasks out of the main root and runs them by qualified path", () => {
+    const tools = {
+      path: ":tools",
+      build: ":tools",
+      name: "tools",
+      dir: "tools",
+      buildFile: null,
+      tasks: [{ name: "publishPlugin", group: "publishing", description: null }],
+    };
+    const composite = { ...gradle, projects: [...gradle.projects, tools] };
+    const tasks = gradleTaskGroups(gradle.projects[0]!, composite).flatMap((group) => group.tasks);
+    expect(tasks.map((task) => task.name)).not.toContain("publishPlugin");
+    expect(gradleTaskGroups(tools, composite)).toEqual([{ group: "publishing", tasks: tools.tasks }]);
+    const config = gradleTaskConfig(composite, tools, ["publishPlugin"], { offline: false, skipTests: false });
+    expect(config.args).toEqual([":tools:publishPlugin"]);
   });
 
   it("runs tasks by path from the build directory", () => {
@@ -375,6 +542,17 @@ describe("Gradle tree and runs", () => {
       ":lib:jar",
       "--info",
     ]);
+  });
+
+  it("runs an Android module's unit test task as a test run", () => {
+    const android = { ...gradle, projects: gradle.projects.map((p, i) => ({ ...p, android: i === 1 })) };
+    const isTest = (task: string, model = android) =>
+      gradleTaskConfig(model, model.projects[1]!, [task], { offline: false, skipTests: false }).isTest;
+    expect(isTest("testFreeDebugUnitTest")).toBe(true);
+    expect(isTest(":app:testDebugUnitTest")).toBe(true);
+    // Compiles the tests only.
+    expect(isTest("compileDebugUnitTestKotlin")).toBe(false);
+    expect(isTest("testFastUnitTest", gradle as typeof android)).toBe(false);
   });
 
   it("appends -x test to task runs when Skip Tests is on", () => {
@@ -489,6 +667,35 @@ describe("Gradle tree and runs", () => {
     expect(taskCompletions("clean wr", gradle).map((c) => c.line)).toEqual(["clean wrapper"]);
     expect(taskCompletions("wrapper wr", gradle)).toEqual([]);
     expect(taskCompletions(":app:run ", gradle).map((c) => c.label)).not.toContain(":app:run");
+  });
+
+  it("builds before-launch commands for the exact project directory without falling back", () => {
+    const project = useProject.getState().project;
+    const { model, root } = useBuild.getState();
+    const absoluteModule = { ...maven.projects[2]!, dir: "/p/app", pom: "/p/app/pom.xml" };
+    useProject.setState({ project: { root: "/p", name: "Demo", trusted: true, isGit: false, settings: {} as never } });
+    useBuild.setState({
+      model: { maven: { ...maven, projects: [...maven.projects.slice(0, 2), absoluteModule] }, gradle: [gradle] },
+      root: "/p",
+    });
+    try {
+      expect(beforeLaunchBuildConfig("maven", 'mvn verify -Dname="demo app"', "app")).toMatchObject({
+        cwd: "/p/app",
+        command: "/p/mvnw",
+        args: ["verify", "-Dname=demo app"],
+      });
+      expect(beforeLaunchBuildConfig("gradle", "./gradlew build", "app")).toMatchObject({
+        command: gradle.command,
+        args: [":app:build"],
+      });
+      for (const tool of ["maven", "gradle"] as const) {
+        expect(beforeLaunchBuildConfig(tool, "test", "removed")).toBeNull();
+        expect(beforeLaunchBuildConfig(tool, "  ", ".")).toBeNull();
+      }
+    } finally {
+      useBuild.setState({ model, root });
+      useProject.setState({ project });
+    }
   });
 });
 

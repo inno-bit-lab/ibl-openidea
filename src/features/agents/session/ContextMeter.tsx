@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState, type RefObject } from "react";
 import clsx from "clsx";
 import type {
   AgentContextCategory,
@@ -41,6 +41,8 @@ export function ContextMeter({
   cost,
   turnTokens,
   now,
+  onOpenMemory,
+  onOpenUsageFacet,
 }: {
   task: AgentTask;
   usage: AgentUsage | null;
@@ -48,6 +50,8 @@ export function ContextMeter({
   cost: AgentCost | null;
   turnTokens: AgentTokens | null;
   now: number;
+  onOpenMemory?: (button: RefObject<HTMLButtonElement | null>) => void;
+  onOpenUsageFacet?: (facet: "mcp" | "skills" | "memory" | "plugins") => void;
 }) {
   const tx = useTx();
   const label = usage ? usageLabel(usage) : null;
@@ -150,6 +154,8 @@ export function ContextMeter({
           turnTokens={turnTokens}
           now={now}
           onClose={close}
+          onOpenMemory={onOpenMemory && (() => onOpenMemory(anchor))}
+          onOpenUsageFacet={onOpenUsageFacet}
           closing={!open}
         />
       </Popup>
@@ -165,6 +171,8 @@ function SessionInfoDetails({
   turnTokens,
   now,
   onClose,
+  onOpenMemory,
+  onOpenUsageFacet,
   closing,
 }: {
   task: AgentTask;
@@ -174,6 +182,8 @@ function SessionInfoDetails({
   turnTokens: AgentTokens | null;
   now: number;
   onClose: () => void;
+  onOpenMemory?: () => void;
+  onOpenUsageFacet?: (facet: "mcp" | "skills" | "memory" | "plugins") => void;
   closing: boolean;
 }) {
   const canQueryBreakdown = Boolean(usage && task.capabilities?.contextUsage && task.status !== "archived");
@@ -292,10 +302,58 @@ function SessionInfoDetails({
             </span>
           )}
           {grouped && grouped.system.length > 0 && (
-            <BreakdownGroup title="System" items={grouped.system} maxTokens={effectiveMax} />
+            <BreakdownGroup
+              title="System"
+              items={grouped.system}
+              maxTokens={effectiveMax}
+              onSelectMcp={
+                onOpenUsageFacet
+                  ? () => {
+                      onClose();
+                      onOpenUsageFacet("mcp");
+                    }
+                  : undefined
+              }
+              onSelectSkills={
+                onOpenUsageFacet
+                  ? () => {
+                      onClose();
+                      onOpenUsageFacet("skills");
+                    }
+                  : undefined
+              }
+            />
           )}
           {grouped && grouped.userContext.length > 0 && (
-            <BreakdownGroup title="User Context" items={grouped.userContext} maxTokens={effectiveMax} />
+            <BreakdownGroup
+              title="User Context"
+              items={grouped.userContext}
+              maxTokens={effectiveMax}
+              onSelectMemory={
+                onOpenMemory
+                  ? () => {
+                      onClose();
+                      onOpenMemory();
+                    }
+                  : undefined
+              }
+              onSelectMcp={
+                onOpenUsageFacet
+                  ? () => {
+                      onClose();
+                      onOpenUsageFacet("mcp");
+                    }
+                  : undefined
+              }
+              onSelectSkills={
+                onOpenUsageFacet
+                  ? () => {
+                      onClose();
+                      onOpenUsageFacet("skills");
+                    }
+                  : undefined
+              }
+            />
           )}
           {report?.isAutoCompactEnabled && report.autoCompactThreshold != null && (
             <span className={styles.sessionInfoMuted}>
@@ -363,10 +421,16 @@ function BreakdownGroup({
   title,
   items,
   maxTokens,
+  onSelectMemory,
+  onSelectMcp,
+  onSelectSkills,
 }: {
   title: "System" | "User Context";
   items: readonly AgentContextCategory[];
   maxTokens: number;
+  onSelectMemory?: () => void;
+  onSelectMcp?: () => void;
+  onSelectSkills?: () => void;
 }) {
   const tx = useTx();
   return (
@@ -375,16 +439,33 @@ function BreakdownGroup({
         <T>{title}</T>
       </div>
       <ul className={styles.contextBreakdownList}>
-        {items.map((c) => (
-          <li
-            key={c.name}
-            className={styles.contextBreakdownRow}
-            {...tooltipAttrs(tx("{tokens} tokens").replace("{tokens}", c.tokens.toLocaleString()), undefined, true)}
-          >
-            <span>{tx(c.name)}</span>
-            <span className={styles.contextBreakdownShare}>{contextShareLabel(c.tokens, maxTokens)}</span>
-          </li>
-        ))}
+        {items.map((c) => {
+          const lower = c.name.toLowerCase();
+          const action =
+            c.name === "Memory files"
+              ? onSelectMemory
+              : lower.includes("mcp")
+                ? onSelectMcp
+                : lower.includes("skill")
+                  ? onSelectSkills
+                  : undefined;
+          return (
+            <li
+              key={c.name}
+              className={styles.contextBreakdownRow}
+              {...tooltipAttrs(tx("{tokens} tokens").replace("{tokens}", c.tokens.toLocaleString()), undefined, true)}
+            >
+              {action ? (
+                <button type="button" className={styles.contextBreakdownLink} onClick={action}>
+                  {tx(c.name)}
+                </button>
+              ) : (
+                <span>{tx(c.name)}</span>
+              )}
+              <span className={styles.contextBreakdownShare}>{contextShareLabel(c.tokens, maxTokens)}</span>
+            </li>
+          );
+        })}
       </ul>
     </div>
   );

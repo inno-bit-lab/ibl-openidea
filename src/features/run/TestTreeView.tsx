@@ -25,8 +25,9 @@ import {
   type TestResults,
   type TestStatus,
 } from "./testing";
-import { parseComparison } from "./testing/comparison";
+import { nodeComparison } from "./testing/comparison";
 import { TEST_TREE_FOCUS, testTree } from "./testTree";
+import { AUTO_TEST_DELAYS, autoTestDelay, setAutoTestDelay } from "./autoRerun";
 import { ExportTestResultsDialog } from "./ExportTestResultsDialog";
 import styles from "./Run.module.css";
 import { tx } from "@/platform/i18n";
@@ -82,7 +83,7 @@ function saveTestFilters(f: TestFilters) {
 
 /** "Show Diff" for an assertion failure: Expected on the left, Actual on the right. */
 export function showTestDiff(node: TestNode): boolean {
-  const c = parseComparison(node.output);
+  const c = nodeComparison(node);
   if (!c) return false;
   void executeAction("diff.compareTexts", {
     path: `${node.path.join("/")}.txt`,
@@ -119,7 +120,7 @@ export function TestStatusBar({
 }) {
   const counts = useMemo(() => results.counts(), [results, version]); // eslint-disable-line react-hooks/exhaustive-deps
   const outcome = counts.failed ? "failed" : counts.passed ? "passed" : counts.skipped ? "skipped" : null;
-  const duration = results.summary.durationMs;
+  const duration = useMemo(() => results.totalDurationMs(), [results, version]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div
@@ -201,6 +202,8 @@ export interface TestTreeViewProps {
   cwd: string;
   /** The run's owning module, which picks between same-named files of a multi-module build. */
   module?: string | null;
+  /** The Docker / Compose run target the run is in (`containerTarget`). */
+  container?: string | null;
   selected: string | null;
   onSelect: (id: string | null) => void;
   running: boolean;
@@ -213,7 +216,8 @@ export interface TestTreeViewProps {
   onRunTests?: (ids: string[], debug: boolean) => void;
   canRunTests?: (ids: string[]) => boolean | Promise<boolean>;
   /** Jest / Vitest runs: the "Rerun Automatically" (watch mode) toggle. */
-  rerunAutomatically?: { on: boolean; toggle: () => void };
+  /** `delayed`: the IDE reruns after saves, with a settable delay (not a runner's watch mode). */
+  rerunAutomatically?: { on: boolean; toggle: () => void; delayed?: boolean };
 }
 
 export function TestTreeView({
@@ -221,6 +225,7 @@ export function TestTreeView({
   version,
   cwd,
   module,
+  container,
   selected,
   onSelect,
   running,
@@ -265,15 +270,15 @@ export function TestTreeView({
 
   const jumpToSource = (n: TestNode) => {
     const target = n.location ?? firstLocated(n)?.location;
-    if (target) void openTarget(target, cwd, true, module);
+    if (target) void openTarget(target, cwd, true, module, container);
   };
 
   // The agents feature's action: the failure becomes a draft the user reviews and sends.
   const diagnose = async (n: TestNode, name: string) => {
     const located = n.location ?? firstLocated(n)?.location;
-    const path = located ? await resolveTarget(located, cwd, module).catch(() => null) : null;
+    const path = located ? await resolveTarget(located, cwd, module, container).catch(() => null) : null;
     // Rust's `left` / `right` don't say which side is expected; the output excerpt shows them as written.
-    const parsed = parseComparison(n.output);
+    const parsed = nodeComparison(n);
     const comparison = parsed?.labels ? null : parsed;
     await executeAction(DIAGNOSE, {
       name,
@@ -313,7 +318,7 @@ export function TestTreeView({
           { kind: "separator" },
         );
       }
-      if (ids.length === 1 && nodeStatus(node) === "failed" && parseComparison(node.output))
+      if (ids.length === 1 && nodeStatus(node) === "failed" && nodeComparison(node))
         items.push({ label: "Show Diff", icon: "diff", run: () => void showTestDiff(node) });
       if (onUpdateSnapshots && canUpdateSnapshots?.(ids))
         items.push({ label: "Update Snapshot", icon: "rerun", run: () => onUpdateSnapshots(ids) });
@@ -427,7 +432,7 @@ export function TestTreeView({
     const step = tree.current?.selectOccurrence(dir);
     if (!step) return null;
     const n = step.node as TestNode;
-    if (n.location) void openTarget(n.location, cwd, focus, module);
+    if (n.location) void openTarget(n.location, cwd, focus, module, container);
     return step;
   });
   const hasPrevFailed = findOccurrence(roots, selected, -1, treeModel) !== null;
@@ -537,6 +542,18 @@ export function TestTreeView({
               run: () => setExporting(true),
             },
             { kind: "separator" },
+            ...(rerunAutomatically?.delayed
+              ? [
+                  {
+                    label: "Set AutoTest Delay",
+                    submenu: AUTO_TEST_DELAYS.map((seconds) => ({
+                      label: seconds === 1 ? "1 second" : tx`${seconds} seconds`,
+                      checked: seconds === autoTestDelay(),
+                      run: () => setAutoTestDelay(seconds),
+                    })),
+                  },
+                ]
+              : []),
             {
               label: "Test Runner Options",
               icon: "settings",

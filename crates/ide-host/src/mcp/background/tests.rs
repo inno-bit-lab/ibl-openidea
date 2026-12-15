@@ -708,7 +708,7 @@ async fn a_host_that_serves_none_refuses_every_folder_whatever_the_settings_say(
     let root = f.root("inventory");
     f.host.mcp_background.serve_none();
     let registry = crate::mcp::Registry::new(f.host.clone());
-    assert_eq!(registry.resolve(&root.join("parts")), None);
+    assert_eq!(registry.resolve(&root.join("parts"), None), None);
     assert_eq!(f.refused("inventory"), format!("{} is not served in the background", root.display()));
     assert!(f.loaded().is_empty());
     assert!(f.host.projects().is_empty());
@@ -726,11 +726,11 @@ async fn a_call_that_arrives_after_the_server_was_turned_off_opens_nothing() {
     assert!(f.loaded().is_empty());
     assert!(f.host.projects().is_empty());
     let registry = crate::mcp::Registry::new(f.host.clone());
-    assert_eq!(registry.resolve(&root.join("parts")), None, "no folder is served with the server off");
+    assert_eq!(registry.resolve(&root.join("parts"), None), None, "no folder is served with the server off");
     assert!(registry.tools(&root).is_err());
 
     f.set("enabled", json!(true));
-    assert_eq!(registry.resolve(&root.join("parts")), Some(root));
+    assert_eq!(registry.resolve(&root.join("parts"), None), Some(root));
     f.open("inventory");
     assert_eq!(f.loaded(), ["inventory"]);
 }
@@ -783,4 +783,29 @@ async fn a_window_opening_the_folder_that_is_being_opened_waits_for_it_and_takes
     assert!(f.host.project(&key).is_err(), "the window took the folder over");
     assert!(f.loaded().is_empty());
     assert_eq!(f.claims("inventory"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_project_never_answers_as_an_editor_window() {
+    use crate::mcp::Registry;
+    use ide_mcp::ToolRegistry;
+
+    let f = Fixture::new();
+    let root = f.root("inventory");
+    let project = f.host.open_project("project-1", &root).unwrap();
+    let holder = f.host.retain_project(&project);
+    let registry = Registry::new(f.host.clone());
+    assert_eq!(registry.window(&root).unwrap().unwrap().0, "project-1");
+    assert_eq!(f.host.windows_for_root(&root), ["project-1"]);
+
+    f.host.close_project("project-1");
+    assert!(registry.window(&root).unwrap().is_none());
+    assert!(registry.projects().is_empty());
+    assert!(f.host.windows_for_root(&root).is_empty());
+    let (key, served, _) = registry.target(&root).unwrap();
+    assert_eq!(key, holder);
+    assert!(Arc::ptr_eq(&served, &project));
+    f.list(&[]);
+    assert!(registry.target(&root).is_err());
+    f.host.close_project(&holder);
 }

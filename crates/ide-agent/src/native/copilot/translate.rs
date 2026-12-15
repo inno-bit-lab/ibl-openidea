@@ -147,14 +147,16 @@ impl EventTranslator {
                         main_session.to_owned(),
                         json!({
                             "sessionUpdate": "subagent_update",
-                            "subagentId": sub_id,
+                            "sessionId": sub_id,
                             "title": title,
                             "description": desc,
-                            "prompt": prompt,
-                            "status": "running",
-                            "cancellable": false,
+                            "state": { "state": "running" },
                         }),
                     ));
+                    if let Some(prompt) = prompt.filter(|p| !p.is_empty()) {
+                        out.updates
+                            .push((main_session.to_owned(), subagent_message(call_id, main_session, &sub_id, prompt)));
+                    }
                     return out;
                 }
                 let info = describe_tool(tool_name, args);
@@ -164,7 +166,11 @@ impl EventTranslator {
                     "title": info.title,
                     "kind": info.kind,
                     "status": "in_progress",
+                    "_meta": { "openidea": { "attribution": copilot_tool_attribution(tool_name, data, args) } },
                 });
+                if info.kind == "execute" {
+                    update["rawInput"] = args.clone();
+                }
                 if !info.locations.is_empty() {
                     update["locations"] = Value::Array(info.locations.clone());
                 }
@@ -202,16 +208,20 @@ impl EventTranslator {
                 let success = data.get("success").and_then(Value::as_bool).unwrap_or(true);
                 let result_text = extract_tool_result_text(data);
                 if let Some(sub_id) = self.subagents.remove(call_id) {
+                    let state = if success {
+                        json!({ "state": "idle", "stopReason": "end_turn" })
+                    } else {
+                        subagent_failed(result_text.as_deref())
+                    };
                     out.updates.push((
                         main_session.to_owned(),
-                        json!({
-                            "sessionUpdate": "subagent_update",
-                            "subagentId": sub_id,
-                            "status": if success { "done" } else { "failed" },
-                            "reply": result_text,
-                            "error": (!success).then(|| result_text.clone()).flatten(),
-                        }),
+                        json!({ "sessionUpdate": "subagent_update", "sessionId": sub_id, "state": state }),
                     ));
+                    if success && let Some(reply) = result_text.as_deref().filter(|r| !r.is_empty()) {
+                        let id = format!("{call_id}:reply");
+                        out.updates
+                            .push((main_session.to_owned(), subagent_message(&id, &sub_id, main_session, reply)));
+                    }
                     return out;
                 }
                 let Some(mut info) = self.tools.remove(call_id) else { return out };
@@ -246,10 +256,10 @@ impl EventTranslator {
                         main_session.to_owned(),
                         json!({
                             "sessionUpdate": "subagent_update",
-                            "subagentId": sub_id,
+                            "sessionId": sub_id,
                             "title": title,
                             "description": desc,
-                            "status": "running",
+                            "state": { "state": "running" },
                         }),
                     ));
                 }
@@ -262,9 +272,8 @@ impl EventTranslator {
                         main_session.to_owned(),
                         json!({
                             "sessionUpdate": "subagent_update",
-                            "subagentId": sub_id,
-                            "status": "failed",
-                            "error": str_of(data, "error").or_else(|| str_of(data, "message")),
+                            "sessionId": sub_id,
+                            "state": subagent_failed(str_of(data, "error").or_else(|| str_of(data, "message"))),
                         }),
                     ));
                 }
@@ -370,6 +379,55 @@ impl EventTranslator {
         }
         out
     }
+
+    /// Translates one persisted Copilot event returned by `session.getMessages`. The live
+    /// event stream omits historical user messages and emits reasoning deltas, while the
+    /// persisted form has complete user and assistant messages.
+    pub fn translate_history(&mut self, main_session: &str, event: &Value, fallback_limit: Option<u32>) -> Translated {
+        let event_type = str_of(event, "type").unwrap_or_default();
+        let data = event.get("data").unwrap_or(&Value::Null);
+        if event_type == "user.message" {
+            let Some(text) = str_of(data, "content").map(str::trim).filter(|text| !text.is_empty()) else {
+                return Translated { updates: Vec::new(), terminal: None };
+            };
+            let target_session = str_of(event, "agentId")
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("{main_session}:sub:{id}"))
+                .unwrap_or_else(|| main_session.to_owned());
+            return Translated {
+                updates: vec![(
+                    target_session,
+                    json!({
+                        "sessionUpdate": "user_message_chunk",
+                        "content": { "type": "text", "text": text },
+                    }),
+                )],
+                terminal: None,
+            };
+        }
+
+        let mut translated = self.translate(main_session, event, fallback_limit);
+        if event_type == "assistant.message"
+            && !(data.get("parentToolCallId").and_then(Value::as_str).is_some() && str_of(event, "agentId").is_none())
+            && let Some(reasoning) = str_of(data, "reasoningText").map(str::trim).filter(|text| !text.is_empty())
+        {
+            let target_session = str_of(event, "agentId")
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("{main_session}:sub:{id}"))
+                .unwrap_or_else(|| main_session.to_owned());
+            translated.updates.insert(
+                0,
+                (
+                    target_session,
+                    json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": reasoning },
+                    }),
+                ),
+            );
+        }
+        translated
+    }
 }
 
 fn describe_tool(name: &str, args: &Value) -> ToolInfo {
@@ -416,9 +474,72 @@ fn describe_tool(name: &str, args: &Value) -> ToolInfo {
             let url = str_of(args, "url").unwrap_or("URL");
             ("fetch", format!("Fetch {url}"))
         }
+        "skill" => {
+            let skill = str_of(args, "skill").unwrap_or("skill");
+            ("other", format!("Load skill: {skill}"))
+        }
         _ => ("other", str_of(args, "description").unwrap_or(name).to_owned()),
     };
     ToolInfo { kind, title, locations, output: String::new(), diffs }
+}
+
+fn copilot_tool_attribution(name: &str, data: &Value, args: &Value) -> Value {
+    if name == "skill" {
+        let mut attr = json!({
+            "rawName": name,
+            "category": "skill",
+            "confidence": "observed",
+        });
+        if let Some(skill) = str_of(args, "skill").filter(|s| !s.is_empty()) {
+            attr["skillName"] = json!(skill);
+        }
+        return attr;
+    }
+    if let Some(server) = str_of(data, "mcpServerName").or_else(|| str_of(data, "serverName")).filter(|s| !s.is_empty())
+    {
+        let tool = str_of(data, "mcpToolName")
+            .or_else(|| name.strip_prefix(&format!("{server}-")))
+            .or_else(|| name.strip_prefix(&format!("{server}__")))
+            .unwrap_or(name);
+        return json!({
+            "rawName": name,
+            "category": "mcp",
+            "mcpServer": server,
+            "mcpTool": tool,
+            "confidence": "observed",
+        });
+    }
+    if let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
+        return json!({
+            "rawName": name,
+            "category": "mcp",
+            "mcpServer": server,
+            "mcpTool": tool,
+            "confidence": "observed",
+        });
+    }
+    if let Some(tool) = name.strip_prefix("OpenIDEA-").or_else(|| name.strip_prefix("openidea-")) {
+        return json!({
+            "rawName": name,
+            "category": "mcp",
+            "mcpServer": "openidea",
+            "mcpTool": tool,
+            "confidence": "observed",
+        });
+    }
+    let category = match name {
+        "bash" | "powershell" | "shell" | "view" | "read_file" | "grep" | "glob" | "semantic_search" | "edit"
+        | "create" | "web_fetch" | "web_search" | "sql" | "ask_user" | "read_bash" | "stop_bash" | "list_bash" => {
+            "builtin"
+        }
+        "task" | "read_agent" | "write_agent" | "list_agents" => "subagent",
+        _ => "other",
+    };
+    json!({
+        "rawName": name,
+        "category": category,
+        "confidence": "observed",
+    })
 }
 
 fn extract_tool_result_text(data: &Value) -> Option<String> {
@@ -922,6 +1043,22 @@ fn u32_of(v: &Value, key: &str) -> Option<u32> {
 
 /// The running entries of a `session.tasks.list` result, in the background-task shape the
 /// app shows (`task_id`, `task_type`, `description`).
+/// The `state` of a subagent that stopped with an error.
+fn subagent_failed(message: Option<&str>) -> Value {
+    json!({ "state": "idle", "stopReason": "error", "error": { "message": message } })
+}
+
+/// A message between the main session and a subagent: its task, or its answer.
+fn subagent_message(id: &str, sender: &str, recipient: &str, text: &str) -> Value {
+    json!({
+        "sessionUpdate": "session_message",
+        "messageId": id,
+        "senderSessionId": sender,
+        "recipientSessionId": recipient,
+        "content": [{ "type": "text", "text": text }],
+    })
+}
+
 pub(super) fn background_tasks(list: &Value) -> Vec<Value> {
     let tasks = list.get("tasks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     tasks

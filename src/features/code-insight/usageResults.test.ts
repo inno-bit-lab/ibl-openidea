@@ -45,6 +45,7 @@ const {
   resetUsages,
   showUsageResults,
   useUsages,
+  useUsagesOptions,
 } = await import("./usages");
 
 describe("showUsageResults", () => {
@@ -90,14 +91,23 @@ describe("findUsages", () => {
     expect(lspReferences.mock.lastCall![5]).toBe(false);
     referenceResponse.mockResolvedValueOnce({ locations: [at], incomplete: null });
     project.searchLibraries!();
+    expect(activeUsageSearch(useUsages.getState())).toMatchObject({ loading: true, scope: "libraries" });
     await vi.waitFor(() => expect(activeUsageSearch(useUsages.getState())!.loading).toBe(false));
     expect(lspReferences.mock.lastCall![5]).toBe(true);
     const all = activeUsageSearch(useUsages.getState())!;
     expect(all.scope).toBe("libraries");
+    referenceResponse.mockResolvedValueOnce({ locations: [at], incomplete: null, librariesSkipped: true });
+    all.searchProject!();
+    expect(activeUsageSearch(useUsages.getState())).toMatchObject({ loading: true, scope: "project" });
+    await vi.waitFor(() => expect(activeUsageSearch(useUsages.getState())!.loading).toBe(false));
+    expect(lspReferences.mock.lastCall![5]).toBe(false);
+    referenceResponse.mockResolvedValueOnce({ locations: [at], incomplete: null });
+    activeUsageSearch(useUsages.getState())!.searchLibraries!();
+    await vi.waitFor(() => expect(activeUsageSearch(useUsages.getState())!.loading).toBe(false));
     // Rerun keeps the scope.
     referenceResponse.mockResolvedValueOnce({ locations: [at], incomplete: null });
-    all.rerun!();
-    await vi.waitFor(() => expect(lspReferences).toHaveBeenCalledTimes(3));
+    activeUsageSearch(useUsages.getState())!.rerun!();
+    await vi.waitFor(() => expect(lspReferences).toHaveBeenCalledTimes(5));
     expect(lspReferences.mock.lastCall![5]).toBe(true);
     resetUsages();
   });
@@ -229,6 +239,22 @@ describe("usage tabs", () => {
     expect(activeUsageSearch(useUsages.getState())?.id).toBe(103);
     openUsageTab(search(104));
     expect(useUsages.getState().tabs.map((t) => t.id)).toEqual([102, 104]);
+  });
+
+  it("open a new tab per search when Open Results in New Tab is on", () => {
+    resetUsages();
+    useUsagesOptions.setState({ openInNewTab: true });
+    try {
+      openUsageTab(search(105));
+      openUsageTab(search(106));
+      expect(useUsages.getState().tabs.map((t) => t.id)).toEqual([105, 106]);
+      expect(activeUsageSearch(useUsages.getState())?.id).toBe(106);
+      openUsageTab(search(107));
+      expect(useUsages.getState().tabs.map((t) => t.id)).toEqual([105, 106, 107]);
+    } finally {
+      useUsagesOptions.setState({ openInNewTab: false });
+      resetUsages();
+    }
   });
 
   it("take the tool window and its stripe button away with the last one", () => {

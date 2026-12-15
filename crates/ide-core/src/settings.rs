@@ -52,6 +52,8 @@ pub struct Settings {
     /// Per language server, by name (`rust-analyzer`): launch and protocol
     /// options on top of the language definition, or a server defined here.
     pub language_servers: BTreeMap<String, LanguageServerSettings>,
+    /// Languages & Frameworks › JSON Schema Mappings: schemas for JSON and YAML files.
+    pub json_schemas: Vec<JsonSchemaMapping>,
     /// Tools › Download sources: a mirror prefix for the release archives the installer fetches.
     pub tool_downloads: ToolDownloadSettings,
     /// Editor › Inspections profiles.
@@ -66,6 +68,8 @@ pub struct Settings {
     /// Build, Execution, Deployment › Run Targets.
     pub run_targets: Vec<RunTarget>,
     pub cmake: CMakeSettings,
+    /// Build, Execution, Deployment › Toolchains; the first is the default.
+    pub toolchains: Vec<Toolchain>,
     /// Settings › Agents.
     pub agents: AgentSettings,
     /// Agents › MCP Server (global only).
@@ -78,6 +82,10 @@ pub struct Settings {
     pub file_colors: FileColorSettings,
     /// Database › Query Execution, Languages & Frameworks › SQL Resolution Scopes.
     pub database: DatabaseSettings,
+    /// Settings › Settings Sync (global only, never synced itself).
+    pub settings_sync: SettingsSyncSettings,
+    /// Tools › Mobile Pairing: the relay servers phones pair through.
+    pub mobile: MobileSettings,
     /// Plugin settings (`[contributes.settings]`): plugin id → its values by key.
     #[specta(type = BTreeMap<String, BTreeMap<String, specta_typescript::Unknown>>)]
     pub plugins: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
@@ -99,6 +107,15 @@ pub struct AgentSettings {
     pub smooth_text: bool,
     /// Conversations and the composer expand to the full width of the pane instead of staying in a centred column.
     pub fit_window_width: bool,
+    /// The prompt shows a microphone that starts the system's dictation (Edit › Start Dictation).
+    pub dictation_button: bool,
+    /// Read Aloud voice by name, as the system lists it; empty picks one for each passage's language.
+    pub read_aloud_voice: String,
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = ReadAloudSpeed)]
+    pub read_aloud_speed: ReadAloudSpeed,
+    /// A reply is read aloud when its turn ends, in the task being looked at.
+    pub read_replies_aloud: bool,
     /// Chat text follows the interface font (Appearance › Use custom font).
     pub chat_use_ui_font: bool,
     /// Chat text family when it does not follow the interface font.
@@ -134,6 +151,19 @@ pub struct AgentSettings {
     #[serde(deserialize_with = "or_default")]
     #[specta(type = NewTaskApprovals)]
     pub new_task_approvals: NewTaskApprovals,
+    /// How long an in-flight turn hit by a transient network outage waits and probes for
+    /// connectivity before degrading to a manual Resume prompt.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = NetworkRetryWindow)]
+    pub network_retry_window: NetworkRetryWindow,
+    /// What opening a project does with tasks interrupted when OpenIDEA closed or restarted.
+    /// User settings only.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = ResumeInterruptedPolicy)]
+    pub resume_interrupted: ResumeInterruptedPolicy,
+    /// Warn before closing a local window whose project still has running agent tasks.
+    /// User settings only.
+    pub confirm_terminate_on_close: bool,
     /// Settings new tasks of an agent start with: agent id → option id → value.
     #[serde(deserialize_with = "agent_defaults")]
     #[specta(type = BTreeMap<String, BTreeMap<String, String>>)]
@@ -143,11 +173,35 @@ pub struct AgentSettings {
     #[serde(deserialize_with = "or_default")]
     #[specta(type = BTreeMap<String, AgentMcpServer>)]
     pub mcp_servers: BTreeMap<String, AgentMcpServer>,
+    /// Custom MCP Registry base URL (`agents.mcpRegistryUrl`); empty = GitHub MCP Registry.
+    pub mcp_registry_url: String,
     /// How agent skills may run, keyed by skill name (`[agents.skills.<name>]`); `SKILL.md`
     /// files on disk are never modified.
     #[serde(deserialize_with = "or_default")]
     #[specta(type = BTreeMap<String, AgentSkillPolicy>)]
     pub skills: BTreeMap<String, AgentSkillPolicy>,
+    /// Agent memory policies (`[agents.memory]`): cross-session auto-memory mode, built-in
+    /// MCP memory bridge, and per-entry modes; tracked files on disk are never modified.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AgentMemorySettings)]
+    pub memory: AgentMemorySettings,
+    /// Agent plugin bundle policies (`[agents.plugins]`): registered marketplaces and non-sensitive
+    /// config. Enablement lives in each harness's native config; capability consent is stored per machine.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AgentPluginSettings)]
+    pub plugins: AgentPluginSettings,
+    /// Scheduled agent automations and headless scheduler host policies (`[agents.automations]`).
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AgentAutomationSettings)]
+    pub automations: AgentAutomationSettings,
+    /// Where swarm members may run and with which agents (`[agents.swarm]`).
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AgentSwarmSettings)]
+    pub swarm: AgentSwarmSettings,
+    /// Agent execution observability, dead-weight thresholds, and opt-in OTLP export (`[agents.observability]`).
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AgentObservabilitySettings)]
+    pub observability: AgentObservabilitySettings,
 }
 
 impl Default for AgentSettings {
@@ -159,6 +213,10 @@ impl Default for AgentSettings {
             show_cost: false,
             smooth_text: true,
             fit_window_width: false,
+            dictation_button: true,
+            read_aloud_voice: String::new(),
+            read_aloud_speed: ReadAloudSpeed::Normal,
+            read_replies_aloud: false,
             chat_use_ui_font: true,
             chat_font_family: "Inter".into(),
             chat_font_fallback: String::new(),
@@ -173,10 +231,132 @@ impl Default for AgentSettings {
             send_with: SendKey::Enter,
             while_running: WhileRunning::Queue,
             new_task_approvals: NewTaskApprovals::Bypass,
+            network_retry_window: NetworkRetryWindow::Hour1,
+            resume_interrupted: ResumeInterruptedPolicy::Ask,
+            confirm_terminate_on_close: true,
             defaults: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
+            mcp_registry_url: String::new(),
             skills: BTreeMap::new(),
+            memory: AgentMemorySettings::default(),
+            plugins: AgentPluginSettings::default(),
+            automations: AgentAutomationSettings::default(),
+            swarm: AgentSwarmSettings::default(),
+            observability: AgentObservabilitySettings::default(),
         }
+    }
+}
+
+/// Returns `true` when an HTTP header name looks like it carries credentials or secrets and must
+/// not be persisted in plaintext settings files.
+/// Keep in sync with `isSensitiveOtlpHeader` in `src/features/settings/model/schema.ts`.
+pub fn is_sensitive_otlp_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("credential")
+}
+
+fn non_secret_otlp_headers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let raw = Option::<BTreeMap<String, String>>::deserialize(d)?.unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .filter(|(k, _)| {
+            let trimmed = k.trim();
+            !trimmed.is_empty() && !is_sensitive_otlp_header(trimmed)
+        })
+        .collect())
+}
+
+/// Settings › Agents › Observability: local ledger indexing, dead-weight reporting thresholds,
+/// and opt-in OpenTelemetry (OTLP/HTTP JSON) trace export.
+/// Always read from user/global settings (`~/.config/openidea/settings.toml`); project-scoped
+/// `.openidea/settings.toml` overrides are ignored so repositories cannot redirect trace export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentObservabilitySettings {
+    /// Persist compact local per-task summaries for cross-task workspace analytics.
+    pub enabled: bool,
+    /// Minimum attached sessions with 0 invocations before an asset appears in the Dead-Weight Report.
+    pub dead_weight_min_sessions: u32,
+    /// Opt-in OTLP/HTTP JSON traces endpoint (e.g. `http://127.0.0.1:4318/v1/traces`); empty = local only.
+    pub otlp_endpoint: String,
+    /// Optional non-secret HTTP headers sent with OTLP trace export requests. Secret-bearing header
+    /// names (`Authorization`, `Cookie`, `*token*`, `*secret*`, `*api-key*`, etc.) are stripped on
+    /// load and refused if passed to `push_otlp_traces`.
+    #[serde(deserialize_with = "non_secret_otlp_headers")]
+    #[specta(type = BTreeMap<String, String>)]
+    pub otlp_headers: BTreeMap<String, String>,
+}
+
+impl Default for AgentObservabilitySettings {
+    fn default() -> Self {
+        Self { enabled: true, dead_weight_min_sessions: 3, otlp_endpoint: String::new(), otlp_headers: BTreeMap::new() }
+    }
+}
+
+/// Settings › Agents › Swarm: the machines swarm members may run on and the agents they may be.
+/// What a swarm does (how many members, who reviews) is up to its coordinator, not set here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentSwarmSettings {
+    /// By machine: [`SWARM_LOCAL_MACHINE`] for this computer, else an SSH configuration's id.
+    /// A machine not listed uses [`SwarmMachineSettings::default_for`].
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = BTreeMap<String, SwarmMachineSettings>)]
+    pub machines: BTreeMap<String, SwarmMachineSettings>,
+    /// The model members of an agent start with, by agent id; unset follows the coordinator
+    /// when it is the same agent, else the agent's own default.
+    pub member_models: BTreeMap<String, String>,
+    /// The thinking effort members of an agent start with, by agent id; unset leaves the
+    /// agent's own default.
+    pub member_efforts: BTreeMap<String, String>,
+}
+
+/// This computer's key in [`AgentSwarmSettings::machines`].
+pub const SWARM_LOCAL_MACHINE: &str = "local";
+
+/// How many members a machine runs at once when nothing is set.
+pub const SWARM_DEFAULT_PARALLEL: u32 = 4;
+
+/// One machine of Settings › Agents › Swarm.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SwarmMachineSettings {
+    /// Members may be placed here.
+    pub enabled: bool,
+    /// Members running here at once; more wait for a free place.
+    pub parallel: u32,
+    /// Agent ids that may not be members here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_agents: Vec<String>,
+    /// Existing Git checkout of this project on the machine; its Git object store is
+    /// borrowed via `objects/info/alternates` and its refs are excluded from push bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub remote_repo_path: Option<String>,
+}
+
+impl Default for SwarmMachineSettings {
+    fn default() -> Self {
+        Self { enabled: true, parallel: SWARM_DEFAULT_PARALLEL, excluded_agents: Vec::new(), remote_repo_path: None }
+    }
+}
+
+impl SwarmMachineSettings {
+    /// This computer is on unless turned off; a remote machine only once turned on.
+    pub fn default_for(machine: &str) -> Self {
+        Self { enabled: machine == SWARM_LOCAL_MACHINE, ..Self::default() }
+    }
+}
+
+impl AgentSwarmSettings {
+    pub fn machine(&self, machine: &str) -> SwarmMachineSettings {
+        self.machines.get(machine).cloned().unwrap_or_else(|| SwarmMachineSettings::default_for(machine))
     }
 }
 
@@ -214,6 +394,14 @@ pub struct AgentMcpServer {
     /// empty means enabled for all agents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<String>,
+    /// Canonical MCP registry server identifier (e.g. `microsoft/playwright-mcp`) when installed from a registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub registry_name: Option<String>,
+    /// Normalized MCP registry base URL (e.g. `https://api.mcp.github.com`) when installed from a registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub registry_url: Option<String>,
 }
 
 impl Default for AgentMcpServer {
@@ -227,6 +415,8 @@ impl Default for AgentMcpServer {
             url: None,
             headers: BTreeMap::new(),
             agents: Vec::new(),
+            registry_name: None,
+            registry_url: None,
         }
     }
 }
@@ -256,6 +446,130 @@ pub struct AgentSkillPolicy {
 impl Default for AgentSkillPolicy {
     fn default() -> Self {
         Self { mode: AgentSkillMode::Auto }
+    }
+}
+
+/// How an agent's automatic cross-session memory runs (`[agents.memory.providers.<id>]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoMemoryMode {
+    /// Leave the agent's own configuration untouched.
+    #[default]
+    Inherit,
+    /// Read past memories and record new ones.
+    ReadWrite,
+    /// Read past memories without recording new ones.
+    ReadOnly,
+    /// Neither read nor record cross-session auto-memories.
+    Off,
+}
+
+/// Per-provider auto-memory policy (`[agents.memory.providers.<id>]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentProviderMemoryPolicy {
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AutoMemoryMode)]
+    pub auto_memory: AutoMemoryMode,
+}
+
+/// Agent memory settings (`[agents.memory]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentMemorySettings {
+    /// Per-provider cross-session auto-memory overrides (`[agents.memory.providers.<provider>]`).
+    #[serde(deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
+    #[specta(type = BTreeMap<String, AgentProviderMemoryPolicy>)]
+    pub providers: BTreeMap<String, AgentProviderMemoryPolicy>,
+}
+
+/// One agent plugin bundle's policy in Settings › Agents › Plugins
+/// (`[agents.plugins.entries."<harness>:<plugin>@<marketplace>"]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentPluginEntryPolicy {
+    /// Non-sensitive `userConfig` / `variables` key-value pairs; sensitive values live in OS Keychain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, String>,
+}
+
+/// Agent plugin bundle settings (`[agents.plugins]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentPluginSettings {
+    /// Registered plugin marketplaces (`owner/repo[#ref]`, GitHub URL, or local directory/manifest path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marketplaces: Vec<String>,
+    /// Per-plugin non-sensitive native option hints, keyed by `<harness>:<plugin>@<marketplace>`.
+    #[serde(deserialize_with = "or_default", skip_serializing_if = "BTreeMap::is_empty")]
+    #[specta(type = BTreeMap<String, AgentPluginEntryPolicy>)]
+    pub entries: BTreeMap<String, AgentPluginEntryPolicy>,
+}
+
+/// When OpenIDEA holds an OS idle-sleep assertion during active automation turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationPreventSleep {
+    /// Prevent idle sleep while plugged into AC power.
+    #[default]
+    Ac,
+    /// Prevent idle sleep whenever an automated turn is running.
+    Always,
+    /// Never hold an idle-sleep assertion.
+    Never,
+}
+
+/// What the scheduler does when one or more scheduled occurrences fell due while asleep or offline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AutomationMisfirePolicy {
+    /// Coalesce all missed occurrences into at most one catch-up run once awake and online.
+    #[default]
+    RunOnce,
+    /// Skip missed occurrences and advance to the next future slot.
+    Skip,
+}
+
+/// Agent automation and headless scheduler settings (`[agents.automations]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentAutomationSettings {
+    /// Automatically register the headless login/boot scheduler service while at least one
+    /// automation is enabled, and unregister it when none remain enabled.
+    pub auto_start_service: bool,
+    /// Keep the local OpenIDEA host alive in the background when windows close while local
+    /// automations are enabled.
+    pub keep_alive_in_background: bool,
+    /// Prevent system idle sleep while an automated turn is running.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AutomationPreventSleep)]
+    pub prevent_sleep: AutomationPreventSleep,
+    /// Default policy for scheduled occurrences missed during sleep, offline downtime, or reboot.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = AutomationMisfirePolicy)]
+    pub misfire_policy: AutomationMisfirePolicy,
+    /// Keep `openidea-server --daemon` alive across disconnects while the remote host has
+    /// enabled scheduled automations.
+    pub keep_remote_daemon_alive: bool,
+    /// Automatically remove temporary automation worktrees when a run finishes with zero diff
+    /// and zero commits.
+    pub auto_clean_worktrees: bool,
+    /// Maximum retained non-clean automation worktrees per automation before pruning oldest
+    /// finished ones.
+    pub max_dirty_worktrees: u32,
+}
+
+impl Default for AgentAutomationSettings {
+    fn default() -> Self {
+        Self {
+            auto_start_service: false,
+            keep_alive_in_background: true,
+            prevent_sleep: AutomationPreventSleep::Ac,
+            misfire_policy: AutomationMisfirePolicy::RunOnce,
+            keep_remote_daemon_alive: true,
+            auto_clean_worktrees: true,
+            max_dirty_worktrees: 5,
+        }
     }
 }
 
@@ -360,6 +674,61 @@ pub enum NewTaskApprovals {
     Ask,
 }
 
+/// How fast Read Aloud speaks agent replies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ReadAloudSpeed {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+    Faster,
+    Fastest,
+}
+
+/// Default auto-retry window for transient network outages during an active agent turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub enum NetworkRetryWindow {
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "15m")]
+    Minutes15,
+    #[default]
+    #[serde(rename = "1h")]
+    Hour1,
+    #[serde(rename = "4h")]
+    Hours4,
+    #[serde(rename = "24h")]
+    Hours24,
+}
+
+impl NetworkRetryWindow {
+    pub fn minutes(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Minutes15 => 15,
+            Self::Hour1 => 60,
+            Self::Hours4 => 240,
+            Self::Hours24 => 1440,
+        }
+    }
+}
+
+/// How interrupted agent tasks are handled when a project reopens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ResumeInterruptedPolicy {
+    /// Show Interrupted markers, banner and balloon; wait for the user to click Resume.
+    #[default]
+    Ask,
+    /// Auto-resume tasks interrupted by an IDE restart or backend upgrade within 15 minutes.
+    Restart,
+    /// Auto-resume tasks interrupted by close, quit or restart within the session recovery window.
+    Window,
+    /// Settle quietly to Ready with no Interrupted markers or balloons.
+    Off,
+}
+
 /// Which folders without an open window the MCP server still serves tools for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -413,6 +782,11 @@ pub struct McpServerSettings {
     pub background_idle_minutes: u32,
     /// Background projects loaded at once, 1 to 32; the least recently used one makes room.
     pub background_project_limit: u32,
+    /// Exposed IDE Tools turned off: the server neither lists nor runs them. Read from the IDE's
+    /// own settings only, never a project's.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = Vec<String>)]
+    pub disabled_tools: Vec<String>,
 }
 
 /// The default of [`McpServerSettings::port`].
@@ -435,6 +809,7 @@ impl Default for McpServerSettings {
             background_project_paths: Vec::new(),
             background_idle_minutes: 30,
             background_project_limit: 8,
+            disabled_tools: Vec::new(),
         }
     }
 }
@@ -460,15 +835,130 @@ pub struct ToolDownloadSettings {
     /// Maven Central, dependency version completion from Maven Central, npm, PyPI and
     /// crates.io). Off by default.
     pub configured_registries_only: bool,
+    /// The managed Vue Language Server release. Empty selects it from the project's Vue dependency.
+    pub vue_language_server_version: String,
+}
+
+/// Tools › Mobile Pairing: how phones pair with this machine (`[mobile]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MobileSettings {
+    /// The relay URLs pairing tries, separated by commas or whitespace
+    /// (`https://relay.example:3340`); defaults to the built-in relay. For a self-hosted
+    /// relay, to cut latency or when the built-in one is unreachable. Takes effect on restart.
+    pub relay_urls: String,
+}
+
+impl Default for MobileSettings {
+    fn default() -> Self {
+        // Must match ide_pair::OPENIDEA_RELAY: ide-core does not depend on ide-pair.
+        Self { relay_urls: "https://122.51.164.233".to_string() }
+    }
+}
+
+/// The store Settings Sync keeps the settings repository in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsSyncBackend {
+    #[default]
+    Git,
+    Webdav,
+}
+
+/// Settings › Settings Sync: where the IDE settings sync through, and what syncs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SettingsSyncSettings {
+    /// Which store holds the settings repository.
+    pub backend: SettingsSyncBackend,
+    /// Clone URL (a secret GitHub Gist's works too, though anyone with its link can read it);
+    /// empty = sync off.
+    pub repository: String,
+    /// WebDAV collection URL (Jianguoyun, Nextcloud, Alist…); empty = sync off.
+    pub webdav_url: String,
+    /// WebDAV user; the password lives in the OS credential store, never here.
+    pub webdav_username: String,
+    /// Filled from the credential store for the Settings dialog; a settings write takes it
+    /// out and saves it there, so it never reaches the settings file.
+    pub webdav_password: String,
+    /// Sync on startup and after the settings change, besides Sync Now.
+    pub auto: bool,
+    pub appearance: bool,
+    /// Editor settings, color schemes, code style, inspections and spelling.
+    pub editor: bool,
+    pub keymaps: bool,
+    /// Every other setting that is not machine-specific.
+    pub other: bool,
+    /// Live, file and postfix templates.
+    pub templates: bool,
+    pub macros: bool,
+    /// Tool window layouts and view options.
+    pub ui: bool,
+    /// The list of installed plugins: missing ones are offered, never installed or removed.
+    pub plugins: bool,
+}
+
+impl Default for SettingsSyncSettings {
+    fn default() -> Self {
+        Self {
+            backend: SettingsSyncBackend::Git,
+            repository: String::new(),
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            webdav_password: String::new(),
+            auto: true,
+            appearance: true,
+            editor: true,
+            keymaps: true,
+            other: true,
+            templates: true,
+            macros: true,
+            ui: true,
+            plugins: true,
+        }
+    }
 }
 
 /// Absent profiles retain automatic discovery for existing projects.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CMakeSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Serialized as `null` when absent, so `cmake.profiles` stays a known settings key.
     #[specta(optional)]
     pub profiles: Option<Vec<CMakeProfile>>,
+    /// `true` ignores `CMakePresets.json` / `CMakeUserPresets.json`; otherwise every visible
+    /// configure preset whose condition holds is listed after the explicit profiles.
+    pub ignore_presets: bool,
+    /// Configure presets (by name) enabled as profiles. As in CLion, a preset is listed but
+    /// disabled until enabled here.
+    pub enabled_presets: Vec<String>,
+    /// The profile (by name) that build, run and debug use, as CLion's toolbar switcher;
+    /// empty or unknown = the first enabled one.
+    pub active_profile: String,
+}
+
+/// The presets a profile made from `CMakePresets.json` runs with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CMakePresetRef {
+    pub configure: String,
+    /// The first build preset of `configure`, used by `cmake --build --preset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub build: Option<String>,
+    /// The first test preset of `configure`, used by `ctest --preset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub test: Option<String>,
+    /// Cache variables the resolved preset sets itself, read when presets are loaded (never
+    /// saved): a toolchain does not override them.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub cache_variables: Vec<String>,
+    /// The preset names a toolchain file, which picks the compilers.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub toolchain_file: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -482,6 +972,23 @@ pub struct CMakeProfile {
     pub build_dir: String,
     pub build_args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// `false` keeps the profile listed but unused (CLion's "Enable profile").
+    pub enabled: bool,
+    /// Toolchain name (Settings › Toolchains); empty = the default (first) toolchain.
+    pub toolchain: String,
+    /// Set only on the profiles made from presets: configure with `cmake --preset`, and the
+    /// generator and cache variables come from the preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub preset: Option<CMakePresetRef>,
+    /// Resolved from the toolchain when profiles are put to use (never saved): the `cmake`
+    /// to run (`ctest` next to it) and the debugger to prefer.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub cmake_program: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    #[specta(skip)]
+    pub debugger: Option<std::path::PathBuf>,
 }
 
 impl Default for CMakeProfile {
@@ -494,8 +1001,48 @@ impl Default for CMakeProfile {
             build_dir: String::new(),
             build_args: Vec::new(),
             env: BTreeMap::new(),
+            enabled: true,
+            toolchain: String::new(),
+            preset: None,
+            cmake_program: None,
+            debugger: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolchainKind {
+    /// Tools from the chosen paths, else from `PATH`.
+    #[default]
+    System,
+    /// A MinGW / MSYS2 directory: its `bin` goes first on `PATH`, with gcc, g++,
+    /// mingw32-make and gdb from there.
+    #[serde(rename = "mingw")]
+    MinGw,
+    /// A Visual Studio installation: configure, build and run get the environment its
+    /// `vcvarsall.bat` sets up (Windows only).
+    #[serde(rename = "visualStudio")]
+    VisualStudio,
+}
+
+/// Build, Execution, Deployment › Toolchains (IDE-wide, as in CLion). Empty fields are
+/// detected from the toolchain installation when it has them, else from `PATH`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Toolchain {
+    pub name: String,
+    pub kind: ToolchainKind,
+    /// The MinGW directory (the one holding `bin`), or the Visual Studio installation directory.
+    pub path: String,
+    /// `vcvarsall.bat`'s architecture argument (`x64`, `x86`, `x64_arm64` …); empty is the host's.
+    pub arch: String,
+    pub cmake: String,
+    /// `CMAKE_MAKE_PROGRAM`: make, mingw32-make, nmake or ninja.
+    pub build_tool: String,
+    pub c_compiler: String,
+    pub cxx_compiler: String,
+    pub debugger: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -609,12 +1156,16 @@ impl Default for Settings {
             deployment: DeploymentSettings::default(),
             run_targets: Vec::new(),
             cmake: CMakeSettings::default(),
+            toolchains: Vec::new(),
             agents: AgentSettings::default(),
             mcp_server: McpServerSettings::default(),
             agent_security: AgentSecuritySettings::default(),
             scopes: Vec::new(),
+            json_schemas: Vec::new(),
             file_colors: FileColorSettings::default(),
             database: DatabaseSettings::default(),
+            settings_sync: SettingsSyncSettings::default(),
+            mobile: MobileSettings::default(),
             plugins: BTreeMap::new(),
         }
     }
@@ -632,6 +1183,17 @@ fn default_keymap() -> &'static str {
 pub struct NamedScope {
     pub name: String,
     pub pattern: String,
+}
+
+/// A schema for the JSON and YAML files matching `files`; wins over a built-in SchemaStore mapping.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JsonSchemaMapping {
+    pub name: String,
+    /// A URL, or a file path relative to the project.
+    pub schema: String,
+    /// Project-relative paths or glob patterns (`config/*.json`, `**/*.app.yaml`).
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -687,6 +1249,8 @@ pub struct GeneralSettings {
     pub close_tabs_with_window: bool,
     /// Where Open… puts a project while one is open: `ask` | `new` | `same` | `attach`.
     pub open_project_in: String,
+    /// What closing a remote development window does with its backend: `ask` | `keep` | `stop`.
+    pub close_remote_window: String,
     /// Initial folder of the Open / Clone dialogs; empty = the OS default.
     pub default_project_directory: String,
     /// Save all files after `idle_seconds` without input.
@@ -700,6 +1264,8 @@ pub struct GeneralSettings {
     pub project_name: String,
     /// Where updates come from: `auto` (the CNB mirror for the Chinese UI, else GitHub) | `github` | `cnb`.
     pub update_source: String,
+    /// `stable` | `nightly`; defaults to the running build's channel.
+    pub update_channel: String,
     pub auto_check_updates: bool,
     /// System Settings › Updates: open the What's New page after the app starts a new version.
     pub show_whats_new_after_update: bool,
@@ -715,6 +1281,7 @@ impl Default for GeneralSettings {
             close_without_welcome: false,
             close_tabs_with_window: false,
             open_project_in: "ask".into(),
+            close_remote_window: "ask".into(),
             default_project_directory: String::new(),
             save_on_idle: false,
             idle_seconds: 15,
@@ -722,6 +1289,7 @@ impl Default for GeneralSettings {
             power_save_mode: false,
             project_name: String::new(),
             update_source: "auto".into(),
+            update_channel: crate::updates::UpdateChannel::of_version(env!("CARGO_PKG_VERSION")).as_str().into(),
             auto_check_updates: true,
             show_whats_new_after_update: true,
             last_run_version: String::new(),
@@ -858,9 +1426,15 @@ pub struct AppearanceSettings {
     pub compact_mode: bool,
     /// IDEA "Use smaller indents in trees": tool window trees indent less per level.
     pub small_tree_indents: bool,
+    /// Trees that opt in (the Project view) keep the folders containing the top row pinned while scrolling.
+    pub tree_sticky_scroll: bool,
+    /// Most folders the sticky stack holds (1-20).
+    pub tree_sticky_scroll_max_rows: u8,
     /// Linux: WebKit animates each mouse wheel step
     pub smooth_scrolling: bool,
     pub full_path_in_title: bool,
+    /// Project tabs of a window group take the width of their names instead of sharing the row.
+    pub project_tabs_fit_names: bool,
     pub project_colors_in_toolbar: bool,
     /// Strength of the project colour tint in the window header, in percent (10–70).
     pub project_color_strength: u8,
@@ -870,6 +1444,7 @@ pub struct AppearanceSettings {
     pub main_menu_style: String,
     /// A lone Alt press focuses or opens the main menu (IDEA `ide.windows.main.menu.focus.on.alt`).
     pub main_menu_alt: bool,
+    pub menu_mnemonics: bool,
     /// Settings open in a native window of their own (IDEA parity); off opens them
     /// as a dialog inside the project window, which needs no new webview.
     pub settings_in_separate_window: bool,
@@ -882,9 +1457,17 @@ pub struct AppearanceSettings {
     pub widescreen_tool_windows: bool,
     /// Each tool window keeps its own size; off, the windows of a side share one.
     pub remember_tool_window_sizes: bool,
+    /// Tool window shortcuts hide an open unfocused window right away instead of focusing it first.
+    pub toggle_tool_windows_on_shortcut: bool,
+    /// Stripe buttons offer "Open In": a tool window's panel can open in another area than its button's.
+    pub tool_window_open_in: bool,
     /// View › Appearance › Toolbar; hidden leaves IDEA's compact window header.
     pub show_main_toolbar: bool,
     pub show_status_bar: bool,
+    /// The tab bar switching between open project windows; off hides it in every window.
+    pub show_project_tabs: bool,
+    /// The project window switcher in the left sidebar; opt-in, so it starts off.
+    pub show_project_window_rail: bool,
     /// View › Appearance › Navigation Bar: the file path breadcrumbs, shown in
     /// the status bar by default, above the editor, or not at all.
     pub navigation_bar: NavigationBarPosition,
@@ -959,6 +1542,7 @@ pub struct FileIconThemeOptions {
     pub hollow_folders: bool,
     pub hide_ui_icons: bool,
     pub hide_psi_icons: bool,
+    pub file_icons_for_code: bool,
     pub monochrome: Option<String>,
     pub saturation: Option<u8>,
     pub opacity: Option<u8>,
@@ -976,6 +1560,11 @@ pub struct MainToolbarSettings {
     pub right: Vec<String>,
     /// Widgets the user removed.
     pub hidden: Vec<String>,
+}
+
+/// IDEA's antialiasing default: Subpixel (ClearType) on Windows, Greyscale elsewhere.
+fn default_antialiasing() -> String {
+    if cfg!(target_os = "windows") { "subpixel".into() } else { "greyscale".into() }
 }
 
 impl Default for AppearanceSettings {
@@ -1000,24 +1589,32 @@ impl Default for AppearanceSettings {
             different_tool_window_background: false,
             compact_mode: false,
             small_tree_indents: false,
+            tree_sticky_scroll: false,
+            tree_sticky_scroll_max_rows: 5,
             smooth_scrolling: true,
             full_path_in_title: false,
+            project_tabs_fit_names: false,
             project_colors_in_toolbar: true,
             project_color_strength: 22,
             dnd_with_alt_only: false,
             menu_icons: true,
             main_menu_style: "hamburger".into(),
             main_menu_alt: true,
+            menu_mnemonics: true,
             settings_in_separate_window: true,
-            ide_antialiasing: "greyscale".into(),
-            editor_antialiasing: "greyscale".into(),
+            ide_antialiasing: default_antialiasing(),
+            editor_antialiasing: default_antialiasing(),
             show_tool_window_bars: true,
             show_tool_window_names: false,
             show_tool_window_badges: true,
             widescreen_tool_windows: false,
             remember_tool_window_sizes: false,
+            toggle_tool_windows_on_shortcut: false,
+            tool_window_open_in: false,
             show_main_toolbar: true,
             show_status_bar: true,
+            show_project_tabs: true,
+            show_project_window_rail: false,
             navigation_bar: NavigationBarPosition::StatusBar,
             status_bar_widgets: BTreeMap::new(),
             main_toolbar: None,
@@ -1041,6 +1638,10 @@ pub struct CustomColorScheme {
 pub struct EditorSettings {
     pub font_family: String,
     pub font_size: f32,
+    /// Largest document (in MiB) eligible for syntax analysis and language-server features.
+    #[serde(deserialize_with = "code_insight_limit_mb")]
+    #[specta(type = u8)]
+    pub max_code_insight_file_size_mb: u8,
     pub line_height: f32,
     pub tab_size: u32,
     pub insert_spaces: bool,
@@ -1058,6 +1659,9 @@ pub struct EditorSettings {
     /// Color Scheme › Language Defaults › Semantic highlighting: local variables and
     /// parameters get a colour derived from their name (IDEA's rainbow identifiers).
     pub semantic_highlighting: bool,
+    /// Color Scheme › Language Defaults › Dim inactive preprocessor code: grey out the
+    /// `#if`/`#ifdef` branches clangd reports as inactive (C and C++).
+    pub dim_inactive_code: bool,
     /// Docstring markup format whose tags and keywords the Python editor highlights
     /// (`plain`, `rest`, `epytext`, `google`, `numpy`).
     pub docstring_format: String,
@@ -1089,9 +1693,22 @@ pub struct EditorSettings {
     pub inline_completion: InlineCompletionSettings,
     /// Gutter icon groups turned off (`run`, `breakpoints`, `bookmarks`, `vcs`, `blame`).
     pub gutter_icons_disabled: Vec<String>,
+    /// Opt-in gutter icon groups (off by default, `lambda`) turned on.
+    pub gutter_icons_enabled: Vec<String>,
     pub show_gutter_icons: bool,
     pub code_style: CodeStyleSettings,
     pub encodings: EncodingSettings,
+}
+
+pub const DEFAULT_CODE_INSIGHT_LIMIT_MB: u8 = 5;
+pub const MAX_CODE_INSIGHT_LIMIT_MB: u8 = 50;
+
+fn code_insight_limit_mb<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|n| (1..=MAX_CODE_INSIGHT_LIMIT_MB).contains(n))
+        .unwrap_or(DEFAULT_CODE_INSIGHT_LIMIT_MB))
 }
 
 impl Default for EditorSettings {
@@ -1099,6 +1716,7 @@ impl Default for EditorSettings {
         Self {
             font_family: "JetBrains Mono".into(),
             font_size: 13.0,
+            max_code_insight_file_size_mb: DEFAULT_CODE_INSIGHT_LIMIT_MB,
             line_height: 22.0,
             tab_size: 4,
             insert_spaces: true,
@@ -1111,6 +1729,7 @@ impl Default for EditorSettings {
             color_overrides: BTreeMap::new(),
             custom_schemes: BTreeMap::new(),
             semantic_highlighting: false,
+            dim_inactive_code: true,
             docstring_format: "rest".into(),
             rainbow_brackets: false,
             rainbow_bracket_kinds: RainbowBracketKinds::default(),
@@ -1132,6 +1751,7 @@ impl Default for EditorSettings {
             inlay: InlayHintsSettings::default(),
             inline_completion: InlineCompletionSettings::default(),
             gutter_icons_disabled: Vec::new(),
+            gutter_icons_enabled: Vec::new(),
             show_gutter_icons: true,
             code_style: CodeStyleSettings::default(),
             encodings: EncodingSettings::default(),
@@ -1253,6 +1873,11 @@ pub struct LanguagesSettings {
     pub arduino: ArduinoSettings,
     pub zig: ZigSettings,
     pub flutter: FlutterSettings,
+    pub swift: SwiftSettings,
+    pub android: AndroidSettings,
+    pub unity: UnitySettings,
+    /// Build Tools › sbt.
+    pub sbt: SbtSettings,
 }
 
 impl Default for LanguagesSettings {
@@ -1286,6 +1911,10 @@ impl Default for LanguagesSettings {
             arduino: ArduinoSettings::default(),
             zig: ZigSettings::default(),
             flutter: FlutterSettings::default(),
+            swift: SwiftSettings::default(),
+            android: AndroidSettings::default(),
+            unity: UnitySettings::default(),
+            sbt: SbtSettings::default(),
         }
     }
 }
@@ -1305,9 +1934,16 @@ pub struct ArduinoSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MarkdownSettings {
+    /// Initial layout mode when opening or restoring a Markdown tab (`remember` uses the last chosen mode).
+    pub default_view_mode: MarkdownDefaultViewMode,
     pub preview_layout: MarkdownPreviewLayout,
     /// Preview (and notebook Markdown cell) font size in px; unset follows the editor font size.
     pub preview_font_size: Option<u32>,
+    /// How single newlines inside a paragraph are rendered in the Markdown preview.
+    pub soft_line_breaks: MarkdownSoftLineBreaks,
+    /// Whether `.mdx` previews ask before running JSX components/imports, run automatically in
+    /// trusted projects, or stay in static safe mode.
+    pub mdx_execution: MdxExecutionPolicy,
     /// "Detect commands that can be run right from Markdown files": gutter run icons on
     /// shell code blocks and on command lines in code blocks.
     pub run_commands: bool,
@@ -1318,12 +1954,50 @@ pub struct MarkdownSettings {
 impl Default for MarkdownSettings {
     fn default() -> Self {
         Self {
+            default_view_mode: MarkdownDefaultViewMode::default(),
             preview_layout: MarkdownPreviewLayout::default(),
             preview_font_size: None,
+            soft_line_breaks: MarkdownSoftLineBreaks::default(),
+            mdx_execution: MdxExecutionPolicy::default(),
             run_commands: true,
             command_directory: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum MarkdownDefaultViewMode {
+    /// Remember the last layout mode chosen in a Markdown tab.
+    #[default]
+    Remember,
+    /// Always open Markdown tabs in Editor Only mode.
+    Editor,
+    /// Always open Markdown tabs in Live Preview mode (MDX falls back to Editor and Preview).
+    Live,
+    /// Always open Markdown tabs in Editor and Preview mode.
+    Split,
+    /// Always open Markdown tabs in Preview Only mode.
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum MarkdownSoftLineBreaks {
+    /// Standard Markdown: a single newline collapses into a space.
+    #[default]
+    Standard,
+    /// Render each single newline inside a paragraph as a line break (`<br>`).
+    Break,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum MdxExecutionPolicy {
+    #[default]
+    Ask,
+    Trusted,
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1457,8 +2131,9 @@ pub struct PythonSettings {
     /// Default test runner (Settings › Python › Testing): `auto` (pytest when the project uses
     /// it, else unittest), `pytest` or `unittest`.
     pub test_runner: String,
-    /// What Profile runs Python under (Settings › Python › Profiler): `auto` (py-spy where it
-    /// is installed and samples without root, else cProfile), `cprofile` or `py-spy`.
+    /// What Profile runs Python under (Settings › Python › Profiler): `auto` (yappi when the
+    /// interpreter can import it, else py-spy where it is installed and samples without root, else
+    /// cProfile), `cprofile`, `py-spy` or `yappi`.
     pub profiler: String,
     /// Show matplotlib figures of Python runs in the Plots tool window (the IDE sets `MPLBACKEND`
     /// unless the run sets it); off: matplotlib's own window.
@@ -1513,6 +2188,25 @@ pub struct PhpSettings {
     /// `phpstan.neon.dist` or `phpstan.dist.neon` PHPStan finds in the project root. Absolute,
     /// `~/`, or relative to the project.
     pub phpstan_config: String,
+    /// Laravel Pint configuration file for Reformat Code; empty = the `pint.json` beside the
+    /// `vendor` folder of `vendor/bin/pint`. Absolute, `~/`, or relative to the project.
+    pub pint_config: String,
+    /// What Reformat Code formats PHP files with.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = PhpFormatterChoice)]
+    pub formatter: PhpFormatterChoice,
+}
+
+/// The formatter of PHP files. `Auto`: PHP-CS-Fixer when the project has its configuration, else
+/// Laravel Pint when it has `pint.json`, else the language server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum PhpFormatterChoice {
+    #[default]
+    Auto,
+    PhpCsFixer,
+    Pint,
+    LanguageServer,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -1545,6 +2239,8 @@ pub struct RustSettings {
     pub stdlib: String,
     /// Run the external linter on save (rust-analyzer `checkOnSave`).
     pub check_on_save: bool,
+    /// Also save Rust files shortly after typing stops, so the linter runs on the code being edited.
+    pub check_on_the_fly: bool,
     /// `check` | `clippy` (rust-analyzer `check.command`).
     pub check_command: String,
     /// Extra arguments for rustfmt (rust-analyzer `rustfmt.extraArgs`), space-separated.
@@ -1557,6 +2253,7 @@ impl Default for RustSettings {
             toolchain: String::new(),
             stdlib: String::new(),
             check_on_save: true,
+            check_on_the_fly: false,
             check_command: "check".into(),
             rustfmt_args: String::new(),
         }
@@ -1570,6 +2267,39 @@ pub struct ZigSettings {
     pub zig: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SwiftSettings {
+    /// The Xcode (`Xcode.app` or its `Contents/Developer`) whose tools the project's sourcekit-lsp,
+    /// `xcodebuild`, `xcrun` and terminals use, as `DEVELOPER_DIR`. Empty = the `xcode-select` one.
+    pub xcode: String,
+}
+
+impl SwiftSettings {
+    /// [`Self::xcode`] as a `DEVELOPER_DIR` value (`Xcode.app` gets `/Contents/Developer`); `None` when unset.
+    pub fn developer_dir(&self) -> Option<std::path::PathBuf> {
+        let xcode = self.xcode.trim();
+        if xcode.is_empty() {
+            return None;
+        }
+        let path = std::path::Path::new(xcode);
+        Some(if path.extension().is_some_and(|e| e == "app") { path.join("Contents/Developer") } else { path.into() })
+    }
+}
+
+/// Android Studio's "Android SDK Location" and build variants.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AndroidSettings {
+    /// Android SDK folder given to the project's children as `ANDROID_HOME`. Empty = `sdk.dir`
+    /// of the project's `local.properties`, then `ANDROID_HOME` / `ANDROID_SDK_ROOT`, then the
+    /// default folder.
+    pub sdk: String,
+    /// The build variant of each Android module, by Gradle path (`":app": "freeDebug"`); a
+    /// module missing here uses its first `debug` variant.
+    pub build_variants: BTreeMap<String, String>,
+}
+
 /// The Flutter plugin's "Flutter SDK path".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
@@ -1577,6 +2307,20 @@ pub struct FlutterSettings {
     /// Flutter SDK root (holding `bin/flutter`); its `flutter` and Dart replace the ones on
     /// `PATH`. Empty = `PATH`.
     pub sdk: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UnitySettings {
+    /// The running Unity Editor imports changes after a file of the project is saved, as its own
+    /// Auto Refresh preference allows.
+    pub refresh_on_save: bool,
+}
+
+impl Default for UnitySettings {
+    fn default() -> Self {
+        Self { refresh_on_save: true }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -1681,10 +2425,24 @@ pub enum GradleDistribution {
     Local,
 }
 
-/// Build Tools › Maven.
+/// Build Tools › sbt.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
+pub struct SbtSettings {
+    /// Linked build directories; absent preserves automatic discovery, empty unlinks all builds.
+    /// Inside the opened project a folder is project-relative with forward slashes; outside it,
+    /// the canonical absolute path.
+    pub linked_projects: Option<Vec<String>>,
+    /// sbt home (or its `sbt` executable); empty = the build's `sbt` script, else `sbt` on `PATH`.
+    pub home: String,
+}
+
+/// Build Tools › Maven.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
 pub struct MavenSettings {
+    /// Discover POMs in the project in addition to manually linked reactors.
+    pub auto_discover: bool,
     /// JDK home used to run Maven; empty = Project JDK, else the POM's Java version.
     pub runner_jre: String,
     /// Project-relative root POMs removed from the Maven project model.
@@ -1714,6 +2472,8 @@ pub struct MavenSettings {
     pub active_profiles: String,
     /// Delegate IDE build/run actions to Maven: launches build with Maven (`javac`) instead of jdtls (ECJ).
     pub delegate_build: bool,
+    /// Maven goals (`groupId:artifactId:goal`) the IDE may skip in compile phases. Empty by default.
+    pub ignored_compile_goals: Vec<String>,
     /// Download `-sources.jar` of dependencies when the Java language server imports the
     /// project (jdtls `java.maven.downloadSources`). Off: sources are fetched on demand
     /// from a library class's Download Sources banner.
@@ -1723,6 +2483,30 @@ pub struct MavenSettings {
     pub update_snapshots: bool,
     /// Who runs the JUnit 5 tests of the gutter's Run / Debug.
     pub run_tests_using: MavenRunTestsUsing,
+}
+
+impl Default for MavenSettings {
+    fn default() -> Self {
+        Self {
+            auto_discover: true,
+            runner_jre: String::new(),
+            unlinked_projects: Vec::new(),
+            linked_projects: Vec::new(),
+            home: String::new(),
+            user_settings: String::new(),
+            toolchains: String::new(),
+            local_repository: String::new(),
+            daemon: false,
+            mvnd_home: String::new(),
+            threads: String::new(),
+            active_profiles: String::new(),
+            delegate_build: false,
+            ignored_compile_goals: Vec::new(),
+            download_sources: false,
+            update_snapshots: false,
+            run_tests_using: MavenRunTestsUsing::Ide,
+        }
+    }
 }
 
 /// Build Tools › Maven › Run tests using. IDEA runs a Maven project's tests itself unless its build
@@ -1776,6 +2560,10 @@ pub struct TypeScriptSettings {
     /// plugin (hybrid mode; a Vue project's program alone needs ~3 GiB, and the
     /// vtsls default 3072 dies in a GC death spiral), else unset (vtsls default).
     pub tsserver_max_memory: u32,
+    /// tsserver's log (`typescript.tsserver.log`). TypeScript: Open TS Server Log opens it.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = TsServerLog)]
+    pub tsserver_log: TsServerLog,
     /// Problems › TypeScript project errors: the project's own `tsc --watch` per root
     /// `tsconfig.json` reports the errors of files that are not open.
     pub watch_problems: bool,
@@ -1783,8 +2571,25 @@ pub struct TypeScriptSettings {
 
 impl Default for TypeScriptSettings {
     fn default() -> Self {
-        Self { version: "bundled".into(), tsserver_max_memory: 0, watch_problems: false }
+        Self {
+            version: "bundled".into(),
+            tsserver_max_memory: 0,
+            tsserver_log: TsServerLog::Off,
+            watch_problems: false,
+        }
     }
+}
+
+/// tsserver's log verbosity, as vtsls' `typescript.tsserver.log` spells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TsServerLog {
+    #[default]
+    Off,
+    Terse,
+    Normal,
+    RequestTime,
+    Verbose,
 }
 
 /// Dependency scope for a module dependency or project library (IDEA's Modules › Dependencies).
@@ -1810,6 +2615,37 @@ pub struct ProjectLibrary {
     /// Documentation archives (`-javadoc.jar`) or directories.
     pub javadocs: Vec<String>,
     pub scope: DependencyScope,
+}
+
+/// A library class entry written as a jar glob: `dir/*.jar` → `(dir, false)`, `dir/**/*.jar` → `(dir, true)`.
+pub fn split_jar_glob(entry: &str) -> Option<(&str, bool)> {
+    let entry = entry.trim();
+    if let Some(base) = entry.strip_suffix("/**/*.jar").or_else(|| entry.strip_suffix(r"\**\*.jar")) {
+        return Some((base, true));
+    }
+    entry.strip_suffix("/*.jar").or_else(|| entry.strip_suffix(r"\*.jar")).map(|base| (base, false))
+}
+
+/// The `.jar` files in `dir` (and its subfolders when `recursive`), sorted by name per folder.
+pub fn jar_files(dir: &std::path::Path, recursive: bool) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, recursive: bool, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && recursive => walk(&path, true, out),
+                Ok(t) if t.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")) => {
+                    out.push(path)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, recursive, &mut out);
+    out
 }
 
 /// Dependency entry of a module (Project Structure › Modules › Dependencies).
@@ -1843,7 +2679,7 @@ pub struct ModuleStructureSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct FacetConfig {
-    /// `"web"` | `"spring"` | `"jpa"`.
+    /// `"groovy"` | `"hibernate"` | `"jpa"` | `"javaee"` | `"kotlin"` | `"spring"` | `"web"`.
     pub kind: String,
     /// Module relative path (`"."` for root module).
     pub module: String,
@@ -1851,6 +2687,21 @@ pub struct FacetConfig {
     pub descriptor: String,
     /// Web resource root directory for Web facets (e.g. `src/main/webapp`).
     pub web_root: String,
+    /// Servlet version used when creating a missing web.xml; empty for older settings.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub descriptor_version: String,
+}
+
+impl FacetConfig {
+    /// The folder a Web facet serves at `/`: its web root, else the folder holding its descriptor.
+    pub fn web_dir(&self) -> String {
+        let dir = self.web_root.trim();
+        if !dir.is_empty() {
+            return dir.to_owned();
+        }
+        let descriptor = self.descriptor.trim().replace('\\', "/");
+        descriptor.strip_suffix("/WEB-INF/web.xml").unwrap_or_default().to_owned()
+    }
 }
 
 /// Packaging type of a Project Structure artifact.
@@ -1960,6 +2811,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_xcode_setting_becomes_a_developer_dir() {
+        let dir = |xcode: &str| SwiftSettings { xcode: xcode.into() }.developer_dir();
+        assert_eq!(dir(""), None);
+        assert_eq!(dir("  "), None);
+        assert_eq!(dir("/Applications/Xcode-beta.app"), Some("/Applications/Xcode-beta.app/Contents/Developer".into()));
+        assert_eq!(
+            dir("/Applications/Xcode.app/Contents/Developer"),
+            Some("/Applications/Xcode.app/Contents/Developer".into())
+        );
+        let s: Settings = serde_json::from_str(r#"{"languages":{"swift":{"xcode":"/X.app"}}}"#).unwrap();
+        assert_eq!(s.languages.swift.xcode, "/X.app");
+    }
+
+    #[test]
+    fn settings_sync_defaults_to_git_and_reads_webdav_fields() {
+        let old: Settings = serde_json::from_str(r#"{"settingsSync":{"repository":"https://x.git"}}"#).unwrap();
+        assert_eq!(old.settings_sync.backend, SettingsSyncBackend::Git);
+        assert_eq!(old.settings_sync.webdav_url, "");
+        let webdav: Settings = serde_json::from_str(
+            r#"{"settingsSync":{"backend":"webdav","webdavUrl":"https://dav.example.com/settings","webdavUsername":"user@example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(webdav.settings_sync.backend, SettingsSyncBackend::Webdav);
+        assert_eq!(webdav.settings_sync.webdav_url, "https://dav.example.com/settings");
+        assert_eq!(webdav.settings_sync.webdav_username, "user@example.com");
+        assert_eq!(serde_json::to_value(SettingsSyncBackend::Webdav).unwrap(), "webdav");
+        let password: Settings = serde_json::from_str(r#"{"settingsSync":{"webdavPassword":"s3cret"}}"#).unwrap();
+        assert_eq!(password.settings_sync.webdav_password, "s3cret");
+    }
+
+    #[test]
+    fn php_formatter_choice_defaults_to_auto_and_an_unknown_one_keeps_the_other_php_settings() {
+        let old: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"phpstanConfig":"build/phpstan.neon"}}}"#).unwrap();
+        assert_eq!(old.languages.php.formatter, PhpFormatterChoice::Auto);
+        assert_eq!(old.languages.php.pint_config, "");
+        let pint: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"formatter":"pint","pintConfig":"build/pint.json"}}}"#)
+                .unwrap();
+        assert_eq!(pint.languages.php.formatter, PhpFormatterChoice::Pint);
+        assert_eq!(pint.languages.php.pint_config, "build/pint.json");
+        assert_eq!(serde_json::to_value(&pint).unwrap()["languages"]["php"]["pintConfig"], "build/pint.json");
+        let unknown: Settings = serde_json::from_str(
+            r#"{"languages":{"php":{"formatter":"tidy","pintConfig":"pint.json","phpstanConfig":"phpstan.neon"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.languages.php.formatter, PhpFormatterChoice::Auto);
+        assert_eq!(unknown.languages.php.pint_config, "pint.json");
+        assert_eq!(unknown.languages.php.phpstan_config, "phpstan.neon");
+        for (choice, name) in [
+            (PhpFormatterChoice::Auto, "auto"),
+            (PhpFormatterChoice::PhpCsFixer, "phpCsFixer"),
+            (PhpFormatterChoice::Pint, "pint"),
+            (PhpFormatterChoice::LanguageServer, "languageServer"),
+        ] {
+            assert_eq!(serde_json::to_value(choice).unwrap(), name);
+            assert_eq!(serde_json::from_value::<PhpFormatterChoice>(name.into()).unwrap(), choice);
+        }
+    }
+
+    #[test]
     fn ruff_safe_fixes_on_save_default_off_and_round_trip() {
         let old: Settings = serde_json::from_str(r#"{"languages":{"ruff":{"runOnSave":true}}}"#).unwrap();
         assert!(old.languages.ruff.run_on_save);
@@ -1967,6 +2879,20 @@ mod tests {
         let on: Settings = serde_json::from_str(r#"{"languages":{"ruff":{"fixOnSave":true}}}"#).unwrap();
         assert!(on.languages.ruff.fix_on_save);
         assert_eq!(serde_json::to_value(&on).unwrap()["languages"]["ruff"]["fixOnSave"], true);
+    }
+
+    #[test]
+    fn tsserver_log_reads_known_levels_and_drops_anything_else() {
+        let log = |v: &str| {
+            let s: Settings =
+                serde_json::from_str(&format!(r#"{{"languages":{{"typescript":{{"tsserverLog":{v}}}}}}}"#)).unwrap();
+            s.languages.typescript.tsserver_log
+        };
+        assert_eq!(log(r#""requestTime""#), TsServerLog::RequestTime);
+        assert_eq!(log(r#""verbose""#), TsServerLog::Verbose);
+        assert_eq!(log(r#""--trace""#), TsServerLog::Off);
+        assert_eq!(log("3"), TsServerLog::Off);
+        assert_eq!(serde_json::to_value(TsServerLog::RequestTime).unwrap(), "requestTime");
     }
 
     #[test]
@@ -2038,14 +2964,22 @@ mod tests {
     #[test]
     fn markdown_preview_layout_defaults_and_round_trips() {
         let old: Settings = serde_json::from_str(r#"{"languages":{"markdown":{"previewFontSize":16}}}"#).unwrap();
+        assert_eq!(old.languages.markdown.default_view_mode, MarkdownDefaultViewMode::Remember);
         assert_eq!(old.languages.markdown.preview_layout, MarkdownPreviewLayout::SideBySide);
         assert_eq!(old.languages.markdown.preview_font_size, Some(16));
+        assert_eq!(old.languages.markdown.soft_line_breaks, MarkdownSoftLineBreaks::Standard);
 
-        let stacked: Settings =
-            serde_json::from_str(r#"{"languages":{"markdown":{"previewLayout":"stacked"}}}"#).unwrap();
+        let stacked: Settings = serde_json::from_str(
+            r#"{"languages":{"markdown":{"defaultViewMode":"preview","previewLayout":"stacked","softLineBreaks":"break"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(stacked.languages.markdown.default_view_mode, MarkdownDefaultViewMode::Preview);
         assert_eq!(stacked.languages.markdown.preview_layout, MarkdownPreviewLayout::Stacked);
+        assert_eq!(stacked.languages.markdown.soft_line_breaks, MarkdownSoftLineBreaks::Break);
         let saved = serde_json::to_value(&stacked).unwrap();
+        assert_eq!(saved["languages"]["markdown"]["defaultViewMode"], "preview");
         assert_eq!(saved["languages"]["markdown"]["previewLayout"], "stacked");
+        assert_eq!(saved["languages"]["markdown"]["softLineBreaks"], "break");
         assert_eq!(serde_json::from_value::<Settings>(saved).unwrap().languages.markdown, stacked.languages.markdown);
     }
 
@@ -2072,12 +3006,12 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"appearance":{"fileIconTheme":"p/t"}}"#).unwrap();
         assert!(old.appearance.file_icon_theme_options.is_empty());
         let json = serde_json::json!({"appearance":{"fileIconThemeOptions":{"p/t":{
-            "groups":{"tests":true},"choices":{"arrows":"plusminus"},"hideFiles":true,"hideFolders":false,"hollowFolders":true,"hideUiIcons":true,"hidePsiIcons":false,
+            "groups":{"tests":true},"choices":{"arrows":"plusminus"},"hideFiles":true,"hideFolders":false,"hollowFolders":true,"hideUiIcons":true,"hidePsiIcons":false,"fileIconsForCode":true,
             "monochrome":"#546e7a","saturation":5,"opacity":80,"iconSize":20,"rowHeight":30,"accent":"#009688"}}}});
         let settings: Settings = serde_json::from_value(json.clone()).unwrap();
         let options = &settings.appearance.file_icon_theme_options["p/t"];
         assert!(options.hide_files && options.hollow_folders && !options.hide_folders);
-        assert!(options.hide_ui_icons && !options.hide_psi_icons);
+        assert!(options.hide_ui_icons && !options.hide_psi_icons && options.file_icons_for_code);
         assert!(options.groups["tests"]);
         assert_eq!(options.choices["arrows"], "plusminus");
         assert_eq!(
@@ -2093,6 +3027,7 @@ mod tests {
         assert_eq!(plain["hideFiles"], false);
         assert_eq!(plain["hideUiIcons"], false);
         assert_eq!(plain["hidePsiIcons"], false);
+        assert_eq!(plain["fileIconsForCode"], false);
         assert_eq!(plain["monochrome"], serde_json::Value::Null);
         assert_eq!(plain["groups"], serde_json::json!({}));
     }
@@ -2162,6 +3097,20 @@ mod tests {
     }
 
     #[test]
+    fn dim_inactive_code_defaults_on_and_round_trips() {
+        let mut settings = Settings::default();
+        assert!(settings.editor.dim_inactive_code);
+        settings.editor.dim_inactive_code = false;
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["editor"]["dimInactiveCode"], false);
+        let restored: Settings = serde_json::from_value(json).unwrap();
+        assert!(!restored.editor.dim_inactive_code);
+        // Settings written before the option existed keep clangd's inactive-code grey.
+        let old: Settings = serde_json::from_str(r#"{"editor":{"semanticHighlighting":true}}"#).unwrap();
+        assert!(old.editor.dim_inactive_code);
+    }
+
+    #[test]
     fn tool_window_badges_default_on_and_round_trip() {
         let old: Settings = serde_json::from_str(r#"{"appearance":{"showToolWindowNames":true}}"#).unwrap();
         assert!(old.appearance.show_tool_window_badges);
@@ -2174,6 +3123,81 @@ mod tests {
             let restored: Settings = serde_json::from_value(json).unwrap();
             assert_eq!(restored.appearance.show_tool_window_badges, enabled);
         }
+    }
+
+    #[test]
+    fn project_window_switchers_round_trip_with_expected_defaults() {
+        let old: Settings = serde_json::from_str(r#"{"appearance":{}}"#).unwrap();
+        assert!(old.appearance.show_project_tabs);
+        assert!(!old.appearance.show_project_window_rail);
+        let defaults = Settings::default().appearance;
+        assert!(defaults.show_project_tabs);
+        assert!(!defaults.show_project_window_rail);
+        for enabled in [false, true] {
+            let mut settings = Settings::default();
+            settings.appearance.show_project_tabs = enabled;
+            settings.appearance.show_project_window_rail = enabled;
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["appearance"]["showProjectTabs"], enabled);
+            assert_eq!(json["appearance"]["showProjectWindowRail"], enabled);
+            let restored: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.appearance.show_project_tabs, enabled);
+            assert_eq!(restored.appearance.show_project_window_rail, enabled);
+        }
+    }
+
+    #[test]
+    fn toggle_tool_windows_on_shortcut_defaults_off_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"appearance":{"showToolWindowNames":true}}"#).unwrap();
+        assert!(!old.appearance.toggle_tool_windows_on_shortcut);
+        assert!(!Settings::default().appearance.toggle_tool_windows_on_shortcut);
+        for enabled in [true, false] {
+            let mut settings = Settings::default();
+            settings.appearance.toggle_tool_windows_on_shortcut = enabled;
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["appearance"]["toggleToolWindowsOnShortcut"], enabled);
+            let restored: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.appearance.toggle_tool_windows_on_shortcut, enabled);
+        }
+    }
+
+    #[test]
+    fn tool_window_open_in_defaults_off_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"appearance":{"showToolWindowNames":true}}"#).unwrap();
+        assert!(!old.appearance.tool_window_open_in);
+        assert!(!Settings::default().appearance.tool_window_open_in);
+        for enabled in [true, false] {
+            let mut settings = Settings::default();
+            settings.appearance.tool_window_open_in = enabled;
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["appearance"]["toolWindowOpenIn"], enabled);
+            let restored: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.appearance.tool_window_open_in, enabled);
+        }
+    }
+
+    #[test]
+    fn antialiasing_defaults_match_os_and_round_trip() {
+        let expected = if cfg!(target_os = "windows") { "subpixel" } else { "greyscale" };
+        let defaults = AppearanceSettings::default();
+        assert_eq!(defaults.ide_antialiasing, expected);
+        assert_eq!(defaults.editor_antialiasing, expected);
+        let old: Settings = serde_json::from_str(r#"{"appearance":{}}"#).unwrap();
+        assert_eq!(old.appearance.ide_antialiasing, expected);
+        assert_eq!(old.appearance.editor_antialiasing, expected);
+    }
+
+    #[test]
+    fn tree_sticky_scroll_defaults_off_and_loads_from_old_settings() {
+        let defaults = AppearanceSettings::default();
+        assert!(!defaults.tree_sticky_scroll);
+        assert_eq!(defaults.tree_sticky_scroll_max_rows, 5);
+        let old: Settings = serde_json::from_str(r#"{"appearance":{"smallTreeIndents":true}}"#).unwrap();
+        assert!(!old.appearance.tree_sticky_scroll);
+        assert_eq!(old.appearance.tree_sticky_scroll_max_rows, 5);
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(json["appearance"]["treeStickyScroll"], false);
+        assert_eq!(json["appearance"]["treeStickyScrollMaxRows"], 5);
     }
 
     #[test]
@@ -2236,12 +3260,17 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"appearance":{"compactMode":true}}"#).unwrap();
         assert_eq!(old.appearance.main_menu_style, "hamburger");
         assert!(old.appearance.main_menu_alt);
+        assert!(old.appearance.menu_mnemonics);
         let merged: Settings = serde_json::from_str(r#"{"appearance":{"mainMenuStyle":"merged"}}"#).unwrap();
         assert_eq!(merged.appearance.main_menu_style, "merged");
         assert_eq!(serde_json::to_value(merged).unwrap()["appearance"]["mainMenuStyle"], "merged");
-        let off: Settings = serde_json::from_str(r#"{"appearance":{"mainMenuAlt":false}}"#).unwrap();
+        let off: Settings =
+            serde_json::from_str(r#"{"appearance":{"mainMenuAlt":false,"menuMnemonics":false}}"#).unwrap();
         assert!(!off.appearance.main_menu_alt);
-        assert_eq!(serde_json::to_value(off).unwrap()["appearance"]["mainMenuAlt"], false);
+        assert!(!off.appearance.menu_mnemonics);
+        let stored = serde_json::to_value(off).unwrap();
+        assert_eq!(stored["appearance"]["mainMenuAlt"], false);
+        assert_eq!(stored["appearance"]["menuMnemonics"], false);
     }
 
     #[test]
@@ -2336,6 +3365,7 @@ mod tests {
             kind: "web".into(),
             module: "backend".into(),
             descriptor: "src/main/webapp/WEB-INF/web.xml".into(),
+            descriptor_version: String::new(),
             web_root: "src/main/webapp".into(),
         });
         settings.project_structure.artifacts.push(ArtifactConfig {
@@ -2353,6 +3383,38 @@ mod tests {
         assert_eq!(value["projectStructure"]["artifacts"][0]["kind"], "warExploded");
         let restored: Settings = serde_json::from_value(value).unwrap();
         assert_eq!(restored, settings);
+    }
+
+    #[test]
+    fn web_descriptor_versions_round_trip_and_old_facets_do_not_generate_descriptors() {
+        let old: FacetConfig =
+            serde_json::from_str(r#"{"kind":"web","module":".","descriptor":"web/WEB-INF/web.xml"}"#).unwrap();
+        assert!(old.descriptor_version.is_empty());
+        assert!(serde_json::to_value(&old).unwrap().get("descriptorVersion").is_none());
+        for version in ["2.4", "2.5", "3.0", "3.1", "4.0", "5.0", "6.0", "6.1"] {
+            let facet = FacetConfig { descriptor_version: version.into(), ..old.clone() };
+            let value = serde_json::to_value(&facet).unwrap();
+            assert_eq!(value["descriptorVersion"], version);
+            assert_eq!(serde_json::from_value::<FacetConfig>(value).unwrap(), facet);
+        }
+    }
+
+    #[test]
+    fn a_web_facet_serves_its_web_root_or_the_folder_of_its_descriptor() {
+        let mut facet = FacetConfig {
+            kind: "web".into(),
+            module: ".".into(),
+            descriptor: "src/main/webapp/WEB-INF/web.xml".into(),
+            web_root: String::new(),
+            descriptor_version: String::new(),
+        };
+        assert_eq!(facet.web_dir(), "src/main/webapp");
+        facet.web_root = " WebRoot ".into();
+        assert_eq!(facet.web_dir(), "WebRoot");
+        // A descriptor that is not a `WEB-INF/web.xml` names no folder at all.
+        facet.web_root = String::new();
+        facet.descriptor = "src/main/resources/META-INF/persistence.xml".into();
+        assert_eq!(facet.web_dir(), "");
     }
 
     #[test]
@@ -2562,6 +3624,32 @@ mod gradle_settings_tests {
 }
 
 #[cfg(test)]
+mod sbt_settings_tests {
+    use super::*;
+
+    #[test]
+    fn absent_and_explicitly_empty_sbt_links_remain_distinct() {
+        let automatic: SbtSettings = serde_json::from_str("{}").unwrap();
+        let unlinked: SbtSettings = serde_json::from_str(r#"{"linkedProjects":[]}"#).unwrap();
+        assert_eq!(automatic.linked_projects, None);
+        assert_eq!(unlinked.linked_projects, Some(vec![]));
+        let restored: SbtSettings = serde_json::from_str(&serde_json::to_string(&unlinked).unwrap()).unwrap();
+        assert_eq!(restored.linked_projects, Some(vec![]));
+    }
+
+    #[test]
+    fn sbt_links_survive_a_settings_round_trip() {
+        let mut settings = Settings::default();
+        settings.languages.sbt.linked_projects = Some(vec!["backend".into(), "../shared".into()]);
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.languages.sbt.linked_projects, Some(vec!["backend".into(), "../shared".into()]));
+        assert!(serde_json::to_string(&Settings::default()).unwrap().contains("\"sbt\""));
+        let home: SbtSettings = serde_json::from_str(r#"{"home":"/opt/sbt"}"#).unwrap();
+        assert_eq!(home.home, "/opt/sbt");
+    }
+}
+
+#[cfg(test)]
 mod go_module_tests {
     use super::*;
     #[test]
@@ -2574,5 +3662,23 @@ mod go_module_tests {
                 .unwrap();
         assert!(!configured.modules.auto_vendor);
         assert_eq!(configured.modules.env["GOPRIVATE"], "example.com/private");
+    }
+}
+
+#[cfg(test)]
+mod observability_settings_tests {
+    use super::*;
+
+    #[test]
+    fn otlp_headers_strip_secret_bearing_header_names() {
+        let parsed: AgentObservabilitySettings = serde_json::from_str(
+            r#"{"otlpHeaders":{"Authorization":"Bearer secret","X-Api-Key":"k","Cookie":"c","X-Tenant":"acme"}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.otlp_headers.len(), 1);
+        assert_eq!(parsed.otlp_headers.get("X-Tenant").map(String::as_str), Some("acme"));
+        assert!(is_sensitive_otlp_header("Authorization"));
+        assert!(is_sensitive_otlp_header("x-auth-token"));
+        assert!(!is_sensitive_otlp_header("X-Tenant"));
     }
 }

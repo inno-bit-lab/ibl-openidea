@@ -9,7 +9,9 @@ import type { Location, Pos, Range, SymbolKind, SymbolMatch } from "@/bindings";
 import { call, commands } from "@/platform/ipc";
 import { structure, type Locals, type LocalSymbol, type NodeAt } from "@/editor/structure";
 import { comparePos, rangeContains, rangeToOffsets } from "./positions";
+import { isJvmLanguage, narrowByImports, packageOf } from "./jvmImports";
 import { tx } from "@/platform/i18n";
+import { charAround } from "@/platform/codePoints";
 
 /** Subtle marker for answers that did not come from the language server. */
 export const SYNTAX_NOTE = "Based on syntax (language server not ready)";
@@ -19,6 +21,8 @@ export interface DeclarationTarget extends Location {
   name?: string;
   kind?: SymbolKind;
   container?: string | null;
+  /** Index symbols only: whether the declaration carries its implementation. */
+  definition?: boolean;
 }
 
 export type DeclarationFallback =
@@ -149,7 +153,42 @@ export async function indexDefinitions(path: string, name: string): Promise<Decl
   const matches = await call(commands.navIndexDefinitions(name, path));
   const symbols = filterSymbols(matches, name, "other").filter((s) => compatibleFiles(path, s.path));
   return rankTargets(
-    symbols.map((s) => ({ path: s.path, range: s.range, name: s.name, kind: s.kind, container: s.container })),
+    symbols.map((s) => ({
+      path: s.path,
+      range: s.range,
+      name: s.name,
+      kind: s.kind,
+      container: s.container,
+      definition: s.definition,
+    })),
+    path,
+  );
+}
+
+/**
+ * Exact-name declarations from the whole project index, filtered by use and language
+ * family. `definitionsOnly` keeps symbols that carry their implementation (C/C++ prototypes
+ * out), for Go to Implementation.
+ */
+export async function projectIndexDefinitions(
+  path: string,
+  name: string,
+  role: UsageRole,
+  definitionsOnly = false,
+): Promise<DeclarationTarget[]> {
+  const matches = await call(commands.findSymbols(name, "all", SYMBOL_LIMIT));
+  const symbols = filterSymbols(matches, name, role).filter(
+    (s) => (!definitionsOnly || s.definition) && compatibleFiles(path, s.path),
+  );
+  return rankTargets(
+    symbols.map((s) => ({
+      path: s.path,
+      range: s.range,
+      name: s.name,
+      kind: s.kind,
+      container: s.container,
+      definition: s.definition,
+    })),
     path,
   );
 }
@@ -164,32 +203,70 @@ export async function declarationFallback(
   text: Text,
   pos: Pos,
   signal?: AbortSignal,
+  allowMember = true,
 ): Promise<DeclarationFallback> {
   const support = await structure.support(doc.language);
   if (!support.tree) return { kind: "unsupported" };
   let locals: Locals | null = null;
   if (support.locals) locals = await structure.locals(doc.doc, pos, { signal });
-  if (locals?.status === "noIdentifier") return { kind: "targets", targets: [], ambiguous: false };
   if (locals?.status === "local") return { kind: "targets", ...localTargets(doc.path, locals.symbol) };
+  if (!allowMember && locals?.status === "notLocal" && locals.reason === "member")
+    return { kind: "targets", targets: [], ambiguous: false };
 
   const at = await structure.nodeAt(doc.doc, { start: pos, end: pos }, { signal });
-  const name = locals?.status === "notLocal" ? locals.name : identifierText(text, at);
+  if (locals?.status === "noIdentifier" && at?.node.kind !== "preproc_arg")
+    return { kind: "targets", targets: [], ambiguous: false };
+  if (!allowMember && at?.node.kind === "field_identifier") return { kind: "targets", targets: [], ambiguous: false };
+  const name = locals?.status === "notLocal" ? locals.name : identifierText(text, at, pos);
   if (!name) return { kind: "targets", targets: [], ambiguous: false };
   // A member (`obj.name`) can be any member of that name; only a plain name has a syntactic role.
   const role = locals?.status === "notLocal" && locals.reason === "member" ? "other" : usageRole(at);
-  const matches = await call(commands.findSymbols(name, "all", SYMBOL_LIMIT));
-  const symbols = filterSymbols(matches, name, role).filter((s) => compatibleFiles(doc.path, s.path));
-  const targets = rankTargets(
-    symbols.map((s) => ({ path: s.path, range: s.range, name: s.name, kind: s.kind, container: s.container })),
-    doc.path,
-  );
+  const targets = await resolveImported(doc, text, name, await projectIndexDefinitions(doc.path, name, role));
   return { kind: "targets", targets, ambiguous: targets.length > 1 };
 }
 
-const IDENT = /^[\p{L}_$][\p{L}\p{N}_$]*$/u;
+/** At most this many same-named candidates are read for their package. */
+const MAX_PACKAGE_READS = 20;
 
-/** Name of a leaf identifier node (languages without `locals.scm`). */
-function identifierText(text: Text, at: NodeAt | null): string | null {
+/** Of several same-named JVM classes, the one the file's imports or package refer to. */
+async function resolveImported(
+  doc: { path: string; language: string },
+  text: Text,
+  name: string,
+  targets: DeclarationTarget[],
+): Promise<DeclarationTarget[]> {
+  if (!isJvmLanguage(doc.language) || targets.length < 2 || targets.length > MAX_PACKAGE_READS) return targets;
+  const source = text.toString();
+  const packages = new Map<string, string | null>();
+  await Promise.all(
+    [...new Set(targets.map((t) => t.path))].map(async (path) => {
+      const content = await call(commands.fsReadText(path)).catch(() => null);
+      packages.set(path, content === null ? null : packageOf(content));
+    }),
+  );
+  return narrowByImports(doc.language, source, name, targets, (t) => {
+    const pkg = packages.get(t.path);
+    if (pkg === null || pkg === undefined) return null;
+    const outer = t.container ? `${t.container}.` : "";
+    return `${pkg ? `${pkg}.` : ""}${outer}${t.name ?? name}`;
+  });
+}
+
+const IDENT = /^[\p{L}_$][\p{L}\p{N}_$]*$/u;
+const IDENT_PART = /[\p{L}\p{N}_$]/u;
+
+/** Name of a leaf identifier node, or the identifier at `pos` in a macro replacement body. */
+export function identifierText(text: Text, at: NodeAt | null, pos: Pos): string | null {
+  if (at?.node.kind === "preproc_arg") {
+    if (pos.line >= text.lines) return null;
+    const line = text.line(pos.line + 1).text;
+    let from = Math.min(pos.col, line.length);
+    let to = from;
+    while (from > 0 && IDENT_PART.test(charAround(line, from - 1))) from--;
+    while (to < line.length && IDENT_PART.test(charAround(line, to))) to++;
+    const name = line.slice(from, to);
+    return IDENT.test(name) ? name : null;
+  }
   if (!at || !/identifier|^name$|^constant$|^word$/.test(at.node.kind)) return null;
   const { from, to } = rangeToOffsets(text, at.node.range);
   const name = text.sliceString(from, to);

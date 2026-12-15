@@ -47,7 +47,7 @@
 }
 .actionIcon {
   flex: none;
-  color: var(--fg-muted);
+  color: var(--fg-icon);
 }
 .label {
   flex: 1;
@@ -57,24 +57,18 @@
 }
 .separator {
   height: 1px;
-  margin: 5px 12px;
+  margin: var(--space-1-5) calc(var(--space-1-5) + var(--space-2));
   background: var(--border);
 }
 .header {
-  padding: 4px 16px 2px;
+  display: flex;
+  align-items: center;
+  min-height: var(--h-list-row);
+  padding: var(--space-0-5) calc(var(--space-1-5) + var(--space-2));
   color: var(--fg-muted);
   font-size: var(--fs-small);
   font-weight: 600;
-}
-.groupHeader {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  padding: 6px 16px 2px;
-  color: var(--fg);
-  font-weight: 600;
   white-space: nowrap;
-  --icon-color: var(--fg-muted);
 }
 .badge {
   align-self: flex-start;
@@ -86,6 +80,12 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-0-5);
+}
+.top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-width: 0;
 }
 .name {
   font-size: var(--fs-ui);
@@ -117,4 +117,27 @@
 .empty {
   padding: 6px 16px;
   color: var(--fg-faint);
+}
+.close {
+  flex: none;
+  align-self: center;
+}
+
+.phoneSearch {
+  flex: none;
+  margin: var(--space-2);
+}
+:global(:root[data-form-factor="phone"]) .inner {
+  /* Let long lists scroll instead of shrinking rows below their metadata. */
+  display: block;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+:global(:root[data-form-factor="phone"]) .row {
+  min-height: var(--h-button);
+}
+:global(:root[data-form-factor="phone"]) .close {
+  width: var(--h-button);
+  height: var(--h-button);
 }

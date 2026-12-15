@@ -6,11 +6,19 @@
 
 import { isThemeChoiceId, type ThemeChoiceId } from "@/platform/themes";
 import type { FileIconThemeOptions } from "@/bindings";
+import { usePlatform } from "@/platform/platformInfo";
 import { ZOOM_LIMITS } from "@/platform/zoom";
 import { validateIconThemeOptionsMap } from "@/platform/iconThemeOptions";
+import { version as appVersion } from "../../../../package.json";
 
 export type Antialiasing = "subpixel" | "greyscale" | "none";
+
+/** IDEA's antialiasing default: Subpixel (ClearType) on Windows, Greyscale elsewhere. */
+function defaultAntialiasing(): Antialiasing {
+  return usePlatform.getState().os === "windows" ? "subpixel" : "greyscale";
+}
 export type OpenProjectIn = "ask" | "new" | "same" | "tab";
+export type CloseRemoteWindow = "ask" | "keep" | "stop";
 export type NotificationDisplay = "balloon" | "sticky" | "none";
 export type NavigationBarPosition = "top" | "statusBar" | "hidden";
 export type BackgroundImageFill = "scale" | "plain" | "tile";
@@ -27,6 +35,8 @@ export const BACKGROUND_IMAGE_ANCHORS = [
 ] as const;
 export type BackgroundImageAnchor = (typeof BACKGROUND_IMAGE_ANCHORS)[number];
 
+export type BackgroundImageScope = "surfaces" | "window";
+
 /** Appearance › Background Image; an empty `path` shows no image. */
 export interface BackgroundImageValid {
   path: string;
@@ -34,6 +44,7 @@ export interface BackgroundImageValid {
   opacity: number;
   fill: BackgroundImageFill;
   anchor: BackgroundImageAnchor;
+  scope: BackgroundImageScope;
 }
 export type PresentationAssistantSize = "small" | "medium" | "large";
 export const PRESENTATION_ASSISTANT_POSITIONS = [
@@ -77,9 +88,19 @@ export interface AppearanceExtras {
   compactMode: boolean;
   /** IDEA "Use smaller indents in trees": tool window trees indent less per level. */
   smallTreeIndents: boolean;
+  /**
+   * Trees that opt in (the Project view) keep the folders containing the top row pinned while scrolling.
+   */
+  treeStickyScroll: boolean;
+  /**
+   * Most folders the sticky stack holds, within `TREE_STICKY_MAX_ROWS`.
+   */
+  treeStickyScrollMaxRows: number;
   /** IDEA "Smooth scrolling" (Linux: WebKitGTK animates each mouse wheel step). */
   smoothScrolling: boolean;
   fullPathInTitle: boolean;
+  /** Project tabs of a window group take the width of their names instead of sharing the row. */
+  projectTabsFitNames: boolean;
   projectColorsInToolbar: boolean;
   projectColorStrength: number;
   dndWithAltOnly: boolean;
@@ -87,6 +108,7 @@ export interface AppearanceExtras {
   mainMenuStyle: "hamburger" | "merged" | "toolbar";
   /** A lone Alt press focuses or opens the main menu (IDEA `ide.windows.main.menu.focus.on.alt`). */
   mainMenuAlt: boolean;
+  menuMnemonics: boolean;
   /** Settings open in a native window of their own; off opens the in-page dialog (#3797). */
   settingsInSeparateWindow: boolean;
   ideAntialiasing: Antialiasing;
@@ -96,9 +118,15 @@ export interface AppearanceExtras {
   showToolWindowBadges: boolean;
   widescreenToolWindows: boolean;
   rememberToolWindowSizes: boolean;
+  toggleToolWindowsOnShortcut: boolean;
+  toolWindowOpenIn: boolean;
   /** View › Appearance › Toolbar; hidden leaves IDEA's compact window header. */
   showMainToolbar: boolean;
   showStatusBar: boolean;
+  /** The tab bar switching between open project windows. */
+  showProjectTabs: boolean;
+  /** The project window switcher in the left sidebar; opt-in, off by default. */
+  showProjectWindowRail: boolean;
   /** View › Appearance › Navigation Bar: the file path breadcrumbs, shown above
    * the editor, in the status bar, or not at all. */
   navigationBar: NavigationBarPosition;
@@ -114,10 +142,18 @@ export interface DateFormatValid {
 }
 
 export type UpdateSourceSetting = "auto" | "github" | "cnb";
+export type UpdateChannelSetting = "stable" | "nightly";
+
+/** The channel this build updates from by default, as the backend's `UpdateChannel::of_version`. */
+export const BUILD_UPDATE_CHANNEL: UpdateChannelSetting = appVersion.includes("-nightly.") ? "nightly" : "stable";
 
 export interface GeneralExtras {
   openProjectIn: OpenProjectIn;
+  /** Remote Development › When closing a remote window: ask, or always keep / stop the backend. */
+  closeRemoteWindow: CloseRemoteWindow;
   updateSource: UpdateSourceSetting;
+  /** System Settings › Updates › Update channel; defaults to the running build's channel. */
+  updateChannel: UpdateChannelSetting;
   autoCheckUpdates: boolean;
   /** System Settings › Updates: show the What's New page after the app starts a new version. */
   showWhatsNewAfterUpdate: boolean;
@@ -151,6 +187,10 @@ export interface NotificationsValid {
 
 export const IDLE_LIMITS = { min: 1, max: 3600 } as const;
 export const PROJECT_COLOR_STRENGTH = { min: 10, max: 70 } as const;
+/**
+ * Range of the "Maximum number of folders" setting for sticky folders in trees.
+ */
+export const TREE_STICKY_MAX_ROWS = { min: 1, max: 20 } as const;
 
 export const DEFAULT_APPEARANCE_EXTRAS: AppearanceExtras = {
   syncWithOs: false,
@@ -168,26 +208,34 @@ export const DEFAULT_APPEARANCE_EXTRAS: AppearanceExtras = {
   differentToolWindowBackground: false,
   compactMode: false,
   smallTreeIndents: false,
+  treeStickyScroll: false,
+  treeStickyScrollMaxRows: 5,
   smoothScrolling: true,
   fullPathInTitle: false,
+  projectTabsFitNames: false,
   projectColorsInToolbar: true,
   projectColorStrength: 22,
   dndWithAltOnly: false,
   menuIcons: true,
   mainMenuStyle: "hamburger",
   mainMenuAlt: true,
+  menuMnemonics: true,
   settingsInSeparateWindow: true,
-  ideAntialiasing: "greyscale",
-  editorAntialiasing: "greyscale",
+  ideAntialiasing: defaultAntialiasing(),
+  editorAntialiasing: defaultAntialiasing(),
   showToolWindowBars: true,
   showToolWindowNames: false,
   showToolWindowBadges: true,
   widescreenToolWindows: false,
   rememberToolWindowSizes: false,
+  toggleToolWindowsOnShortcut: false,
+  toolWindowOpenIn: false,
   showMainToolbar: true,
   showStatusBar: true,
+  showProjectTabs: true,
+  showProjectWindowRail: false,
   navigationBar: "statusBar",
-  backgroundImage: { path: "", opacity: 15, fill: "scale", anchor: "center" },
+  backgroundImage: { path: "", opacity: 15, fill: "scale", anchor: "center", scope: "surfaces" },
   presentationAssistant: {
     enabled: false,
     size: "medium",
@@ -201,7 +249,9 @@ const NAV_BAR_POSITIONS: readonly NavigationBarPosition[] = ["top", "statusBar",
 
 export const DEFAULT_GENERAL_EXTRAS: GeneralExtras = {
   openProjectIn: "ask",
+  closeRemoteWindow: "ask",
   updateSource: "auto",
+  updateChannel: BUILD_UPDATE_CHANNEL,
   autoCheckUpdates: true,
   showWhatsNewAfterUpdate: true,
   lastRunVersion: "",
@@ -255,24 +305,32 @@ export function validateAppearanceExtras(raw: unknown): AppearanceExtras {
     differentToolWindowBackground: b("differentToolWindowBackground"),
     compactMode: b("compactMode"),
     smallTreeIndents: b("smallTreeIndents"),
+    treeStickyScroll: b("treeStickyScroll"),
+    treeStickyScrollMaxRows: int(a.treeStickyScrollMaxRows, d.treeStickyScrollMaxRows, TREE_STICKY_MAX_ROWS),
     smoothScrolling: b("smoothScrolling"),
     fullPathInTitle: b("fullPathInTitle"),
+    projectTabsFitNames: b("projectTabsFitNames"),
     projectColorsInToolbar: b("projectColorsInToolbar"),
     projectColorStrength: int(a.projectColorStrength, d.projectColorStrength, PROJECT_COLOR_STRENGTH),
     dndWithAltOnly: b("dndWithAltOnly"),
     menuIcons: b("menuIcons"),
     mainMenuStyle: oneOf(a.mainMenuStyle, ["hamburger", "merged", "toolbar"], d.mainMenuStyle),
     mainMenuAlt: b("mainMenuAlt"),
+    menuMnemonics: b("menuMnemonics"),
     settingsInSeparateWindow: b("settingsInSeparateWindow"),
-    ideAntialiasing: oneOf(a.ideAntialiasing, AA, d.ideAntialiasing),
-    editorAntialiasing: oneOf(a.editorAntialiasing, AA, d.editorAntialiasing),
+    ideAntialiasing: oneOf(a.ideAntialiasing, AA, defaultAntialiasing()),
+    editorAntialiasing: oneOf(a.editorAntialiasing, AA, defaultAntialiasing()),
     showToolWindowBars: b("showToolWindowBars"),
     showToolWindowNames: b("showToolWindowNames"),
     showToolWindowBadges: b("showToolWindowBadges"),
     widescreenToolWindows: b("widescreenToolWindows"),
     rememberToolWindowSizes: b("rememberToolWindowSizes"),
+    toggleToolWindowsOnShortcut: b("toggleToolWindowsOnShortcut"),
+    toolWindowOpenIn: b("toolWindowOpenIn"),
     showMainToolbar: b("showMainToolbar"),
     showStatusBar: b("showStatusBar"),
+    showProjectTabs: b("showProjectTabs"),
+    showProjectWindowRail: b("showProjectWindowRail"),
     // Legacy settings stored this as `showNavigationBar: bool` (`true` = shown,
     // which was the status bar); `navigationBar` is the three-state key.
     navigationBar: (() => {
@@ -305,6 +363,7 @@ function validateBackgroundImage(raw: unknown): BackgroundImageValid {
     opacity: int(b.opacity, d.opacity, { min: 0, max: 100 }),
     fill: oneOf(b.fill, ["scale", "plain", "tile"], d.fill),
     anchor: oneOf(b.anchor, BACKGROUND_IMAGE_ANCHORS, d.anchor),
+    scope: oneOf(b.scope, ["surfaces", "window"] as const, d.scope),
   };
 }
 
@@ -314,7 +373,9 @@ export function validateGeneralExtras(raw: unknown): GeneralExtras {
   const df = obj(g.dateFormat);
   return {
     openProjectIn: oneOf(g.openProjectIn, ["ask", "new", "same", "tab"] as const, d.openProjectIn),
+    closeRemoteWindow: oneOf(g.closeRemoteWindow, ["ask", "keep", "stop"] as const, d.closeRemoteWindow),
     updateSource: oneOf(g.updateSource, ["auto", "github", "cnb"] as const, d.updateSource),
+    updateChannel: oneOf(g.updateChannel, ["stable", "nightly"] as const, d.updateChannel),
     autoCheckUpdates: bool(g.autoCheckUpdates, d.autoCheckUpdates),
     showWhatsNewAfterUpdate: bool(g.showWhatsNewAfterUpdate, d.showWhatsNewAfterUpdate),
     lastRunVersion: typeof g.lastRunVersion === "string" ? g.lastRunVersion : d.lastRunVersion,

@@ -6,7 +6,7 @@ import { executeAction } from "@/platform/actions";
 import { editorPrefs } from "@/platform/editorSettings";
 import { monoFontFamily } from "@/platform/fonts";
 import { isImeKey } from "@/platform/ime";
-import { formatBinding, hostBinding } from "@/platform/keymap";
+import { formatBinding, hostBinding, shortcutLabel } from "@/platform/keymap";
 import { basename, useProject } from "@/platform/project";
 import { call, commands, isTauri, type Scope, type Variable } from "@/platform/ipc";
 import {
@@ -32,7 +32,7 @@ import {
 import type { SelectOption } from "@/ui/Select";
 import { revealVertically } from "@/ui/Tabs";
 import { setMuted, useBreakpoints } from "../breakpoints/store";
-import { frameLabel, groupFrames } from "../frames";
+import { frameLabel, frameSourceNote, groupFrames } from "../frames";
 import { blurDebugView, focusDebugView } from "./focusedView";
 import { useActionEnabled } from "./useActionEnabled";
 import {
@@ -51,6 +51,7 @@ import {
   useDebug,
   type DebugSession,
 } from "../state";
+import { ContributedToolbar } from "@/workbench/ContributedToolbar";
 import { remoteWaitingNote } from "../remote";
 import { sessionTabs } from "./sessionTabs";
 import { debugTabMenu } from "../tabActions";
@@ -59,14 +60,18 @@ import { NetworkView } from "../js/NetworkView";
 import { liveWatchesApply, useLiveWatches } from "../js/liveWatches";
 import { pageProfileItems, useJsProfile } from "../js/profile";
 import { MemoryView } from "../memory/MemoryView";
+import { MemoryViewPane } from "../memoryView/MemoryViewPane";
+import { memoryViewRevealed, useMemoryView } from "../memoryView/memoryViewState";
+import { DisassemblyPane } from "../disassembly/DisassemblyPane";
+import { disassemblyRevealed, useDisassembly } from "../disassembly/disassemblyState";
 import { DebugConsole } from "./DebugConsole";
 import { VariablesView, type VarRoot } from "./VariablesView";
 import { useExpressionCompletion } from "./ExpressionCompletion";
 import { pushHistory, readHistory } from "./expressionHistory";
 import { sortVariables } from "../values";
 import { workflowSettings } from "@/platform/workflowSettings";
-import { useToolWindowShown } from "@/workbench/contributions";
-import { useToolWindowLayout } from "@/workbench/toolwindows/store";
+import { useDebugSessionExtensions, usePaneShown } from "@/workbench/contributions";
+import { useToolWindowPanelAnchor } from "@/workbench/toolwindows/store";
 import styles from "./DebugToolWindow.module.css";
 import { tx, useTx } from "@/platform/i18n";
 
@@ -100,6 +105,8 @@ const MORE_ITEMS: MenuItem[] = [
   { kind: "action", action: "debug.resetFrame", icon: "reset-frame" },
   { kind: "separator" },
   { kind: "action", action: "debug.dumpThreads", icon: "thread-dump" },
+  { kind: "action", action: "debug.dotnetCounters", icon: "counters" },
+  { kind: "action", action: "debug.dotnetHeapSnapshot", icon: "heap-snapshot" },
 ];
 
 function MoreActions() {
@@ -129,7 +136,7 @@ function MoreActions() {
   );
 }
 
-type Tab = "variables" | "console" | "memory" | "network";
+type Tab = string;
 
 /** The view the user last picked; the tool window opens on it again (Console until one is picked). */
 let chosenTab: Tab = "console";
@@ -213,31 +220,64 @@ export function DebugServiceView({ sessionId, console: consolePane }: { sessionI
 }
 
 export function DebugToolWindow() {
-  const sideDocked = useToolWindowLayout((s) => (s.placements.debug?.anchor ?? "bottom") !== "bottom");
+  const sideDocked = useToolWindowPanelAnchor("debug", "bottom") !== "bottom";
   return <DebugView sideDocked={sideDocked} />;
 }
 
 function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNode; sideDocked?: boolean }) {
   const tx = useTx();
   const active = useDebug((s) => (s.active != null ? s.sessions[s.active] : undefined));
+  const extensionProviders = useDebugSessionExtensions((s) => s.providers);
   const muted = useBreakpoints((s) => s.muted);
   const [view, setView] = useState<{
     session: number | undefined;
     status: DebugSession["status"] | undefined;
     tab: Tab;
-  }>({ session: undefined, status: undefined, tab: chosenTab });
+  }>(() => ({
+    session: undefined,
+    status: undefined,
+    tab: useDisassembly.getState().revealPending
+      ? "disassembly"
+      : useMemoryView.getState().revealPending
+        ? "memoryView"
+        : chosenTab,
+  }));
+  // View Memory brings the Memory View to the front, also in the tool window it opens (above).
+  useEffect(() => {
+    const reveal = (pending: boolean, shown: boolean) => {
+      if (!pending) return;
+      memoryViewRevealed();
+      chosenTab = "memoryView";
+      if (!shown) setView((v) => (v.tab === "memoryView" ? v : { ...v, tab: "memoryView" }));
+    };
+    reveal(useMemoryView.getState().revealPending, true);
+    return useMemoryView.subscribe((s) => reveal(s.revealPending, false));
+  }, []);
+  // Show Disassembly does the same for the Disassembly view.
+  useEffect(() => {
+    const reveal = (pending: boolean, shown: boolean) => {
+      if (!pending) return;
+      disassemblyRevealed();
+      chosenTab = "disassembly";
+      if (!shown) setView((v) => (v.tab === "disassembly" ? v : { ...v, tab: "disassembly" }));
+    };
+    reveal(useDisassembly.getState().revealPending, true);
+    return useDisassembly.subscribe((s) => reveal(s.revealPending, false));
+  }, []);
   if (active && (view.session !== active.startedAt || view.status !== active.status))
     setView({
       session: active.startedAt,
       status: active.status,
       // A breakpoint or exception brings Threads & Variables to the front unless its Focus On Breakpoint
       // is off; finishing a step keeps the tab the user is on (e.g. Console, to watch the output while
-      // stepping), and so does Memory.
+      // stepping), and so do Memory, the Memory View and the Disassembly view.
       tab:
         active.status === "starting"
           ? "console"
           : active.status === "paused" &&
               view.tab !== "memory" &&
+              view.tab !== "memoryView" &&
+              view.tab !== "disassembly" &&
               active.stopReason !== "step" &&
               workflowSettings().debugger.variablesOnBreakpoint
             ? "variables"
@@ -247,9 +287,21 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
   const memoryPending = !!active && !active.caps && JVM_ADAPTERS.has(rootOf(active).adapter);
   const hasMemory = !!active && (sessionSupports("jvmMemory", active) || memoryPending);
   const hasNetwork = !!active && sessionSupports("jsPage", active);
-  // The selected session may be one without the Memory or the Network tab.
-  const tab: Tab =
-    (view.tab === "memory" && !hasMemory) || (view.tab === "network" && !hasNetwork) ? "variables" : view.tab;
+  // The native Memory View follows the adapter's `readMemory` support.
+  const hasMemoryView = !!active && sessionSupports("readMemory", active);
+  // So does the Disassembly view, its `disassemble` support.
+  const hasDisassembly = !!active && sessionSupports("disassemble", active);
+  const rootSession = active ? rootOf(active) : undefined;
+  const extension =
+    rootSession?.runConfig && extensionProviders.get(rootSession.runConfig.kind)
+      ? extensionProviders.get(rootSession.runConfig.kind)!(rootSession.runConfig, rootSession.process)
+      : null;
+  const extraTabs = extension?.extraTabs ?? [];
+  // The selected session may be one without the Memory, Memory View, Disassembly, Network, or extension tab.
+  const validTab = tabExists(view.tab, { hasMemory, hasMemoryView, hasDisassembly, hasNetwork, extraTabs })
+    ? view.tab
+    : "variables";
+  const tab: Tab = validTab;
 
   if (!active) {
     return (
@@ -299,14 +351,35 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
             className={styles.tool}
             onClick={() => setMuted(!muted)}
           />
+          {rootSession?.runConfig && (
+            <ContributedToolbar
+              slot="runConsole.toolbar"
+              whenContext={{
+                runConfigKind: rootSession.runConfig.kind,
+                runConfigId: rootSession.runConfig.id,
+                runActive: isLive(rootSession),
+                runDebug: true,
+              }}
+              defaultArg={JSON.stringify({
+                id: rootSession.process !== null ? String(rootSession.process) : rootSession.id,
+                configId: rootSession.runConfig.id,
+                kind: rootSession.runConfig.kind,
+                running: isLive(rootSession),
+                debug: true,
+              })}
+            />
+          )}
           <MoreActions />
         </Toolbar>
         <div role="tablist" aria-label={tx("Debug views")} className={styles.tabs}>
           {(
             [
               ["variables", "Threads & Variables"],
-              ["console", "Console"],
+              ["console", extension?.consoleLabel ?? "Console"],
+              ...extraTabs.map((t) => [t.id, t.label] as const),
               ...(hasMemory ? [["memory", "Memory"] as const] : []),
+              ...(hasMemoryView ? [["memoryView", "Memory View"] as const] : []),
+              ...(hasDisassembly ? [["disassembly", "Disassembly"] as const] : []),
               ...(hasNetwork ? [["network", "Network"] as const] : []),
             ] as const
           ).map(([id, label]) => (
@@ -355,14 +428,41 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
           ) : (
             <MemoryView key={active.id} session={active} />
           )
+        ) : tab === "memoryView" ? (
+          <MemoryViewPane key={active.id} session={active} />
+        ) : tab === "disassembly" ? (
+          <DisassemblyPane key={active.id} session={active} />
         ) : tab === "network" ? (
           <NetworkView key={active.id} session={active.id} />
+        ) : extraTabs.some((t) => t.id === tab) ? (
+          extraTabs.find((t) => t.id === tab)!.render()
         ) : (
-          (consolePane ?? <DebugConsole key={active.id} session={active} />)
+          (consolePane ??
+          extension?.consolePane?.(<DebugConsole key={active.id} session={active} />) ?? (
+            <DebugConsole key={active.id} session={active} />
+          ))
         )}
       </div>
     </div>
   );
+}
+
+function tabExists(
+  tab: string,
+  opts: {
+    hasMemory: boolean;
+    hasMemoryView: boolean;
+    hasDisassembly: boolean;
+    hasNetwork: boolean;
+    extraTabs: readonly { id: string }[];
+  },
+): boolean {
+  if (tab === "variables" || tab === "console") return true;
+  if (tab === "memory") return opts.hasMemory;
+  if (tab === "memoryView") return opts.hasMemoryView;
+  if (tab === "disassembly") return opts.hasDisassembly;
+  if (tab === "network") return opts.hasNetwork;
+  return opts.extraTabs.some((t) => t.id === tab);
 }
 
 /** Debug adapters whose sessions have the Memory view (`ide-dap`'s `JVM_MEMORY_ADAPTERS`). */
@@ -486,6 +586,11 @@ function FramesPane({ session }: { session: DebugSession }) {
           </div>
         )}
         {stopNote(session) && <div className={styles.note}>{stopNote(session)}</div>}
+        {paused && frameSourceNote(session) && (
+          <div className={styles.note} role="status">
+            {frameSourceNote(session)}
+          </div>
+        )}
         {paused && session.framesError && session.selectedThread != null && (
           <div className={clsx(styles.note, styles.framesError)} role="alert">
             <span>{tx`Could not load the frames: ${session.framesError}`}</span>
@@ -524,7 +629,7 @@ function FramesPane({ session }: { session: DebugSession }) {
                 showContextMenu(e, [
                   {
                     label: "Jump to Source",
-                    shortcut: "F4",
+                    shortcut: shortcutLabel("debug.jumpToSource", "F4"),
                     disabled: !item.frame.path,
                     run: () => void revealFrame(item.frame, true),
                   },
@@ -534,6 +639,15 @@ function FramesPane({ session }: { session: DebugSession }) {
                     disabled: !paused || !sessionSupports("restartFrame", session),
                     run: () => void executeAction("debug.resetFrame"),
                   },
+                  ...(sessionSupports("disassemble", session)
+                    ? [
+                        {
+                          label: "Show Disassembly",
+                          disabled: !paused || !item.frame.instructionPointerReference,
+                          run: () => void executeAction("debug.showDisassembly", item.frame.id),
+                        },
+                      ]
+                    : []),
                   { kind: "separator" },
                   {
                     label: showAll ? "Hide Library Frames" : "Show All Frames",
@@ -561,6 +675,13 @@ function FramesPane({ session }: { session: DebugSession }) {
                   )}
                 </span>
                 {item.frame.path && <span className={styles.frameFile}>, {basename(item.frame.path)}</span>}
+                {item.frame.missingSource && (
+                  <span className={styles.frameFile}>
+                    {`${item.frame.module && !item.frame.path ? `, ${item.frame.module}` : ""} (${
+                      item.frame.missingSource === "symbols" ? tx("no symbols") : tx("no source")
+                    })`}
+                  </span>
+                )}
               </span>
             </button>
           ),
@@ -608,7 +729,7 @@ function VariablesPane({ session }: { session: DebugSession }) {
   const editor = settings?.editor;
   const live = liveWatchesApply(session);
   // A hidden tool window stays mounted: its watches must not go on running in the page.
-  const liveWatches = useLiveWatches(session, watches, useToolWindowShown());
+  const liveWatches = useLiveWatches(session, watches, usePaneShown());
   // Same thread and stack depth across stops: compare like with like.
   const changeScope = `${session.id}:${session.selectedThread}:${session.frames.findIndex((f) => f.id === frame)}`;
 

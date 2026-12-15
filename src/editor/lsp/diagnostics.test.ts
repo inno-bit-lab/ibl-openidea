@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { EditorState, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { viewShown, type EditorDocContext } from "@/editor/api";
+import { setLibraryRoots, viewShown, type EditorDocContext } from "@/editor/api";
 import { lspDoc } from "./lsp";
 import type { Diagnostic } from "@/bindings";
 import {
@@ -60,6 +60,20 @@ describe("editor diagnostics store", () => {
     expect(calls).toBe(3);
     off();
   });
+  it("keeps no diagnostics for library sources", () => {
+    const dispose = setLibraryRoots("test", ["/sdk"]);
+    const stop = installDiagnosticsEvents();
+    emitLocalIdeEvent({
+      type: "diagnostics",
+      path: "/sdk/Swift.String.swiftinterface",
+      source: "sk",
+      items: [d(0, 0, 1)],
+    });
+    setFileDiagnostics("/sdk/Swift.String.swiftinterface", "local", [d(1, 0, 1)]);
+    expect(diagnosticsFor("/sdk/Swift.String.swiftinterface")).toEqual([]);
+    stop();
+    dispose();
+  });
 });
 
 describe("toLintDiagnostics", () => {
@@ -100,6 +114,38 @@ describe("toLintDiagnostics", () => {
 });
 
 describe("editor diagnostics in a view", () => {
+  it("marks a problem that has no text to underline", async () => {
+    const path = "/p/eof.php";
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "<?php\n\n$a = 1\n$b = 2;\n",
+        extensions: [lspDoc.of({ doc: 1, path } as EditorDocContext), diagnosticsExtension()],
+      }),
+      parent: document.body,
+    });
+    const lineBreak = { range: { start: { line: 2, col: 6 }, end: { line: 3, col: 0 } } };
+    setFileDiagnostics(path, "intelephense", [d(1, 0, 0, "warning"), d(2, 6, 6, "error", lineBreak), d(4, 0, 0)]);
+    await Promise.resolve();
+    const marks = [...view.contentDOM.querySelectorAll(".cm-lintPoint")].map((el) => el.className);
+    expect(marks).toEqual([
+      "cm-lintPoint cm-lintPoint-warning",
+      "cm-lintPoint cm-lintPoint-error",
+      "cm-lintPoint cm-lintPoint-error",
+    ]);
+    // The mark is drawn like the underline of a range of the same severity.
+    const style = (selector: string) =>
+      [...document.styleSheets]
+        .flatMap((sheet) => [...sheet.cssRules])
+        .filter((rule) => rule instanceof CSSStyleRule)
+        .findLast((rule) => rule.selectorText.endsWith(selector))?.style;
+    expect(style(".cm-lintPoint:after")?.display).toBe("inline-block");
+    for (const severity of ["error", "warning", "info"])
+      expect(style(`.cm-lintPoint-${severity}:after`)?.cssText).toBe(style(`.cm-lintRange-${severity}`)?.cssText);
+    expect(style(".cm-lintPoint-hint:after")?.display).toBe("none");
+    view.destroy();
+    setFileDiagnostics(path, "intelephense", []);
+  });
+
   it("skips a hidden view and catches up when it is shown again", async () => {
     const view = new EditorView({
       state: EditorState.create({
@@ -150,5 +196,125 @@ describe("editor diagnostics in a view", () => {
     view.destroy();
     setFileDiagnostics(path, "phpstan", []);
     setFileDiagnostics(path, "intelephense", []);
+  });
+
+  it("fills a warning's background mark to the full row height", async () => {
+    const path = "/p/warn.ts";
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "const x = 1;",
+        extensions: [lspDoc.of({ doc: 1, path } as EditorDocContext), diagnosticsExtension()],
+      }),
+      parent: document.body,
+    });
+    setFileDiagnostics(path, "eslint", [d(0, 6, 7, "warning")]);
+    await Promise.resolve();
+    const warning = view.contentDOM.querySelector(".cm-lintRange-warning");
+    expect(warning).not.toBeNull();
+    // The fill needs a paint box as tall as the row: jsdom re-serializes the calc, same value.
+    expect(getComputedStyle(warning as Element).paddingBlock).toBe("calc(0.5 * (1lh - 1em))");
+    view.destroy();
+    setFileDiagnostics(path, "eslint", []);
+  });
+});
+
+describe("java unresolved type references", () => {
+  const unresolved = (over: Partial<Diagnostic> = {}): Diagnostic => ({
+    ...d(1, 4, 8, "error"),
+    message: "List cannot be resolved to a type",
+    source: "jdtls",
+    ...over,
+  });
+
+  it.each([
+    { server: "jdtls", source: "Java", code: "16777218", message: "List cannot be resolved to a type" },
+    {
+      server: "java-analyzer",
+      source: "java-analyzer",
+      code: "unresolved-type",
+      message: "Cannot resolve type `List`",
+    },
+  ])("greys only the unresolved type until $server clears the diagnostic", async (problem) => {
+    const path = "/p/Example.java";
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "class Example {\n    List values;\n    Map other;\n}",
+        extensions: [lspDoc.of({ doc: 1, path, language: "java" } as EditorDocContext), diagnosticsExtension()],
+      }),
+      parent: document.body,
+    });
+    // Only `List` misses an import; `Map` resolves from the same package.
+    setFileDiagnostics(path, problem.server, [unresolved(problem)]);
+    await Promise.resolve();
+    const marks = view.contentDOM.querySelectorAll(".cm-lintRange");
+    expect(marks).toHaveLength(1);
+    expect(marks[0]!.className).toContain("cm-lsp-unresolved-type");
+    expect(marks[0]!.className).toContain("cm-lintRange-error");
+    // Adding the import resolves the type: a new list without the error restores the colour.
+    setFileDiagnostics(path, problem.server, []);
+    await Promise.resolve();
+    expect(view.contentDOM.querySelector(".cm-lsp-unresolved-type")).toBeNull();
+    view.destroy();
+  });
+
+  it("greys nothing while the server starts, and no other analysis but the unresolved type", async () => {
+    const path = "/p/Index.java";
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "class Example {\n    List values;\n}",
+        extensions: [lspDoc.of({ doc: 1, path, language: "java" } as EditorDocContext), diagnosticsExtension()],
+      }),
+      parent: document.body,
+    });
+    // Starting up or indexing: no diagnostics published yet.
+    await Promise.resolve();
+    expect(view.contentDOM.querySelector(".cm-lsp-unresolved-type")).toBeNull();
+    // An unused declaration (an Unnecessary hint) and an unrelated problem keep their own classes.
+    setFileDiagnostics(path, "jdtls", [
+      d(1, 4, 10, "hint", { unnecessary: true, message: "never used" }),
+      d(0, 0, 5, "warning", { message: "problem" }),
+    ]);
+    await Promise.resolve();
+    expect(view.contentDOM.querySelector(".cm-lsp-unresolved-type")).toBeNull();
+    expect(view.contentDOM.querySelector(".cm-lsp-unnecessary")).not.toBeNull();
+    view.destroy();
+    setFileDiagnostics(path, "jdtls", []);
+  });
+
+  it("applies to Java documents only, and leaves unused imports to their own highlighting", async () => {
+    const path = "/p/Script.py";
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "from java.util import List\nList values",
+        extensions: [lspDoc.of({ doc: 1, path, language: "python" } as EditorDocContext), diagnosticsExtension()],
+      }),
+      parent: document.body,
+    });
+    setFileDiagnostics(path, "jdtls", [unresolved()]);
+    await Promise.resolve();
+    expect(view.contentDOM.querySelector(".cm-lsp-unresolved-type")).toBeNull();
+    view.destroy();
+    // An unused import stays on the Unnecessary mark; an unresolved import is not a type reference.
+    const java = "/p/Imports.java";
+    const imports = new EditorView({
+      state: EditorState.create({
+        doc: "import java.util.Listx;\nimport java.util.List;\nclass Example {}",
+        extensions: [lspDoc.of({ doc: 1, path: java, language: "java" } as EditorDocContext), diagnosticsExtension()],
+      }),
+      parent: document.body,
+    });
+    setFileDiagnostics(java, "jdtls", [
+      d(0, 7, 22, "error", { message: "The import java.util.Listx cannot be resolved" }),
+      d(1, 7, 21, "warning", { unnecessary: true, message: "The import java.util.List is never used" }),
+    ]);
+    await Promise.resolve();
+    const used = imports.contentDOM.querySelector(".cm-lintRange-warning");
+    expect(used?.className).toContain("cm-lsp-unnecessary");
+    expect(used?.className).not.toContain("cm-lsp-unresolved-type");
+    const missing = imports.contentDOM.querySelector(".cm-lintRange-error");
+    expect(missing?.className).not.toContain("cm-lsp-unresolved-type");
+    imports.destroy();
+    setFileDiagnostics(path, "jdtls", []);
+    setFileDiagnostics(java, "jdtls", []);
   });
 });

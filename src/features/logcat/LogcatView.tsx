@@ -8,11 +8,24 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { Channel } from "@tauri-apps/api/core";
 import { call, commands, isCancelled, nextRequestId } from "@/platform/ipc";
 import type { LogcatLevel, LogcatLine } from "@/platform/ipc";
+import { useTx } from "@/platform/i18n";
 import { Input, IconButton, Select, T, EmptyState, showContextMenu, type MenuItem } from "@/ui";
 import { FILTER_LEVELS, LEVEL_CLASS, filterLines, shortTime } from "./model";
-import { compileQuery } from "./query";
+import { compileQuery, mineUse, withMine } from "./query";
+import { MessageText } from "./MessageText";
+import { initAndroidModules, useAndroidModules } from "@/platform/android";
 import { forgetFilters, rememberFilter } from "./history";
-import { appendLines, clearLines, setDevices, setDevicesError, setPaused, setStatus, useLogcat } from "./store";
+import {
+  IOS_PREFIX,
+  appendLines,
+  clearLines,
+  setDevices,
+  setDevicesError,
+  setPaused,
+  setStatus,
+  simulatorUdid,
+  useLogcat,
+} from "./store";
 import styles from "./Logcat.module.css";
 
 /** Rows are measured: a wrapped message makes its row taller. */
@@ -36,7 +49,9 @@ function message(e: unknown): string {
 }
 
 export function LogcatView() {
+  const tx = useTx();
   const devices = useLogcat((s) => s.devices);
+  const simulators = useLogcat((s) => s.simulators);
   const devicesError = useLogcat((s) => s.devicesError);
   const loadingDevices = useLogcat((s) => s.loadingDevices);
   const serial = useLogcat((s) => s.serial);
@@ -48,12 +63,27 @@ export function LogcatView() {
   const status = useLogcat((s) => s.status);
   const error = useLogcat((s) => s.error);
   const lines = useLogcat((s) => s.lines);
+  const modules = useAndroidModules((s) => s.modules);
+  /** `package:mine`: the applicationIds of the selected variants of the project's app modules. */
+  const mine = useMemo(
+    () => [...new Set(modules.flatMap((m) => (m.applicationId ? [m.applicationId] : [])))],
+    [modules],
+  );
+  useEffect(() => initAndroidModules(), []);
 
   const refreshDevices = useCallback(() => {
     useLogcat.setState({ loadingDevices: true });
-    call(commands.androidDevices())
-      .then(setDevices)
-      .catch((e) => setDevicesError(message(e)));
+    // adb missing is only an error when there are no simulators to show instead.
+    void Promise.all([
+      call(commands.androidDevices()).then(
+        (list) => ({ list, error: null }),
+        (e: unknown) => ({ list: [], error: message(e) }),
+      ),
+      call(commands.iosBootedSimulators()).catch(() => []),
+    ]).then(([android, simulators]) => {
+      if (android.error && !simulators.length) setDevicesError(android.error);
+      else setDevices(android.list, simulators);
+    });
   }, []);
 
   useEffect(() => {
@@ -105,9 +135,17 @@ export function LogcatView() {
       if (isCurrent()) appendLines(batch);
     });
     setStatus("running");
-    call(commands.androidLogcat(request, serial, false, channel))
+    const udid = simulatorUdid(serial);
+    call(
+      udid !== null
+        ? commands.iosSimulatorLog(request, udid, channel)
+        : commands.androidLogcat(request, serial, false, channel),
+    )
       .then(() => {
-        if (isCurrent()) setStatus("idle");
+        if (!isCurrent()) return;
+        setStatus("idle");
+        // A simulator's stream ends when it shuts down: drop it from the picker.
+        if (udid !== null) refreshDevices();
       })
       .catch((e) => {
         if (!isCurrent()) return;
@@ -118,16 +156,20 @@ export function LogcatView() {
       active = false;
       void commands.cancelRequest(request);
     };
-  }, [serial]);
+  }, [serial, refreshDevices]);
 
-  const rows = useMemo(() => filterLines(lines, level, query), [lines, level, query]);
-  const filterError = useMemo(() => compileQuery(query).error, [query]);
+  const rows = useMemo(() => filterLines(lines, level, query, mine), [lines, level, query, mine]);
+  const filterError = useMemo(() => compileQuery(query, mine).error, [query, mine]);
+  const mineFilter = mineUse(query);
+  const noMine = !mine.length && mineFilter !== "none";
+  /** Android Studio's default filter: the project's own app, whatever its PID is now. */
+  const filterToApp = () => applyFilter(withMine(query));
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
     // Rows are identified by their line, not by position: the buffer drops old lines.
-    getItemKey: (index) => rows[index]!.id,
+    getItemKey: (index) => rows.at(index)!.id,
     overscan: 16,
   });
 
@@ -150,6 +192,16 @@ export function LogcatView() {
     detail: d.state === "device" ? undefined : d.state,
     disabled: d.state !== "device",
   }));
+  for (const sim of simulators) {
+    deviceOptions.push({
+      value: IOS_PREFIX + sim.udid,
+      verbatim: true,
+      label: tx`${sim.name} (${sim.runtime} Simulator)`,
+      // Simulators often share a name ("iPhone 18 Pro Max" twice): the UDID tells them apart.
+      detail: sim.udid.slice(0, 8),
+      disabled: false,
+    });
+  }
 
   return (
     <div className={styles.view}>
@@ -173,7 +225,9 @@ export function LogcatView() {
           className={styles.search}
           placeholder="Filter, e.g. tag:glide -message:bitmap level:error"
           aria-label={"Filter log lines"}
-          title={"tag: · message: · pid: · level: · -term · a|b · (a|b) -c · message~:regex · ↑ for history"}
+          title={
+            "tag: · package: · package:mine · process: · message: · pid: · level: · -term · a|b · (a|b) -c · message~:regex · ↑ for history"
+          }
           invalid={filterError !== null}
           value={query}
           onKeyDown={(e) => {
@@ -189,6 +243,14 @@ export function LogcatView() {
             browse.current = null;
             useLogcat.setState({ query: e.target.value });
           }}
+        />
+        <IconButton
+          icon="package"
+          title="Show only the project's app (package:mine)"
+          size="small"
+          pressed={mineFilter === "filter"}
+          disabled={!mine.length}
+          onClick={filterToApp}
         />
         <IconButton
           icon="history"
@@ -225,7 +287,7 @@ export function LogcatView() {
         <EmptyState title="No Android devices">
           <span>{devicesError}</span>
         </EmptyState>
-      ) : !devices.length ? (
+      ) : !devices.length && !simulators.length ? (
         <EmptyState title={loadingDevices ? "Looking for devices…" : "No Android devices"}>
           <span>
             <T>Connect a device over USB, or start an emulator. Logcat uses the Android SDK's adb.</T>
@@ -249,7 +311,7 @@ export function LogcatView() {
         >
           <div className={styles.canvas} style={{ height: virtualizer.getTotalSize() }}>
             {virtualizer.getVirtualItems().map((item) => {
-              const line = rows[item.index]!;
+              const line = rows.at(item.index)!;
               return (
                 <div
                   key={item.key}
@@ -261,7 +323,12 @@ export function LogcatView() {
                   <span className={styles.time}>{shortTime(line.time)}</span>
                   <span className={styles.pid}>{line.pid || ""}</span>
                   <span className={styles.tag}>{line.tag}</span>
-                  <span className={styles.message}>{line.message}</span>
+                  <span className={styles.package} title={line.processName ?? undefined}>
+                    {line.processName ?? ""}
+                  </span>
+                  <span className={styles.message}>
+                    <MessageText message={line.message} />
+                  </span>
                 </div>
               );
             })}
@@ -278,6 +345,11 @@ export function LogcatView() {
         <span>{status === "running" ? <T>Streaming</T> : status === "error" ? <T>Stopped</T> : <T>Idle</T>}</span>
         {paused && <span className={styles.warn}>Paused</span>}
         {filterError && <span className={styles.error}>Filter ignored: {filterError}</span>}
+        {noMine && (
+          <span className={styles.warn}>
+            <T>package:mine matches nothing: the project has no synced Android app module</T>
+          </span>
+        )}
         <span className={styles.count}>
           {rows.length === lines.length ? lines.length : `${rows.length} / ${lines.length}`}
         </span>

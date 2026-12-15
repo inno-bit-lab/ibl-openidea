@@ -5,36 +5,61 @@
  */
 import { writeClipboardText } from "@/platform/clipboard";
 import { noteCopySource } from "@/platform/clipboardSource";
-import { Terminal, type IDisposable, type ILink, type ILinkHandler } from "@xterm/xterm";
+import type { Terminal, IDisposable, ILink, ILinkHandler, IMarker } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { ImageAddon } from "@xterm/addon-image";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import screenCss from "./sessionScreen.css?inline";
 import { Channel } from "@tauri-apps/api/core";
-import { call, commands, isTauri, type TerminalId } from "@/platform/ipc";
+import {
+  call,
+  callDesktop,
+  commands,
+  isTauri,
+  type TerminalAttach,
+  type TerminalId,
+  type TerminalSessionInfo,
+} from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
-import { editorService, notifications, registerFontZoomSurface } from "@/workbench/contributions";
+import {
+  editorService,
+  notifications,
+  registerFontZoomSurface,
+  type TerminalCommandContext,
+} from "@/workbench/contributions";
 import { OutputActivity } from "./activity";
 import { fitScheduler, settledResize } from "./fit";
 import { OutputGate, type TerminalMaxFps } from "./outputGate";
+import { osc7Directory } from "./osc7";
 import { watchWindowsPty, windowsPtyOptions } from "./windowsPty";
 import { installTerminalDrop } from "./drop";
 import { isHomePath, terminalHome } from "./home";
 import { installDomRowCache } from "./domRowCache";
-import { installSelectionHighlights, type SelectionHighlightController } from "./highlight";
-import { installLinkHighlights, xtermLink, type LinkHighlightController } from "./linkHighlights";
+import { installLinkHighlights, xtermLinksAt, type LinkHighlightController } from "./linkHighlights";
 import { installModifierPathLinks, type ModifierPathLinksController } from "./pathLinks";
+import {
+  installSmartCommands,
+  recognised,
+  runRecognised,
+  smartCommandsEnabled,
+  typedCommand,
+  type PromptEnd,
+  type SmartCommandController,
+} from "./smartCommands";
 import { installTerminalPaste, pasteIntoTerminal, pasteTerminalClipboard } from "./paste";
 import { ImeCommitGate } from "./imeCommit";
 import { installImeAnchor } from "./imeAnchor";
 import { ownTerminalInput } from "./imeInput";
-import { findTerminalLinks, resolvePath, type TerminalLink } from "./links";
+import { resolvePath, type TerminalLink } from "./links";
 import { parseShellCommand } from "@/platform/commandLine";
 import { useProject } from "@/platform/project";
+import { commandSession } from "@/platform/hostCommands";
 import { hostOs, useRemote } from "@/platform/remote";
 import { usePlatform } from "@/platform/platformInfo";
 import { workflowSettings, type TerminalSettingsValid } from "@/platform/workflowSettings";
 import { editorPrefs } from "@/platform/editorSettings";
 import type { CompletionInfo } from "./completion";
+import { osc52Text } from "./osc52";
 import {
   readLinkColor,
   readSearchDecorations,
@@ -46,6 +71,7 @@ import {
   MIN_CONTRAST_RATIO,
 } from "./theme";
 import { wheelZoomStep } from "@/platform/wheelZoom";
+import { createXterm } from "./xterm";
 
 export const ACTIVE_SEARCH_DECORATION_CLASS = "xterm-find-active-result-decoration";
 
@@ -74,6 +100,8 @@ export interface SessionSnapshot {
   appTitle: string | null;
   /** A command is running (shell integration's OSC 133 C … D), or the session runs a non-shell program. */
   commandRunning: boolean;
+  /** An SSH connection's shell: its titles come from the remote host. */
+  ssh?: boolean;
   /**
    * The running program's own progress report (OSC 9;4, #3831): "active" while it
    * shows itself as working, "cleared" once it reports being done, null while it
@@ -117,9 +145,21 @@ export interface SessionOptions {
     program: string;
     args: string[];
     shell?: boolean;
+    /**
+     * The tab stays when the program ends, whatever "Close session when it ends" says: a
+     * program that prints and exits (`php artisan about`) would otherwise take its output with it.
+     */
+    keepOpen?: boolean;
     env?: Record<string, string>;
+    ssh?: boolean;
     spawn?: (cols: number, rows: number, output: Channel<string>) => Promise<import("@/bindings").TerminalInfo>;
     onExit?: (status: number | null, closed: boolean) => void;
+    /**
+     * The spawn opened the PTY in the desktop process (an SSH session: `ssh_open_terminal` is
+     * a desktop command). Even in a remote window the PTY's input, resize and close then go
+     * to the desktop (#9993), not to the remote server's terminal with the same id.
+     */
+    desktopPty?: boolean;
   };
   /**
    * Restored tabs only: the project root, used when `cwd` no longer exists
@@ -128,6 +168,7 @@ export interface SessionOptions {
   fallbackRoot?: string;
   /** Existing backend PTY id to reattach to before falling back to spawning a fresh shell. */
   attachTerminalId?: TerminalId | null;
+  attachDesktopPty?: boolean;
   /** Do not spawn a fresh shell if `attachTerminalId` is no longer running (CLI editor tabs). */
   onlyAttach?: boolean;
 }
@@ -137,6 +178,11 @@ const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016])
 /** Bracketed paste and the alternate screen: DEC private modes of a program that reads the keyboard itself. */
 const INPUT_MODES = new Set([47, 1047, 1049, 2004]);
 const CLEAR_SCROLLBACK_MARKER = "\x1b]133;OpenIDEA;ClearScrollback\x07";
+/** Shell integration binds this key to clearing the command line, in emacs and vi modes alike. */
+const CLEAR_LINE_KEY = "\x1b[9999~";
+/** `OSC 133;OpenIDEA;Env;NAME=value` at each prompt: the shell's `PATH` and Python environment. */
+const ENV_MARK = "OpenIDEA;Env;";
+const REPORTED_ENV = new Set(["PATH", "VIRTUAL_ENV", "CONDA_PREFIX"]);
 
 let audio: AudioContext | null = null;
 
@@ -247,6 +293,27 @@ export async function resolveStartCwd(cwd: string, fallbackRoot: string | undefi
   return fallbackRoot;
 }
 
+/** The part of xterm's internal decoration list used to flush pending deletions. */
+interface SortedDecorations {
+  _flushCleanupDeleted?(): void;
+}
+
+/**
+ * What disposing a session does to its PTY: `true` ends it, `false` leaves it running (a remote
+ * daemon's, reattached later), `"release"` hands it to the project's other windows when the
+ * project stays open in one (a desktop and a paired phone), else ends it.
+ */
+export type Dispose = boolean | "release";
+
+/** `desktop`: the PTY lives in the desktop process (an SSH session), not the remote server (#9993). */
+function endPty(id: number, how: Dispose, desktop = false) {
+  if (how === "release") {
+    void (desktop ? callDesktop("term_release", { id }).catch(() => {}) : commands.termRelease(id));
+  } else if (how) {
+    void (desktop ? callDesktop("term_kill", { id }).catch(() => {}) : commands.termKill(id));
+  }
+}
+
 export class TerminalSession {
   readonly key: string;
   readonly host: HTMLDivElement;
@@ -257,10 +324,18 @@ export class TerminalSession {
   private readonly searchListeners = new Set<(r: TerminalSearchResult) => void>();
   private selectingSearchMatch = false;
   private searchSelection = false;
-  private readonly selectionHighlights: SelectionHighlightController;
   private readonly linkHighlights: LinkHighlightController;
   private readonly pathLinks: ModifierPathLinksController;
+  private readonly smartCommands: SmartCommandController;
+  /** Where the command being typed starts (OSC 133 B), until it runs (C). */
+  private promptEnd: PromptEnd | null = null;
+  /** The shell's `PATH`, `VIRTUAL_ENV` and `CONDA_PREFIX`, as shell integration reports them. */
+  private shellEnv: Record<string, string> = {};
   private opts: SessionOptions;
+  /** The PTY was spawned by the desktop process (an SSH session): its controls bypass remote routing. */
+  get desktopPty() {
+    return this.opts.command?.desktopPty === true || this.opts.attachDesktopPty === true;
+  }
   private snapshot: SessionSnapshot;
   private ptyId: TerminalId | null = null;
   private opened = false;
@@ -271,13 +346,21 @@ export class TerminalSession {
   /** Bounds retries when the pane has no box yet, or xterm cannot measure a cell. */
   private fitAttempts = 0;
   private disposed = false;
-  private killOnDispose = true;
+  /** What disposing does to the PTY: end it, leave it running, or release it ([`Dispose`]). */
+  private onDispose: Dispose = true;
   private disposables: IDisposable[] = [];
   private resizeObserver: ResizeObserver | null = null;
   private readonly fitter = fitScheduler(() => this.doFit());
   private readonly ptyResize = settledResize((cols, rows) => this.resizePty(cols, rows));
   /** Keystrokes typed while the PTY is still starting; sent as soon as it exists. */
   private pendingInput = "";
+  /**
+   * Input typed while a write is in flight, sent as one write when it settles: concurrent
+   * writes have no order (the web server runs each request as its own task), so a fast burst
+   * could reach the shell scrambled and run as another command (#9346).
+   */
+  private queuedWrite: { pty: TerminalId; data: string } | null = null;
+  private writing = false;
   private outputTail = "";
   private readonly outputGate = new OutputGate({
     maxFps: () => workflowSettings().terminal.maxFps as TerminalMaxFps,
@@ -334,7 +417,7 @@ export class TerminalSession {
 
     const settings = workflowSettings().terminal;
     const font = fontFor(settings);
-    this.term = new Terminal({
+    this.term = createXterm({
       ...windowsPtyOptions(),
       fontFamily: font.family,
       fontSize: font.size,
@@ -346,7 +429,6 @@ export class TerminalSession {
       cursorStyle: CURSOR[settings.cursorShape],
       cursorWidth: 2,
       cursorInactiveStyle: "outline",
-      allowProposedApi: true,
       scrollback: 10_000,
       macOptionIsMeta: settings.optionAsMeta,
       macOptionClickForcesSelection: true,
@@ -354,21 +436,31 @@ export class TerminalSession {
       drawBoldTextInBrightColors: false,
       minimumContrastRatio: MIN_CONTRAST_RATIO,
       smoothScrollDuration: 0,
-      // Same width as the IDE's scrollbars (global.css); the slider is styled there too (Terminal.module.css).
+      // Same width as the IDE's scrollbars (global.css); the slider is styled to match in xtermInput.css.
       scrollbar: { width: 10 },
       theme: readTerminalTheme(),
       linkHandler: LINK_HANDLER,
     });
     this.term.loadAddon(this.fit);
     this.term.loadAddon(this.searchAddon);
+    // Inline images (Sixel, iTerm2 and Kitty graphics), as fastfetch, chafa or imgcat print them.
+    this.term.loadAddon(new ImageAddon({ sixelSupport: true, iipSupport: true, kittySupport: true }));
     // Promote active search decorations to the top layer so xterm's DOM renderer
     // keeps activeMatchBackground above `.xterm-selection` when FindBar holds focus.
     const registerDecoration = this.term.registerDecoration.bind(this.term);
+    // xterm deletes decorations lazily from a list sorted by marker line, and the search addon disposes a
+    // decoration's marker right after the decoration: the pending entry's line turns -1, the list is no
+    // longer sorted, and the next deletion before the flush misses, so that match stays painted after
+    // the search is closed (#8547). Flush each deletion while its marker still has its line.
+    const decorations = (
+      this.term as unknown as { _core?: { _decorationService?: { _decorations?: SortedDecorations } } }
+    )._core?._decorationService?._decorations;
     this.term.registerDecoration = (options) => {
       const active = this.searchDecorations?.activeMatchBackground;
       const isActive = !!active && options.backgroundColor?.toLowerCase() === active.toLowerCase();
       const d = registerDecoration(isActive ? { ...options, layer: "top" } : options);
       if (d && isActive) d.onRender((el) => el.classList.add(ACTIVE_SEARCH_DECORATION_CLASS));
+      d?.onDispose(() => decorations?._flushCleanupDeleted?.());
       return d;
     };
     const runSearch =
@@ -379,7 +471,6 @@ export class TerminalSession {
           const found = fn(...args);
           if (found) {
             this.searchSelection = this.term.hasSelection();
-            this.selectionHighlights.clear();
           }
           return found;
         } finally {
@@ -404,18 +495,26 @@ export class TerminalSession {
       this.term.onTitleChange((title) => this.update({ appTitle: title.trim() || null })),
       // OSC 7: `file://host/path` — shells report their cwd so relative links resolve correctly.
       this.term.parser.registerOscHandler(7, (data) => {
-        try {
-          const url = new URL(data);
-          if (url.protocol === "file:") this.update({ cwd: decodeURIComponent(url.pathname) });
-        } catch {
-          /* ignore malformed */
-        }
+        const cwd = osc7Directory(data);
+        if (cwd) this.update({ cwd });
         return true;
       }),
       // OSC 133 (shell integration): C = a command starts, D;<status> = it
       // finished (plain D carries no status; both are accepted).
       this.term.parser.registerOscHandler(133, (data) => {
-        if (data === "C") {
+        if (data.startsWith(ENV_MARK)) {
+          const assignment = data.slice(ENV_MARK.length);
+          const eq = assignment.indexOf("=");
+          const name = assignment.slice(0, eq);
+          if (eq > 0 && REPORTED_ENV.has(name)) {
+            const { [name]: _, ...rest } = this.shellEnv;
+            const value = assignment.slice(eq + 1);
+            this.shellEnv = value ? { ...rest, [name]: value } : rest;
+          }
+        } else if (data === "B") {
+          this.setPromptEnd(this.term.registerMarker(0));
+        } else if (data === "C") {
+          this.setPromptEnd(undefined);
           this.commandStartedAt = Date.now();
           this.commandInterrupted = false;
           // A new command in the tab: the previous completion has been seen, and
@@ -439,6 +538,16 @@ export class TerminalSession {
               interrupted,
             });
           }
+        }
+        return true;
+      }),
+      // OSC 52: a program sets the clipboard (writes only; see osc52.ts).
+      this.term.parser.registerOscHandler(52, (data) => {
+        if (!workflowSettings().terminal.osc52Clipboard) return true;
+        const text = osc52Text(data);
+        if (text !== null) {
+          noteCopySource(text, { kind: "terminal", title: this.snapshot.appTitle ?? this.snapshot.title });
+          void writeClipboardText(text).catch(() => undefined);
         }
         return true;
       }),
@@ -474,15 +583,19 @@ export class TerminalSession {
         return modes.length > 0 && modes.every((m) => MOUSE_MODES.has(m));
       }),
     );
-    this.selectionHighlights = installSelectionHighlights(this.term, {
-      isSearchSelection: () => this.searchSelection,
-    });
     this.linkHighlights = installLinkHighlights(this.term, readLinkColor);
     this.pathLinks = installModifierPathLinks(this.term, this.host, {
       cwd: () => this.snapshot.cwd,
       color: readLinkColor,
     });
-    this.disposables.push(this.selectionHighlights, this.linkHighlights, this.pathLinks);
+    this.smartCommands = installSmartCommands(
+      this.term,
+      () => (this.snapshot.commandRunning ? null : this.promptEnd),
+      () => this.commandContext(),
+    );
+    this.disposables.push(this.linkHighlights, this.pathLinks, this.smartCommands, {
+      dispose: () => this.setPromptEnd(undefined),
+    });
     this.disposables.push(
       { dispose: installTerminalPaste(this.host, (text) => this.paste(text), this.clipboardTarget) },
       { dispose: installTerminalDrop(this.host, (text) => this.paste(text), this.clipboardTarget) },
@@ -508,20 +621,18 @@ export class TerminalSession {
   };
 
   private clipboardTarget = () => {
-    const remote = useRemote.getState().session;
+    const remote = commandSession();
     const id = this.ptyId;
     if (id === null || this.disposed) return null;
     const generation = this.generation;
     return {
       id,
-      supported: !remote || remote.commands.includes("term_store_image"),
+      desktopPty: this.desktopPty,
+      supported: this.desktopPty || !remote || remote.commands.includes("term_store_image"),
       remote: !!remote,
       shell: this.snapshot.title,
       current: () =>
-        !this.disposed &&
-        this.ptyId === id &&
-        this.generation === generation &&
-        useRemote.getState().session === remote,
+        !this.disposed && this.ptyId === id && this.generation === generation && commandSession() === remote,
     };
   };
 
@@ -552,9 +663,9 @@ export class TerminalSession {
     o.cursorStyle = CURSOR[t.cursorShape];
     o.cursorBlink = t.cursorBlink;
     o.macOptionIsMeta = t.optionAsMeta;
-    this.selectionHighlights.refresh();
     this.linkHighlights.refresh();
     this.pathLinks.refresh();
+    this.smartCommands.refresh();
     this.scheduleFit();
   }
 
@@ -590,6 +701,11 @@ export class TerminalSession {
 
   get hasSelection(): boolean {
     return this.term.hasSelection();
+  }
+
+  /** The program running asked for mouse events. */
+  get tracksMouse(): boolean {
+    return this.term.modes.mouseTrackingMode !== "none";
   }
 
   get isSearchSelection(): boolean {
@@ -647,19 +763,12 @@ export class TerminalSession {
   }
 
   private linksAt(y: number): ILink[] | undefined {
-    const line = this.term.buffer.active.getLine(y - 1);
-    if (!line) return undefined;
-    const text = line.translateToString(true);
-    const found = findTerminalLinks(text);
-    if (found.length === 0) return undefined;
-    return found.map((l) =>
-      xtermLink(this.term, line, y, l, (event) => {
-        // Plain click opens; a click that ends a drag-selection never reaches here.
-        event.preventDefault();
-        if (l.kind === "url") void openExternal(l.url);
-        else void openFileLink(l, this.snapshot.cwd);
-      }),
-    );
+    // Plain click opens; a click that ends a drag-selection never reaches here.
+    return xtermLinksAt(this.term, y, (l, event) => {
+      event.preventDefault();
+      if (l.kind === "url") void openExternal(l.url);
+      else void openFileLink(l, this.snapshot.cwd);
+    });
   }
 
   /** Moves the host into `container` and fits / starts once the pane has a size. */
@@ -824,7 +933,9 @@ export class TerminalSession {
     if (this.disposed || this.ptyId === null) return;
     if (this.lastSize.cols === cols && this.lastSize.rows === rows) return;
     this.lastSize = { cols, rows };
-    void commands.termResize(this.ptyId, cols, rows);
+    void (this.desktopPty
+      ? callDesktop("term_resize", { id: this.ptyId, cols, rows }).catch(() => {})
+      : commands.termResize(this.ptyId, cols, rows));
   }
 
   /** Spawns the PTY with the current size. */
@@ -840,6 +951,7 @@ export class TerminalSession {
       exitCode: null,
       appTitle: null,
       commandRunning: !!custom && !custom.shell,
+      ssh: custom?.ssh,
       progress: null,
     });
     if (!isTauri()) {
@@ -860,9 +972,16 @@ export class TerminalSession {
       try {
         const attachCols = this.opened ? cols : 0;
         const attachRows = this.opened ? rows : 0;
-        const attached = await call(commands.termAttach(attachId, attachCols, attachRows, channel));
+        const attached = this.desktopPty
+          ? await callDesktop<TerminalAttach>("term_attach", {
+              id: attachId,
+              cols: attachCols,
+              rows: attachRows,
+              onOutput: channel,
+            })
+          : await call(commands.termAttach(attachId, attachCols, attachRows, channel));
         if (this.disposed || generation !== this.generation) {
-          if (this.disposed && this.killOnDispose && !this.opts.command?.onExit) void commands.termKill(attachId);
+          if (this.disposed && !this.opts.command?.onExit) endPty(attachId, this.onDispose, this.desktopPty);
           return;
         }
         this.ptyId = attached.session.id;
@@ -873,6 +992,8 @@ export class TerminalSession {
           title: attached.session.title || "Local",
           cwd: attached.session.cwd || this.snapshot.cwd,
           appTitle: attached.session.appTitle ?? this.snapshot.appTitle,
+          // SSH tabs are the desktop PTYs a remote project can reattach.
+          ssh: this.opts.attachDesktopPty,
           commandRunning: attached.session.commandRunning,
         });
         if (this.opened && (attachCols === 0 || this.term.cols !== attachCols || this.term.rows !== attachRows)) {
@@ -888,6 +1009,8 @@ export class TerminalSession {
         }
       }
     }
+    // A fresh shell after a stale attachment or a restart belongs to the project.
+    this.opts.attachDesktopPty = false;
     try {
       const t = workflowSettings().terminal;
       const [shellPath, ...shellArgs] = parseShellCommand(t.shellPath, hostOs() === "windows");
@@ -912,7 +1035,8 @@ export class TerminalSession {
             ),
           );
       if (this.disposed || generation !== this.generation) {
-        if (!this.disposed || this.killOnDispose) void commands.termKill(info.id);
+        if (!this.disposed) endPty(info.id, true, this.desktopPty);
+        else endPty(info.id, this.onDispose, this.desktopPty);
         return;
       }
       this.ptyId = info.id;
@@ -948,6 +1072,7 @@ export class TerminalSession {
     const custom = this.opts.command;
     if (custom && !custom.shell) return true;
     try {
+      if (this.desktopPty) return await callDesktop<boolean>("term_is_busy", { id: this.ptyId });
       return await call(commands.termIsBusy(this.ptyId));
     } catch {
       return false;
@@ -955,8 +1080,22 @@ export class TerminalSession {
   }
 
   /** Called when the backend reports the PTY exited. */
-  exited(code: number | null) {
+  async exited(code: number | null) {
     if (this.disposed) return;
+    // Desktop and server exit events share one untagged id space. A sibling may
+    // even have been removed from the tab strip before its exit arrives.
+    const id = this.ptyId;
+    const remote = useRemote.getState().session;
+    if (id !== null && remote?.commands.includes("term_list")) {
+      try {
+        const live = this.desktopPty
+          ? await callDesktop<TerminalSessionInfo[]>("term_list", {})
+          : await commands.termList();
+        if (this.disposed || this.ptyId !== id || live.some((pty) => pty.id === id)) return;
+      } catch {
+        return;
+      }
+    }
     this.ptyId = null;
     this.opts.command?.onExit?.(code, false);
     this.pendingInput = "";
@@ -1003,13 +1142,30 @@ export class TerminalSession {
     // Ctrl-C stops the running command: its D mark must not count as a completion (#3712).
     if (this.snapshot.commandRunning && data.includes("\x03")) this.commandInterrupted = true;
     this.activity.input(Date.now());
-    void call(commands.termWrite(this.ptyId, data)).catch((error) => {
-      notifications().notify({
-        level: "error",
-        title: tx("Cannot write to terminal"),
-        body: error instanceof Error ? tx(error.message) : String(error),
+    this.write(this.ptyId, data);
+  }
+
+  /** One write at a time, in typing order; input for a PTY that has since gone is dropped. */
+  private write(pty: TerminalId, data: string) {
+    if (this.writing) {
+      this.queuedWrite = this.queuedWrite?.pty === pty ? { pty, data: this.queuedWrite.data + data } : { pty, data };
+      return;
+    }
+    this.writing = true;
+    void (this.desktopPty ? callDesktop("term_write", { id: pty, data }) : call(commands.termWrite(pty, data)))
+      .catch((error) => {
+        notifications().notify({
+          level: "error",
+          title: tx("Cannot write to terminal"),
+          body: error instanceof Error ? tx(error.message) : String(error),
+        });
+      })
+      .finally(() => {
+        this.writing = false;
+        const next = this.queuedWrite;
+        this.queuedWrite = null;
+        if (next && next.pty === this.ptyId) this.write(next.pty, next.data);
       });
-    });
   }
 
   /** Sends keystrokes buffered while the PTY was starting. */
@@ -1060,7 +1216,68 @@ export class TerminalSession {
   }
 
   clear() {
+    // xterm keeps the cursor's row: a prompt there keeps its typed command.
+    const buf = this.term.buffer.active;
+    const prompt = this.promptEnd?.marker.line === buf.baseY + buf.cursorY ? this.promptEnd : null;
     this.term.clear();
+    if (prompt) this.setPromptEnd(this.term.registerMarker(0), prompt.x);
+  }
+
+  private setPromptEnd(marker: IMarker | undefined, x = this.term.buffer.active.cursorX) {
+    this.promptEnd?.marker.dispose();
+    this.promptEnd = marker ? { marker, x } : null;
+    this.smartCommands.refresh();
+  }
+
+  private commandContext(): TerminalCommandContext {
+    return { cwd: this.snapshot.cwd, env: this.shellEnv };
+  }
+
+  /** The command typed at the prompt when the IDE recognises it (Run Highlighted Command). */
+  private recognisedCommand(): { prompt: PromptEnd; text: string } | null {
+    const prompt = this.snapshot.commandRunning ? null : this.promptEnd;
+    const typed = smartCommandsEnabled() && prompt ? typedCommand(this.term, prompt) : null;
+    return prompt && typed && recognised(typed.text, this.commandContext()) ? { prompt, text: typed.text } : null;
+  }
+
+  /** A command the IDE recognises is typed at the prompt. */
+  get hasRecognisedCommand(): boolean {
+    return !!this.recognisedCommand();
+  }
+
+  /**
+   * Run Highlighted Command: runs the recognised command typed at the prompt with the IDE once the
+   * shell has emptied its line; false (nothing sent) when no such command is typed.
+   */
+  async runTypedCommand(): Promise<boolean> {
+    const found = this.recognisedCommand();
+    if (!found) return false;
+    const context = this.commandContext();
+    this.send(CLEAR_LINE_KEY);
+    // A line the shell kept would run again on the next Enter: then nothing runs here.
+    if (!(await this.lineCleared(found.prompt))) {
+      notifications().notify({
+        level: "warning",
+        title: tx("Cannot run the command using the IDE"),
+        body: tx("The shell did not clear its command line."),
+      });
+      return true;
+    }
+    if (!(await runRecognised(found.text, context))) this.send(found.text);
+    return true;
+  }
+
+  /** Waits for the shell to redraw its prompt without the typed command (up to 1.5 s). */
+  private lineCleared(prompt: PromptEnd): Promise<boolean> {
+    const deadline = Date.now() + 1500;
+    return new Promise((resolve) => {
+      const timer = setInterval(() => {
+        const cleared = !this.disposed && !typedCommand(this.term, this.promptEnd ?? prompt);
+        if (!cleared && !this.disposed && Date.now() < deadline) return;
+        clearInterval(timer);
+        resolve(cleared);
+      }, 25);
+    });
   }
 
   /** Asks xterm to take the caret. Remembered when the textarea does not exist yet. */
@@ -1097,7 +1314,6 @@ export class TerminalSession {
       this.clearSearch();
       return false;
     }
-    this.selectionHighlights.clear();
     this.searchDecorations ??= readSearchDecorations();
     const options: ISearchOptions = {
       ...opts,
@@ -1119,7 +1335,6 @@ export class TerminalSession {
     this.searchAddon.clearDecorations();
     this.term.clearSelection();
     this.searchSelection = false;
-    this.selectionHighlights.clear();
     for (const l of this.searchListeners) l({ index: -1, count: 0 });
   }
 
@@ -1128,10 +1343,12 @@ export class TerminalSession {
     return () => this.searchListeners.delete(listener);
   }
 
-  dispose(kill = true) {
+  dispose(kill: Dispose = true) {
     if (this.disposed) return;
     this.disposed = true;
-    this.killOnDispose = kill;
+    // Only the server keeps its PTYs when leaving a remote project.
+    if (this.desktopPty && !kill) kill = "release";
+    this.onDispose = kill;
     if (kill && (this.snapshot.status === "running" || this.snapshot.status === "starting"))
       this.opts.command?.onExit?.(null, true);
     this.fitter.cancel();
@@ -1143,7 +1360,7 @@ export class TerminalSession {
     this.host.removeEventListener("mousedown", this.onMiddleClick);
     this.host.removeEventListener("wheel", this.onWheelZoom, { capture: true });
     // A session with an owner (`onExit`) is ended by that owner.
-    if (kill && this.ptyId !== null && !this.opts.command?.onExit) void commands.termKill(this.ptyId);
+    if (this.ptyId !== null && !this.opts.command?.onExit) endPty(this.ptyId, kill, this.desktopPty);
     this.ptyId = null;
     this.disposables.forEach((d) => d.dispose());
     this.term.dispose();

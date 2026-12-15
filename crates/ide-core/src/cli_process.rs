@@ -6,7 +6,7 @@
 //! They get [`KILL_GRACE`] to exit on `SIGTERM` and clean up (git removes its lock files)
 //! before `SIGKILL`.
 
-use crate::process::{own_group, prepare, terminate_tree};
+use crate::process::{own_group, prepare_tool, terminate_tree};
 use crate::{CancellationToken, IdeError, IdeResult};
 use std::borrow::Cow;
 use std::io::{Read, Write};
@@ -91,9 +91,14 @@ impl CliTool {
     }
 
     /// Pipes stdout and stderr, closes stdin and starts the child in its own process group.
-    fn configure(cmd: &mut Command) {
+    fn configure(cmd: &mut Command, cancel: Option<&CancellationToken>) -> IdeResult<()> {
+        prepare_tool(cmd, cancel);
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(IdeError::cancelled());
+        }
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        prepare(own_group(cmd));
+        own_group(cmd);
+        Ok(())
     }
 
     /// Runs `cmd` to completion. Fails when it outlives `timeout` or `cancel` fires;
@@ -110,7 +115,7 @@ impl CliTool {
         timeout: Duration,
         cancel: Option<&CancellationToken>,
     ) -> IdeResult<Output> {
-        Self::configure(&mut cmd);
+        Self::configure(&mut cmd, cancel)?;
         if input.is_some() {
             cmd.stdin(Stdio::piped());
         }
@@ -175,7 +180,7 @@ impl CliTool {
                 Poll::Finished => break,
             }
         }
-        Ok((lines.finish(cancel)?, stderr_tail))
+        Ok((lines.finish(cancel)?.success(), stderr_tail))
     }
 
     /// Starts `cmd` with a reader thread per pipe, for a caller that drives the loop itself
@@ -184,7 +189,7 @@ impl CliTool {
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
         }
-        Self::configure(&mut cmd);
+        Self::configure(&mut cmd, Some(cancel))?;
         let mut child = self.spawn(&mut cmd)?;
         let (tx, rx) = mpsc::channel::<Event>();
         let mut open = 0;
@@ -301,9 +306,9 @@ impl Lines {
         }
     }
 
-    /// Waits for the child to exit and returns whether it did so successfully. Fails, after
-    /// killing it, when `cancel` fires first.
-    pub fn finish(mut self, cancel: &CancellationToken) -> IdeResult<bool> {
+    /// Waits for the child to exit and returns how it exited. Fails, after killing it, when
+    /// `cancel` fires first.
+    pub fn finish(mut self, cancel: &CancellationToken) -> IdeResult<std::process::ExitStatus> {
         let status = loop {
             if let Some(status) = self.child.try_wait()? {
                 break status;
@@ -314,6 +319,6 @@ impl Lines {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        Ok(status.success())
+        Ok(status)
     }
 }

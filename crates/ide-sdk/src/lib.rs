@@ -12,6 +12,7 @@ mod astro;
 pub mod container_python;
 mod css_modules;
 mod discover;
+pub mod dotnet;
 mod exec;
 pub mod flutter;
 pub mod go;
@@ -19,17 +20,20 @@ pub mod godot;
 pub mod java;
 pub mod jdtls;
 pub mod jdtls_workspaces;
+pub mod json_schemas;
 pub mod libraries;
 pub mod locate;
 pub mod lombok;
 pub mod maven_profiles;
 mod mdx;
+pub mod msvc;
 mod npm;
 mod path_aliases;
 pub mod php;
 pub mod pinned;
 pub mod python;
 pub mod ruby;
+mod styled;
 mod tsconfig_plugins;
 mod vue;
 mod zig;
@@ -38,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::{Path, PathBuf};
 
-pub use discover::{detect, jdk_sdk, python_interpreter_sdk};
+pub use discover::{detect, detect_node, jdk_sdk, node_version, python_interpreter_sdk};
 
 /// What [`detect`] looks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -64,6 +68,8 @@ pub enum SdkKind {
     Dotnet,
     /// Flutter SDK roots.
     Flutter,
+    /// `Xcode.app` bundles.
+    Xcode,
 }
 
 /// One installed interpreter / toolchain.

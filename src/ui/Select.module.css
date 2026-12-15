@@ -93,6 +93,13 @@
   overflow: hidden;
   visibility: hidden;
 }
+.fontProbe {
+  position: absolute;
+  width: max-content;
+}
+.fontProbe::before {
+  content: "Mm测";
+}
 /* Mirrors a List row: inset, padding and gap. */
 .sizerRow {
   display: flex;
@@ -105,6 +112,10 @@
 .sizerDetail {
   max-width: 240px;
   overflow: hidden;
+}
+/* Unlike flexing row labels, the intrinsic measurement does not depend on the detail length. */
+.sizerLabel {
+  flex: none;
 }
 .optionLabel {
   flex: 1 1 auto;
@@ -128,6 +139,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg-muted);
+}
+/* Reserve the same space for each label; cap long labels on narrow popups. */
+.alignedLabel {
+  flex: 0 0 min(var(--select-label-width, 0px), 70%);
+}
+.alignedDetail {
+  flex: 1 1 0;
 }
 .disabled {
   color: var(--fg-faint);

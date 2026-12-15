@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import type { ProjectInfo, WorkbenchEvent } from "@/bindings";
+import type { PluginEditor, ProjectInfo, WorkbenchEvent } from "@/bindings";
 import { _emitEditorEvent, _setActiveEditor, type TextEditorHandle } from "@/editor/api";
+import { commands } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import { createMemoryPluginsBackend, setPluginsBackend } from "../backend";
-import { startRuntimeUi } from "../runtimeUi";
+import { createMemoryPluginsBackend, setPluginsBackend, tauriPluginsBackend } from "../backend";
+import { providePluginEditorContext } from "../editorContext";
+import { refreshEventKinds, startRuntimeUi } from "../runtimeUi";
+import { notifyJavaClassesRedefined, notifyProjectViewExpanded } from "@/workbench/contributions";
 
 const project: ProjectInfo = { root: "/work", name: "work", trusted: true, isGit: false, settings: {} };
 let received: WorkbenchEvent[];
@@ -37,7 +40,7 @@ beforeEach(async () => {
   activate(a);
   setPluginsBackend({
     ...createMemoryPluginsBackend(),
-    eventKinds: async () => ["caret-moved", "file-closed", "file-saved"],
+    eventKinds: async () => ["caret-moved", "file-closed", "file-saved", "input-mode-changed"],
     postEvents: async (events) => {
       received.push(...events);
     },
@@ -63,6 +66,44 @@ describe("runtime UI caret event lifetime", () => {
     _emitEditorEvent({ type: "docClosed", doc: 1, path: "/work/a.ts" });
     await vi.advanceTimersByTimeAsync(1000);
     expect(received).toEqual([{ kind: "fileClosed", value: "/work/a.ts" }]);
+  });
+});
+
+it("posts Vim mode transitions immediately and in order without a later duplicate", async () => {
+  const path = "/work/a.ts";
+  _emitEditorEvent({ type: "docSaved", doc: 1, path });
+  expect(received).toEqual([]);
+  for (const mode of ["normal", "insert"]) {
+    _emitEditorEvent({ type: "inputModeChanged", path, mode, sub: null });
+  }
+  expect(received).toEqual([
+    { kind: "fileSaved", value: path },
+    { kind: "inputModeChanged", value: { path, mode: "normal", sub: null } },
+    { kind: "inputModeChanged", value: { path, mode: "insert", sub: null } },
+  ]);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(received).toHaveLength(3);
+});
+
+describe("project tree expansion events", () => {
+  it("are posted with the folder at once, together with the events already queued", async () => {
+    setPluginsBackend({
+      ...createMemoryPluginsBackend(),
+      eventKinds: async () => ["file-saved", "project-tree-expanded"],
+      postEvents: async (events) => {
+        received.push(...events);
+      },
+    });
+    refreshEventKinds();
+    await vi.advanceTimersByTimeAsync(0);
+    _emitEditorEvent({ type: "docSaved", doc: 1, path: "/work/a.ts" });
+    notifyProjectViewExpanded(["/work/src"]);
+    expect(received).toEqual([
+      { kind: "fileSaved", value: "/work/a.ts" },
+      { kind: "projectTreeExpanded", value: ["/work/src"] },
+    ]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(received).toHaveLength(2);
   });
 });
 
@@ -301,4 +342,67 @@ it("invalidates a matching document-close event independently of an active-edito
   _emitEditorEvent({ type: "docClosed", doc: 1, path: "/work/a.ts" });
   await vi.advanceTimersByTimeAsync(1000);
   expect(received).toEqual([{ kind: "fileClosed", value: "/work/a.ts" }]);
+});
+
+describe("tauriPluginsBackend window event ordering", () => {
+  it("serializes async focus and event IPC calls while snapshotting editor state at call time", async () => {
+    const calls: string[] = [];
+    let currentEditor: PluginEditor | null = { path: "/work/a.ts", language: "typescript", selections: [] };
+    const disposeContext = providePluginEditorContext(() => currentEditor);
+    let releaseFirst = () => {};
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const setActiveSpy = vi.spyOn(commands, "pluginSetActiveFile").mockImplementation(async (path, snap) => {
+      calls.push(`active:start:${path}:${snap?.path ?? "none"}`);
+      await firstGate;
+      calls.push(`active:done:${path}`);
+    });
+    const postSpy = vi.spyOn(commands, "pluginPostEvents").mockImplementation(async (events, snap) => {
+      calls.push(`post:${events.map((e) => e.kind).join(",")}:${snap?.path ?? "none"}`);
+    });
+
+    try {
+      const p1 = tauriPluginsBackend.setActiveFile("/work/a.ts");
+      const p2 = tauriPluginsBackend.postEvents([{ kind: "fileSaved", value: "/work/a.ts" }]);
+      // Mutate the active editor while p1 is still in flight; p2 must keep /work/a.ts.
+      currentEditor = { path: "/work/b.ts", language: "typescript", selections: [] };
+      await Promise.resolve();
+      expect(calls).toEqual(["active:start:/work/a.ts:/work/a.ts"]);
+
+      releaseFirst();
+      await Promise.all([p1, p2]);
+      expect(calls).toEqual([
+        "active:start:/work/a.ts:/work/a.ts",
+        "active:done:/work/a.ts",
+        "post:fileSaved:/work/a.ts",
+      ]);
+    } finally {
+      disposeContext();
+      setActiveSpy.mockRestore();
+      postSpy.mockRestore();
+    }
+  });
+});
+
+describe("java-classes-redefined events", () => {
+  it("post a session's HotSwap reload only to plugins that subscribed to it", async () => {
+    const reload = { session: "1", config: "orders", classes: ["com.x.A"], error: null };
+    notifyJavaClassesRedefined(reload);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(received).toEqual([]);
+
+    setPluginsBackend({
+      ...createMemoryPluginsBackend(),
+      eventKinds: async () => ["java-classes-redefined"],
+      postEvents: async (events) => {
+        received.push(...events);
+      },
+    });
+    refreshEventKinds();
+    await vi.advanceTimersByTimeAsync(0);
+    notifyJavaClassesRedefined(reload);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(received).toEqual([{ kind: "javaClassesRedefined", value: reload }]);
+  });
 });

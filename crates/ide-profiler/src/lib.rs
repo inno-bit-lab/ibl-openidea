@@ -7,12 +7,15 @@
 //! | runtime | profiler | output |
 //! |---|---|---|
 //! | Node.js (scripts, npm scripts) | `node --cpu-prof` (via `NODE_OPTIONS`) | `.cpuprofile` JSON |
-//! | Python | `python -m cProfile -o …`, or `py-spy record --format raw` | pstats, or collapsed stacks |
+//! | Python | yappi or cProfile (`python_profile.py`), or `py-spy record --format raw` | pstats, or collapsed stacks |
+//! | Python allocations (macOS/Linux) | memray (`python_profile.py`), then `memray transform csv` | CSV |
 //! | JVM applications | async-profiler agent (`JAVA_TOOL_OPTIONS`) | collapsed stacks |
+//! | .NET projects | `dotnet-trace collect --format Speedscope` | speedscope JSON |
 //! | native / `cargo run` (Linux) | `perf record -g`, then `perf script` | perf script text |
 //!
 //! Saved snapshots open too: V8 `.cpuprofile` files and cProfile / profile `pstats` files.
 
+pub mod dotnet_diag;
 mod formats;
 mod jvm;
 mod live;
@@ -21,7 +24,7 @@ mod pstats;
 mod tree;
 
 pub use live::gc_before_stop;
-pub use plan::prepare;
+pub use plan::{DOTNET_TRACE_MIN, dotnet_trace_supported, prepare};
 
 use ide_core::{IdeError, IdeResult, IpcPath};
 use ide_run::RunConfig;
@@ -112,7 +115,7 @@ pub struct CallEdge {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
-    /// `node --cpu-prof`, `py-spy`, `async-profiler`, `perf`.
+    /// `node --cpu-prof`, `yappi`, `cProfile`, `py-spy`, `async-profiler`, `perf`.
     pub profiler: String,
     /// `ms` (time-weighted), `samples` (sample or live-object counts) or `bytes` (allocated).
     pub unit: String,
@@ -126,6 +129,18 @@ pub struct Profile {
     /// Exact caller → callee totals of a call-graph profile; its call tree is then rebuilt
     /// from them, so below the first level it is an estimate. Empty for sampled profiles.
     pub calls: Vec<CallEdge>,
+    /// The threads of a yappi run, busiest first; empty when the profiler does not tell them apart.
+    pub threads: Vec<ProfileThread>,
+}
+
+/// A thread of a yappi run. Its own profile is `collect`ed with the spec's `thread` set to `id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileThread {
+    pub id: u32,
+    pub name: String,
+    /// Seconds the thread ran (wall clock).
+    pub total: f64,
 }
 
 /// Where a prepared run's profile will be, and how to read it.
@@ -140,10 +155,22 @@ pub enum ProfileSpec {
     /// DevTools, CI) or a `pstats` file (cProfile, profile, yappi), told apart by content.
     /// Relative source files of a `pstats` file resolve against `root`, then its directory.
     SnapshotFile { path: IpcPath, root: Option<IpcPath> },
+    /// What `python_profile.py` wrote in `dir` for a profiled Python run: `profile.pstats`.
+    /// Relative source files resolve against `root`. `thread`: a yappi run's thread to show
+    /// (`Profile::threads`), else all threads merged.
+    PythonRun { profiler: String, dir: IpcPath, root: IpcPath, thread: Option<u32> },
+    /// The `memray.bin` capture `python_profile.py` wrote in `dir`, read with
+    /// `<python> -m memray transform csv`: what was allocated at the memory peak.
+    /// Relative source files resolve against `root`, where the command runs.
+    Memray { python: Vec<String>, dir: IpcPath, root: IpcPath, env: BTreeMap<String, String> },
     /// Collapsed-stack files with extension `ext` in `dir`; relative frame files resolve
     /// against `base`. `jvm_root`: map JVM class frames to sources below it. For the
     /// allocation modes the last frame of a JVM stack is the allocated type.
     Folded { profiler: String, dir: IpcPath, ext: String, base: IpcPath, jvm_root: Option<IpcPath>, mode: ProfileMode },
+    /// The speedscope JSON `dotnet-trace` wrote: CPU samples of every thread. When the tracer
+    /// was ended before it converted (Stop on Windows ends the process tree at once), `tracer`
+    /// converts the `.nettrace` beside `file` first.
+    Speedscope { file: IpcPath, tracer: Option<String> },
     /// `perf script -i <data>` output.
     Perf { perf: String, data: IpcPath, cwd: IpcPath, env: BTreeMap<String, String> },
 }
@@ -171,6 +198,35 @@ fn files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
         .unwrap_or_default();
     out.sort();
     out
+}
+
+/// The threads `python_profile.py` listed in `threads.json` (yappi runs), busiest first.
+fn threads(dir: &Path) -> Vec<ProfileThread> {
+    let Ok(text) = std::fs::read_to_string(dir.join("threads.json")) else { return Vec::new() };
+    let mut threads: Vec<ProfileThread> = serde_json::from_str(&text).unwrap_or_default();
+    threads.retain(|t| dir.join(format!("thread-{}.pstats", t.id)).is_file());
+    threads.sort_by(|a, b| b.total.total_cmp(&a.total).then(a.id.cmp(&b.id)));
+    threads
+}
+
+/// Converts `<name>.nettrace` into `speedscope` (`<name>.speedscope.json`) with `dotnet-trace convert`.
+/// Without a `.nettrace` there is nothing to convert, and `collect` reports the missing trace.
+fn convert_nettrace(tracer: &str, speedscope: &Path) -> IdeResult<()> {
+    let Some(stem) = speedscope.to_str().and_then(|p| p.strip_suffix(".speedscope.json")) else { return Ok(()) };
+    let nettrace = PathBuf::from(format!("{stem}.nettrace"));
+    if !nettrace.is_file() {
+        return Ok(());
+    }
+    let out = ide_core::process::prepare(&mut Command::new(tracer))
+        .args(["convert", "--format", "Speedscope"])
+        .arg(&nettrace)
+        .output()
+        .map_err(|e| IdeError::unavailable(format!("Cannot run {tracer} to convert the trace: {e}")))?;
+    if !speedscope.is_file() {
+        let detail = String::from_utf8_lossy(if out.stderr.is_empty() { &out.stdout } else { &out.stderr });
+        return Err(IdeError::internal(format!("dotnet-trace could not convert the trace: {}", detail.trim())));
+    }
+    Ok(())
 }
 
 fn nothing_recorded(what: &str) -> IdeError {
@@ -207,11 +263,7 @@ pub fn collect(spec: &ProfileSpec) -> IdeResult<Profile> {
             let path: &Path = path.as_ref();
             let name =
                 path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-            let bytes = std::fs::read(path).map_err(|e| match e.kind() {
-                // A profiled run that was killed (a second Stop) or left through `os._exit`.
-                std::io::ErrorKind::NotFound => nothing_recorded(&format!("{name} was not written")),
-                _ => IdeError::invalid(format!("Cannot read {name}: {e}")),
-            })?;
+            let bytes = std::fs::read(path).map_err(|e| IdeError::invalid(format!("Cannot read {name}: {e}")))?;
             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             // The content decides (`node --cpu-prof-name=cpu.prof` writes JSON); the extension only
             // names what a file that is neither failed to be.
@@ -240,6 +292,60 @@ pub fn collect(spec: &ProfileSpec) -> IdeResult<Profile> {
             }
             Ok(profile)
         }
+        ProfileSpec::PythonRun { profiler, dir, root, thread } => {
+            let file = thread.map_or_else(|| "profile.pstats".to_owned(), |t| format!("thread-{t}.pstats"));
+            let bytes = std::fs::read(Path::new(dir.as_ref()).join(file)).map_err(|e| match e.kind() {
+                // A run that was killed (a second Stop) or left through `os._exit`.
+                std::io::ErrorKind::NotFound => nothing_recorded(&format!("{profiler} wrote no profile")),
+                _ => IdeError::invalid(format!("Cannot read the {profiler} profile: {e}")),
+            })?;
+            let bases: [&Path; 2] = [root.as_ref(), dir.as_ref()];
+            let mut profile = pstats::read(&bytes, &bases, profiler)
+                .map_err(|e| IdeError::invalid(format!("Cannot read the {profiler} profile: {e}")))?;
+            profile.threads = threads(dir.as_ref());
+            if profile.methods.is_empty() {
+                return Err(nothing_recorded(&format!("{profiler} recorded no calls")));
+            }
+            Ok(profile)
+        }
+        ProfileSpec::Memray { python, dir, root, env } => {
+            let dir: &Path = dir.as_ref();
+            let data = dir.join("memray.bin");
+            if !data.is_file() {
+                return Err(nothing_recorded("memray wrote no data"));
+            }
+            let (program, interpreter_args) =
+                python.split_first().ok_or_else(|| IdeError::invalid("No Python interpreter."))?;
+            let csv = dir.join("memray.csv");
+            let out = ide_core::process::prepare_tool(Command::new(program).current_dir(root).envs(env), None)
+                .args(interpreter_args)
+                // `-m memray` would put the project folder first on `sys.path`.
+                .args(["-E", "-c"])
+                .arg(format!(
+                    "{}import runpy; runpy.run_module('memray', run_name='__main__', alter_sys=True)",
+                    plan::WITHOUT_CWD
+                ))
+                .args(["transform", "csv", "-f", "-o"])
+                .args([&csv, &data])
+                .output()
+                .map_err(|e| IdeError::unavailable(format!("cannot run {program}: {e}")))?;
+            if !out.status.success() {
+                return Err(IdeError::internal(format!(
+                    "memray transform failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            let text = String::from_utf8_lossy(&std::fs::read(&csv)?).into_owned();
+            formats::add_memray_csv(&mut b, &text, root.as_ref(), &dir.join("python_profile.py"))
+                .map_err(|e| IdeError::invalid(format!("Cannot read the memray report: {e}")))?;
+            // Both can be large and are read once; a program that allocated nothing is an empty snapshot.
+            for file in [&data, &csv] {
+                if let Err(e) = std::fs::remove_file(file) {
+                    tracing::debug!("{}: {e}", file.display());
+                }
+            }
+            Ok(b.finish("memray", "bytes", ProfileMode::Allocations))
+        }
         ProfileSpec::Folded { profiler, dir, ext, base, jvm_root, mode } => {
             for f in files_with_ext(dir, ext) {
                 formats::add_folded(&mut b, &std::fs::read_to_string(&f)?, base, *mode != ProfileMode::Cpu);
@@ -257,6 +363,23 @@ pub fn collect(spec: &ProfileSpec) -> IdeResult<Profile> {
                 jvm::resolve_sources(&mut profile, root);
             }
             Ok(profile)
+        }
+        ProfileSpec::Speedscope { file, tracer } => {
+            if let Some(tracer) = tracer
+                && !file.is_file()
+            {
+                convert_nettrace(tracer, file)?;
+            }
+            let text = std::fs::read_to_string(file).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => nothing_recorded("dotnet-trace wrote no trace"),
+                _ => IdeError::invalid(format!("Cannot read the dotnet-trace profile: {e}")),
+            })?;
+            formats::add_speedscope(&mut b, &text)
+                .map_err(|e| IdeError::invalid(format!("Cannot read the dotnet-trace profile: {e}")))?;
+            if b.is_empty() {
+                return Err(nothing_recorded("dotnet-trace recorded no CPU samples"));
+            }
+            Ok(b.finish("dotnet-trace", "ms", ProfileMode::Cpu))
         }
         ProfileSpec::Perf { perf, data, cwd, env } => {
             if !data.is_file() {
@@ -359,7 +482,7 @@ mod tests {
         }
         let missing =
             collect(&ProfileSpec::SnapshotFile { path: dir.path().join("gone.cpuprofile").into(), root: None });
-        assert_eq!(missing.unwrap_err().message, "The run produced no profile (gone.cpuprofile was not written).");
+        assert!(missing.unwrap_err().message.starts_with("Cannot read gone.cpuprofile"));
     }
 
     #[test]
@@ -395,5 +518,80 @@ mod tests {
         std::fs::write(dir.path().join("profile-1.collapsed"), "A.main;work_[j] 3\n").unwrap();
         let p = collect(&folded(dir.path(), ProfileMode::Cpu)).unwrap();
         assert_eq!((p.unit.as_str(), p.mode), ("samples", ProfileMode::Cpu));
+    }
+
+    #[test]
+    fn speedscope_keeps_cpu_time_below_the_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trace.speedscope.json");
+        let frames = [
+            "Process64 dotnet (1)",
+            "Threads",
+            "Thread (7)",
+            "App!Main()",
+            "App!Work()",
+            "CPU_TIME",
+            "UNMANAGED_CODE_TIME",
+        ];
+        let ev = |kind: &str, frame: usize, at: f64| serde_json::json!({"type": kind, "frame": frame, "at": at});
+        let json = serde_json::json!({
+            "shared": {"frames": frames.iter().map(|n| serde_json::json!({"name": n})).collect::<Vec<_>>()},
+            "profiles": [
+                {"type": "evented", "events": [
+                    ev("O", 0, 0.0), ev("O", 1, 0.0), ev("O", 2, 0.0), ev("O", 3, 0.0),
+                    ev("O", 5, 0.0), ev("C", 5, 2.0),
+                    ev("O", 4, 2.0), ev("O", 5, 2.0), ev("C", 5, 8.0), ev("C", 4, 8.0),
+                    // Blocked: not CPU time.
+                    ev("O", 6, 8.0), ev("C", 6, 100.0),
+                    ev("C", 3, 100.0),
+                ]},
+                // A stopped trace can close what it never opened.
+                {"type": "evented", "events": [ev("C", 3, 0.0), ev("C", 2, 1.0)]},
+                // No `Thread (…)` frame: not a thread's stack, so nothing to attribute.
+                {"type": "evented", "events": [
+                    ev("O", 0, 0.0), ev("O", 3, 0.0), ev("O", 5, 0.0), ev("C", 5, 3.0), ev("C", 3, 3.0), ev("C", 0, 3.0),
+                ]},
+                // The thread frame is the top of the stack, or directly under CPU_TIME: no method to attribute.
+                {"type": "evented", "events": [
+                    ev("O", 2, 0.0), ev("C", 2, 1.0), ev("O", 2, 1.0), ev("O", 5, 1.0), ev("C", 5, 4.0), ev("C", 2, 4.0),
+                ]},
+                // A frame index past `shared.frames`: the interval is skipped, not shown as an empty name.
+                {"type": "evented", "events": [
+                    ev("O", 2, 0.0), ev("O", 99, 0.0), ev("O", 5, 0.0), ev("C", 5, 5.0), ev("C", 99, 5.0), ev("C", 2, 5.0),
+                ]},
+            ],
+        });
+        std::fs::write(&file, json.to_string()).unwrap();
+        let p = collect(&ProfileSpec::Speedscope { file: file.clone().into(), tracer: None }).unwrap();
+        assert_eq!((p.profiler.as_str(), p.unit.as_str(), p.total), ("dotnet-trace", "ms", 8.0));
+        let names: Vec<&str> = p.frames.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["all", "App!Main()", "App!Work()"]);
+        let main = &p.nodes[p.nodes[0].children[0] as usize];
+        assert_eq!((main.total, main.self_weight), (8.0, 2.0));
+
+        std::fs::write(&file, r#"{"shared":{"frames":[]},"profiles":[]}"#).unwrap();
+        let err = collect(&ProfileSpec::Speedscope { file: file.clone().into(), tracer: None }).unwrap_err();
+        assert!(err.message.contains("no CPU samples"), "{}", err.message);
+        let err =
+            collect(&ProfileSpec::Speedscope { file: dir.path().join("gone.json").into(), tracer: None }).unwrap_err();
+        assert!(err.message.contains("wrote no trace"), "{}", err.message);
+
+        // A trace left behind that the converter can't turn into speedscope: its error is kept.
+        let speedscope = dir.path().join("cut.speedscope.json");
+        std::fs::write(dir.path().join("cut.nettrace"), "x").unwrap();
+        let spec =
+            |tracer: &str| ProfileSpec::Speedscope { file: speedscope.clone().into(), tracer: Some(tracer.into()) };
+        let err = collect(&spec("no-such-dotnet-trace")).unwrap_err();
+        assert!(err.message.contains("Cannot run no-such-dotnet-trace"), "{}", err.message);
+        #[cfg(unix)]
+        {
+            let err = collect(&spec("false")).unwrap_err();
+            assert!(err.message.contains("could not convert"), "{}", err.message);
+        }
+        // No trace to convert: still the missing-trace error.
+        let none = dir.path().join("none.speedscope.json");
+        let err = collect(&ProfileSpec::Speedscope { file: none.into(), tracer: Some("no-such-dotnet-trace".into()) })
+            .unwrap_err();
+        assert!(err.message.contains("wrote no trace"), "{}", err.message);
     }
 }

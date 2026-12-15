@@ -1,4 +1,6 @@
 use super::blocking;
+mod nearest;
+
 use crate::Host;
 use crate::plugins::{ProviderKind, editor_providers_for as editor_providers};
 use ide_command::command;
@@ -70,10 +72,30 @@ pub async fn lsp_completion(
     pos: Pos,
     trigger: Option<String>,
 ) -> IdeResult<CompletionList> {
+    let mut list = completion_answer(host, window, request, doc, pos, trigger).await?;
+    // The relevance order ranks the list client-side; it needs where each candidate is declared,
+    // which only the index knows. One lookup for the whole list, not one per candidate.
+    nearest::annotate(host, window, doc, pos.line, &mut list.items);
+    Ok(list)
+}
+
+async fn completion_answer(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+    trigger: Option<String>,
+) -> IdeResult<CompletionList> {
     let project = host.project(window)?;
     // Typing on in a word whose list only some plugins marked incomplete: ask those plugins
     // again and keep the rest (the language server's list, the other plugins' items).
-    let word = project.documents.snapshot(doc).ok().and_then(|snap| CompletionWord::at(&snap.text, pos));
+    let word = project
+        .documents
+        .line(doc, pos.line)
+        .ok()
+        .flatten()
+        .and_then(|line| CompletionWord::at_line(&line, pos.line, pos.col));
     let resumed = match (&word, trigger.is_none()) {
         (Some(word), true) => project
             .completion_session
@@ -93,7 +115,7 @@ pub async fn lsp_completion(
             .await
             .unwrap_or_default();
         let mut items = kept;
-        items.extend(answer.items.into_iter().map(|(_, item)| plugin_completion(item)));
+        items.extend(answer.items.into_iter().map(|(plugin, item, data)| plugin_completion(plugin, item, data)));
         let mut session = project.completion_session.lock();
         if let Some(s) = session.as_mut().filter(|s| s.incomplete == only) {
             s.incomplete = answer.incomplete.clone();
@@ -121,9 +143,10 @@ pub async fn lsp_completion(
     let mut list = result.unwrap_or(CompletionList { is_incomplete: false, items: Vec::new() });
     let server_complete = !list.is_incomplete;
     let mut fresh = Vec::new();
-    for (id, item) in answer.items {
-        let item = plugin_completion(item);
-        if answer.incomplete.contains(&id) { fresh.push(item) } else { list.items.push(item) }
+    for (id, item, data) in answer.items {
+        let incomplete_plugin = answer.incomplete.contains(&id);
+        let item = plugin_completion(id, item, data);
+        if incomplete_plugin { fresh.push(item) } else { list.items.push(item) }
     }
     if !answer.incomplete.is_empty() {
         // Only a complete server list can be kept; else typing on asks everyone, as before.
@@ -145,26 +168,25 @@ pub(crate) struct CompletionWord {
 }
 
 impl CompletionWord {
-    /// The identifier ending at `pos` in `text` (possibly empty, right after a `.`).
-    fn at(text: &str, pos: Pos) -> Option<Self> {
-        let line = text.split('\n').nth(pos.line as usize)?.trim_end_matches('\r');
-        let mut col = 0u32;
+    /// The identifier ending at `col` of `line` (possibly empty, right after a `.`).
+    fn at_line(line: &str, line_number: u32, col: u32) -> Option<Self> {
+        let mut col_seen = 0u32;
         let mut end = line.len();
         for (i, c) in line.char_indices() {
-            if col >= pos.col {
+            if col_seen >= col {
                 end = i;
                 break;
             }
-            col += c.len_utf16() as u32;
+            col_seen += c.len_utf16() as u32;
         }
-        if col < pos.col {
+        if col_seen < col {
             return None;
         }
         let head = &line[..end];
         let word_len: usize =
             head.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').map(char::len_utf8).sum();
         let before = &head[..head.len() - word_len];
-        Some(Self { line: pos.line, before: before.to_owned() })
+        Some(Self { line: line_number, before: before.to_owned() })
     }
 }
 
@@ -262,6 +284,12 @@ struct PluginActionRef {
     file: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PluginCompletionRef {
+    plugin: String,
+    data: String,
+}
+
 /// A plugin's `completion-item.kind` (wit/providers.wit lists them).
 fn plugin_completion_kind(kind: &str) -> Option<CompletionKind> {
     Some(match kind {
@@ -294,7 +322,37 @@ fn plugin_completion_kind(kind: &str) -> Option<CompletionKind> {
     })
 }
 
-fn plugin_completion(item: ide_plugin::CompletionItem) -> CompletionItem {
+fn completion_kind_to_plugin(kind: CompletionKind) -> &'static str {
+    match kind {
+        CompletionKind::Text => "text",
+        CompletionKind::Method => "method",
+        CompletionKind::Function => "function",
+        CompletionKind::Constructor => "constructor",
+        CompletionKind::Field => "field",
+        CompletionKind::Variable => "variable",
+        CompletionKind::Class => "class",
+        CompletionKind::Interface => "interface",
+        CompletionKind::Module => "module",
+        CompletionKind::Property => "property",
+        CompletionKind::Unit => "unit",
+        CompletionKind::Value => "value",
+        CompletionKind::Enum => "enum",
+        CompletionKind::Keyword => "keyword",
+        CompletionKind::Snippet => "snippet",
+        CompletionKind::Color => "color",
+        CompletionKind::File => "file",
+        CompletionKind::Reference => "reference",
+        CompletionKind::Folder => "folder",
+        CompletionKind::EnumMember => "enum-member",
+        CompletionKind::Constant => "constant",
+        CompletionKind::Struct => "struct",
+        CompletionKind::Event => "event",
+        CompletionKind::Operator => "operator",
+        CompletionKind::TypeParameter => "type-parameter",
+    }
+}
+
+fn plugin_completion(plugin: String, item: ide_plugin::CompletionItem, data: Option<String>) -> CompletionItem {
     let kind = item.kind.as_deref().and_then(plugin_completion_kind);
     CompletionItem {
         label: item.label,
@@ -314,8 +372,9 @@ fn plugin_completion(item: ide_plugin::CompletionItem) -> CompletionItem {
         additional_edits: item.additional_edits,
         commit_characters: Vec::new(),
         command: None,
-        data: None,
+        data: data.and_then(|d| serde_json::to_value(PluginCompletionRef { plugin, data: d }).ok()),
         server: PLUGIN_SERVER,
+        distance: None,
     }
 }
 
@@ -336,20 +395,36 @@ pub async fn lsp_inline_completion(
     let plugin = match plugin_providers(host, window, doc, ProviderKind::InlineCompletion) {
         Some((plugins, d)) if !matches!(&result, Ok(items) if !items.is_empty()) => {
             let cancel = cancel.clone();
-            plugin_call(move || plugins.provide_inline_completion(&d, pos, &cancel)).await.flatten()
+            plugin_call(move || {
+                let offered = plugins.offers_inline_completion(&d.language);
+                (offered, plugins.provide_inline_completion(&d, pos, &cancel).map(|(_, s)| s))
+            })
+            .await
         }
         _ => None,
     };
     host.end_request(request);
+    inline_items(result, plugin)
+}
+
+/// The plugin's suggestion, else the servers'. When a plugin offers ghost text
+/// for the document, "no server supports inline completion" is not returned:
+/// the editor would stop asking while typing for 30 s, and a plugin that had
+/// nothing this time (cancelled by the next keystroke) may have some next time.
+fn inline_items(
+    servers: IdeResult<Vec<InlineCompletionItem>>,
+    plugin: Option<(bool, Option<ide_plugin::InlineSuggestion>)>,
+) -> IdeResult<Vec<InlineCompletionItem>> {
     match plugin {
-        Some((_, s)) => Ok(vec![InlineCompletionItem {
+        Some((_, Some(s))) => Ok(vec![InlineCompletionItem {
             insert_text: s.insert_text,
             range: s.replace,
             filter_text: None,
             command: None,
             server: PLUGIN_SERVER,
         }]),
-        None => result,
+        Some((true, None)) => provider_server(servers),
+        _ => servers,
     }
 }
 
@@ -360,6 +435,51 @@ pub async fn lsp_resolve_completion(
     doc: DocId,
     item: CompletionItem,
 ) -> IdeResult<CompletionItem> {
+    if item.server == PLUGIN_SERVER {
+        let Some(r) = item.data.clone().and_then(|d| serde_json::from_value::<PluginCompletionRef>(d).ok()) else {
+            return Ok(item);
+        };
+        let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Completion) else {
+            return Ok(item);
+        };
+        let item_ref = ide_plugin::PluginCompletionItemRef {
+            item: ide_plugin::CompletionItem {
+                label: item.label.clone(),
+                detail: item.detail.clone(),
+                kind: item.kind.map(completion_kind_to_plugin).map(str::to_owned),
+                insert_text: item.insert_text.clone(),
+                snippet: item.is_snippet,
+                replace: item.replace_range,
+                sort_text: item.sort_text.clone(),
+                filter_text: item.filter_text.clone(),
+                documentation: item.documentation.as_ref().map(|m| m.value.clone()),
+                additional_edits: item.additional_edits.clone(),
+            },
+            data: Some(r.data),
+        };
+        let plugin = r.plugin.clone();
+        let invocation = ide_plugin::Invocation {
+            client: Some(window.to_owned()),
+            workspace_root: host.project(window).ok().map(|p| p.root.clone()),
+            ..Default::default()
+        };
+        let resolved = blocking(move || plugins.resolve_completion_item(&plugin, &d, item_ref, invocation)).await?;
+        // Like LSP `completionItem/resolve`: only the details are filled in; what the item inserts
+        // stays as listed, since the user may already be choosing it.
+        let resolved = plugin_completion(r.plugin, resolved, None);
+        return Ok(CompletionItem {
+            detail: resolved.detail.or(item.detail),
+            documentation: resolved.documentation.or(item.documentation),
+            additional_edits: if resolved.additional_edits.is_empty() {
+                item.additional_edits
+            } else {
+                resolved.additional_edits
+            },
+            // Resolved: nothing left to ask the plugin for.
+            data: None,
+            ..item
+        });
+    }
     host.project(window)?.lsp.resolve_completion(doc, item).await
 }
 
@@ -413,6 +533,19 @@ pub async fn lsp_signature_help(host: &Host, window: &str, doc: DocId, pos: Pos)
     }
 }
 
+/// The XML documentation comment stub for the `///` typed just before `pos` (Roslyn).
+#[command(trust = trusted)]
+pub async fn lsp_doc_comment_stub(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    pos: Pos,
+    tab_size: u32,
+    insert_spaces: bool,
+) -> IdeResult<Option<TextEdit>> {
+    host.project(window)?.lsp.doc_comment_stub(doc, pos, tab_size, insert_spaces).await
+}
+
 /// The Flutter Property Editor's arguments of the call at `pos`.
 #[command(trust = trusted)]
 pub async fn lsp_editable_arguments(
@@ -438,8 +571,375 @@ pub async fn lsp_edit_argument(
     host.project(window)?.lsp.edit_argument(doc, pos, name, value).await
 }
 
+/// Whether `doc` is a Git revision's blob (a `git-revision:` document).
+fn is_revision_document(host: &Host, window: &str, doc: DocId) -> Option<String> {
+    let (path, _) = host.project(window).ok()?.documents.identity(doc).ok()?;
+    let uri = path.to_string_lossy();
+    uri.starts_with("git-revision:").then(|| uri.into_owned())
+}
+
+/// The working copy's text of `path`: the open document's (unsaved edits
+/// included), else the file on disk.
+fn working_text(project: &crate::Project, path: &Path) -> Option<String> {
+    project
+        .documents
+        .text_of(path)
+        .or_else(|| std::fs::read(path).ok().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// One diff of two texts: maps a line of `from` onto `to`. Built once per
+/// request and reused for every line it maps, so answering several targets
+/// does not re-run the diff per target.
+struct LineMap {
+    to: Vec<String>,
+    ops: Vec<similar::DiffOp>,
+}
+
+impl LineMap {
+    fn new(from: &str, to: &str) -> Self {
+        let from: Vec<String> = from.split_inclusive('\n').map(str::to_owned).collect();
+        let to: Vec<String> = to.split_inclusive('\n').map(str::to_owned).collect();
+        let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &from, &to);
+        Self { to, ops }
+    }
+
+    /// The line of `to` that corresponds to 0-based `line` of `from`. A line
+    /// that only `from` has lands on the line that replaced it.
+    fn map(&self, line: u32) -> u32 {
+        let target = line as usize;
+        let (mut o, mut n) = (0usize, 0usize);
+        for op in &self.ops {
+            let (old_len, new_len) = (op.old_range().len(), op.new_range().len());
+            if target < o + old_len {
+                let offset = target - o;
+                let mapped = if op.tag() == similar::DiffTag::Equal {
+                    n + offset
+                } else {
+                    n + offset.min(new_len.saturating_sub(1))
+                };
+                return mapped.min(self.to.len().saturating_sub(1)) as u32;
+            }
+            o += old_len;
+            n += new_len;
+        }
+        self.to.len().saturating_sub(1) as u32
+    }
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The identifier containing `pos` in `text`. `pos.col` is a UTF-16 column,
+/// the convention the frontend sends (CodeMirror offsets are UTF-16 too).
+fn word_at(text: &str, pos: Pos) -> Option<String> {
+    let line = text.split_inclusive('\n').nth(pos.line as usize)?;
+    let chars: Vec<char> = line.chars().collect();
+    let mut units = 0u32;
+    let mut caret = chars.len();
+    for (i, ch) in chars.iter().enumerate() {
+        if units >= pos.col {
+            caret = i;
+            break;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    // The caret may sit on the character right after a word: the word ending
+    // there still counts, punctuation does not.
+    let mut at = caret;
+    if at >= chars.len() || !is_ident(chars[at]) {
+        if at == 0 || !is_ident(chars[at - 1]) {
+            return None;
+        }
+        at -= 1;
+    }
+    let mut start = at;
+    while start > 0 && is_ident(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = at + 1;
+    while end < chars.len() && is_ident(chars[end]) {
+        end += 1;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+/// The UTF-16 column of the whole-identifier occurrence of `word` in `line`
+/// nearest to `near`; `None` when the word is not there.
+fn identifier_col(line: &str, word: &str, near: u32) -> Option<u32> {
+    if word.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u32, u32)> = None;
+    let mut from = 0;
+    while from < line.len() {
+        let Some(rel) = line[from..].find(word) else { break };
+        let s = from + rel;
+        let e = s + word.len();
+        let before = line[..s].chars().next_back();
+        let after = line.get(e..).and_then(|t| t.chars().next());
+        if before.is_none_or(|c| !is_ident(c)) && after.is_none_or(|c| !is_ident(c)) {
+            let col: u32 = line[..s].chars().map(|c| c.len_utf16() as u32).sum();
+            if best.is_none_or(|(d, _)| col.abs_diff(near) < d) {
+                best = Some((col.abs_diff(near), col));
+            }
+        }
+        // Advance one character: `s + 1` could land inside a multi-byte char.
+        from = match line[s..].chars().next() {
+            Some(c) => s + c.len_utf8(),
+            None => break,
+        };
+    }
+    best.map(|(_, col)| col)
+}
+
+/// The editor opens the working copy of every target, while a server answers
+/// in the text it holds for that file — its revision's when a diff panel's
+/// session swapped it (this click's or another panel's). Each target checks
+/// its own file and translates its line through that file's diff; a file the
+/// servers hold on the working copy already carries working-copy lines.
+fn reconcile_targets(project: &crate::Project, targets: &mut [Location]) {
+    for target in targets.iter_mut() {
+        let path: &Path = target.path.as_ref();
+        if !project.lsp.is_swapped(path) {
+            continue;
+        }
+        let Some((held, working)) = project.lsp.swapped_texts(path) else { continue };
+        let map = LineMap::new(&held, &working);
+        let line = map.map(target.range.start.line);
+        let delta = i64::from(line) - i64::from(target.range.start.line);
+        target.range.start.line = line;
+        target.range.end.line = (i64::from(target.range.end.line) + delta).max(0) as u32;
+    }
+}
+
+/// Whether `line` of one side of the diff is byte-identical to the line the
+/// other side maps it to: a line both sides share needs no switch of the text
+/// the servers analyse to answer for it.
+fn shared_line(one: &str, other: &str, line: u32) -> bool {
+    fn strip(s: &str) -> &str {
+        s.trim_end_matches(&['\n', '\r'][..])
+    }
+    let Some(a) = one.split_inclusive('\n').nth(line as usize) else { return false };
+    let map = LineMap::new(one, other);
+    let Some(b) = other.split_inclusive('\n').nth(map.map(line) as usize) else { return false };
+    strip(a) == strip(b)
+}
+
+/// Navigates inside a Git revision's blob. Exact when the servers already hold
+/// the revision's text, or when the gesture is exact (a click, which flips them
+/// to it); a hover never flips — it maps its position into whatever text the
+/// servers hold, and stays silent where the mapping cannot stand in for a
+/// difference word the working copy lacks.
+async fn revision_targets(host: &Host, window: &str, uri: &str, pos: Pos, exact: bool) -> IdeResult<Vec<Location>> {
+    let project = host.project(window)?;
+    let path = crate::ops::vcs::revision_blob_path(uri)?;
+    // The pane that sent this request already holds the blob's text as an open
+    // document (`is_revision_document` resolved its DocId), so reading it here
+    // is free and is exactly the text the pane shows — it moves with the pane's
+    // text, with nothing to invalidate. No document, no answer: the pane is
+    // what asks, and the pane is a document.
+    let Some(head) = project.documents.text_of(std::path::Path::new(uri)).filter(|t| !t.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    // Without a working copy there is nothing to swap and nothing to map onto.
+    let Some(working_doc) = project.documents.by_path(&path) else {
+        return Ok(Vec::new());
+    };
+    let working = working_text(&project, &path);
+
+    // A left session is active: the servers hold the revision's text, so hover
+    // and click both answer natively (the ensure-swap is a no-op).
+    if project.lsp.is_swapped(&path) {
+        let mut targets = project.lsp.revision_definition(working_doc, &head, pos).await?;
+        reconcile_targets(&project, &mut targets);
+        // A click lands the editor on the working copy, so the servers go back
+        // with it before anything else is analysed: a held revision poisons
+        // the diagnostics of every file that references this one. A click
+        // without an answer goes back too: it stays on the diff.
+        if exact {
+            project.lsp.restore_revision_path(&path, false, None);
+        }
+        return Ok(targets);
+    }
+
+    // The servers hold the working copy. A click flips them only when the
+    // clicked line differs from the other side's — that difference is what the
+    // working copy cannot answer, and the flip re-analyses the whole file.
+    let shared = working.as_deref().is_some_and(|w| shared_line(&head, w, pos.line));
+    if exact && !shared {
+        let mut targets = project.lsp.revision_definition(working_doc, &head, pos).await?;
+        reconcile_targets(&project, &mut targets);
+        // The flip exists only to answer this click. With targets in hand the
+        // editor leaves the diff for the working copy, so the servers follow
+        // it back at once — the same tab would otherwise be analysed against
+        // the revision's text it does not show. A click without an answer
+        // goes back too: it stays on the diff, and a held revision poisons
+        // the diagnostics of every file that references this one.
+        project.lsp.restore_revision_path(&path, false, None);
+        return Ok(targets);
+    }
+
+    // A hover asks only where both sides share the line: on a differing line
+    // the position has no faithful counterpart in the text the servers hold,
+    // so the answer could not be used — it asks nothing.
+    if !exact && !shared {
+        return Ok(Vec::new());
+    }
+
+    // A hover, and a click on a line both sides share: answer from the working
+    // copy the servers already hold, without flipping anything.
+    let Some(working) = working else { return Ok(Vec::new()) };
+    if exact {
+        // Byte-identical lines: the same column is the same place.
+        let mapped_line = LineMap::new(&head, &working).map(pos.line);
+        let mut targets = project
+            .lsp
+            .goto_with(working_doc, Pos { line: mapped_line, col: pos.col }, GotoKind::Definition, false)
+            .await?;
+        reconcile_targets(&project, &mut targets);
+        return Ok(targets);
+    }
+    let Some(word) = word_at(&head, pos) else { return Ok(Vec::new()) };
+    let map = LineMap::new(&head, &working);
+    let mapped_line = map.map(pos.line);
+    let line = working.split_inclusive('\n').nth(mapped_line as usize).unwrap_or("");
+    let Some(col) = identifier_col(line, &word, pos.col) else {
+        // The word is not in the working copy's line: a difference the mapping
+        // cannot stand in for. The hover stays silent rather than flipping the
+        // servers for an unintended gesture.
+        return Ok(Vec::new());
+    };
+    // Answered against the working copy: already working-copy coordinates.
+    let mut targets =
+        project.lsp.goto_with(working_doc, Pos { line: mapped_line, col }, GotoKind::Definition, false).await?;
+    reconcile_targets(&project, &mut targets);
+    Ok(targets)
+}
+
+/// Answers a hover while the servers hold a revision's text for `path`: the
+/// working position maps into that text instead of putting the working copy
+/// back mid-query. Each target's line is translated through its own file's
+/// diff for display.
+async fn mapped_working_goto(project: &crate::Project, doc: DocId, path: &Path, pos: Pos) -> IdeResult<Vec<Location>> {
+    let Some((head, working)) = project.lsp.swapped_texts(path) else {
+        // The state changed under us (a restore slipped in): a hover may miss.
+        return Ok(Vec::new());
+    };
+    let Some(word) = word_at(&working, pos) else { return Ok(Vec::new()) };
+    let map = LineMap::new(&working, &head);
+    let mapped_line = map.map(pos.line);
+    let line = head.split_inclusive('\n').nth(mapped_line as usize).unwrap_or("");
+    let Some(col) = identifier_col(line, &word, pos.col) else {
+        // The word is not in the revision's line: a difference the mapping
+        // cannot stand in for. The hover stays silent rather than flipping.
+        return Ok(Vec::new());
+    };
+    let mut targets = project.lsp.goto_with(doc, Pos { line: mapped_line, col }, GotoKind::Definition, false).await?;
+    reconcile_targets(project, &mut targets);
+    Ok(targets)
+}
+
+/// A revision's hits in the file itself carry the revision's line numbers,
+/// while the editor opens the working copy: translate them through the file's
+/// own diff, as [`revision_targets`] does for a jump.
+fn map_revision_references(refs: &mut References, revision: &str, working: &str, path: &Path) {
+    // One diff of the file's two texts, shared by every hit: re-running it per
+    // location would diff the whole file again for each result.
+    let lines = LineMap::new(revision, working);
+    fn one(location: &mut Location, lines: &LineMap, path: &Path) {
+        if location.path.as_ref() != path {
+            return;
+        }
+        let line = lines.map(location.range.start.line);
+        let delta = i64::from(line) - i64::from(location.range.start.line);
+        location.range.start.line = line;
+        location.range.end.line = (i64::from(location.range.end.line) + delta).max(0) as u32;
+    }
+    for location in &mut refs.locations {
+        one(location, &lines, path);
+    }
+    for hit in &mut refs.classified {
+        one(&mut hit.location, &lines, path);
+    }
+}
+
+/// Find Usages inside a Git revision's blob: the blob's text is swapped onto
+/// the working document (see [`revision_targets`]), so the servers answer as if
+/// the file already read that way. The working document not being open leaves
+/// nothing to swap and no results; the ordinary path would only ask the servers
+/// with a URI they reject.
+#[allow(clippy::too_many_arguments)]
+async fn revision_references(
+    host: &Host,
+    window: &str,
+    uri: &str,
+    pos: Pos,
+    include_declaration: bool,
+    project_wide: bool,
+    libraries: bool,
+    cancel: CancellationToken,
+    on_partial: &super::Channel<References>,
+) -> IdeResult<References> {
+    let project = host.project(window)?;
+    let path = crate::ops::vcs::revision_blob_path(uri)?;
+    let Some(target) = project.documents.by_path(&path) else {
+        return Ok(References::default());
+    };
+    // The pane already holds the blob's text as an open document: exactly what
+    // it shows, decoded the way its encoding was reloaded. Reading it here (as
+    // [`revision_targets`] does) keeps the search on the text the user sees.
+    let Some(revision) = project.documents.text_of(std::path::Path::new(uri)).filter(|t| !t.is_empty()) else {
+        return Ok(References::default());
+    };
+    let working = working_text(&project, &path);
+    let partial = |mut refs: References| {
+        if let Some(working) = &working {
+            map_revision_references(&mut refs, &revision, working, &path);
+        }
+        let _ = on_partial.send(refs);
+    };
+    let outcome = project
+        .lsp
+        .revision_references(
+            target,
+            &revision,
+            pos,
+            include_declaration,
+            project_wide,
+            libraries,
+            cancel,
+            Some(&partial),
+        )
+        .await;
+    // The search is over, with or without an answer: the working copy goes
+    // back at once, as a click's jump does, instead of leaving the servers
+    // on the revision until the next request or edit needs it. `check_busy`
+    // keeps a concurrent revision search on its text — the last one out
+    // restores.
+    project.lsp.restore_revision_path(&path, true, None);
+    let mut result = outcome?;
+    if let Some(working) = &working {
+        map_revision_references(&mut result, &revision, working, &path);
+    }
+    Ok(result)
+}
+
 #[command(trust = trusted)]
-pub async fn lsp_goto(host: &Host, window: &str, doc: DocId, pos: Pos, kind: GotoKind) -> IdeResult<Vec<Location>> {
+pub async fn lsp_goto(
+    host: &Host,
+    window: &str,
+    doc: DocId,
+    pos: Pos,
+    kind: GotoKind,
+    exact: Option<bool>,
+) -> IdeResult<Vec<Location>> {
+    let exact = exact.unwrap_or(false);
+    if kind == GotoKind::Definition
+        && let Some(uri) = is_revision_document(host, window, doc)
+    {
+        return revision_targets(host, window, &uri, pos, exact).await;
+    }
     let target = position_document(host, window, doc, pos).await?;
     // ⌘B on a declaration shows its usages, also when a plugin's index links the name elsewhere
     // (a MyBatis mapper method to its XML statement): the server's answer comes along for the
@@ -459,7 +959,28 @@ pub async fn lsp_goto(host: &Host, window: &str, doc: DocId, pos: Pos, kind: Got
             return Ok(found.targets);
         }
     }
-    let result = host.project(window)?.lsp.goto(target, pos, kind).await;
+    let project = host.project(window)?;
+    // The servers hold a revision's text for this working document. A hover
+    // answers from that text, its position mapped into it. A click puts the
+    // working copy back first: the query and the jump describe the copy it
+    // points at, not the text the servers were left holding.
+    if kind == GotoKind::Definition
+        && let Ok((path, _)) = project.documents.identity(target)
+        && project.lsp.is_swapped(&path)
+    {
+        if exact {
+            project.lsp.restore_revision_path(&path, false, None);
+        } else {
+            return mapped_working_goto(&project, target, &path, pos).await;
+        }
+    }
+    let mut result = project.lsp.goto(target, pos, kind).await;
+    // An answer carries the lines of the text the servers hold per file — a
+    // target's own file may sit on its revision's side in another panel's
+    // session, so every target is reconciled with the text it came from.
+    if let Ok(targets) = &mut result {
+        reconcile_targets(&project, targets);
+    }
     if matches!(kind, GotoKind::Implementation | GotoKind::TypeDefinition) {
         let k =
             if kind == GotoKind::Implementation { ProviderKind::Implementation } else { ProviderKind::TypeDefinition };
@@ -599,16 +1120,12 @@ fn without_generated_helpers(locations: Vec<Location>) -> Vec<Location> {
 
 /// Gutter markers of plugin `line-markers` providers for an open document.
 #[command(trust = trusted)]
-pub async fn plugin_line_markers(
-    host: &Host,
-    window: &str,
-    doc: DocId,
-) -> IdeResult<Vec<crate::plugins::LineMarkerInfo>> {
+pub async fn plugin_line_markers(host: &Host, window: &str, doc: DocId) -> IdeResult<crate::plugins::LineMarkers> {
     let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::LineMarkers) else {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     };
-    let markers = plugin_call(move || plugins.provide_line_markers(&d)).await.unwrap_or_default();
-    Ok(markers
+    let (markers, late) = plugin_call(move || plugins.provide_line_markers(&d)).await.unwrap_or_default();
+    let markers = markers
         .into_iter()
         .map(|(plugin_id, m)| crate::plugins::LineMarkerInfo {
             plugin_id,
@@ -617,7 +1134,25 @@ pub async fn plugin_line_markers(
             tooltip: m.tooltip,
             target: m.target.map(|l| Location { path: l.path.into(), range: l.range, uri: None }),
         })
-        .collect())
+        .collect();
+    Ok(crate::plugins::LineMarkers { markers, late })
+}
+
+/// The languages whose plugin line markers a save of `path` can change: those a plugin declares for
+/// `line-markers` along with the file's language (`"*"` for every language). Does not load plugin
+/// code. By path, not document: closing a tab saves it and then closes its document.
+#[command(trust = trusted)]
+pub async fn plugin_line_marker_languages(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+) -> IdeResult<Vec<String>> {
+    let Some(plugins) = editor_providers(ProviderKind::LineMarkers) else {
+        return Ok(Vec::new());
+    };
+    let project = host.project(window)?;
+    let language = blocking(move || Ok(project.documents.language_of(&path, None).language.0)).await?;
+    Ok(plugins.line_marker_languages_with(&language))
 }
 
 /// Where other files import the document's file (Find Usages on a file, a Vue component's
@@ -639,16 +1174,162 @@ pub async fn lsp_file_references(
     result
 }
 
-/// Implementations of the symbols at `positions`, one list per position (the
-/// editor's "is implemented / overridden" gutter markers). Cancel with
+/// The header of the document's source file or the source of its header (C, C++,
+/// Objective-C) as clangd finds it; `None` without clangd or an answer. Cancel with
 /// `cancel_request(request)`.
 #[command(trust = trusted)]
-pub async fn lsp_implementations(
+pub async fn lsp_switch_source_header(
     host: &Host,
     window: &str,
     request: RequestId,
     doc: DocId,
-    positions: Vec<Pos>,
+) -> IdeResult<Option<String>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.switch_source_header(doc, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    Ok(result?.map(|path| path.to_string_lossy().into_owned()))
+}
+
+/// The document's Spring bean markers (injection points and bean declarations with their
+/// targets); `None` when no server attached to it provides them. Cancel with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_spring_bean_markers(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+) -> IdeResult<Option<Vec<SpringBeanMarker>>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.spring_bean_markers(doc, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    result
+}
+
+/// The document's Spring AOP markers (advised methods with their advices, advice methods with
+/// the number of the methods they advise); `None` when no server attached to it provides them.
+/// Cancel with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_spring_aop_markers(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+) -> IdeResult<Option<Vec<SpringAopMarker>>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.spring_aop_markers(doc, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    result
+}
+
+/// The methods an advice at `pos` (its name) advises, fetched lazily when its marker is clicked;
+/// `None` when no server attached to the document provides them. Cancel with
+/// `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_spring_aop_advised(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+) -> IdeResult<Option<Vec<SpringAopTarget>>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.spring_aop_advised(doc, pos, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    result
+}
+
+/// The document's Spring event markers (publishing calls with their listeners, listeners with the
+/// places that publish their event); `None` when no server attached to it provides them. Cancel
+/// with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_spring_event_markers(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+) -> IdeResult<Option<Vec<SpringEventMarker>>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.spring_event_markers(doc, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    result
+}
+
+/// Go to Source Definition (vtsls): the JavaScript implementation of the symbol at `pos`
+/// instead of its `.d.ts`. Cancel with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_source_definition(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+) -> IdeResult<Vec<Location>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.source_definition(doc, pos, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    result
+}
+
+/// Has vtsls open the document's `tsconfig.json` / `jsconfig.json` or the TS Server log.
+#[command(trust = trusted)]
+pub async fn lsp_open_typescript_file(host: &Host, window: &str, doc: DocId, what: TypeScriptFile) -> IdeResult<()> {
+    let lsp = host.project(window)?.lsp.clone();
+    lsp.open_typescript_file(doc, what).await
+}
+
+/// The files tsserver suggests for vtsls' Move to File code action `command`. Cancel with
+/// `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_move_to_file_targets(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    command: Command,
+) -> IdeResult<Vec<ide_core::IpcPath>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.move_to_file_targets(doc, command, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    Ok(result?.into_iter().map(ide_core::IpcPath::from).collect())
+}
+
+/// One `kind` of go-to request at each of `positions` (grouped by the document that answers
+/// them), one list per position. Cancel with `cancel_request(request)`.
+async fn goto_each(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    kind: GotoKind,
+    positions: &[Pos],
 ) -> IdeResult<Vec<Vec<Location>>> {
     let lsp = host.project(window)?.lsp.clone();
     let (_, cancel) =
@@ -664,7 +1345,7 @@ pub async fn lsp_implementations(
         let (lsp, cancel) = (lsp.clone(), cancel.clone());
         async move {
             let positions: Vec<_> = entries.iter().map(|(_, p)| *p).collect();
-            (entries, lsp.implementations(target, &positions, cancel).await)
+            (entries, lsp.goto_each(kind, target, &positions, cancel).await)
         }
     }))
     .await;
@@ -692,6 +1373,21 @@ pub async fn lsp_implementations(
         Err(error.expect("at least one request"))
     };
     host.end_request(request);
+    result
+}
+
+/// Implementations of the symbols at `positions`, one list per position (the
+/// editor's "is implemented / overridden" gutter markers). Cancel with
+/// `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_implementations(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    positions: Vec<Pos>,
+) -> IdeResult<Vec<Vec<Location>>> {
+    let result = goto_each(host, window, request, doc, GotoKind::Implementation, &positions).await;
     if let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Implementation) {
         let count = positions.len();
         let found = plugin_call(move || {
@@ -707,6 +1403,21 @@ pub async fn lsp_implementations(
         return Ok(out);
     }
     result
+}
+
+/// Go-to `kind` (declaration, definition) of the symbols at `positions`, one list per position:
+/// the editor's "implements" gutter markers for languages without a type hierarchy (Rust).
+/// Cancel with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_gotos(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    kind: GotoKind,
+    positions: Vec<Pos>,
+) -> IdeResult<Vec<Vec<Location>>> {
+    goto_each(host, window, request, doc, kind, &positions).await
 }
 
 /// Refines the implementations `targets` of the method at `pos` to their declarations (Java
@@ -760,10 +1471,80 @@ pub async fn lsp_goto_implementation(
 /// classes and disk class files. Cached per project.
 #[command(trust = trusted)]
 pub async fn lsp_virtual_document(host: &Host, window: &str, uri: String) -> IdeResult<VirtualDocument> {
+    virtual_document_content(host, window, &uri).await.map(|content| content.document)
+}
+
+pub(super) async fn virtual_document_content(
+    host: &Host,
+    window: &str,
+    uri: &str,
+) -> IdeResult<ide_lsp::VirtualDocumentContent> {
     if uri.starts_with("git-revision:") {
-        return crate::ops::vcs::revision_virtual_document(host, window, &uri, None).await;
+        let document = crate::ops::vcs::revision_virtual_document(host, window, uri, None).await?;
+        return Ok(ide_lsp::VirtualDocumentContent { document, provider: None });
     }
-    host.project(window)?.lsp.virtual_document(&uri).await
+    if crate::ops::java::bytecode::is_bytecode_uri(uri) {
+        let document = crate::ops::java::bytecode::bytecode_virtual_document(host, window, uri).await?;
+        return Ok(ide_lsp::VirtualDocumentContent { document, provider: None });
+    }
+    host.project(window)?.lsp.virtual_document_with_provider(uri).await
+}
+
+const JAVA_SOURCE_ATTACHMENTS_FILE: &str = "java-source-attachments.json";
+
+pub(crate) fn load_java_source_attachments(
+    cache_dir: &Path,
+) -> std::collections::HashMap<std::path::PathBuf, std::path::PathBuf> {
+    let path = cache_dir.join(JAVA_SOURCE_ATTACHMENTS_FILE);
+    let Ok(bytes) = std::fs::read(path) else { return Default::default() };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_java_source_attachments(
+    cache_dir: &Path,
+    attachments: &std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(attachments) else { return };
+    let _ = std::fs::write(cache_dir.join(JAVA_SOURCE_ATTACHMENTS_FILE), bytes);
+}
+
+async fn download_maven_sources(
+    host: &Host,
+    project: &std::sync::Arc<crate::project::Project>,
+    jar: std::path::PathBuf,
+    cancel: &ide_core::CancellationToken,
+) -> IdeResult<Option<std::path::PathBuf>> {
+    let project = project.clone();
+    let cancel = cancel.clone();
+    host.blocking(move || {
+        let settings = project.settings.effective();
+        let repository = ide_sdk::apply::maven_local_repository(&project.root, &settings)
+            .or_else(ide_build::maven::default_local_repo)
+            .ok_or_else(|| IdeError::unavailable("Maven local repository is unavailable"))?;
+        let artifact = ide_build::maven::sources::artifact(&jar, &repository)
+            .ok_or_else(|| IdeError::invalid("not an artifact in the Maven local repository"))?;
+        let model = super::build::load(&project.root, &project.build_cache_dir(), &settings);
+        let maven = model.maven.ok_or_else(|| IdeError::unavailable("no Maven project"))?;
+        let owns = |p: &&ide_build::maven::MavenProject| {
+            p.dependencies.iter().any(|d| d.group_id == artifact.group && d.artifact_id == artifact.name)
+        };
+        let mut owner = maven
+            .projects
+            .iter()
+            .find(owns)
+            .or_else(|| maven.projects.first())
+            .cloned()
+            .ok_or_else(|| IdeError::unavailable("no Maven project"))?;
+        let profiles = settings.languages.java.maven.profiles(&ide_build::maven_profiles(&project.build_cache_dir()));
+        if !profiles.is_empty() {
+            owner.options.push(format!("-P{}", profiles.join(",")));
+        }
+        ide_build::maven::sources::download(&project.root, &owner, &artifact, &repository, &cancel)
+    })
+    .await
 }
 
 #[command(trust = trusted)]
@@ -773,13 +1554,22 @@ pub async fn lsp_can_download_sources(host: &Host, window: &str, uri: String) ->
     if !project.is_trusted() {
         return Ok(false);
     }
-    let Some(jar) = ide_lsp::LspManager::library_archive(&uri) else { return Ok(false) };
+    let jar = match ide_lsp::LspManager::library_archive(&uri) {
+        Some(jar) => jar,
+        None => match project.lsp.java_source_origin(Path::new(&uri)).await? {
+            Some(origin) => match origin.binary_jar() {
+                Some(jar) => jar,
+                None => return Ok(false),
+            },
+            None => return Ok(false),
+        },
+    };
     host.blocking(move || {
         let settings = project.settings.effective();
         let repository = ide_sdk::apply::maven_local_repository(&project.root, &settings)
             .or_else(ide_build::maven::default_local_repo);
         Ok(repository.is_some_and(|repo| ide_build::maven::sources::artifact(&jar, &repo).is_some())
-            && ide_build::maven::has_projects(&project.root, &settings.languages.java.maven))
+            && super::build::has_maven_projects(&project.root, &settings))
     })
     .await
 }
@@ -798,45 +1588,50 @@ pub async fn lsp_library_sources(
     let project = host.project(window)?;
     let cancel = host.begin_project_request(window, request);
     let result = async {
-        let sources = match sources {
-            Some(sources) => Some(sources),
+        if let Some(jar) = ide_lsp::LspManager::library_archive(&uri) {
+            let sources = match sources {
+                Some(sources) => Some(sources),
+                None => download_maven_sources(host, &project, jar, &cancel).await?,
+            };
+            return match sources {
+                Some(sources) => project.lsp.library_source_location(&uri, sources, pos, &cancel).await,
+                None => Ok(None),
+            };
+        }
+        let path = Path::new(&uri);
+        let jar = project
+            .lsp
+            .java_source_origin(path)
+            .await?
+            .and_then(|origin| origin.binary_jar())
+            .ok_or_else(|| IdeError::invalid("not a library class"))?;
+        let attached = match sources {
+            Some(chosen) => project.lsp.java_attach_library_sources(path, Some(chosen), pos, &cancel).await?,
             None => {
-                let jar = ide_lsp::LspManager::library_archive(&uri)
-                    .ok_or_else(|| IdeError::invalid("not a library class"))?;
-                let project = project.clone();
-                let cancel = cancel.clone();
-                host.blocking(move || {
-                    let settings = project.settings.effective();
-                    let repository = ide_sdk::apply::maven_local_repository(&project.root, &settings)
-                        .or_else(ide_build::maven::default_local_repo)
-                        .ok_or_else(|| IdeError::unavailable("Maven local repository is unavailable"))?;
-                    let artifact = ide_build::maven::sources::artifact(&jar, &repository)
-                        .ok_or_else(|| IdeError::invalid("not an artifact in the Maven local repository"))?;
-                    let model = super::build::load(&project.root, &project.build_cache_dir(), &settings);
-                    let maven = model.maven.ok_or_else(|| IdeError::unavailable("no Maven project"))?;
-                    let owns = |p: &&ide_build::maven::MavenProject| {
-                        p.dependencies.iter().any(|d| d.group_id == artifact.group && d.artifact_id == artifact.name)
-                    };
-                    let mut owner = maven
-                        .projects
-                        .iter()
-                        .find(owns)
-                        .or_else(|| maven.projects.first())
-                        .cloned()
-                        .ok_or_else(|| IdeError::unavailable("no Maven project"))?;
-                    let profiles =
-                        settings.languages.java.maven.profiles(&ide_build::maven_profiles(&project.build_cache_dir()));
-                    if !profiles.is_empty() {
-                        owner.options.push(format!("-P{}", profiles.join(",")));
-                    }
-                    ide_build::maven::sources::download(&project.root, &owner, &artifact, &repository, &cancel)
-                })
-                .await?
+                // Attach an already-local sources jar immediately before invoking Maven.
+                match project.lsp.java_attach_library_sources(path, None, pos, &cancel).await? {
+                    Some(found) => Some(found),
+                    None => match download_maven_sources(host, &project, jar, &cancel).await? {
+                        Some(downloaded) => {
+                            project.lsp.java_attach_library_sources(path, Some(downloaded), pos, &cancel).await?
+                        }
+                        None => None,
+                    },
+                }
             }
         };
-        match sources {
-            Some(sources) => project.lsp.library_source_location(&uri, sources, pos, &cancel).await,
-            None => Ok(None),
+        if let Some((location, _, _)) = attached {
+            let cache_dir = project.build_cache_dir();
+            let attachments = project.lsp.java_source_attachments();
+            let _ = host
+                .blocking(move || {
+                    save_java_source_attachments(&cache_dir, &attachments);
+                    Ok(())
+                })
+                .await;
+            Ok(Some(location))
+        } else {
+            Ok(None)
         }
     }
     .await;
@@ -846,9 +1641,25 @@ pub async fn lsp_library_sources(
 
 #[command(trust = trusted)]
 pub async fn lsp_resolve_class_file(host: &Host, window: &str, path: std::path::PathBuf) -> IdeResult<String> {
-    // Opens compiled classes through JDT as decompiled class documents.
     let archive = ide_vfs::split_archive_path(&path);
-    host.project(window)?.lsp.java_class_file(&path, archive).await
+    host.project(window)?.lsp.java_class_file(&path, archive, read_internal_class_name(&path)).await
+}
+
+/// The archive entry behind a library file in java-analyzer's cache, for selecting it under
+/// External Libraries. `None` for other files and servers without the request.
+#[command(trust = trusted)]
+pub async fn lsp_library_source_origin(
+    host: &Host,
+    window: &str,
+    path: std::path::PathBuf,
+) -> IdeResult<Option<LibrarySourceOrigin>> {
+    host.project(window)?.lsp.java_source_origin(&path).await
+}
+
+async fn read_internal_class_name(path: &Path) -> IdeResult<String> {
+    let bytes = tokio::fs::read(path).await?;
+    ide_build::jbuild::class_file_name(&bytes)
+        .ok_or_else(|| IdeError::not_found(format!("invalid class file: {}", path.display())))
 }
 
 /// References of the symbol at `pos`. `project_wide` also searches project files
@@ -870,6 +1681,26 @@ pub async fn lsp_references(
     libraries: bool,
     on_partial: super::Channel<References>,
 ) -> IdeResult<References> {
+    // The revision pane's document: its `git-revision:` URI never reaches the
+    // servers (they reject it), so the search runs through the working copy
+    // swapped to the blob's text instead — the same isolation as a jump.
+    if let Some(uri) = is_revision_document(host, window, doc) {
+        let cancel = host.begin_request(request);
+        let result = revision_references(
+            host,
+            window,
+            &uri,
+            pos,
+            include_declaration,
+            project_wide,
+            libraries,
+            cancel,
+            &on_partial,
+        )
+        .await;
+        host.end_request(request);
+        return result;
+    }
     // Java: without `libraries`, the dependencies and the JDK are not searched.
     let project = host.project(window)?;
     let lsp = project.lsp.clone();
@@ -881,7 +1712,7 @@ pub async fn lsp_references(
             let snapshot = symbol.clone();
             let cancellation = cancel.clone();
             blocking(move || validate_indexed_symbol(&project, &snapshot, Some(&cancellation))).await?;
-            let _ = on_partial.send(merge_indexed_references(References::default(), symbol));
+            let _ = on_partial.send(merge_indexed_references(References::default(), symbol, include_declaration));
         }
         let result = lsp
             .references_streaming(
@@ -892,8 +1723,10 @@ pub async fn lsp_references(
                 libraries,
                 cancel.clone(),
                 Some(&|refs| {
-                    let refs =
-                        symbol.as_ref().map_or_else(|| refs.clone(), |s| merge_indexed_references(refs.clone(), s));
+                    let refs = symbol.as_ref().map_or_else(
+                        || refs.clone(),
+                        |s| merge_indexed_references(refs.clone(), s, include_declaration),
+                    );
                     let _ = on_partial.send(refs);
                 }),
             )
@@ -910,7 +1743,7 @@ pub async fn lsp_references(
                 };
                 blocking(move || {
                     validate_indexed_symbol(&project, &symbol, Some(&cancel))?;
-                    Ok(merge_indexed_references(server, &symbol))
+                    Ok(merge_indexed_references(server, &symbol, include_declaration))
                 })
                 .await
             }
@@ -995,12 +1828,18 @@ fn validate_indexed_symbol(
     Ok(())
 }
 
-fn merge_indexed_references(mut server: References, symbol: &crate::plugins::navigation::IndexedSymbol) -> References {
+/// `include_declaration` off: the ranges a plugin indexed as definitions are left out, as the
+/// language server leaves out its own declaration.
+fn merge_indexed_references(
+    mut server: References,
+    symbol: &crate::plugins::navigation::IndexedSymbol,
+    include_declaration: bool,
+) -> References {
     let key =
         |location: &Location| (dunce::simplified(&location.path).to_path_buf(), location.range, location.uri.clone());
     let mut seen: std::collections::HashSet<_> = server.locations.iter().map(key).collect();
     for file in &symbol.files {
-        for range in &file.ranges {
+        for range in file.ranges.iter().filter(|r| include_declaration || !file.definitions.contains(r)) {
             let location = Location::file(file.path.clone(), *range);
             if seen.insert(key(&location)) {
                 server.locations.push(location);
@@ -1392,7 +2231,24 @@ pub async fn lsp_prepare_rename(host: &Host, window: &str, doc: DocId, pos: Pos)
         })
         .await;
     }
-    host.project(window)?.lsp.prepare_rename(doc, pos).await
+    let result = host.project(window)?.lsp.prepare_rename(doc, pos).await;
+    let should_query_plugin = matches!(&result, Ok(None))
+        || matches!(
+            &result,
+            Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Unavailable | ErrorKind::Protocol)
+        );
+    if should_query_plugin && let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Rename) {
+        let invocation = ide_plugin::Invocation {
+            client: Some(window.to_owned()),
+            workspace_root: host.project(window).ok().map(|p| p.root.clone()),
+            ..Default::default()
+        };
+        let found = plugin_call(move || plugins.provide_prepare_rename(&d, pos, invocation)).await.unwrap_or_default();
+        if let Some((_, first)) = found.into_iter().next() {
+            return Ok(Some(first.range));
+        }
+    }
+    result
 }
 
 /// The Throwable class the caret at `pos` names, for the exception breakpoint intention.
@@ -1463,6 +2319,49 @@ pub async fn lsp_hierarchy_refactor(
     .await
 }
 
+/// What can move at `pos` and where it can go (java-analyzer's `moveInfo`).
+#[command(trust = trusted)]
+pub async fn lsp_move_info(host: &Host, window: &str, request: RequestId, doc: DocId, pos: Pos) -> IdeResult<MoveInfo> {
+    let project = host.project(window)?;
+    let cancel = host.begin_request(request);
+    let result = project.lsp.java_move_info(doc, pos, cancel).await;
+    host.end_request(request);
+    result
+}
+
+/// Checks the chosen move of `kind` and computes its edit (java-analyzer's `move`).
+#[command(trust = trusted)]
+pub async fn lsp_move_edit(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    pos: Pos,
+    kind: MoveKind,
+    destination: MoveChoice,
+) -> IdeResult<ServerRefactored> {
+    let project = host.project(window)?;
+    let documents = project.documents.clone();
+    let version = blocking(move || documents.version(doc)).await?;
+    let cancel = host.begin_request(request);
+    let result = project.lsp.java_move_refactor(doc, pos, kind, destination, cancel).await;
+    host.end_request(request);
+    let mut refactored = result?;
+    blocking(move || {
+        if project.documents.version(doc)? != version {
+            return Err(ide_core::IdeError::new(
+                ide_core::error::ErrorKind::OutOfSync,
+                "document changed while computing the refactoring; request it again",
+            ));
+        }
+        if let Some(edit) = &mut refactored.edit {
+            project.documents.prepare_workspace_edit(edit)?;
+        }
+        Ok(refactored)
+    })
+    .await
+}
+
 #[command(trust = trusted)]
 pub async fn lsp_signature_info(
     host: &Host,
@@ -1473,8 +2372,13 @@ pub async fn lsp_signature_info(
 ) -> IdeResult<MethodSignature> {
     // The signature of the method at `pos`, for Change Signature.
     let project = host.project(window)?;
+    let python = project.documents.language(doc)?.as_str() == "python";
     let cancel = host.begin_request(request);
-    let result = project.lsp.change_signature_info(doc, pos, cancel).await;
+    let result = if python {
+        crate::python_signature::signature_info(host, window, doc, pos, cancel).await
+    } else {
+        project.lsp.change_signature_info(doc, pos, cancel).await
+    };
     host.end_request(request);
     result
 }
@@ -1495,8 +2399,13 @@ pub async fn lsp_change_signature(
     let project = host.project(window)?;
     let documents = project.documents.clone();
     let version = blocking(move || documents.version(doc)).await?;
+    let python = project.documents.language(doc)?.as_str() == "python";
     let cancel = host.begin_request(request);
-    let result = project.lsp.change_signature(doc, pos, signature, delegate, confirmation, cancel).await;
+    let result = if python {
+        crate::python_signature::change_signature(host, window, doc, pos, signature, confirmation, cancel).await
+    } else {
+        project.lsp.change_signature(doc, pos, signature, delegate, confirmation, cancel).await
+    };
     host.end_request(request);
     let mut changed = result?;
     blocking(move || {
@@ -1533,9 +2442,15 @@ pub async fn lsp_java_move_destinations(
 ) -> IdeResult<Vec<String>> {
     // Where a Java Move code action of `kind` can go; `args` (JSON) carries the code action's own
     // arguments back unchanged, and each destination comes back as JSON.
+    // For Python (`python_move`), the movable names of the module.
     let args = json_argument(&args)?;
     let project = host.project(window)?;
     let cancel = host.begin_request(request);
+    if project.documents.language(doc)?.as_str() == "python" {
+        let found = crate::python_move::symbols(host, window, doc, args, cancel).await;
+        host.end_request(request);
+        return found.map(json_strings);
+    }
     let result = project.lsp.java_move_destinations(doc, kind, args, cancel).await;
     host.end_request(request);
     result.map(json_strings)
@@ -1572,7 +2487,11 @@ pub async fn lsp_java_move(
     let args = json_argument(&args)?;
     let project = host.project(window)?;
     let cancel = host.begin_request(request);
-    let result = project.lsp.java_move(doc, kind, args, confirmation, cancel).await;
+    let result = if project.documents.language(doc)?.as_str() == "python" {
+        crate::python_move::move_symbols(host, window, doc, args, confirmation, cancel).await
+    } else {
+        project.lsp.java_move(doc, kind, args, confirmation, cancel).await
+    };
     host.end_request(request);
     let mut moved = result?;
     blocking(move || {
@@ -1677,6 +2596,41 @@ pub async fn lsp_rename(
                 }
                 Renamed { incomplete, ..Default::default() }
             }
+            Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Unavailable | ErrorKind::Protocol) => {
+                if let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Rename) {
+                    let cancel_ref = cancel.clone();
+                    let name_clone = new_name.clone();
+                    let invocation = ide_plugin::Invocation {
+                        client: Some(window.to_owned()),
+                        workspace_root: Some(project.root.clone()),
+                        ..Default::default()
+                    };
+                    let plugin_answers =
+                        plugin_call(move || plugins.provide_rename(&d, pos, &name_clone, invocation, &cancel_ref))
+                            .await
+                            .unwrap_or_default();
+                    let mut plugin_renamed = Renamed::default();
+                    if merge_plugin_rename(&project, &mut plugin_renamed, plugin_answers)? {
+                        let plugin_docs = project.clone();
+                        let cancel_post = cancel.clone();
+                        return blocking(move || {
+                            if plugin_docs.documents.version(doc)? != version {
+                                return Err(ide_core::IdeError::new(
+                                    ErrorKind::OutOfSync,
+                                    "document changed while computing rename; request it again",
+                                ));
+                            }
+                            plugin_docs.documents.prepare_workspace_edit(&mut plugin_renamed.edit)?;
+                            if cancel_post.is_cancelled() {
+                                return Err(ide_core::IdeError::cancelled());
+                            }
+                            Ok(plugin_renamed)
+                        })
+                        .await;
+                    }
+                }
+                return Err(e);
+            }
             Err(e) => return Err(e),
         };
         if native_owned
@@ -1687,6 +2641,20 @@ pub async fn lsp_rename(
         {
             return Err(ide_core::IdeError::invalid("Native server declined rename"));
         }
+        let plugin_answers = if let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Rename) {
+            let cancel_ref = cancel.clone();
+            let name_clone = new_name.clone();
+            let invocation = ide_plugin::Invocation {
+                client: Some(window.to_owned()),
+                workspace_root: Some(project.root.clone()),
+                ..Default::default()
+            };
+            plugin_call(move || plugins.provide_rename(&d, pos, &name_clone, invocation, &cancel_ref))
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         blocking(move || {
             if project.documents.version(doc)? != version {
                 return Err(ide_core::IdeError::new(
@@ -1697,6 +2665,7 @@ pub async fn lsp_rename(
             if let Some(symbol) = &symbol {
                 merge_indexed_rename(&mut renamed, symbol, &new_name, &project.documents);
             }
+            merge_plugin_rename(&project, &mut renamed, plugin_answers)?;
             project.documents.prepare_workspace_edit(&mut renamed.edit)?;
             if let Some(symbol) = &symbol {
                 validate_indexed_symbol(&project, symbol, Some(&cancel))?;
@@ -1744,6 +2713,47 @@ async fn indexed_code_identifier(
         ))))
     })
     .await
+}
+
+fn merge_plugin_rename(
+    project: &crate::Project,
+    renamed: &mut Renamed,
+    answers: Vec<(String, crate::plugins::RenameEdits)>,
+) -> IdeResult<bool> {
+    use ide_core::FileEdit;
+    let roots = plugin_edit_roots(project);
+    let had_existing = !renamed.edit.files.is_empty();
+    let mut added = false;
+    for (_plugin, files) in answers {
+        for (raw_path, edits) in files {
+            if edits.is_empty() {
+                continue;
+            }
+            let path = ide_plugin::resolve_writable_in_roots(&roots, &raw_path.to_string_lossy())
+                .map_err(IdeError::invalid)?;
+            let simplified = dunce::simplified(&path).to_path_buf();
+            if let Some(FileEdit::Edit { edits: existing, .. }) = renamed.edit.files.iter_mut().find(|op| {
+                matches!(op, FileEdit::Edit { path: target, .. } if dunce::simplified(target) == simplified.as_path())
+            }) {
+                for edit in edits {
+                    let overlaps = existing.iter().any(|e| {
+                        edit.range.start < e.range.end && e.range.start < edit.range.end || (edit.range == e.range)
+                    });
+                    if !overlaps {
+                        existing.push(edit);
+                        added = true;
+                    }
+                }
+            } else {
+                renamed.edit.files.push(FileEdit::Edit { path: path.into(), edits, version: None });
+                added = true;
+            }
+        }
+    }
+    if added && (had_existing || renamed.edit.files.len() > 1) {
+        renamed.preview = true;
+    }
+    Ok(added)
 }
 
 fn merge_indexed_rename(
@@ -1866,7 +2876,7 @@ pub async fn lsp_source_action_text(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(IdeError::invalid("a text snapshot requires a file path"));
     }
-    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+    if text.len() as u64 > project.documents.max_code_insight_bytes() {
         return Ok(Vec::new());
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
@@ -1888,7 +2898,7 @@ pub async fn lsp_snapshot_diagnostics(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(IdeError::invalid("a text snapshot requires a file path"));
     }
-    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+    if text.len() as u64 > project.documents.max_code_insight_bytes() {
         return Ok(Vec::new());
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
@@ -1911,7 +2921,7 @@ pub async fn lsp_snapshot_completion(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(IdeError::invalid("a text snapshot requires a file path"));
     }
-    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+    if text.len() as u64 > project.documents.max_code_insight_bytes() {
         return Ok(Vec::new());
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
@@ -1941,8 +2951,20 @@ pub async fn lsp_inlay_hints(host: &Host, window: &str, doc: DocId, range: Range
     Ok(crate::plugins::merge_inlay_hints(server, hints, range))
 }
 
+/// Puts the working copy back on `path`'s servers when a revision pane goes away, so the pane's session never outlives it (a file nobody else has open closes with the pane and needs no restore).
+#[command(trust = trusted)]
+pub fn lsp_restore_revision(host: &Host, window: &str, path: String) -> IdeResult<bool> {
+    let project = host.project(window)?;
+    Ok(project.lsp.restore_revision_path(std::path::Path::new(&path), false, None))
+}
+
 #[command(trust = trusted)]
 pub async fn lsp_semantic_tokens(host: &Host, window: &str, doc: DocId) -> IdeResult<Option<SemanticTokens>> {
+    // A revision pane's colours would need the server's revision token request;
+    // until it exists, no tokens is the honest answer (not an error).
+    if is_revision_document(host, window, doc).is_some() {
+        return Ok(None);
+    }
     let lsp = host.project(window)?.lsp.clone();
     let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::SemanticTokens) else {
         return lsp.semantic_tokens(doc).await;
@@ -2049,11 +3071,16 @@ pub async fn lsp_call_hierarchy(
 pub async fn lsp_type_hierarchy(
     host: &Host,
     window: &str,
+    request: RequestId,
     doc: DocId,
     pos: Pos,
     direction: HierarchyDirection,
 ) -> IdeResult<Vec<HierarchyItem>> {
-    host.project(window)?.lsp.type_hierarchy(doc, pos, direction).await
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = lsp.type_hierarchy(doc, pos, direction, cancel).await;
+    host.end_request(request);
+    result
 }
 
 #[command(trust = trusted)]
@@ -2069,6 +3096,11 @@ pub async fn lsp_prepare_type_hierarchy(
 #[command(trust = always)]
 pub fn lsp_servers(host: &Host, window: &str) -> IdeResult<Vec<ServerInfo>> {
     Ok(host.project(window)?.lsp.servers())
+}
+
+#[command(trust = always)]
+pub fn lsp_document_servers(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<ServerId>> {
+    Ok(host.project(window)?.lsp.document_servers(doc))
 }
 
 /// Answers a server's `window/showMessageRequest` question (`null`: dismissed). It runs where the
@@ -2095,6 +3127,12 @@ pub async fn lsp_restart(host: &Host, window: &str, server: ServerId) -> IdeResu
         bridge.schedule();
     }
     Ok(())
+}
+
+/// Stops a language server; it starts again when a file it serves is opened.
+#[command(trust = trusted)]
+pub async fn lsp_stop(host: &Host, window: &str, server: ServerId) -> IdeResult<()> {
+    host.project(window)?.lsp.stop(server).await
 }
 
 /// Restarts the language servers named `name` in every open project, so a tool installed or
@@ -2202,6 +3240,7 @@ pub async fn lsp_execute_command(host: &Host, window: &str, doc: DocId, command:
                 path: snap.path.0.clone(),
                 language: snap.language.0,
                 selections: vec![],
+                visible_lines: None,
             }),
             selected_paths: vec![snap.path.0],
             ..Default::default()
@@ -2243,6 +3282,7 @@ async fn run_plugin_server_command(
             path: snap.path.0.clone(),
             language: snap.language.0,
             selections: vec![],
+            visible_lines: None,
         }),
         selected_paths: vec![snap.path.0],
         ..Default::default()
@@ -2269,6 +3309,22 @@ pub async fn lsp_resolve_command(
     result
 }
 
+#[command(trust = trusted)]
+pub async fn lsp_resolve_enum(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    server: ServerId,
+    query: EnumQuery,
+) -> IdeResult<Vec<FormEnumEntry>> {
+    // Lists a lazyEnum form field's entries for the user's query; never applies edits.
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = lsp.resolve_enum(doc, server, query, cancel).await;
+    host.end_request(request);
+    result
+}
 #[command(trust = trusted)]
 pub async fn lsp_execute_code_action(
     host: &Host,
@@ -2326,6 +3382,9 @@ pub struct PluginLanguageVisuals {
     pub colors: Vec<(String, ide_plugin::language_features::ColorInfo)>,
     pub gutter_actions: Vec<(String, ide_plugin::language_features::GutterAction)>,
     pub hover_actions: Vec<(String, ide_plugin::language_features::HoverAction)>,
+    /// Plugins whose gutter-actions call ran past the edit-path budget and was dropped: they
+    /// gave no answer, so the editor asks again.
+    pub late_gutter_actions: Vec<String>,
 }
 #[command(trust = trusted)]
 pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> IdeResult<PluginLanguageVisuals> {
@@ -2346,13 +3405,14 @@ pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> I
             colors: vec![],
             gutter_actions: vec![],
             hover_actions: vec![],
+            late_gutter_actions: vec![],
         };
         if d.text.len() <= crate::plugins::navigation::MAX_DOCUMENT_BYTES
             && let Some(plugins) = crate::plugins::editor_plugin_host()
         {
             out.injections = plugins.provide_injections(&d);
             out.colors = plugins.language_colors(&d);
-            out.gutter_actions = plugins.language_gutter_actions(&d, Some(&root));
+            (out.gutter_actions, out.late_gutter_actions) = plugins.language_gutter_actions(&d, Some(&root));
             out.hover_actions = plugins.language_hover_actions(&d, Some(&root));
         }
         project.lsp.set_injections_at(
@@ -2368,6 +3428,37 @@ pub async fn plugin_language_visuals(host: &Host, window: &str, doc: DocId) -> I
             generation,
         );
         Ok(out)
+    })
+    .await
+}
+/// The gutter actions of plugin language visuals alone: asking again for the plugins that were
+/// too late leaves the document's injections, colors and hover actions as they are.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginGutterActions {
+    pub actions: Vec<(String, ide_plugin::language_features::GutterAction)>,
+    /// As [`PluginLanguageVisuals::late_gutter_actions`].
+    pub late: Vec<String>,
+}
+#[command(trust = trusted)]
+pub async fn plugin_gutter_actions(host: &Host, window: &str, doc: DocId) -> IdeResult<PluginGutterActions> {
+    let project = host.project(window)?;
+    let snap = project.documents.snapshot(doc)?;
+    let root = project.root.clone();
+    blocking(move || {
+        let d = ProviderDocument {
+            path: snap.path.0,
+            language: snap.language.0,
+            version: u64::from(snap.version),
+            text: snap.text,
+        };
+        let (actions, late) = match crate::plugins::editor_plugin_host() {
+            Some(plugins) if d.text.len() <= crate::plugins::navigation::MAX_DOCUMENT_BYTES => {
+                plugins.language_gutter_actions(&d, Some(&root))
+            }
+            _ => Default::default(),
+        };
+        Ok(PluginGutterActions { actions, late })
     })
     .await
 }
@@ -2403,10 +3494,38 @@ pub fn plugin_formatters() -> IdeResult<Vec<crate::plugins::language_features::F
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn disk_class_name_comes_from_bytecode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moved.class");
+        // Class header, UTF-8 and Class constants, then access_flags and this_class.
+        let bytes = b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x03\x01\0\x0d\x70/Outer$Inner\x07\0\x01\0\x21\0\x02";
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read_internal_class_name(&path).await.unwrap(), "p/Outer$Inner");
+        std::fs::write(&path, b"invalid").unwrap();
+        assert_eq!(read_internal_class_name(&path).await.unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_plugin_offering_ghost_text_keeps_the_editor_asking() {
+        use super::*;
+        let none = || Err(ide_core::IdeError::unavailable("No server supports inline completion"));
+        // Nothing this time (cancelled by the next keystroke): an empty answer, not "unavailable".
+        assert!(inline_items(none(), Some((true, None))).unwrap().is_empty());
+        // No plugin for this language: the servers' answer as it is.
+        assert!(inline_items(none(), Some((false, None))).is_err());
+        assert!(inline_items(none(), None).is_err());
+        let s = ide_plugin::InlineSuggestion { insert_text: "a + b".into(), replace: None };
+        assert_eq!(inline_items(none(), Some((true, Some(s)))).unwrap()[0].insert_text, "a + b");
+    }
+
     #[test]
     fn a_completion_word_is_its_line_and_what_precedes_it() {
         use super::*;
-        let word = |text: &str, line: u32, col: u32| CompletionWord::at(text, Pos::new(line, col));
+        let word = |text: &str, line: u32, col: u32| {
+            let line_text = text.split('\n').nth(line as usize)?.trim_end_matches('\r');
+            CompletionWord::at_line(line_text, line, col)
+        };
         let before = |text: &str, line: u32, col: u32| word(text, line, col).map(|w| w.before);
         assert_eq!(before("Book.findByTitle", 0, 16).as_deref(), Some("Book."));
         // Typing on in the word, or deleting back into it, is the same word.
@@ -2597,6 +3716,7 @@ mod tests {
                 version: None,
                 hash: blake3::hash(b"old old"),
                 ranges: vec![range, other],
+                definitions: vec![range],
             }],
         };
         let server_shared = dunce::simplified(&shared).to_path_buf();
@@ -2613,8 +3733,15 @@ mod tests {
                 ..Default::default()
             },
             &symbol,
+            true,
         );
         assert_eq!(merged.locations, vec![location, native_location, Location::file(shared.clone(), other)]);
+        // Without the declaration (Find Usages), a range the plugin indexed as a definition is
+        // left out, as the server leaves out its own (#9487).
+        let usages = merge_indexed_references(References::default(), &symbol, false);
+        assert_eq!(usages.locations, vec![Location::file(shared.clone(), other)]);
+        let with_declaration = merge_indexed_references(References::default(), &symbol, true);
+        assert_eq!(with_declaration.locations.len(), 2);
         assert_eq!(merged.incomplete, Some(ReferencesIncomplete::Indexing));
         assert!(merged.libraries_skipped);
         let edit = |path, range| FileEdit::Edit {
@@ -2702,6 +3829,7 @@ mod tests {
                 version: None,
                 hash: blake3::hash(b"old old"),
                 ranges: vec![range],
+                definitions: vec![],
             }],
         };
         let docs = ide_workspace::Documents::new(
@@ -3252,6 +4380,94 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod revision_tests {
+    #[test]
+    fn revision_lines_map_to_the_working_copy() {
+        let head = "a\nb\nc\nd\ne\n";
+        let working = "a\nb\nX\nY\nc\nD1\nD2\ne\n";
+        let map = super::LineMap::new(head, working);
+        assert_eq!(map.map(0), 0);
+        assert_eq!(map.map(1), 1);
+        assert_eq!(map.map(2), 4);
+        assert_eq!(map.map(3), 5);
+        assert_eq!(map.map(4), 7);
+    }
+
+    #[test]
+    fn unchanged_files_keep_their_lines() {
+        let text = "a\nb\nc\n";
+        assert_eq!(super::LineMap::new(text, text).map(2), 2);
+    }
+
+    #[test]
+    fn word_at_reads_the_identifier_around_the_caret() {
+        let text = "let alpha = beta;\n";
+        assert_eq!(super::word_at(text, super::Pos::new(0, 4)), Some("alpha".into()));
+        assert_eq!(super::word_at(text, super::Pos::new(0, 6)), Some("alpha".into()));
+        // The caret right after the word still belongs to it.
+        assert_eq!(super::word_at(text, super::Pos::new(0, 9)), Some("alpha".into()));
+        // On the separator: no word.
+        assert_eq!(super::word_at(text, super::Pos::new(0, 10)), None);
+        assert_eq!(super::word_at(text, super::Pos::new(3, 0)), None);
+    }
+
+    #[test]
+    fn identifier_col_picks_the_whole_identifier_nearest_the_caret() {
+        assert_eq!(super::identifier_col("foo.bar foo", "foo", 8), Some(8));
+        assert_eq!(super::identifier_col("foo.bar foo", "foo", 0), Some(0));
+        assert_eq!(super::identifier_col("foo.bar foo", "baz", 0), None);
+        // A substring inside a longer identifier is not a whole identifier.
+        assert_eq!(super::identifier_col("xfoox", "foo", 1), None);
+    }
+
+    #[test]
+    fn line_map_lands_deleted_lines_on_their_replacement() {
+        let map = super::LineMap::new("a\nb\nc\n", "a\nc\n");
+        assert_eq!(map.map(0), 0);
+        assert_eq!(map.map(1), 1);
+        assert_eq!(map.map(2), 1);
+    }
+
+    #[test]
+    fn shared_lines_need_no_switch() {
+        let head = "a\nb\nc\n";
+        assert!(super::shared_line(head, "a\nb\nc\n", 1));
+        // A line ending differs, not the line.
+        assert!(super::shared_line("a\r\nb\r\n", "a\nb\n", 0));
+        // Both sides changed the line differently.
+        assert!(!super::shared_line(head, "a\nb\nc2\n", 2));
+        // The line the other side maps it to carries different bytes.
+        assert!(!super::shared_line(head, "a\nc\n", 1));
+        // Beyond either end: not shared — the switch is the safe answer.
+        assert!(!super::shared_line(head, "a\nb\n", 9));
+    }
+
+    #[test]
+    fn revision_hits_map_onto_the_working_copy() {
+        use super::*;
+        let revision = "a\nb\nc\n";
+        let working = "a\nX\nb\nc\n";
+        let path = std::path::PathBuf::from("C:/repo/src/Main.java");
+        let mut refs = References::default();
+        refs.locations.push(Location {
+            path: path.clone().into(),
+            range: Range { start: Pos::new(1, 0), end: Pos::new(1, 3) },
+            uri: None,
+        });
+        refs.locations.push(Location {
+            path: std::path::PathBuf::from("C:/repo/src/Other.java").into(),
+            range: Range { start: Pos::new(1, 0), end: Pos::new(1, 3) },
+            uri: None,
+        });
+        map_revision_references(&mut refs, revision, working, &path);
+        // Line 1 ("b") moved down by the inserted line; the other file's hit stands.
+        assert_eq!(refs.locations[0].range.start.line, 2);
+        assert_eq!(refs.locations[0].range.end.line, 2);
+        assert_eq!(refs.locations[1].range.start.line, 1);
+    }
+}
+
 ide_command::domain!(
     lsp:
     apply_workspace_edit,
@@ -3267,6 +4483,7 @@ ide_command::domain!(
     lsp_document_colors,
     lsp_document_highlights,
     lsp_edit_argument,
+    lsp_doc_comment_stub,
     lsp_editable_arguments,
     lsp_document_links,
     lsp_exception_class_at,
@@ -3283,17 +4500,29 @@ ide_command::domain!(
     lsp_source_action_text,
     lsp_goto,
     lsp_goto_implementation,
+    lsp_gotos,
     lsp_hierarchy_members,
     lsp_hierarchy_refactor,
+    lsp_move_info,
+    lsp_move_edit,
     lsp_hover,
     lsp_implementation_locations,
     lsp_file_references,
+    lsp_spring_bean_markers,
+    lsp_spring_aop_markers,
+    lsp_spring_aop_advised,
+    lsp_spring_event_markers,
+    lsp_switch_source_header,
+    lsp_source_definition,
+    lsp_open_typescript_file,
+    lsp_move_to_file_targets,
     lsp_implementations,
     lsp_inlay_hints,
     lsp_inline_completion,
     lsp_java_move,
     lsp_java_move_destinations,
     lsp_java_source_types,
+    lsp_library_source_origin,
     lsp_library_sources,
     lsp_message_request_answer,
     lsp_prepare_rename,
@@ -3304,10 +4533,14 @@ ide_command::domain!(
     lsp_resolve_class_file,
     lsp_resolve_code_action,
     lsp_resolve_command,
+    lsp_resolve_enum,
     lsp_resolve_completion,
     lsp_restart,
+    lsp_restore_revision,
+    lsp_stop,
     lsp_semantic_tokens,
     lsp_servers,
+    lsp_document_servers,
     lsp_signature_help,
     lsp_signature_info,
     lsp_type_hierarchy,
@@ -3316,6 +4549,8 @@ ide_command::domain!(
     plugin_color_presentations,
     plugin_formatters,
     plugin_language_visuals,
+    plugin_gutter_actions,
+    plugin_line_marker_languages,
     plugin_line_markers,
     prepare_workspace_edit,
     redo_workspace_edit,

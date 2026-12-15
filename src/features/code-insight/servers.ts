@@ -1,6 +1,7 @@
 /** Language server status: `lsp_servers` snapshot + `languageServer` / `languageServerRemoved` events. */
 import { getAction } from "@/platform/actions";
 import { create } from "zustand";
+import { shallow } from "zustand/shallow";
 import type { ServerId, ServerInfo, ServerStatus } from "@/bindings";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
@@ -66,7 +67,10 @@ export function upsertServer(entry: Partial<ServerEntry> & { id: ServerId; name:
     ...prev,
     ...entry,
   };
-  useServers.setState((s) => ({ servers: new Map(s.servers).set(entry.id, next) }));
+  // A short busy spell leaves the displayed entry unchanged when the server returns to ready.
+  if (!shallow(prev, next)) {
+    useServers.setState((s) => ({ servers: new Map(s.servers).set(entry.id, next) }));
+  }
   if (next.status === "missing") notifyMissing(next);
 }
 
@@ -122,6 +126,34 @@ export async function restartServer(id: ServerId) {
       body: message,
     });
   }
+}
+
+/** Stops a server until it is needed again: opening a file it serves starts it. */
+export async function stopServer(id: ServerId) {
+  const entry = useServers.getState().servers.get(id);
+  const name = entry ? serverLabel(entry) : String(id);
+  try {
+    await call(commands.lspStop(id));
+  } catch (e) {
+    notifications().notify({
+      group: "lsp",
+      level: "error",
+      title: "Failed to stop language server",
+      body: e instanceof Error ? e.message : String(e),
+    });
+    return;
+  }
+  notifications().notify({
+    group: "lsp",
+    level: "info",
+    title: tx`${name} server stopped`,
+    body: tx("The server will restart automatically when needed"),
+  });
+}
+
+/** A server that is up (or coming up) and can be stopped. */
+export function canStop(status: ServerStatus): boolean {
+  return status === "ready" || status === "busy" || status === "starting";
 }
 
 export function installServerEvents(): () => void {

@@ -1,12 +1,12 @@
 /** Shared controls of the interpreter / toolchain settings pages. */
 import { useEffect, useMemo, useState } from "react";
-import { IconButton, Select, Spinner, type SelectOption } from "@/ui";
+import { EditableCombo, IconButton, Select, Spinner, type SelectOption } from "@/ui";
 import type { IconName } from "@/ui/icons";
 import { useProject } from "@/platform/project";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
 import { useSetting } from "../components/context";
-import { detectSdks, useSdks, type Sdk, type SdkKind } from "./api";
+import { detectSdks, rememberSdk, useSdks, type Sdk, type SdkKind } from "./api";
 import { choosePath } from "@/platform/choosePath";
 import { DownloadJdkDialog } from "./DownloadJdkDialog";
 import styles from "./Sdk.module.css";
@@ -64,6 +64,11 @@ export interface SdkFieldProps {
   minJava?: number | null;
   /** The configured value no longer exists (PyCharm's "Invalid" SDK): kept selectable, marked as such. */
   invalid?: boolean;
+  /**
+   * IDEA's editable combo (Maven home): the path can be typed or pasted too. Returns why a committed
+   * path is unusable (shown under the field, the text is kept), or `null`.
+   */
+  validate?: (path: string) => Promise<string | null>;
 }
 
 /** The "Download JDK…" entry of JDK combos (not a value). */
@@ -83,6 +88,7 @@ export function SdkField({
   optionIcon,
   minJava,
   invalid,
+  validate,
   ...aria
 }: SdkFieldProps) {
   const { list, loading, refresh } = useDetected(kind);
@@ -111,20 +117,41 @@ export function SdkField({
     return out;
   }, [list, value, emptyLabel, emptyDetail, extra, exclude, optionIcon, kind, minJava, invalid]);
   const [downloading, setDownloading] = useState(false);
+  const [addedJdks, setAddedJdks] = useSetting<string[] | undefined>("languages.java.addedJdks", "global");
   const browse = async () => {
     const picked = await choosePath({ directory: !!directory, title: browseTitle, defaultPath: value || undefined });
-    if (picked) onChange(picked);
+    if (!picked) return;
+    // A JDK picked from disk joins the global JDK list, so every project offers it.
+    const jdk = kind === "jdk" ? await call(commands.sdkJdkAt(picked)).catch(() => null) : null;
+    if (jdk) {
+      if (!(addedJdks ?? []).includes(jdk.path)) setAddedJdks([...(addedJdks ?? []), jdk.path]);
+      rememberSdk("jdk", { ...jdk, source: "added" });
+    }
+    onChange(jdk?.path ?? picked);
   };
-  return (
+  const choose = (v: string) => (v === DOWNLOAD_JDK ? setDownloading(true) : onChange(v));
+  const problem = useSdkProblem(value, validate);
+  const field = (
     <span className={styles.sdkField}>
-      <Select
-        className={styles.sdkSelect}
-        value={value}
-        options={options}
-        onChange={(v) => (v === DOWNLOAD_JDK ? setDownloading(true) : onChange(v))}
-        aria-label={aria["aria-label"]}
-        placeholder={loading ? "Detecting…" : "<No interpreter>"}
-      />
+      {validate ? (
+        <EditableCombo
+          value={value}
+          options={options}
+          onChange={choose}
+          placeholder={loading ? "Detecting…" : (emptyLabel ?? "")}
+          invalid={!!problem}
+          aria-label={aria["aria-label"]}
+        />
+      ) : (
+        <Select
+          className={styles.sdkSelect}
+          value={value}
+          options={options}
+          onChange={choose}
+          aria-label={aria["aria-label"]}
+          placeholder={loading ? "Detecting…" : "<No interpreter>"}
+        />
+      )}
       {loading ? (
         <Spinner size={14} label="Detecting installations" />
       ) : (
@@ -143,6 +170,37 @@ export function SdkField({
       )}
     </span>
   );
+  return validate ? (
+    <span className={styles.sdkEditable}>
+      {field}
+      {problem && (
+        <span className={styles.sdkProblem} role="alert">
+          {problem}
+        </span>
+      )}
+    </span>
+  ) : (
+    field
+  );
+}
+
+/** Why the committed `value` is unusable, per `validate`; `null` while checked, when fine or empty. */
+function useSdkProblem(value: string, validate?: (path: string) => Promise<string | null>): string | null {
+  const [problem, setProblem] = useState<{
+    value: string;
+    text: string | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!validate || !value) return;
+    let live = true;
+    validate(value)
+      .then((text) => live && setProblem({ value, text }))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [value, validate]);
+  return value && problem?.value === value ? problem.text : null;
 }
 
 /** Feature release of a JDK version string: `21.0.3` → 21, `1.8.0_392` → 8. */

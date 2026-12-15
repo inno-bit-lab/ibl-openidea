@@ -9,6 +9,7 @@ import {
   commands,
   type DbColumnInfo,
   type DbDriver,
+  type DbPersistence,
   type DbSourceFolder,
   type DbTableDetails,
   type DbTableGrant,
@@ -46,17 +47,21 @@ import {
   dropDatabaseSql,
   grantMatrix,
   grantsSupported,
+  hasTableProperties,
   indexDraftOf,
   keyName,
   keySupport,
+  propertySupport,
   renameDatabaseSql,
   dropSql,
   ident,
   reference,
   renameSql,
+  tablePropertiesOf,
   truncateSql,
   type ColumnDraft,
   type IndexDraft,
+  type TableProperties,
   templateOf,
   type CreateOptions,
   type DbObjectRef,
@@ -67,7 +72,7 @@ import {
   detailsKey,
   connectedTargets,
   createDatabase,
-  dropDatabase,
+  dropDatabases,
   renameDatabase,
   loadDetails,
   loadGrants,
@@ -390,7 +395,9 @@ function CreateDialog({ id, what }: { id: string; what: "database" | "schema" })
 /** PostgreSQL 13 added `drop database … with (force)`. */
 const PG_FORCE_DROP = 130000;
 
-function DropDatabaseDialog({ id, database }: { id: string; database: string }) {
+function DropDatabaseDialog({ id, databases }: { id: string; databases: string[] }) {
+  const [completed, setCompleted] = useState(0);
+  const running = useRef(false);
   const driver = driverOf(id);
   const [force, setForce] = useState(false);
   const [version, setVersion] = useState<number | null>(null);
@@ -406,38 +413,56 @@ function DropDatabaseDialog({ id, database }: { id: string; database: string }) 
     };
   }, [id, driver]);
   const canForce = driver === "sqlServer" || (version ?? 0) >= PG_FORCE_DROP;
-  const sql = dropDatabaseSql(driver, database, force && canForce);
+  const pending = databases.slice(completed);
+  const count = pending.length;
+  const plan = pending.map((database) => ({ database, sql: dropDatabaseSql(driver, database, force && canForce) }));
+  const sql = plan.map((item) => item.sql).join("\n");
   const submit = async () => {
+    if (running.current) return;
+    running.current = true;
     setBusy(true);
-    if (await dropDatabase(id, database, sql)) closeDialog();
-    else setBusy(false);
+    const dialog = useDatabase.getState().dialog;
+    try {
+      const dropped = await dropDatabases(id, plan);
+      if (useDatabase.getState().dialog !== dialog) return;
+      if (dropped === plan.length) closeDialog();
+      else setCompleted(completed + dropped);
+    } finally {
+      running.current = false;
+      setBusy(false);
+    }
+  };
+  const cancel = () => {
+    if (!running.current) closeDialog();
   };
   return (
     <Dialog
       open
-      onClose={closeDialog}
+      onClose={cancel}
       title="Confirm Drop"
       width={520}
       buttons={[
-        { label: "Cancel", role: "cancel" },
+        { label: "Cancel", role: "cancel", disabled: busy },
         { label: "OK", role: "default", disabled: busy, onClick: () => void submit() },
       ]}
     >
       <div className={styles.dialogBody}>
         <div className={styles.dialogLead}>
-          {tx`Drop database`} <strong>{database}</strong>
+          {count === 1 ? tx`Drop database` : tx`Drop ${count} databases:`} <strong>{pending.join(", ")}</strong>
           {tx`? This cannot be undone.`}
         </div>
         <span className={styles.formHint}>
-          <T>The IDE closes its own connections to the database first.</T>
+          {count === 1
+            ? tx`The IDE closes its own connections to the database first.`
+            : tx`The IDE closes its own connections to each database first.`}
         </span>
         <Checkbox
           checked={force && canForce}
           onChange={setForce}
-          disabled={!canForce}
+          disabled={busy || !canForce}
           label="Close the sessions of other clients"
         />
-        <SqlPreview sql={sql} />
+        <SqlPreview key={sql} sql={sql} />
       </div>
     </Dialog>
   );
@@ -710,6 +735,7 @@ function ModifyTableForm({
   const [comment, setComment] = useState(details?.comment ?? "");
   const support = keySupport(driver);
   const pkIndex = details?.indexes.find((i) => i.key === "primary")?.name;
+  const [properties, setProperties] = useState<TableProperties>(() => tablePropertiesOf(details));
 
   const statements = useMemo(() => {
     if (!table) {
@@ -728,8 +754,9 @@ function ModifyTableForm({
       columns,
       { original: details?.comment ?? "", value: comment },
       { primaryKeyName: pkIndex, indexes },
+      { original: tablePropertiesOf(details), value: properties },
     );
-  }, [columns, indexes, driver, schema, table, name, comment, details?.comment, pkIndex]);
+  }, [columns, indexes, driver, schema, table, name, comment, details, pkIndex, properties]);
 
   const current = (selected?.group === "column" && columns.find((c) => c.key === selected.key)) || null;
   const currentIndex = (selected?.group === "index" && indexes.find((d) => d.key === selected.key)) || null;
@@ -812,7 +839,8 @@ function ModifyTableForm({
     </div>
   );
   const showGrants = !!table && grantsSupported(driver);
-  const [tab, setTab] = useState<"columns" | "grants">("columns");
+  const showProperties = !!table && hasTableProperties(details);
+  const [tab, setTab] = useState<"columns" | "properties" | "grants">("columns");
   const title = table ? `Modify Table ${table}` : "Create Table";
   const typeList = `db-types-${driver}`;
 
@@ -822,6 +850,10 @@ function ModifyTableForm({
       onClose={closeDialog}
       title={title}
       width={760}
+      minWidth={560}
+      minHeight={360}
+      initialSize={{ w: 760, h: 700 }}
+      resizable="both"
       buttons={[
         { label: "Cancel", role: "cancel" },
         {
@@ -866,20 +898,28 @@ function ModifyTableForm({
             />
           </div>
         )}
-        {showGrants && (
+        {(showGrants || showProperties) && (
           <Tabs
             variant="compact"
             aria-label={tx("Table properties")}
             activeId={tab}
-            onSelect={(t) => setTab(t as "columns" | "grants")}
+            onSelect={(t) => setTab(t as typeof tab)}
             items={[
               { id: "columns", label: tx("Columns") },
-              { id: "grants", label: tx("Grants") },
+              ...(showProperties ? [{ id: "properties", label: tx("Properties") }] : []),
+              ...(showGrants ? [{ id: "grants", label: tx("Grants") }] : []),
             ]}
           />
         )}
         {showGrants && tab === "grants" ? (
           <GrantsPanel id={id} schema={schema} table={table} />
+        ) : showProperties && tab === "properties" ? (
+          <PropertiesPanel
+            driver={driver}
+            details={details}
+            value={properties}
+            onChange={(p) => setProperties((v) => ({ ...v, ...p }))}
+          />
         ) : (
           <div className={styles.modifyMain}>
             <div className={styles.modifyColumns}>
@@ -1117,6 +1157,109 @@ function ModifyTableForm({
         <SqlPreview sql={statements.join("\n") || "-- no changes"} />
       </div>
     </Dialog>
+  );
+}
+
+const PERSISTENCE: Record<DbPersistence, string> = {
+  permanent: "Logged",
+  unlogged: "Unlogged",
+  temporary: "Temporary",
+};
+
+/**
+ * The Modify Table dialog's Properties tab: the owner, tablespace, storage options and
+ * persistence the engine reports (editable per `propertySupport`), its access method and partition key read-only.
+ */
+function PropertiesPanel({
+  driver,
+  details,
+  value,
+  onChange,
+}: {
+  driver: DbDriver;
+  details: DbTableDetails | undefined;
+  value: TableProperties;
+  onChange: (p: Partial<TableProperties>) => void;
+}) {
+  const support = propertySupport(driver);
+  const reported = (v: unknown) => v !== undefined && v !== null;
+  const original = details?.persistence;
+  // A temporary table can't be made permanent, nor a permanent one temporary.
+  const persistence: DbPersistence[] = original === "temporary" ? ["temporary"] : ["permanent", "unlogged"];
+  return (
+    <div className={styles.propertiesPanel}>
+      {reported(details?.owner) && (
+        <>
+          <label className={styles.formLabel} htmlFor="db-table-owner">
+            <T>Owner</T>
+          </label>
+          <Input
+            id="db-table-owner"
+            value={value.owner}
+            disabled={!support.owner}
+            onChange={(e) => onChange({ owner: e.target.value })}
+          />
+        </>
+      )}
+      {reported(details?.tablespace) && (
+        <>
+          <label className={styles.formLabel} htmlFor="db-table-tablespace">
+            <T>Tablespace</T>
+          </label>
+          <Input
+            id="db-table-tablespace"
+            value={value.tablespace}
+            disabled={!support.tablespace}
+            onChange={(e) => onChange({ tablespace: e.target.value })}
+          />
+        </>
+      )}
+      {reported(details?.persistence) && (
+        <>
+          <label className={styles.formLabel} htmlFor="db-table-persistence">
+            <T>Persistence</T>
+          </label>
+          <Select
+            id="db-table-persistence"
+            value={value.persistence}
+            options={persistence.map((p) => ({ value: p, label: PERSISTENCE[p] }))}
+            disabled={!support.persistence || original === "temporary"}
+            onChange={(p) => onChange({ persistence: p })}
+          />
+        </>
+      )}
+      {reported(details?.storageOptions) && (
+        <>
+          <label className={styles.formLabel} htmlFor="db-table-options">
+            <T>Storage options</T>
+          </label>
+          <Input
+            id="db-table-options"
+            mono
+            placeholder="fillfactor=70, autovacuum_enabled=false"
+            value={value.storageOptions}
+            disabled={!support.storageOptions}
+            onChange={(e) => onChange({ storageOptions: e.target.value })}
+          />
+        </>
+      )}
+      {reported(details?.accessMethod) && (
+        <>
+          <label className={styles.formLabel} htmlFor="db-table-access-method">
+            <T>Access method</T>
+          </label>
+          <Input id="db-table-access-method" mono value={details?.accessMethod ?? ""} readOnly disabled />
+        </>
+      )}
+      {reported(details?.partitioning) && (
+        <>
+          <label className={styles.formLabel} htmlFor="db-table-partitioning">
+            <T>Partitioning</T>
+          </label>
+          <Input id="db-table-partitioning" mono value={details?.partitioning ?? ""} readOnly disabled />
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1376,7 +1519,15 @@ function QuickDoc({ node, anchor }: { node: DbNode; anchor: { x: number; y: numb
   );
 }
 
-function SourceFolderDialog({ folder, sources = [] }: { folder: DbSourceFolder | null; sources?: string[] }) {
+const NO_SOURCES: readonly string[] = [];
+
+function SourceFolderDialog({
+  folder,
+  sources = NO_SOURCES,
+}: {
+  folder: DbSourceFolder | null;
+  sources?: readonly string[];
+}) {
   const [name, setName] = useState(folder?.name ?? "");
   const [busy, setBusy] = useState(false);
   const submit = async () => {
@@ -1444,7 +1595,13 @@ export function ObjectDialogs() {
     case "createSchema":
       return <CreateDialog id={dialog.id} what="schema" />;
     case "dropDatabase":
-      return <DropDatabaseDialog id={dialog.id} database={dialog.database} />;
+      return (
+        <DropDatabaseDialog
+          key={JSON.stringify([dialog.id, dialog.databases])}
+          id={dialog.id}
+          databases={dialog.databases}
+        />
+      );
     case "modifyTable":
       return (
         <ModifyTableDialog

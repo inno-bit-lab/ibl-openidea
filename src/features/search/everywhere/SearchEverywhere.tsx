@@ -2,7 +2,7 @@ import { writeClipboardText } from "@/platform/clipboard";
 import { onSearchCategoriesChanged, onEndpointsChanged } from "@/workbench/contributions";
 import { useFilePresentation } from "@/ui/filePresentation";
 import { useRowHeight } from "@/ui/density";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import clsx from "clsx";
 import { actionToggled, executeAction, executeActionFrom, getAction } from "@/platform/actions";
 import { onIdeEvent, type ProjectFileSet } from "@/platform/ipc";
@@ -34,14 +34,17 @@ import {
   selectRow,
   selectedRows,
   rowSelectionMode,
+  showContextMenu,
   type RowSelection,
   type MenuItem,
   T,
 } from "@/ui";
 import { useFileDecoration } from "@/workbench/contributions";
 import { highlightTokens, languageForPath, type CodeToken } from "@/editor/lsp/markdown";
-import { badgeKind, basename, openInListOrder, openLocation, relDir } from "../common/open";
+import { badgeKind, basename, openInListOrder, openLocation, projectRoot, relDir } from "../common/open";
 import { parseLocationQuery } from "../common/query";
+import { useFormFactor } from "@/platform/formFactor";
+import { setTextSearchOption, useFindPopup } from "../find/store";
 import { CodePreview, type PreviewHighlight } from "../find/parts";
 import { SeController, type SeSnapshot } from "./controller";
 import { ipcDeps, loadLanguages } from "./deps";
@@ -64,10 +67,14 @@ import {
   type SectionId,
 } from "./model";
 import {
+  SE_MIN_HEIGHT,
+  SE_MIN_WIDTH,
   hideSearchEverywhere,
+  loadSearchEverywhereSize,
   onSearchEverywhereQuery,
   pushRecentAction,
   pushSearchHistory,
+  saveSearchEverywhereSize,
   searchHistory,
   selectSearchEverywhereTab,
   setIncludeNonProject,
@@ -78,6 +85,14 @@ import {
 import styles from "./SearchEverywhere.module.css";
 import { isImeKey } from "@/platform/ime";
 import { nativePath } from "@/platform/paths";
+import {
+  materializedLibraryContainer,
+  sourceOriginArchiveName,
+  sourceOriginContainer,
+  useLibrarySourceOrigin,
+  useLibrarySourceOrigins,
+} from "@/platform/libraryOrigin";
+import { isVirtualUri, virtualContainer } from "@/platform/virtualDocs";
 
 type SeScope = "allPlaces" | ProjectFileSet;
 
@@ -90,6 +105,12 @@ const SE_SCOPES: Array<{ value: SeScope; label: string }> = [
 
 /** Keys the query field handles itself (`onKeyDown`), in every modifier combination. */
 const SEARCH_KEYS: ReadonlySet<string> = new Set(["Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
+
+const TEXT_OPTION_MNEMONICS: Readonly<Record<string, "caseSensitive" | "wholeWord" | "isRegex">> = {
+  KeyC: "caseSensitive",
+  KeyW: "wholeWord",
+  KeyX: "isRegex",
+};
 
 /**
  * macOS's Ctrl+N / Ctrl+P (Emacs-style, as in the completion popup): the arrow key they stand for.
@@ -126,6 +147,7 @@ const INITIAL_SELECTION: Selection = { key: null, anchorKey: null, lead: -1, anc
 function SearchEverywhereDialog() {
   const tx = useTx();
   const rowHeight = useRowHeight(ROW);
+  const [initialSize] = useState(loadSearchEverywhereSize);
   const tab = useSearchEverywhere((s) => s.tab);
   const hint = hintFor(tab, tx);
   const [tabs, setTabs] = useState(searchTabs);
@@ -135,8 +157,13 @@ function SearchEverywhereDialog() {
   const fileSet = useSearchEverywhere((s) => s.fileSet);
   const session = useSearchEverywhere((s) => s.session);
   const ctx = useSearchEverywhere((s) => s.ctx);
-  const preview = useSearchEverywhere((s) => s.preview);
+  // A phone has no room for the preview, the scope options or the footer: just the query and its results.
+  const phone = useFormFactor((s) => s.formFactor === "phone");
+  const preview = useSearchEverywhere((s) => s.preview) && !phone;
   const filters = useSearchEverywhere((s) => s.filters);
+  const caseSensitive = useFindPopup((s) => s.caseSensitive);
+  const wholeWord = useFindPopup((s) => s.wholeWord);
+  const isRegex = useFindPopup((s) => s.isRegex);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -173,8 +200,13 @@ function SearchEverywhereDialog() {
     };
   }, [needsLanguages, byExt]);
   const filter = useMemo(
-    () => resolveFilter(filters, tab, byExt ? (path) => languageOf(path, byExt) : undefined),
-    [filters, tab, byExt],
+    () =>
+      resolveFilter(filters, tab, byExt ? (path) => languageOf(path, byExt) : undefined, {
+        caseSensitive,
+        wholeWord,
+        isRegex,
+      }),
+    [filters, tab, byExt, caseSensitive, wholeWord, isRegex],
   );
   const [toggleTick, setToggleTick] = useState(0);
   const bumpToggles = () => setToggleTick((t) => t + 1);
@@ -294,13 +326,11 @@ function SearchEverywhereDialog() {
   );
   const active = stableIndex(rows, sel.key, sel.lead, sel.moved);
   const activeRow = active >= 0 ? rows[active] : undefined;
-  // Rows still answer an older query (debounce / in-flight search): Enter must wait.
-  const settled =
-    !!snap &&
-    query === debounced &&
-    snap.query === debounced &&
-    snap.tab === tab &&
-    topResultSettled(snap.sections, mix);
+  const current = snap && query === debounced && snap.query === debounced && snap.tab === tab;
+  // Enter on a visible match needn't wait for slower providers. A section can
+  // still be showing the previous query until its first batch arrives.
+  const fresh = current && activeRow && "section" in activeRow && !snap.sections.get(activeRow.section)?.stale;
+  const settled = current && topResultSettled(snap.sections, mix);
   const pendingEnter = useRef<{ side: boolean } | null>(null);
   const opening = useRef(false);
 
@@ -426,37 +456,77 @@ function SearchEverywhereDialog() {
   /** IDEA's ⌥↵ on an action: record a shortcut for it (written to the active keymap). */
   const assignShortcut = (id: string) => closeThen(() => void executeAction("settings.assignShortcut", id));
 
+  /** Actions of a file, symbol or text result: IDEA's ⌥↵ menu and the row's context menu. */
+  const resultMenu = (row: NavigationRow): MenuItem[] => {
+    const copy = (text: string) => void writeClipboardText(text).catch(() => {});
+    const folder = row.kind === "file" && row.folder;
+    const root = projectRoot();
+    const inProject = !!root && (row.path === root || row.path.startsWith(root.endsWith("/") ? root : `${root}/`));
+    const items: MenuItem[] = [
+      { label: "Open", run: () => activate(row) },
+      {
+        label: "Open to the Side",
+        shortcut: formatBinding("Shift+Enter"),
+        disabled: !!folder,
+        run: () => activate(row, true),
+      },
+      // IDEA's Select in Project View (Select Opened File): shows a result opened in another
+      // application (.doc in WPS) in the Project view, where its place in the project is visible.
+      ...(inProject
+        ? [
+            {
+              label: "Select in Project View",
+              shortcut: shortcutLabel("navigate.selectInProjectView") ?? undefined,
+              run: () => closeThen(() => void executeActionFrom("search", "navigate.selectInProjectView", row.path)),
+            },
+          ]
+        : []),
+      { kind: "separator" },
+    ];
+    items.push(
+      { label: "Copy Path", run: () => copy(nativePath(row.path)) },
+      { label: "Copy Path from Project Root", run: () => copy(row.rel) },
+      ...(row.kind === "symbol" ? [{ label: "Copy Name", run: () => copy(row.name) }] : []),
+      ...(row.kind === "file" || row.kind === "text"
+        ? [
+            {
+              label: "Find in Directory…",
+              run: () => closeThen(() => void executeAction("find.inPath", { directory: dirOf(row.path) })),
+            },
+          ]
+        : []),
+    );
+    return items;
+  };
+
   const openIntentions = () => {
     const row = activeRow;
     if (!row || row.kind === "section" || row.kind === "more" || row.kind === "command") return;
     if (row.kind === "action") return row.run ? undefined : assignShortcut(row.id);
     const anchor = listRef.current?.querySelector('[data-lead="true"]') ?? inputRef.current;
     if (!anchor) return;
-    const copy = (text: string) => void writeClipboardText(text).catch(() => {});
     const items: MenuItem[] =
-      row.kind === "setting"
-        ? [{ label: "Open Settings Page", run: () => activate(row) }]
-        : [
-            { label: "Open", run: () => activate(row) },
-            { label: "Open to the Side", shortcut: formatBinding("Shift+Enter"), run: () => activate(row, true) },
-            { kind: "separator" },
-            { label: "Copy Path", run: () => copy(nativePath(row.path)) },
-            { label: "Copy Path from Project Root", run: () => copy(row.rel) },
-            ...(row.kind === "symbol" ? [{ label: "Copy Name", run: () => copy(row.name) }] : []),
-            ...(row.kind === "file" || row.kind === "text"
-              ? [
-                  {
-                    label: "Find in Directory…",
-                    run: () => closeThen(() => void executeAction("find.inPath", { directory: dirOf(row.path) })),
-                  },
-                ]
-              : []),
-          ];
+      row.kind === "setting" ? [{ label: "Open Settings Page", run: () => activate(row) }] : resultMenu(row);
     setMenu({ anchor, items, placement: "right-start" });
+  };
+
+  const onRowContextMenu = (row: SeRow, index: number, e: MouseEvent) => {
+    if (row.kind !== "file" && row.kind !== "symbol" && row.kind !== "text") return;
+    e.preventDefault();
+    select(index, e);
+    showContextMenu(e, resultMenu(row));
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (isImeKey(e.nativeEvent)) return;
+    if (tab === "text" && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      const option = TEXT_OPTION_MNEMONICS[e.code] ?? TEXT_OPTION_MNEMONICS[`Key${e.key.toUpperCase()}`];
+      if (option) {
+        e.preventDefault();
+        setTextSearchOption(option, !useFindPopup.getState()[option]);
+        return;
+      }
+    }
     if (e.key === "Tab") {
       e.preventDefault();
       e.stopPropagation();
@@ -469,7 +539,7 @@ function SearchEverywhereDialog() {
       else if (hasPrimaryModifier(e) && tab === "text")
         closeThen(() => void executeAction("find.inPath", { query: searchQuery.trim() }));
       else if (listing) activate(activeRow);
-      else if (!settled && !sel.moved) pendingEnter.current = { side: e.shiftKey };
+      else if (!fresh && !settled && !sel.moved) pendingEnter.current = { side: e.shiftKey };
       else activateSelection(e.shiftKey);
       return;
     }
@@ -530,7 +600,9 @@ function SearchEverywhereDialog() {
     <div
       ref={listRef}
       className={styles.results}
-      style={{ height: rows.length && !preview ? listHeight + 8 : undefined }}
+      style={
+        rows.length && !preview && !phone ? ({ "--se-list-height": `${listHeight + 8}px` } as CSSProperties) : undefined
+      }
     >
       {rows.length > 0 && (
         <List<SeRow>
@@ -546,7 +618,12 @@ function SearchEverywhereDialog() {
           activeIndex={active}
           onSelect={select}
           isSelected={(r) => !!sel.keys?.has(r.key)}
-          onActivate={(r, _i, e) => activate(r, (e as MouseEvent).shiftKey)}
+          onActivate={(r, _i, e) => {
+            // IDEA inspects previewable results on the first click; only a double-click opens them.
+            if (preview && previewOf(r) && e.type === "click" && e.detail !== 2) return;
+            activate(r, e.shiftKey);
+          }}
+          onContextMenu={onRowContextMenu}
           focusable={false}
           rowHeight={rowHeight}
           sectionHeight={rowHeight}
@@ -582,6 +659,11 @@ function SearchEverywhereDialog() {
       open
       onClose={close}
       width={700}
+      resizable="both"
+      minWidth={SE_MIN_WIDTH}
+      minHeight={SE_MIN_HEIGHT}
+      initialSize={initialSize}
+      onResized={saveSearchEverywhereSize}
       position="top"
       transparentBackdrop
       aria-label={tx("Search Everywhere")}
@@ -605,7 +687,7 @@ function SearchEverywhereDialog() {
           ))}
         </div>
         <div className={styles.tools}>
-          {tab === "all" || tab === "actions" ? (
+          {phone ? null : tab === "all" || tab === "actions" ? (
             <Checkbox
               className={styles.include}
               checked={includeNonProject}
@@ -632,15 +714,17 @@ function SearchEverywhereDialog() {
               />
             )
           )}
-          <IconButton
-            icon="list"
-            size="small"
-            className={styles.headerButton}
-            title={tx("Preview")}
-            pressed={preview}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => setSearchEverywherePreview(!preview)}
-          />
+          {!phone && (
+            <IconButton
+              icon="list"
+              size="small"
+              className={styles.headerButton}
+              title={tx("Preview")}
+              pressed={preview}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setSearchEverywherePreview(!preview)}
+            />
+          )}
           {isFilterTab(tab) && (
             <IconButton
               icon="filter"
@@ -654,14 +738,16 @@ function SearchEverywhereDialog() {
               onClick={(e) => setFilterAnchor(filterAnchor ? null : e.currentTarget)}
             />
           )}
-          <IconButton
-            icon="open-in-tool-window"
-            size="small"
-            className={styles.headerButton}
-            title={tx("Open in Find Tool Window")}
-            shortcut={tab === "text" ? formatBinding(hostBinding("Meta+Enter")) : undefined}
-            onClick={() => closeThen(() => void executeAction("find.inPath", { query: searchQuery.trim() }))}
-          />
+          {!phone && (
+            <IconButton
+              icon="open-in-tool-window"
+              size="small"
+              className={styles.headerButton}
+              title={tx("Open in Find Tool Window")}
+              shortcut={tab === "text" ? formatBinding(hostBinding("Meta+Enter")) : undefined}
+              onClick={() => closeThen(() => void executeAction("find.inPath", { query: searchQuery.trim() }))}
+            />
+          )}
         </div>
       </div>
       <div className={styles.queryRow}>
@@ -696,6 +782,40 @@ function SearchEverywhereDialog() {
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={onKeyDown}
           />
+          {tab === "text" && (
+            <div className={styles.textOptions}>
+              <IconButton
+                icon="case"
+                size="small"
+                iconSize={14}
+                title={tx("Match Case")}
+                shortcut={formatBinding("Alt+C")}
+                pressed={caseSensitive}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setTextSearchOption("caseSensitive", !caseSensitive)}
+              />
+              <IconButton
+                icon="word"
+                size="small"
+                iconSize={14}
+                title={tx("Words")}
+                shortcut={formatBinding("Alt+W")}
+                pressed={wholeWord}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setTextSearchOption("wholeWord", !wholeWord)}
+              />
+              <IconButton
+                icon="regex"
+                size="small"
+                iconSize={14}
+                title={tx("Regex")}
+                shortcut={formatBinding("Alt+X")}
+                pressed={isRegex}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setTextSearchOption("isRegex", !isRegex)}
+              />
+            </div>
+          )}
           {snap?.loading && !emptyQuery && <Spinner size={14} className={styles.spinner} />}
           {hint && (
             <span className={styles.hint} aria-hidden>
@@ -731,9 +851,9 @@ function SearchEverywhereDialog() {
         ) : null}
         {!rows.length && <div id="se-results" hidden />}
       </div>
-      {rows.length > 0 && (
+      {rows.length > 0 && !phone && (
         <footer className={styles.footer}>
-          <span className={styles.footerInfo}>{describe(activeRow)}</span>
+          <FooterDescription row={activeRow} />
           {canSplit && (
             <button type="button" className={styles.footerLink} onClick={() => activate(activeRow, true)}>
               <T>Open In Right Split</T>
@@ -766,6 +886,11 @@ function SearchEverywhereDialog() {
   );
 }
 
+function FooterDescription({ row }: { row: SeRow | undefined }) {
+  useLibrarySourceOrigins((s) => s.version);
+  return <span className={styles.footerInfo}>{describe(row)}</span>;
+}
+
 function describe(row: SeRow | undefined): string {
   if (!row) return "";
   switch (row.kind) {
@@ -782,8 +907,12 @@ function describe(row: SeRow | undefined): string {
     case "setting":
       return [...row.path, row.title].map((p) => translate(p)).join(" | ");
     case "file":
-      return row.rel;
-    case "symbol":
+      return materializedLibraryContainer(row.path) ?? row.rel;
+    case "symbol": {
+      // A library class: its archive and package, not the server's document URI or cache path.
+      const container = isVirtualUri(row.path) ? virtualContainer(row.path) : materializedLibraryContainer(row.path);
+      return container ?? `${row.rel}:${row.line + 1}`;
+    }
     case "text":
       return `${row.rel}:${row.line + 1}`;
   }
@@ -876,20 +1005,7 @@ function ResultRow({
         />
       );
     case "symbol":
-      return (
-        <>
-          <SymbolBadge kind={badgeKind(row.symbolKind)} className={styles.icon} />
-          <span className={styles.main}>
-            <HighlightedText className={styles.name} text={row.display} indices={row.indices} tone={tone} />
-            {row.container && <span className={styles.location}>{row.container}</span>}
-          </span>
-          {row.section === "classes" ? (
-            <ResultPath path={relDir(row.rel) || basename(row.rel)} className={styles.right} />
-          ) : (
-            <span className={styles.right}>{basename(row.rel)}</span>
-          )}
-        </>
-      );
+      return <SymbolRow row={row} tone={tone} />;
     case "action": {
       const shortcut = row.run ? "" : shortcutLabel(row.id);
       const toggled = row.run ? undefined : actionToggled(getAction(row.id));
@@ -1023,6 +1139,25 @@ function ResultPath({ path, className }: { path: string; className?: string }) {
   );
 }
 
+function SymbolRow({ row, tone }: { row: Extract<SeRow, { kind: "symbol" }>; tone: "strong" }) {
+  const origin = useLibrarySourceOrigin(row.path, !!row.lsp);
+  const rel = origin ? sourceOriginArchiveName(origin) : row.rel;
+  return (
+    <>
+      <SymbolBadge kind={badgeKind(row.symbolKind, row.path, row.symbolFlavor)} className={styles.icon} />
+      <span className={styles.main}>
+        <HighlightedText className={styles.name} text={row.display} indices={row.indices} tone={tone} />
+        {row.container && <span className={styles.location}>{row.container}</span>}
+      </span>
+      {row.section === "classes" ? (
+        <ResultPath path={relDir(rel) || basename(rel)} className={styles.right} />
+      ) : (
+        <span className={styles.right}>{basename(rel)}</span>
+      )}
+    </>
+  );
+}
+
 function FileRow({
   path,
   name,
@@ -1040,6 +1175,8 @@ function FileRow({
 }) {
   const deco = useFileDecoration(path);
   const { icon } = useFilePresentation(path);
+  const origin = useLibrarySourceOrigin(path, !folder);
+  const displayDir = origin ? sourceOriginContainer(origin) : dir;
   return (
     <>
       <Icon name={folder ? "folder" : icon} size={16} className={styles.icon} />
@@ -1048,7 +1185,7 @@ function FileRow({
           <HighlightedText text={name} indices={indices} tone="strong" />
           {line !== null && <span className={styles.lineSuffix}>:{line + 1}</span>}
         </span>
-        {dir && <ResultPath path={dir} className={styles.location} />}
+        {displayDir && <ResultPath path={displayDir} className={styles.location} />}
       </span>
     </>
   );

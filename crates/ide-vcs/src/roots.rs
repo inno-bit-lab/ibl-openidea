@@ -15,11 +15,89 @@ const MAX_DEPTH: usize = 4;
 /// Folders never searched for nested repositories (dependencies, build output).
 const SKIPPED: &[&str] = &["node_modules", "target", "build", "dist", "out", "vendor", "venv", "__pycache__"];
 
+/// A folder the nested-repository search neither looks at nor descends into.
+fn not_searched(path: &Path, skip: &dyn Fn(&Path) -> bool) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    name.starts_with('.') || SKIPPED.contains(&name.as_ref()) || skip(path)
+}
+
+/// Walks folders up to [`MAX_DEPTH`] levels below `root`, passing the parent's context to
+/// `visit`. A visit can prune the folder or return the context for its children.
+fn walk_nested<C: Copy>(
+    root: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    context: C,
+    mut visit: impl FnMut(&Path, C) -> Option<C>,
+) {
+    let mut stack = vec![(root.to_path_buf(), 0, context)];
+    while let Some((dir, depth, context)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let path = entry.path();
+            if not_searched(&path, skip) {
+                continue;
+            }
+            if let Some(child_context) = visit(&path, context)
+                && depth + 1 < MAX_DEPTH
+            {
+                stack.push((path, depth + 1, child_context));
+            }
+        }
+    }
+}
+
+/// Folders below `root` holding one of `markers` (a working copy's `.svn`), searched like
+/// nested Git repositories are: the same depth, and the same hidden, dependency and `skip`
+/// folders left out. `root` itself is not included. Sorted.
+pub fn marked_folders(root: &Path, markers: &[&str], skip: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    walk_nested(root, skip, (), |path, ()| {
+        if markers.iter().any(|m| path.join(m).exists()) {
+            found.push(path.to_path_buf());
+        }
+        Some(())
+    });
+    found.sort();
+    found
+}
+
 /// The repositories of a project, sorted by root; lookups pick the innermost one.
 #[derive(Clone, Default)]
 pub struct Repos {
     repos: Vec<Arc<Repo>>,
     primary: Option<usize>,
+}
+
+struct IgnoreRules {
+    git: gix::Repository,
+    excludes: gix::worktree::Stack,
+}
+
+impl IgnoreRules {
+    fn read(repo: &Repo) -> Option<Self> {
+        let git = repo
+            .gix()
+            .inspect_err(
+                |e| tracing::debug!(root = %repo.root().display(), error = %e.message, "cannot read ignore rules"),
+            )
+            .ok()?;
+        let index = git.index_or_empty().ok()?;
+        let excludes = git
+            .excludes(&index, None, gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped)
+            .ok()?
+            .detach();
+        Some(Self { git, excludes })
+    }
+
+    fn ignores(&mut self, repo: &Repo, path: &Path) -> bool {
+        let Ok(rel) = repo.given_rel_path(path) else { return false };
+        self.excludes
+            .at_path(gix::bstr::BStr::new(rel.as_bytes()), Some(gix::index::entry::Mode::DIR), &self.git.objects)
+            .is_ok_and(|platform| platform.is_excluded())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -46,45 +124,62 @@ impl Repos {
         Ok(Self { repos, primary })
     }
 
+    /// Whether [`Self::discover`] from `project_root` looks for a repository at `dir`, below it.
+    pub fn searched(project_root: &Path, dir: &Path, skip: &dyn Fn(&Path) -> bool) -> bool {
+        let Ok(rel) = dir.strip_prefix(project_root) else { return false };
+        let depth = rel.components().count();
+        let mut path = project_root.to_path_buf();
+        (1..=MAX_DEPTH).contains(&depth)
+            && rel.components().all(|c| {
+                path.push(c);
+                !not_searched(&path, skip)
+            })
+    }
+
     /// The repository containing `project_root` and every repository whose worktree
     /// root lies below it (up to [`MAX_DEPTH`] levels; hidden and dependency folders and
     /// folders `skip` rejects are not searched).
     pub fn discover(project_root: &Path, skip: &dyn Fn(&Path) -> bool) -> IdeResult<Self> {
-        let mut repos: Vec<Repo> = Vec::new();
-        let mut stack: Vec<(PathBuf, usize)> = vec![(project_root.to_path_buf(), 0)];
-        while let Some((dir, depth)) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                let path = entry.path();
-                if name.starts_with('.') || SKIPPED.contains(&name.as_ref()) || skip(&path) {
-                    continue;
-                }
-                if path.join(".git").exists()
-                    && let Ok(Some(r)) = Repo::discover(&path)
-                    && r.root() == path
-                    && !repos.iter().any(|x| x.root() == r.root())
-                {
-                    repos.push(r);
-                }
-                if depth + 1 < MAX_DEPTH {
-                    stack.push((path, depth + 1));
+        Self::discover_nested(project_root, skip, false)
+    }
+
+    /// [`Self::discover`], pruning folders ignored by their enclosing repository's rules.
+    /// Rules that can't be read leave every folder in that repository searched.
+    pub fn discover_unignored(project_root: &Path, skip: &dyn Fn(&Path) -> bool) -> IdeResult<Self> {
+        Self::discover_nested(project_root, skip, true)
+    }
+
+    fn discover_nested(project_root: &Path, skip: &dyn Fn(&Path) -> bool, respect_ignores: bool) -> IdeResult<Self> {
+        let with_rules = |repo: Repo| {
+            let rules = if respect_ignores { IgnoreRules::read(&repo) } else { None };
+            (repo, rules)
+        };
+        let mut repos: Vec<_> = Repo::discover(project_root)?.into_iter().map(with_rules).collect();
+        let enclosing = (!repos.is_empty()).then_some(0usize);
+        walk_nested(project_root, skip, enclosing, |path, owner| {
+            if let Some(owner) = owner {
+                let (repo, rules) = &mut repos[owner];
+                if rules.as_mut().is_some_and(|rules| rules.ignores(repo, path)) {
+                    return None;
                 }
             }
-        }
-        // The repository containing `project_root` counts when it is the project root's own,
-        // or when nothing is nested (a folder of a monorepo). A folder of repositories that
+            if path.join(".git").exists()
+                && let Ok(Some(r)) = Repo::discover(path)
+                && r.root() == path
+                && !repos.iter().any(|(repo, _)| repo.root() == r.root())
+            {
+                let owner = repos.len();
+                repos.push(with_rules(r));
+                return Some(Some(owner));
+            }
+            Some(owner)
+        });
+        let mut repos: Vec<_> = repos.into_iter().map(|(repo, _)| repo).collect();
+        // Fork: the repository containing `project_root` counts when it is the project root's
+        // own, or when nothing is nested (a folder of a monorepo). A folder of repositories that
         // sits inside an outer repository is a workspace of its own: the outer one is left out.
-        if (project_root.join(".git").exists() || repos.is_empty())
-            && let Some(r) = Repo::discover(project_root)?
-            && (r.root() == project_root || repos.is_empty())
-            && !repos.iter().any(|x| x.root() == r.root())
-        {
-            repos.push(r);
+        if enclosing.is_some() && repos.len() > 1 && repos[0].root() != project_root {
+            repos.remove(0);
         }
         // Declared submodules remain Git roots under ignored folders or beyond the
         // filesystem scan's depth. An uninitialized submodule has no Git worktree.
@@ -270,11 +365,37 @@ impl Repos {
         self.repos.iter().map(|repo| (repo.clone(), Vec::new())).collect()
     }
 
-    /// [`status`](Self::status) for `paths` only: each path goes to its innermost repository,
-    /// so a repository without one is not read at all and a nested repository keeps its own
-    /// files (the enclosing one's "untracked folder" entry for them is dropped).
+    /// [`status`](Self::status) for `paths` only. A repository root requests that repository's
+    /// full status as well as its entry in the enclosing repository (e.g. a submodule).
+    /// Other paths go to their innermost repository.
     pub fn status_paths(&self, paths: &[PathBuf]) -> IdeResult<Vec<FileStatus>> {
-        self.read_status(self.group(paths), |repo, mine| (repo as &dyn Backend).status_paths(mine))
+        self.read_status(self.status_groups(paths), |repo, mine| (repo as &dyn Backend).status_paths(mine))
+    }
+
+    /// A root supersedes other pathspecs for the same repository in this batch.
+    fn status_groups(&self, paths: &[PathBuf]) -> Vec<(Arc<Repo>, Vec<PathBuf>)> {
+        let mut groups = self.group(paths);
+        let mut whole = Vec::new();
+        for (owner, mine) in &groups {
+            for path in mine {
+                // Resolve aliases only when for_path needed its canonical fallback. An ordinary
+                // watcher batch should not pay for a realpath on every changed file.
+                let root = if path.starts_with(owner.root()) {
+                    self.repos.iter().find(|r| r.root() == path)
+                } else {
+                    self.at_root(path)
+                };
+                whole.extend(root);
+            }
+        }
+        for own in whole {
+            let root = own.root().to_path_buf();
+            match groups.iter_mut().find(|(r, _)| Arc::ptr_eq(r, own)) {
+                Some((_, list)) => *list = vec![root],
+                None => groups.push((own.clone(), vec![root])),
+            }
+        }
+        groups
     }
 
     /// A nested repository reports its own files. When a repository cannot be read,
@@ -288,6 +409,10 @@ impl Repos {
         let mut first_error = None;
         let mut read = 0;
         for (repo, mine) in groups {
+            // A worktree deleted under the project: skipped (logged once) until it is back.
+            if repo.check_valid().is_err() {
+                continue;
+            }
             let nested: Vec<&Path> = self
                 .repos
                 .iter()
@@ -358,6 +483,56 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let ok = Command::new("git").args(["init", "-q"]).current_dir(dir).status().is_ok_and(|s| s.success());
         assert!(ok, "git init in {}", dir.display());
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn searched_matches_what_discover_finds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        git_init(&root);
+        let dirs = ["a", "a/b/c/d", "a/b/c/d/e", ".hidden/x", "vendor/x", "skipped/x", "a/skipped/x"];
+        for dir in dirs {
+            git_init(&root.join(dir));
+        }
+        let skip = |p: &Path| p.file_name().is_some_and(|n| n == "skipped");
+        let found = Repos::discover(&root, &skip).unwrap().roots();
+        for dir in dirs {
+            let dir = root.join(dir);
+            assert_eq!(Repos::searched(&root, &dir, &skip), found.contains(&dir), "{}", dir.display());
+        }
+        assert!(!Repos::searched(&root, &root, &skip), "the project root itself is no nested repository");
+    }
+
+    #[test]
+    fn unignored_discovery_uses_each_enclosing_repositorys_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(tmp.path()).unwrap();
+        let root = workspace.join("project");
+        let middle = root.join("middle");
+        let kept = middle.join("kept");
+        let ignored = middle.join("local-cache/private");
+        let excluded = middle.join("local-exclude");
+        for repo in [&root, &middle, &kept, &ignored, &excluded] {
+            git_init(repo);
+        }
+        std::fs::write(root.join(".gitignore"), "/middle/kept/\n").unwrap();
+        std::fs::write(middle.join(".gitignore"), "/local-cache/\n").unwrap();
+        std::fs::write(middle.join(".git/info/exclude"), "/local-exclude/\n").unwrap();
+
+        let expected = [root.clone(), middle.clone(), kept.clone()];
+        assert_eq!(Repos::discover_unignored(&root, &|_| false).unwrap().roots(), expected);
+        assert_eq!(Repos::discover_unignored(&workspace, &|_| false).unwrap().roots(), expected);
+        assert_eq!(Repos::discover(&root, &|_| false).unwrap().roots(), [root, middle, kept, ignored, excluded]);
     }
 
     #[test]
@@ -517,15 +692,6 @@ mod tests {
         git_init(&root);
         std::fs::create_dir_all(root.join("web")).unwrap();
         std::fs::write(root.join("web/page.html"), "v1").unwrap();
-        let git = |dir: &Path, args: &[&str]| {
-            let ok = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(dir)
-                .status()
-                .is_ok_and(|s| s.success());
-            assert!(ok, "git {args:?}");
-        };
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "init"]);
         git_init(&root.join("web"));
@@ -539,6 +705,107 @@ mod tests {
             assert_eq!(page.len(), 1, "{status:?}");
             assert_eq!(page[0].rel_path, "page.html", "listed by the nested repository");
         }
+    }
+
+    /// A repository-scoped refresh asks for a repository's root. A nested repository's root is an
+    /// entry of the enclosing one, yet the read must still bring the nested repository's own changes,
+    /// the same rows the full status lists below that root: a submodule, a checkout in an untracked
+    /// folder, and a folder the enclosing repository still tracks (#4990); alone, and together with
+    /// the enclosing repository. The submodule's own entry is the enclosing repository's row.
+    #[test]
+    fn a_nested_repository_root_reads_that_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let (root, library) = (base.join("project"), base.join("library"));
+        git_init(&library);
+        std::fs::write(library.join("lib.rs"), "v1").unwrap();
+        git(&library, &["add", "."]);
+        git(&library, &["commit", "-qm", "init"]);
+        git_init(&root);
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("web/page.html"), "v1").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+        let url = library.to_str().unwrap();
+        git(&root, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", "--", url, "modules/library"]);
+        git(&root, &["commit", "-qm", "submodule"]);
+        git_init(&root.join("web"));
+        git_init(&root.join("scratch/checkout"));
+
+        std::fs::write(root.join("README.md"), "x").unwrap();
+        std::fs::write(root.join("modules/library/lib.rs"), "v2").unwrap();
+        std::fs::write(root.join("modules/library/new.rs"), "x").unwrap();
+        std::fs::write(root.join("web/page.html"), "v2").unwrap();
+        std::fs::write(root.join("scratch/checkout/notes.txt"), "x").unwrap();
+
+        let repos = Repos::discover(&root, &|_| false).unwrap();
+        assert_eq!(repos.all().len(), 4, "{:?}", repos.all().iter().map(|r| r.root()).collect::<Vec<_>>());
+        let nested = [root.join("modules/library"), root.join("scratch/checkout"), root.join("web")];
+        // The rows of the repository at `repo`: below its root, outside the other repositories.
+        let own = |status: Vec<FileStatus>, repo: &Path| {
+            let mut rows: Vec<String> = status
+                .iter()
+                .filter(|f| {
+                    f.path.0 != repo
+                        && f.path.0.starts_with(repo)
+                        && !nested.iter().any(|n| n != repo && n.starts_with(repo) && f.path.0.starts_with(n))
+                })
+                .map(|f| format!("{f:?}"))
+                .collect();
+            rows.sort();
+            rows
+        };
+        for n in &nested {
+            let status = repos.status().unwrap();
+            assert!(status.iter().any(|f| f.path.0 != *n && f.path.0.starts_with(n)), "{status:?}");
+            assert_eq!(own(repos.status_paths(std::slice::from_ref(n)).unwrap(), n), own(status, n));
+            // Refreshed together with the enclosing repository, in either order.
+            for both in [[root.clone(), n.clone()], [n.clone(), root.clone()]] {
+                let scoped = repos.status_paths(&both).unwrap();
+                for repo in &both {
+                    assert_eq!(own(scoped.clone(), repo), own(repos.status().unwrap(), repo), "{both:?}");
+                }
+            }
+        }
+
+        // The parent owns the gitlink. A scoped refresh must include its row alongside the
+        // nested files, and stop returning it once the submodule is clean.
+        let sub = &nested[0];
+        git(sub, &["add", "."]);
+        git(sub, &["commit", "-qm", "updated library"]);
+        std::fs::write(sub.join("lib.rs"), "v3").unwrap();
+        git(sub, &["add", "lib.rs"]);
+        let scoped = repos.status_paths(std::slice::from_ref(sub)).unwrap();
+        assert!(scoped.iter().any(|f| f.path.0 == *sub && f.rel_path == "modules/library"), "{scoped:?}");
+        assert!(scoped.iter().any(|f| f.rel_path == "lib.rs" && f.staged.is_some()), "{scoped:?}");
+        assert_eq!(own(scoped, sub), own(repos.status().unwrap(), sub));
+        #[cfg(unix)]
+        {
+            let alias = base.join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            let scoped = repos.status_paths(&[alias.join("modules/library")]).unwrap();
+            assert_eq!(own(scoped, sub), own(repos.status().unwrap(), sub));
+        }
+        git(sub, &["reset", "--hard", "-q", "HEAD^"]);
+        let clean = repos.status_paths(std::slice::from_ref(sub)).unwrap();
+        assert!(clean.is_empty(), "{clean:?}");
+    }
+
+    /// The enclosing repository's own refresh still reads that repository alone.
+    #[test]
+    fn a_repository_root_with_nested_repositories_reads_that_repository_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        git_init(&root);
+        git_init(&root.join("nested"));
+        let repos = Repos::discover(&root, &|_| false).unwrap();
+        assert_eq!(repos.all().len(), 2);
+        let read: Vec<(PathBuf, Vec<PathBuf>)> = repos
+            .status_groups(&[root.clone(), root.join("a.txt")])
+            .into_iter()
+            .map(|(r, paths)| (r.root().to_path_buf(), paths))
+            .collect();
+        assert_eq!(read, [(root.clone(), vec![root.clone()])]);
     }
 
     #[test]
@@ -594,5 +861,92 @@ mod tests {
             Repos::discover_roots(&[outer.join("left"), outer.join("docs"), outer.join("docs")], &|_| false).unwrap();
         let roots: Vec<&Path> = roots.all().iter().map(|r| r.root()).collect();
         assert_eq!(roots, [outer.as_path(), &outer.join("left/a")]);
+    }
+
+    #[test]
+    fn stale_worktree_is_marked_stale_and_skipped_on_subsequent_refreshes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        git_init(&root);
+        std::fs::write(root.join("README.md"), "hello\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let wt = root.join("wt").join("mod").join("stale-wt");
+        git(&root, &["worktree", "add", "-q", "-b", "stale-wt", wt.to_str().unwrap()]);
+
+        let repos = Repos::discover(&root, &|_| false).unwrap();
+        assert_eq!(repos.all().len(), 2);
+        for r in repos.all() {
+            r.set_execution_allowed(true);
+            assert!(!r.is_stale());
+        }
+        let wt_repo = repos.at_root(&wt).unwrap().clone();
+        let main_repo = repos.at_root(&root).unwrap().clone();
+
+        // Move the worktree's git metadata dir away (a stale worktree, #5514).
+        let wt_git_dir = wt_repo.metadata_dirs().unwrap()[0].clone();
+        let moved = wt_git_dir.with_extension("moved");
+        std::fs::rename(&wt_git_dir, &moved).unwrap();
+        std::fs::write(root.join("dirty.txt"), "changed\n").unwrap();
+
+        // First status refresh detects the stale worktree, marks it stale, and still returns healthy repo changes.
+        let status = repos.status().unwrap();
+        assert!(wt_repo.is_stale(), "stale worktree must be marked stale after first failed refresh");
+        assert!(!main_repo.is_stale(), "healthy enclosing repo must stay active");
+        assert!(status.iter().any(|f| f.rel_path == "dirty.txt"), "{status:?}");
+
+        // Subsequent refreshes must skip the stale worktree without invoking its status callback again.
+        let called_roots = std::cell::RefCell::new(Vec::new());
+        let second = repos
+            .read_status(repos.all_status_groups(), |r, _| {
+                called_roots.borrow_mut().push(r.root().to_path_buf());
+                (r as &dyn Backend).status()
+            })
+            .unwrap();
+        assert_eq!(called_roots.into_inner(), vec![root.clone()], "stale worktree must not be retried");
+        assert!(second.iter().any(|f| f.rel_path == "dirty.txt"), "{second:?}");
+
+        // Querying paths solely inside the stale worktree also degrades cleanly without erroring or retrying.
+        let wt_paths = repos.status_paths(&[wt.join("README.md")]).unwrap();
+        assert!(wt_paths.is_empty());
+
+        // Once the metadata is back (`git worktree repair`, a drive reconnected), the worktree is read again.
+        std::fs::rename(&moved, &wt_git_dir).unwrap();
+        std::fs::write(wt.join("wt-dirty.txt"), "changed\n").unwrap();
+        let called_roots = std::cell::RefCell::new(Vec::new());
+        let third = repos
+            .read_status(repos.all_status_groups(), |r, _| {
+                called_roots.borrow_mut().push(r.root().to_path_buf());
+                (r as &dyn Backend).status()
+            })
+            .unwrap();
+        assert!(!wt_repo.is_stale(), "a restored worktree is no longer stale");
+        assert_eq!(called_roots.into_inner(), vec![root.clone(), wt.clone()]);
+        assert!(third.iter().any(|f| f.rel_path.ends_with("wt-dirty.txt")), "{third:?}");
+    }
+
+    #[test]
+    fn stale_worktree_directory_deletion_stops_reopening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        git_init(&root);
+        std::fs::write(root.join("a.txt"), "1\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let wt = root.join("wt-gone");
+        git(&root, &["worktree", "add", "-q", "-b", "wt-gone", wt.to_str().unwrap()]);
+        let wt_repo = Repo::discover(&wt).unwrap().unwrap();
+        wt_repo.set_execution_allowed(true);
+        assert!(wt_repo.head().is_ok());
+        assert!(!wt_repo.is_stale());
+
+        // Delete the worktree directory itself (triggers Windows os error 267 if git CLI is spawned there).
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(wt_repo.head().is_err());
+        assert!(wt_repo.is_stale());
+        assert!(wt_repo.status().is_err());
+        assert!(wt_repo.ignored_files().is_err());
     }
 }

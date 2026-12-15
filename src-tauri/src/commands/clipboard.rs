@@ -49,7 +49,7 @@ pub async fn clipboard_write_image(app: AppHandle, window: WebviewWindow, png: S
 /// The clipboard's plain text, read natively as [`clipboard_write_text`] writes it: a Paste
 /// from a menu has no paste event, and WebKitGTK gives `navigator.clipboard.readText()` no
 /// text there (#3041); WebView2 asks the user before letting the page read it.
-#[desktop_command(trust = trusted)]
+#[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
 pub async fn clipboard_text(app: AppHandle) -> IdeResult<Option<String>> {
@@ -71,6 +71,14 @@ pub async fn clipboard_text(app: AppHandle) -> IdeResult<Option<String>> {
     {
         with_clipboard(app, || Ok(ide_clipboard::text())).await
     }
+}
+
+/// Whether the clipboard offers plain text, without requesting its contents on focus.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn clipboard_has_text(app: AppHandle) -> IdeResult<bool> {
+    with_clipboard(app, || Ok(ide_clipboard::has_text())).await
 }
 
 /// Absolute paths on the clipboard, empty when it holds no file list.
@@ -187,6 +195,7 @@ ide_command::desktop_domain!(
     clipboard_file_list,
     clipboard_has_files,
     clipboard_has_image,
+    clipboard_has_text,
     clipboard_image,
     clipboard_set_file_list,
     clipboard_text,

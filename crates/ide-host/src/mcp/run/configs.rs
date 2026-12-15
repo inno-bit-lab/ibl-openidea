@@ -29,14 +29,14 @@ const MAX_PROCESS_OUTPUT_LENGTH: usize = 20_000;
 /// A before-launch build gets this long.
 const BEFORE_LAUNCH_BUILD_TIMEOUT: Duration = Duration::from_secs(3600);
 
-async fn load_configs(call: &Call) -> IdeResult<Vec<RunConfig>> {
+pub(crate) async fn load_configs(call: &Call) -> IdeResult<Vec<RunConfig>> {
     let host = call.host();
     let window = call.window().to_owned();
     let h = host.clone();
     host.blocking(move || crate::ops::run::configs(&h, &window)).await
 }
 
-fn supports_overrides(config: &RunConfig) -> bool {
+pub(crate) fn supports_overrides(config: &RunConfig) -> bool {
     config.extras.compound.is_empty() && !config.command.trim().is_empty()
 }
 
@@ -114,7 +114,7 @@ main methods, or other executable entry points where the IDE shows a Run gutter 
 `runPoints`; use the returned line numbers with `execute_run_configuration` to run from code.
 In OpenIDEA the configurations are the saved ones and those detected from the build files (package.json scripts, \
 Cargo targets, Gradle/Maven tasks, Go, Python, Makefile…); `description` is the configuration type and `commandLine` \
-the whole command. Run points are found in Rust, JavaScript/TypeScript, Python and Go files.",
+the whole command. Run points are found in Rust, JavaScript/TypeScript, Python, Go and PHP (PHPUnit and Pest) files.",
         |call| async move {
             let configs = load_configs(&call).await?;
             if let Some(file) = call.opt_str("filePath")? {
@@ -178,13 +178,17 @@ in the file instead of project-wide run configurations.",
     .param(Param::optional("offset", ParamType::Integer, OFFSET))
 }
 
-/// What `execute_run_configuration` runs.
-enum ExecutionTarget {
+/// What `execute_run_configuration` and `xdebug_start_debugger_session` run.
+pub(crate) enum ExecutionTarget {
     ByName(String),
     ByContext(String, i64),
 }
 
-fn execution_target(name: Option<String>, file: Option<String>, line: Option<i64>) -> IdeResult<ExecutionTarget> {
+pub(crate) fn execution_target(
+    name: Option<String>,
+    file: Option<String>,
+    line: Option<i64>,
+) -> IdeResult<ExecutionTarget> {
     let name = name.filter(|n| !n.trim().is_empty());
     let file = file.filter(|f| !f.trim().is_empty());
     match (name, file, line) {
@@ -203,7 +207,7 @@ fn execution_target(name: Option<String>, file: Option<String>, line: Option<i64
 /// The temporary configuration of the run point at `file:line` (1-based): the innermost target
 /// enclosing that line (as JetBrains walks up to the enclosing test), else the whole file's
 /// (its tests, its main function).
-async fn config_from_code_location(
+pub(crate) async fn config_from_code_location(
     call: &Call,
     configs: Vec<RunConfig>,
     file: &str,
@@ -234,7 +238,7 @@ filePath to find valid run locations."
 
 /// Applies the one-off overrides (JetBrains' `prepareRunConfigurationForExecution`): a missing or
 /// empty string keeps the value, a whitespace-only one clears it; `envs` merge over the configuration's.
-fn apply_overrides(
+pub(crate) fn apply_overrides(
     config: &mut RunConfig,
     root: &Path,
     args: Option<String>,
@@ -413,13 +417,13 @@ fn process_output(mut f: impl FnMut(&str) + Send + 'static) -> crate::ops::Chann
 /// What failed before launch (JetBrains' `RunConfigurationBuildErrors`): build errors as
 /// `path:line: message`, else the output of before-launch processes that failed.
 #[derive(Default)]
-struct BuildErrors {
-    errors: Vec<String>,
-    process_outputs: Vec<String>,
+pub(crate) struct BuildErrors {
+    pub(crate) errors: Vec<String>,
+    pub(crate) process_outputs: Vec<String>,
 }
 
 impl BuildErrors {
-    fn text(&self) -> Option<String> {
+    pub(crate) fn text(&self) -> Option<String> {
         let mut seen = std::collections::HashSet::new();
         let errors: Vec<&String> = self.errors.iter().filter(|e| seen.insert(*e)).collect();
         if !errors.is_empty() {
@@ -508,7 +512,8 @@ fn java_main_class(args: &[String]) -> (Option<&str>, Option<bool>) {
             i += 2;
             continue;
         }
-        if !a.starts_with('-') {
+        // `@file` is an argument file of VM options.
+        if !a.starts_with(['-', '@']) {
             return (Some(a), test);
         }
         i += 1;
@@ -573,7 +578,7 @@ async fn find_java_module(call: &Call, main: &str) -> IdeResult<Option<String>> 
 /// built per its before-launch build policy, with `${classpath}` / `${testClasspath}`, the
 /// module path and the module's `java` resolved through jdtls. `Err` says why it cannot start
 /// (compile errors are added to `errors`). Other configurations are returned as they are.
-async fn resolve_jvm_application(
+pub(crate) async fn resolve_jvm_application(
     call: &Call,
     mut config: RunConfig,
     errors: &mut BuildErrors,
@@ -602,6 +607,7 @@ async fn resolve_jvm_application(
         test == Some(true),
         false,
         policy,
+        config.kind == "spring-boot" && test == Some(false),
         &cancel,
         None,
     )
@@ -639,7 +645,7 @@ async fn resolve_jvm_application(
 
 /// The configuration's before-launch tasks, as the Run tool window runs them; returns why
 /// the launch is aborted, if it is. Tool windows are not activated.
-async fn before_launch(
+pub(crate) async fn before_launch(
     call: &Call,
     config: &RunConfig,
     configs: &[RunConfig],
@@ -717,6 +723,15 @@ async fn before_launch(
     Ok(None)
 }
 
+fn describe_compose_override(config: &RunConfig, out: &mut String, indent: &str) {
+    if let Some(pair) = &config.extras.compose_override {
+        out.push_str(&format!(
+            "\n{indent}Compose override: ports {:?}, run options {:?}",
+            pair.ports, pair.run_options
+        ));
+    }
+}
+
 /// The before-launch tasks of `config` as the confirmation lists them, nested ones indented.
 fn describe_before_launch(
     config: &RunConfig,
@@ -736,6 +751,7 @@ fn describe_before_launch(
                 Some(other) => {
                     let line = if other.extras.compound.is_empty() { command_line(other) } else { "compound".into() };
                     out.push_str(&format!("\n{indent}Run '{}': {line}", other.name));
+                    describe_compose_override(other, out, &indent);
                     if !chain.contains(&other.id) {
                         describe_before_launch(other, configs, depth + 1, chain, out);
                     }
@@ -754,7 +770,7 @@ fn describe_before_launch(
 /// or applies — before-launch tasks, the stored environment (for a configuration made from
 /// code, the one of the configuration it derives from), `.env` files, the `envs` overrides
 /// (`NODE_OPTIONS`, `PATH`, ...), the stop command and a remote run target.
-fn confirmation_detail(
+pub(crate) fn confirmation_detail(
     config: &RunConfig,
     cwd: &str,
     stored_env: &std::collections::BTreeMap<String, String>,
@@ -768,6 +784,7 @@ fn confirmation_detail(
     if let Some(target) = config.extras.target.as_deref().filter(|t| !t.is_empty()) {
         detail.push_str(&format!("\non run target {target}"));
     }
+    describe_compose_override(config, &mut detail, "");
     let mut tasks = String::new();
     describe_before_launch(config, configs, 0, &mut Vec::new(), &mut tasks);
     if !tasks.is_empty() {
@@ -797,7 +814,7 @@ fn confirmation_detail(
     detail
 }
 
-fn execution_failed(details: &[Option<String>]) -> IdeError {
+pub(crate) fn execution_failed(details: &[Option<String>]) -> IdeError {
     let details: Vec<&str> = details.iter().flatten().map(String::as_str).collect();
     IdeError::invalid(format!("Execution failed: {}", details.join("\n")))
 }
@@ -986,6 +1003,8 @@ mod tests {
         assert_eq!(java_main_class(&strings(&["-classpath", TEST_CLASSPATH, "T"])), (Some("T"), Some(true)));
         assert_eq!(java_main_class(&strings(&["-cp", "lib/*", "Main"])), (Some("Main"), None));
         assert_eq!(java_main_class(&strings(&["-jar", "app.jar"])), (None, None));
+        let argfile = strings(&["@opts.vmoptions", "-cp", CLASSPATH, "com.example.App"]);
+        assert_eq!(java_main_class(&argfile), (Some("com.example.App"), Some(false)));
     }
 
     #[test]
@@ -1023,6 +1042,25 @@ mod tests {
             debug_adapter: None,
             allow_parallel: false,
             extras: Default::default(),
+        }
+    }
+
+    #[test]
+    fn confirmation_includes_compose_overrides_for_the_run_and_its_prerequisites() {
+        let mut c = config();
+        c.extras.compose_override =
+            Some(ide_run::ComposeOverride { ports: vec!["8100:80".into()], run_options: "--no-deps".into() });
+        let mut child = c.clone();
+        child.id = "prepare".into();
+        child.extras.compose_override.as_mut().unwrap().run_options = "--label stage=setup".into();
+        c.extras.before_launch.push(ide_run::BeforeLaunchTask {
+            kind: "run".into(),
+            target: child.id.clone(),
+            ..Default::default()
+        });
+        let detail = confirmation_detail(&c, "", &Default::default(), &[], &[child]);
+        for expected in ["8100:80", "--no-deps", "--label stage=setup"] {
+            assert!(detail.contains(expected), "{detail}");
         }
     }
 

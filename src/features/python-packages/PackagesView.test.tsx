@@ -60,9 +60,13 @@ const SIX = {
   summary: "Python 2 and 3 compatibility utilities",
   latest: "1.17.0",
   versions: ["1.17.0", "1.16.0"],
-  description: "# Six\n\nRead the [documentation](https://six.readthedocs.io/).<script>alert(1)</script>",
+  description:
+    "# Six\n\n![build](https://img.shields.io/six.svg)\n\nRead the [documentation](https://six.readthedocs.io/).<script>alert(1)</script>",
   markdown: true,
-  links: [{ label: "Source", url: "https://github.com/benjaminp/six" }],
+  links: [
+    { label: "Download", url: "https://pypi.org/project/six" },
+    { label: "Source", url: "https://github.com/benjaminp/six" },
+  ],
 };
 
 function open(interpreter = "") {
@@ -156,8 +160,13 @@ describe("Python Packages", () => {
     const path = await screen.findByRole("textbox", { name: "Path" });
     fireEvent.change(path, { target: { value: "--index-url=https://evil.example" } });
     expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
+    // Editable, then an archive, then a directory again: the archive cleared the choice.
+    fireEvent.change(path, { target: { value: "pkgs/mylib" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Install as editable (-e)" }));
     fireEvent.change(path, { target: { value: "dist/mylib-0.1.0-py3-none-any.whl" } });
     expect(screen.getByRole("checkbox", { name: "Install as editable (-e)" })).toBeDisabled();
+    fireEvent.change(path, { target: { value: "pkgs/mylib" } });
+    expect(screen.getByRole("checkbox", { name: "Install as editable (-e)" })).not.toBeChecked();
     // A bare name is a directory here, never a PyPI package.
     fireEvent.change(path, { target: { value: "mylib" } });
     fireEvent.click(screen.getByRole("checkbox", { name: "Install as editable (-e)" }));
@@ -185,6 +194,12 @@ describe("Python Packages", () => {
     fireEvent.click(screen.getByRole("link", { name: "PyPI" }));
     fireEvent.click(screen.getByRole("link", { name: "documentation" }));
     expect(mocks.openUrl.mock.calls).toEqual([["https://pypi.org/project/six/"], ["https://six.readthedocs.io/"]]);
+    // Images load from their sites only when asked for.
+    const doc = screen.getByRole("document", { name: "Package description" });
+    expect(doc.querySelector("img")).toBeNull();
+    expect(doc).toHaveTextContent("build");
+    fireEvent.click(screen.getByRole("button", { name: "Load Images" }));
+    expect(doc.querySelector("img")).toHaveAttribute("src", "https://img.shields.io/six.svg");
   });
 
   it("shows a description that is not Markdown as text", async () => {

@@ -5,7 +5,7 @@ import { registerActions } from "@/platform/actions";
 import { ContextMenuHost } from "@/ui";
 import { occurrenceNavigator } from "@/workbench/contributions";
 import { TestResults } from "./testing";
-import { TestTreeView } from "./TestTreeView";
+import { TestStatusBar, TestTreeView } from "./TestTreeView";
 import { testTree } from "./testTree";
 
 const nav = vi.hoisted(() => ({
@@ -86,6 +86,7 @@ describe("TestTreeView", () => {
       "/p",
       true,
       undefined,
+      undefined,
     );
   });
 
@@ -100,6 +101,35 @@ describe("TestTreeView", () => {
     expect(actions.executeAction).toHaveBeenCalledWith(
       "diff.compareTexts",
       expect.objectContaining({ left: { text: "1", label: "Expected" }, right: { text: "2", label: "Actual" } }),
+    );
+  });
+
+  it("context menu: Show Diff of the expected and actual values the runner reported (PHPUnit)", () => {
+    const r = new TestResults();
+    r.apply([
+      {
+        type: "result",
+        path: ["QuoteTest", "testBreakdown"],
+        status: "failed",
+        comparison: { expected: "Array (\n    'grams' => 4800\n)", actual: "Array (\n    'grams' => 4700\n)" },
+      },
+      { type: "output", path: ["QuoteTest", "testBreakdown"], line: "Failed asserting that two arrays are equal." },
+    ]);
+    r.finish(1);
+    render(
+      <>
+        <TestTreeView results={r} version={1} cwd="/p" selected={null} onSelect={() => {}} running={false} />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.contextMenu(screen.getByText("testBreakdown"));
+    fireEvent.click(screen.getByText("Show Diff"));
+    expect(actions.executeAction).toHaveBeenCalledWith(
+      "diff.compareTexts",
+      expect.objectContaining({
+        left: { text: "Array (\n    'grams' => 4800\n)", label: "Expected" },
+        right: { text: "Array (\n    'grams' => 4700\n)", label: "Actual" },
+      }),
     );
   });
 
@@ -140,6 +170,39 @@ describe("TestTreeView", () => {
       expected: "1",
       actual: "2",
       output: ["org.opentest4j.AssertionFailedError: expected: <1> but was: <2>"],
+    });
+  });
+
+  it("context menu: Diagnose with Agent passes the values the runner reported", async () => {
+    onTestFinished(
+      registerActions([{ id: "agents.diagnoseTestFailure", title: "Diagnose with Agent", run: () => {} }]),
+    );
+    const r = new TestResults();
+    r.apply([
+      {
+        type: "result",
+        path: ["QuoteTest", "testBreakdown"],
+        status: "failed",
+        comparison: { expected: "Array (\n    'grams' => 4800\n)", actual: "Array (\n    'grams' => 4700\n)" },
+      },
+      { type: "output", path: ["QuoteTest", "testBreakdown"], line: "Failed asserting that two arrays are equal." },
+    ]);
+    r.finish(1);
+    render(
+      <>
+        <TestTreeView results={r} version={1} cwd="/p" selected={null} onSelect={() => {}} running={false} />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.contextMenu(screen.getByText("testBreakdown"));
+    await act(async () => fireEvent.click(screen.getByText("Diagnose with Agent")));
+    expect(actions.executeAction).toHaveBeenCalledWith("agents.diagnoseTestFailure", {
+      name: "testBreakdown",
+      path: null,
+      line: undefined,
+      expected: "Array (\n    'grams' => 4800\n)",
+      actual: "Array (\n    'grams' => 4700\n)",
+      output: ["Failed asserting that two arrays are equal."],
     });
   });
 
@@ -277,6 +340,7 @@ describe("Previous / Next Failed Test", () => {
       expect.objectContaining({ path: "DbTest.java", line: 20 }),
       "/p",
       false,
+      undefined,
       undefined,
     );
     go(-1, true);
@@ -802,5 +866,30 @@ describe("Track Running Test", () => {
     expect(testTree.toggleTrackRunning).toBeNull();
     render(view);
     expect(testTree.trackRunning).toBe(false);
+  });
+});
+
+describe("TestStatusBar", () => {
+  // A runner that reports each test's time but no total (JUnit's tree messages) still shows the run's time.
+  it("shows the tests' summed time when the runner reports no total", () => {
+    const r = new TestResults();
+    r.apply([
+      { type: "result", path: ["MathTest", "adds()"], status: "passed", durationMs: 1000 },
+      { type: "result", path: ["MathTest", "subs()"], status: "passed", durationMs: 103 },
+    ]);
+    r.finish(0);
+    render(<TestStatusBar results={r} version={r.version} running={false} />);
+    expect(screen.getByRole("status").textContent).toContain("1.1 s");
+  });
+
+  it("prefers the runner's own total", () => {
+    const r = new TestResults();
+    r.apply([
+      { type: "result", path: ["MathTest", "adds()"], status: "passed", durationMs: 10 },
+      { type: "summary", durationMs: 2500 },
+    ]);
+    r.finish(0);
+    render(<TestStatusBar results={r} version={r.version} running={false} />);
+    expect(screen.getByRole("status").textContent).toContain("2.5 s");
   });
 });

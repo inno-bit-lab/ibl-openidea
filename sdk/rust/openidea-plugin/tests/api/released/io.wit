@@ -1,4 +1,4 @@
-package openidea:plugin@1.18.0;
+package openidea:plugin@1.23.0;
 
 /// Problems in files, shown in the editor and the Problems view.
 interface diagnostics {
@@ -61,6 +61,9 @@ interface net {
         /// `{{secret:<name>}}` in a value is replaced by the plugin's secret
         /// `name` on the way out (requires `secrets`); the plugin never sees it.
         headers: list<header>,
+        /// Since API 1.23, UTF-8 bodies may also contain `{{secret:<name>}}`
+        /// placeholders (percent-encoded for `application/x-www-form-urlencoded`).
+        /// Non-UTF-8 bodies pass through unchanged.
         body: option<list<u8>>,
         /// Default 30 s; the call's own budget applies too.
         timeout-ms: option<u32>,
@@ -108,6 +111,32 @@ interface net {
     /// project binding, so resource methods cannot be redirected to another
     /// project.
     websocket-connect: func(project: borrow<project>, req: websocket-request) -> result<websocket, error>;
+
+    record body-chunk {
+        bytes: list<u8>,
+        /// The body has ended: this read and every later one return no more bytes.
+        done: bool,
+    }
+
+    /// A response whose body is read as it arrives: server-sent events, a
+    /// model's streamed reply (API 1.19). At most eight may be open for a
+    /// plugin. Dropping this resource closes the connection, as does stopping
+    /// the plugin.
+    resource response-stream {
+        status: func() -> u16;
+        headers: func() -> list<header>;
+        /// The next bytes of the body, at most `max-bytes` (and 1 MiB). Waits
+        /// up to `timeout-ms` for them within the call's budget and returns
+        /// none, with `done` false, when nothing arrived in time; zero only
+        /// takes what has already arrived.
+        read: func(max-bytes: u32, timeout-ms: u32) -> result<body-chunk, error>;
+        close: func();
+    }
+
+    /// As `fetch`, with the same grants, secrets and redirects, but returns
+    /// once the response headers arrive (API 1.19). `timeout-ms` bounds the
+    /// wait for the headers; the body has no overall limit.
+    fetch-stream: func(req: request) -> result<response-stream, error>;
 }
 
 /// Secrets the user stored for the plugin (Settings › Plugins, kept in the
@@ -248,4 +277,9 @@ interface auth {
     }
     /// Binds 127.0.0.1 only. `path` has no query or fragment.
     begin-loopback: func(path: string) -> result<loopback, error>;
+    /// Like `begin-loopback`, binding an explicit unprivileged loopback port (`1024..=65535`)
+    /// for OAuth providers that require a fixed pre-registered `http://localhost:<port>/<path>`
+    /// redirect URI (API 1.23). Binds `127.0.0.1` and (when available) `[::1]`; passing `port = 0`
+    /// chooses an ephemeral port on `127.0.0.1` like `begin-loopback`.
+    begin-loopback-port: func(path: string, port: u16) -> result<loopback, error>;
 }

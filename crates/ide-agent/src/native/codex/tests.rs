@@ -125,11 +125,14 @@ for line in sys.stdin:
         name: "Codex".into(),
         driver: crate::provider::Driver::Codex,
         command: script.to_string_lossy().into_owned(),
+        managed_cli: None,
         args: Vec::new(),
         additional_args_len: 0,
+        service: None,
         env: Vec::new(),
         login_hint: String::new(),
         source: crate::AgentSource::Builtin,
+        base: None,
     };
     let found = discover(spec, tmp.path().to_path_buf()).await.unwrap();
     let models: Vec<_> = found
@@ -259,6 +262,7 @@ fn settings_follow_the_thread_and_the_models() {
             service_tier: None,
             fast_override: None,
             mode: Mode::Ask,
+            reports_reviewer: false,
             collaboration_mode: DEFAULT_COLLABORATION_MODE.into(),
             collaboration_mode_override: None,
         }
@@ -267,6 +271,23 @@ fn settings_follow_the_thread_and_the_models() {
     let options = config_options(&models, &s);
     let ids: Vec<&str> = options.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
     assert_eq!(ids, [MODEL, EFFORT, MODE, COLLABORATION_MODE]);
+    // The modes carry the names IntelliJ IDEA gives Codex's modes; their ids are what tasks store.
+    let modes: Vec<(&str, &str)> = options[2]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["value"].as_str().unwrap(), o["name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("read-only", "Read-only"),
+            ("ask", "Ask"),
+            ("auto", "Workspace access"),
+            ("auto-review", "Auto review"),
+            ("full-access", "Full access"),
+        ]
+    );
     assert_eq!(options[0]["options"].as_array().unwrap().len(), 2, "hidden models are left out");
     assert_eq!(options[1]["category"], "thought_level");
     assert_eq!(options[1]["options"][1]["name"], "Extra high");
@@ -805,10 +826,15 @@ enum Scenario {
     Steer,
     Simple,
     MultiTurn,
-    ServiceTier { first: Option<bool>, second: Option<bool> },
+    ServiceTier {
+        first: Option<bool>,
+        second: Option<bool>,
+    },
     Approvals,
     UsageLimit,
     Subagent,
+    /// Chooses the mode, then sends one prompt.
+    Mode(&'static str),
 }
 
 impl Scenario {
@@ -828,6 +854,7 @@ impl Scenario {
             Scenario::Approvals => "approvals",
             Scenario::UsageLimit => "usage_limit",
             Scenario::Subagent => "subagent",
+            Scenario::Mode(_) => "simple",
         }
     }
 }
@@ -945,6 +972,10 @@ async fn drive(scenario: Scenario, acp: &Peer, client: &Client, cwd: &str, threa
             client.answers.lock().extend([Some("accept"), None]);
             out.push(("prompt", request(acp, "session/prompt", prompt("Run `touch b.txt`, then write a.txt.")).await));
         }
+        Scenario::Mode(mode) => {
+            out.push(("mode", request(acp, "session/set_config_option", set(MODE, mode)).await));
+            out.push(("prompt", request(acp, "session/prompt", prompt("Reply with the single word: hi")).await));
+        }
         Scenario::Resume => unreachable!(),
     }
     out
@@ -1019,10 +1050,12 @@ async fn play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     .unwrap()
                     .unwrap_or_else(|| panic!("the shim closed before {frame}"));
                 let actual: Value = serde_json::from_str(&line).unwrap();
-                // Older recordings predate config inspection, skill discovery and thread naming; play an
-                // unsupported server.
+                // Older recordings predate config inspection, skill discovery, thread naming and
+                // background terminals; play an unsupported server.
                 let method = actual["method"].as_str().unwrap_or_default();
-                if matches!(method, "config/read" | "skills/list" | "thread/sample") && frame["method"] != method {
+                let unrecorded = matches!(method, "config/read" | "skills/list" | "thread/sample")
+                    || method.starts_with("thread/backgroundTerminals/");
+                if unrecorded && frame["method"] != method {
                     let reply = json!({ "id": actual["id"], "error": { "code": -32601, "message": "unsupported" } });
                     write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
                     continue;
@@ -1162,6 +1195,60 @@ impl Handler for TrustServer {
     }
 }
 
+/// Forks a thread holding two finished turns and one cut off by the fork.
+#[derive(Default)]
+struct ForkServer {
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl Handler for ForkServer {
+    fn on_notification(&self, _: &str, _: Value) {}
+
+    fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        self.calls.lock().push((method.to_owned(), params));
+        match method {
+            "initialize" | "thread/rollback" => Ok(json!({})),
+            "model/list" | "skills/list" => Ok(json!({"data": []})),
+            "config/read" => Ok(json!({"layers": []})),
+            "thread/fork" => Ok(json!({"thread": {"id": "copy", "turns": [
+                {"id": "t1", "status": "completed"},
+                {"id": "t2", "status": "completed"},
+                {"id": "t3", "status": "interrupted"},
+            ]}})),
+            _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_keeps_the_asked_turns_of_what_the_fork_holds() {
+    for (turns, rolled_back, kept) in [(Some(2), Some(1), Some(2)), (Some(3), None, Some(3)), (Some(4), None, None)] {
+        let server = Arc::new(ForkServer::default());
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(theirs);
+        let native = Peer::connect_framed(read, write, server.clone(), Framing::Lines);
+        let acp = attach(Arc::new(Client::default()), |events| {
+            let (read, write) = tokio::io::split(ours);
+            Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+        })
+        .unwrap();
+        request(&acp, "initialize", json!({})).await.unwrap();
+        let params = json!({"cwd": "/tmp", "sessionId": "source", "mcpServers": [],
+            "_meta": {"openidea": {"forkTurns": turns}}});
+        let reply = request(&acp, "session/fork", params).await.unwrap();
+        assert_eq!(reply["sessionId"], "copy");
+        assert_eq!(reply.pointer("/_meta/openidea/forkTurns").and_then(Value::as_u64), kept);
+        let rollbacks: Vec<Value> =
+            server.calls.lock().iter().filter(|(m, _)| m == "thread/rollback").map(|(_, p)| p.clone()).collect();
+        assert_eq!(
+            rollbacks,
+            rolled_back.map(|n| json!({"threadId": "copy", "numTurns": n})).into_iter().collect::<Vec<_>>()
+        );
+        acp.kill();
+        native.kill();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn project_trust_is_confirmed_before_new_resumed_and_forked_sessions() {
     for method in ["session/new", "session/load", "session/fork"] {
@@ -1243,7 +1330,10 @@ async fn auth_failure_names_auth() {
     let (results, _client, frames, _) = replay(Scenario::AuthFailure).await;
     let init = result(&results, "initialize").as_ref().unwrap();
     assert_eq!(init["agentCapabilities"]["loadSession"], true);
-    assert_eq!(init["agentCapabilities"]["_meta"]["openidea"], json!({"rollback": true, "steer": true}));
+    assert_eq!(
+        init["agentCapabilities"]["_meta"]["openidea"],
+        json!({"rollback": true, "steer": true, "backgroundTasks": true})
+    );
     assert!(init["agentCapabilities"]["sessionCapabilities"]["fork"].is_object());
     let new = result(&results, "new").as_ref().unwrap();
     let categories: Vec<&str> =
@@ -1511,6 +1601,139 @@ async fn fast_selection_reaches_the_first_and_next_turn_and_standard_clears_it()
     }
 }
 
+#[test]
+fn a_thread_is_auto_review_only_when_it_asks_on_request_through_the_reviewer() {
+    let workspace = json!({"type": "workspaceWrite"});
+    for (approval, sandbox, reviewer, expected) in [
+        (json!("on-request"), &workspace, Some("auto_review"), Mode::AutoReview),
+        (json!("on-request"), &workspace, Some("guardian_subagent"), Mode::AutoReview),
+        (json!("on-request"), &workspace, Some("user"), Mode::Auto),
+        (json!("on-request"), &workspace, None, Mode::Auto),
+        (json!("never"), &workspace, Some("auto_review"), Mode::Auto),
+        (json!({"granular": {}}), &workspace, Some("auto_review"), Mode::Auto),
+        (json!("untrusted"), &workspace, Some("auto_review"), Mode::Ask),
+        (json!("on-request"), &json!({"type": "readOnly"}), Some("auto_review"), Mode::ReadOnly),
+        (json!("on-request"), &json!({"type": "dangerFullAccess"}), Some("auto_review"), Mode::FullAccess),
+    ] {
+        assert_eq!(Mode::of(&approval, sandbox, reviewer), expected, "{approval} {sandbox} {reviewer:?}");
+    }
+}
+
+#[test]
+fn status_names_the_reviewer_codex_is_told_about() {
+    let models = models();
+    let thread = |reviewer: Option<&str>| {
+        let mut result = json!({"model": "big", "approvalPolicy": "on-request", "sandbox": {"type": "workspaceWrite"}});
+        if let Some(reviewer) = reviewer {
+            result["approvalsReviewer"] = json!(reviewer);
+        }
+        Settings::of(&result, &models)
+    };
+    let status = |settings: &Settings| status_text("s", Some(settings), None, None, None);
+    assert!(status(&thread(Some("user"))).contains("**Reviewer:** user"));
+    // An app-server that never reported a reviewer is told none, and keeps its own default.
+    assert!(!status(&thread(None)).contains("Reviewer"));
+    let mut review = thread(None);
+    review.set(&models, MODE, "auto-review").unwrap();
+    assert!(status(&review).contains("**Reviewer:** auto_review"));
+}
+
+/// The simple recording, with what its thread reported about who reviews escalations replaced.
+fn reviewer_transcript(reported: Option<&str>) -> Transcript {
+    let mut transcript = load(Scenario::Simple.file());
+    let thread = transcript
+        .frames
+        .iter_mut()
+        .find_map(|(out, frame)| (!*out && frame["result"].get("approvalsReviewer").is_some()).then_some(frame))
+        .expect("the thread reports its reviewer");
+    match reported {
+        Some(reviewer) => thread["result"]["approvalsReviewer"] = json!(reviewer),
+        None => {
+            thread["result"].as_object_mut().unwrap().remove("approvalsReviewer");
+        }
+    }
+    transcript
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_mode_tells_codex_who_answers_its_escalations() {
+    // `None` reported: an app-server that predates the field only gets it for Auto review.
+    for (mode, reported, expected) in [
+        ("auto-review", Some("user"), Some("auto_review")),
+        ("auto-review", None, Some("auto_review")),
+        ("auto", Some("user"), Some("user")),
+        ("auto", Some("auto_review"), Some("user")),
+        ("auto", None, None),
+        ("read-only", Some("auto_review"), Some("user")),
+        ("ask", Some("user"), Some("user")),
+        ("full-access", Some("auto_review"), None),
+    ] {
+        let (results, _client, frames, _, _codex) =
+            replay_transcript(Scenario::Mode(mode), reviewer_transcript(reported)).await;
+        assert!(result(&results, "mode").is_ok(), "{mode}");
+        assert!(result(&results, "prompt").is_ok(), "{mode}");
+        let start = &sent(&frames, "turn/start")[0]["params"];
+        assert_eq!(start.get("approvalsReviewer").and_then(Value::as_str), expected, "{mode} after {reported:?}");
+        if mode == "auto-review" {
+            assert_eq!(
+                (start["approvalPolicy"].as_str(), &start["sandboxPolicy"]),
+                (Some("on-request"), &json!({"type": "workspaceWrite"})),
+                "Auto review keeps Workspace access's approvals and sandbox"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_codex_reviews_itself_opens_in_auto_review() {
+    for reported in ["auto_review", "guardian_subagent"] {
+        let (results, _client, frames, _, _codex) =
+            replay_transcript(Scenario::Simple, reviewer_transcript(Some(reported))).await;
+        let options = result(&results, "new").as_ref().unwrap()["configOptions"].as_array().unwrap().clone();
+        assert_eq!(options.iter().find(|o| o["id"] == MODE).unwrap()["currentValue"], "auto-review", "{reported}");
+        assert_eq!(sent(&frames, "turn/start")[0]["params"]["approvalsReviewer"], "auto_review", "{reported}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_auto_review_thread_stays_in_auto_review_and_so_does_its_fork() {
+    let mut transcript = load(Scenario::Resume.file());
+    let resumed = transcript
+        .frames
+        .iter_mut()
+        .find_map(|(out, frame)| (!*out && frame["id"] == 3 && frame.get("result").is_some()).then_some(frame))
+        .expect("thread/resume answers");
+    resumed["result"]["sandbox"] = json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false});
+    resumed["result"]["approvalsReviewer"] = json!("auto_review");
+    let (results, _client, frames, _, _codex) = replay_transcript(Scenario::Resume, transcript).await;
+    let options = result(&results, "load").as_ref().unwrap()["configOptions"].as_array().unwrap().clone();
+    assert_eq!(options.iter().find(|o| o["id"] == MODE).unwrap()["currentValue"], "auto-review");
+    let fork = &sent(&frames, "thread/fork")[0]["params"];
+    assert_eq!(
+        (fork["approvalsReviewer"].as_str(), fork["sandbox"].as_str(), fork["approvalPolicy"].as_str()),
+        (Some("auto_review"), Some("workspace-write"), Some("on-request"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reviewer_warning_reaches_the_client() {
+    let mut transcript = load(Scenario::Simple.file());
+    let at = transcript.frames.iter().position(|(out, f)| *out && f["method"] == "turn/start").unwrap();
+    transcript.frames.insert(
+        at,
+        (
+            false,
+            json!({"method": "guardianWarning", "params": {
+                "threadId": "01a18300-0000-7000-8000-000000000001",
+                "message": "Automatic approval review is unavailable"
+            }}),
+        ),
+    );
+    let (results, client, _frames, _, _codex) = replay_transcript(Scenario::Simple, transcript).await;
+    assert!(result(&results, "prompt").is_ok());
+    assert_eq!(*client.warnings.lock(), [json!({"message": "Automatic approval review is unavailable"})]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_apply_to_the_next_turn() {
     let (results, client, frames, _) = replay(Scenario::MultiTurn).await;
@@ -1621,6 +1844,7 @@ async fn informational_commands_report_skills_mcp_and_status() {
             "MCP servers:\n- github: connected, 1 tools\n- docs: failed, 0 tools",
         ),
         ("/status", "", Value::Null, "**Session:**"),
+        ("/status", "", Value::Null, "**Reviewer:** user"),
     ] {
         let calls: &[(&str, Value)] = if method.is_empty() { &[] } else { &[(method, response)] };
         let calls: Vec<(&'static str, Value)> = calls
@@ -1658,6 +1882,7 @@ async fn rename_and_logout_use_their_app_server_actions() {
         replay_transcript(Scenario::Command("/logout"), command_transcript(&[("account/logout", json!({}))])).await;
     let session = session_of(&results, "new");
     assert_eq!(sent(&frames, "account/logout").len(), 1);
+    assert!(client.of(&session).iter().any(|u| u["sessionUpdate"] == crate::LIMITS_UPDATE && u["signedOut"] == true));
     assert_eq!(client.text(&session, "agent_message_chunk"), "Logged out from Codex account.");
 }
 
@@ -1692,6 +1917,57 @@ async fn goal_commands_set_pause_resume_and_clear_through_app_server() {
         let mut expected = params;
         expected["threadId"] = json!(session);
         assert_eq!(sent[0]["params"], expected, "{prompt}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memories_commands_read_toggle_and_reset_through_app_server() {
+    for (prompt, method, has_thread_id, expected_params, result, expected_text) in [
+        (
+            "/memories",
+            "thread/memory/read",
+            true,
+            json!({ "threadId": "s" }),
+            json!({ "summary": "Remembered: run targeted tests first." }),
+            "Remembered: run targeted tests first.",
+        ),
+        (
+            "/memories show",
+            "thread/memory/read",
+            true,
+            json!({ "threadId": "s" }),
+            json!({ "summary": null }),
+            "No consolidated memories for this thread yet.",
+        ),
+        (
+            "/memories on",
+            "thread/memoryMode/set",
+            true,
+            json!({ "threadId": "s", "mode": "enabled" }),
+            json!({}),
+            "Memory generation enabled for this thread.",
+        ),
+        (
+            "/memories off",
+            "thread/memoryMode/set",
+            true,
+            json!({ "threadId": "s", "mode": "disabled" }),
+            json!({}),
+            "Memory generation disabled for this thread.",
+        ),
+        ("/memories reset", "memory/reset", false, Value::Null, json!({}), "Reset local Codex memories."),
+    ] {
+        let (results, client, frames, _meta, _codex) =
+            replay_transcript(Scenario::Command(prompt), command_transcript(&[(method, result)])).await;
+        let session = session_of(&results, "new");
+        let sent = sent(&frames, method);
+        assert_eq!(sent.len(), 1, "{prompt}");
+        let mut expected = expected_params;
+        if has_thread_id {
+            expected["threadId"] = json!(session);
+            assert_eq!(sent[0]["params"], expected, "{prompt}");
+        }
+        assert_eq!(client.text(&session, "agent_message_chunk"), expected_text, "{prompt}");
     }
 }
 
@@ -1989,6 +2265,14 @@ fn session_mcp_servers_become_thread_configuration() {
             json!({"mcp_servers":{"OpenIDEA":{"command":"/app/openidea","args":["--mcp-stdio","--project","/project"],"env":{"K":"V"}}}})
         )
     );
+    assert_eq!(
+        mcp_config(&json!({"mcpServers":[{"type":"http","name":"OpenIDEA","url":"http://127.0.0.1:41873/mcp",
+        "headers":[{"name":"Authorization","value":"Bearer t"}]}]})),
+        Some(
+            json!({"mcp_servers":{"OpenIDEA":{"url":"http://127.0.0.1:41873/mcp","http_headers":{"Authorization":"Bearer t"}}}})
+        ),
+        "the built-in server for codex on another machine"
+    );
     let external = std::collections::BTreeSet::from(["linear".to_owned()]);
     assert_eq!(
         super::translate::mcp_config_with_external(
@@ -2115,6 +2399,8 @@ fn skills_become_commands_with_their_invocation_names() {
     let builtins = builtin_commands();
     let goal = builtins.iter().find(|c| c.name == "goal").unwrap();
     assert_eq!(goal.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["clear", "pause", "resume"]);
+    let memories = builtins.iter().find(|c| c.name == "memories").unwrap();
+    assert_eq!(memories.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["show", "on", "off", "reset"]);
     let mcp = builtins.iter().find(|c| c.name == "mcp").unwrap();
     assert_eq!(mcp.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["reconnect"]);
     assert!(skill_commands(&json!({"data": []})).unwrap()["availableCommands"].as_array().unwrap().is_empty());
@@ -2130,6 +2416,46 @@ fn workspace_roots_join_the_thread_roots() {
     let mut request = json!({});
     apply_thread_config(&json!({ "cwd": "/w/api", "mcpServers": [] }), &mut request);
     assert!(request.get("runtimeWorkspaceRoots").is_none());
+
+    let mut mem_req = json!({});
+    apply_thread_config(
+        &json!({
+            "cwd": "/w/api",
+            "mcpServers": [],
+            "_meta": {
+                "openidea": {
+                    "skills": { "codexOff": [["noisy", "/repo/.agents/skills/noisy/SKILL.md"]] },
+                    "memory": {
+                        "codexUseMemories": true,
+                        "codexGenerateMemories": false
+                    }
+                }
+            }
+        }),
+        &mut mem_req,
+    );
+    assert_eq!(mem_req["config"]["memories"], json!({ "use_memories": true, "generate_memories": false }));
+    assert_eq!(mem_req["config"]["features"]["memories"], true);
+    assert_eq!(mem_req["config"]["skills"]["config"][0]["enabled"], false);
+
+    let mut off_req = json!({});
+    apply_thread_config(
+        &json!({
+            "cwd": "/w/api",
+            "mcpServers": [],
+            "_meta": {
+                "openidea": {
+                    "memory": {
+                        "codexUseMemories": false,
+                        "codexGenerateMemories": false
+                    }
+                }
+            }
+        }),
+        &mut off_req,
+    );
+    assert_eq!(off_req["config"]["memories"], json!({ "use_memories": false, "generate_memories": false }));
+    assert!(off_req["config"].get("features").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2164,6 +2490,207 @@ async fn an_ephemeral_session_starts_an_ephemeral_thread() {
         let (_, start) = calls.iter().find(|(m, _)| m == "thread/start").unwrap();
         assert_eq!(start.get("ephemeral"), ephemeral.then_some(&Value::Bool(true)), "{start}");
         drop(calls);
+        acp.kill();
+        native.kill();
+    }
+}
+
+/// A codex whose background terminals listings come from `pages` (an empty list after
+/// them); `None` answers like a codex without the method.
+struct TerminalServer {
+    pages: Mutex<VecDeque<Value>>,
+    supported: bool,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl TerminalServer {
+    fn new(pages: Vec<Value>, supported: bool) -> Arc<Self> {
+        Arc::new(Self { pages: Mutex::new(pages.into()), supported, calls: Mutex::default() })
+    }
+
+    fn calls_of(&self, method: &str) -> Vec<Value> {
+        self.calls.lock().iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
+    }
+}
+
+impl Handler for TerminalServer {
+    fn on_notification(&self, _: &str, _: Value) {}
+
+    fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        self.calls.lock().push((method.to_owned(), params));
+        match method {
+            "initialize" => Ok(json!({})),
+            "model/list" => Ok(json!({"data": []})),
+            "config/read" => Ok(json!({"layers": []})),
+            "thread/start" => Ok(json!({"thread": {"id": "s", "turns": []}, "cwd": "/w"})),
+            "skills/list" => Ok(json!({"data": []})),
+            "turn/interrupt" => Ok(json!({})),
+            "thread/unsubscribe" => Ok(json!({})),
+            m if m.starts_with("thread/backgroundTerminals/") && !self.supported => {
+                Err((codes::INVALID_REQUEST, format!("Invalid request: unknown variant `{m}`")))
+            }
+            "thread/backgroundTerminals/list" => {
+                Ok(self.pages.lock().pop_front().unwrap_or_else(|| json!({"data": [], "nextCursor": null})))
+            }
+            "thread/backgroundTerminals/terminate" => Ok(json!({"terminated": true})),
+            "thread/backgroundTerminals/clean" => Ok(json!({})),
+            _ => Err((codes::METHOD_NOT_FOUND, method.to_owned())),
+        }
+    }
+}
+
+fn terminal(process: &str, command: &str) -> Value {
+    json!({"itemId": format!("item-{process}"), "processId": process, "command": command, "cwd": "/w", "osPid": 4242})
+}
+
+/// A session over a codex playing `server`; the codex peer and the ACP peer.
+async fn terminal_session(server: Arc<TerminalServer>, client: Arc<Client>) -> (Peer, Peer) {
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(theirs);
+    let native = Peer::connect_framed(read, write, server, Framing::Lines);
+    let acp = attach(client, |events| {
+        let (read, write) = tokio::io::split(ours);
+        Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+    })
+    .unwrap();
+    let init = request(&acp, "initialize", json!({})).await.unwrap();
+    assert_eq!(init["agentCapabilities"]["_meta"]["openidea"]["backgroundTasks"], true);
+    request(&acp, "session/new", json!({"cwd": "/w", "mcpServers": []})).await.unwrap();
+    (native, acp)
+}
+
+fn shown_tasks(client: &Client) -> Vec<Value> {
+    client
+        .of("s")
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == crate::BACKGROUND_TASKS_UPDATE)
+        .map(|u| u["tasks"].clone())
+        .collect()
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_autonomous_codex_turn_is_running_and_stoppable() {
+    let server = TerminalServer::new(Vec::new(), true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/started", json!({"threadId": "s", "turn": {"id": "t1"}})).unwrap();
+    until("the autonomous turn to start", || {
+        client.of("s").iter().any(|u| u["sessionUpdate"] == crate::SESSION_STATE_UPDATE && u["state"] == "running")
+    })
+    .await;
+    acp.notify("session/cancel", json!({"sessionId": "s"})).unwrap();
+    until("an interrupt for the autonomous turn", || {
+        server.calls_of("turn/interrupt") == [json!({"threadId": "s", "turnId": "t1"})]
+    })
+    .await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the autonomous turn to end", || {
+        client.of("s").iter().any(|u| u["sessionUpdate"] == crate::SESSION_STATE_UPDATE && u["state"] == "idle")
+    })
+    .await;
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_terminals_outlive_their_turn_as_background_tasks_until_they_end() {
+    let running = json!({"data": [terminal("p1", "/bin/zsh -lc 'sleep 600; echo done'")], "nextCursor": null});
+    let server = TerminalServer::new(vec![running.clone(), running.clone(), running], true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the terminal to end", || shown_tasks(&client).len() == 2).await;
+    assert_eq!(
+        shown_tasks(&client),
+        [json!([{"task_id": "p1", "task_type": "local_bash", "description": "sleep 600; echo done"}]), json!([])]
+    );
+    let listed = server.calls_of("thread/backgroundTerminals/list").len();
+    assert!(listed >= 4, "listed until none ran, got {listed}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.calls_of("thread/backgroundTerminals/list").len(), listed, "stops listing once none runs");
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_terminal_stops_on_request_and_all_stop_with_the_connection() {
+    let running = json!({"data": [terminal("p1", "cargo nextest run")], "nextCursor": null});
+    let server = TerminalServer::new(vec![running; 1000], true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the terminal to show", || !shown_tasks(&client).is_empty()).await;
+    request(&acp, "_openidea/stop_task", json!({"sessionId": "s", "taskId": "p1"})).await.unwrap();
+    assert_eq!(server.calls_of("thread/backgroundTerminals/terminate"), [json!({"threadId": "s", "processId": "p1"})]);
+    assert!(server.calls_of("thread/backgroundTerminals/clean").is_empty());
+    acp.kill();
+    until("the terminals to be cleaned", || !server.calls_of("thread/backgroundTerminals/clean").is_empty()).await;
+    assert_eq!(server.calls_of("thread/backgroundTerminals/clean"), [json!({"threadId": "s"})]);
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_session_stops_its_background_terminals() {
+    let server = TerminalServer::new(Vec::new(), true);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client).await;
+    request(&acp, "session/close", json!({"sessionId": "s"})).await.unwrap();
+    let calls: Vec<String> = server.calls.lock().iter().map(|(m, _)| m.clone()).collect();
+    let clean = calls.iter().position(|m| m == "thread/backgroundTerminals/clean").expect("cleaned");
+    let unsubscribe = calls.iter().position(|m| m == "thread/unsubscribe").expect("unsubscribed");
+    assert!(clean < unsubscribe);
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_without_background_terminals_reports_none() {
+    let server = TerminalServer::new(Vec::new(), false);
+    let client = Arc::new(Client::default());
+    let (native, acp) = terminal_session(server.clone(), client.clone()).await;
+    native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": "interrupted"}})).unwrap();
+    until("the listing", || !server.calls_of("thread/backgroundTerminals/list").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.calls_of("thread/backgroundTerminals/list").len(), 1);
+    assert!(shown_tasks(&client).is_empty());
+    assert!(request(&acp, "_openidea/stop_task", json!({"sessionId": "s", "taskId": "p1"})).await.is_err());
+    acp.kill();
+    native.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_left_running_by_a_completed_turn_is_not_a_failure() {
+    for (status, settled) in [("completed", true), ("interrupted", false)] {
+        let server = TerminalServer::new(Vec::new(), true);
+        let client = Arc::new(Client::default());
+        let (native, acp) = terminal_session(server, client.clone()).await;
+        let item = json!({"type": "commandExecution", "id": "call_1", "command": "/bin/zsh -lc 'sleep 240'",
+            "cwd": "/w", "status": "inProgress", "commandActions": []});
+        native.notify("item/started", json!({"threadId": "s", "turnId": "t1", "item": item})).unwrap();
+        native.notify("turn/completed", json!({"threadId": "s", "turn": {"id": "t1", "status": status}})).unwrap();
+        until("the command card", || client.of("s").iter().any(|u| u["sessionUpdate"] == "tool_call")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let updates: Vec<Value> = client
+            .of("s")
+            .into_iter()
+            .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["toolCallId"] == "call_1")
+            .collect();
+        let expected = if settled {
+            vec![json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_1", "status": "completed"})]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(updates, expected, "turn {status}");
         acp.kill();
         native.kill();
     }

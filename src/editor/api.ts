@@ -30,11 +30,12 @@ import {
   type Text,
   type Transaction,
 } from "@codemirror/state";
-import { GutterMarker, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
+import { EditorView, GutterMarker, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import type { LanguageDescription } from "@codemirror/language";
 import type { HunkKind } from "@/bindings";
-import type { LineEnding } from "@/platform/ipc";
+import type { CodeAction, LineEnding } from "@/platform/ipc";
 import { create } from "zustand";
+import { setContext } from "@/platform/context";
 import { maybeEditorService, type EditorInput, type MenuGroupContext } from "@/workbench/contributions";
 import { isSameOrInside } from "@/platform/paths";
 import { useProject } from "@/platform/project";
@@ -42,6 +43,8 @@ import { rootOfPath } from "@/platform/projectRoots";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { cornerInset } from "@/editor/core/cm/cornerInset";
 export { iconAreaSource, mapLineStart, type IconAreaSource } from "@/editor/core/cm/iconArea";
+export { lineNumberOption, setLineNumberOptions, type LineNumberOptions } from "@/editor/core/cm/lineNumberOptions";
+export { gutterIconsOn } from "@/editor/core/cm/localAppearance";
 export {
   invalidateNavigationProviders,
   navigationEpoch,
@@ -62,6 +65,8 @@ export { offsetsToRange, offsetToPos, posToOffset, rangeToOffsets, textEditsToCh
 /** Documents above this size (UTF-16 units) skip per-line decorations. */
 export const HEAVY_LIMIT = 8_000_000;
 
+export { sqlEditorLanguage } from "./sqlEditorLanguage";
+
 export interface EditorDocContext {
   doc: number;
   path: string;
@@ -70,6 +75,8 @@ export interface EditorDocContext {
   /** `@codemirror/language-data` name, e.g. `Rust`, if any. */
   uiMode: string | null;
   readOnly: boolean;
+  /** The document exceeded the backend's code insight limit when opened. */
+  large?: boolean;
   /**
    * A read-only virtual document (library class contents from a language
    * server); `path` is then its URI, not a file: skip file-based features
@@ -94,12 +101,20 @@ export interface EditorContribution {
    * language-server document and URI (see {@link cellEditorExtensions}).
    */
   cellExtensions?: (ctx: EditorDocContext) => Extension | Extension[];
+  /** Extensions for the source editor in the Find in Files dialog. */
+  findPreviewExtensions?: (ctx: EditorDocContext) => Extension;
   /**
    * Extensions for a diff viewer pane that shows a file's open document (the working copy,
    * Compare Files): `ctx` is that document's (see {@link diffSideExtensions}).
    */
   diffExtensions?: (ctx: EditorDocContext) => Extension | Extension[];
+  /** Extensions for a diff pane that shows a past revision: it navigates through the working copy. */
+  revisionExtensions?: (target: WorkingCopyResolver) => Extension | Extension[];
 }
+
+/** Where a revision pane's `offset` continues in the working copy: its file and position, or why not. */
+export type WorkingCopyTarget = { path: string; line: number; col: number } | { hint: string };
+export type WorkingCopyResolver = (view: EditorView, offset: number) => Promise<WorkingCopyTarget>;
 
 /**
  * Editor extensions whose code loads with the first editor that wants them: `wants`
@@ -147,6 +162,8 @@ export interface TextEditorHandle {
   ctx: EditorDocContext;
   /** The editor tab it shows, for the editors of tabs (not diff sides, previews…). */
   tabId?: string;
+  /** Path shown by this tab when it differs from the shared document's path. */
+  tabPath?: string;
 }
 
 interface EditorRegistry {
@@ -230,6 +247,11 @@ export function diffSideExtensions(ctx: EditorDocContext): Extension[] {
   return out;
 }
 
+/** The `revisionExtensions` of every contribution, for a diff pane showing a past revision of a file. */
+export function revisionSideExtensions(target: WorkingCopyResolver): Extension[] {
+  return editorContributions().flatMap((c) => c.revisionExtensions?.(target) ?? []);
+}
+
 /** The `cellExtensions` of every contribution, for the editor of a notebook code cell. */
 export function cellEditorExtensions(ctx: EditorDocContext): Extension[] {
   const out: Extension[] = [];
@@ -275,6 +297,42 @@ let focusedCell: EditorView | null = null;
 export function focusedCellEditor(): EditorView | null {
   return focusedCell;
 }
+
+/**
+ * The text pane that has focus in a diff or merge editor, or a preview (`embeddedEditorFocus`)
+ * (`editable`: only one that can be edited). Text actions that need nothing but the view run
+ * there, as in a file editor.
+ */
+export function focusedDiffPane(editable: boolean): EditorView | null {
+  const el = typeof document === "undefined" ? null : document.activeElement;
+  const view = el instanceof HTMLElement ? EditorView.findFromDOM(el) : null;
+  return view && !(editable && view.state.readOnly) ? view : null;
+}
+
+/**
+ * For a preview of a file outside the editor tabs (TODO, Find in Files): while it has focus it
+ * publishes `embeddedEditorFocus`, so the text actions that need only the view run on it, as in a
+ * diff pane, and the others stay off instead of running on the editor tab behind it.
+ */
+export const embeddedEditorFocus: Extension = ViewPlugin.fromClass(
+  class {
+    private focused: boolean;
+    constructor(readonly view: EditorView) {
+      this.focused = view.hasFocus;
+    }
+    update(update: ViewUpdate) {
+      if (!update.focusChanged) return;
+      this.focused = update.view.hasFocus;
+      setContext("embeddedEditorFocus", this.focused);
+    }
+    destroy() {
+      // A preview torn down with focus (Escape in Find in Files) leaves no blur update, and by then
+      // its DOM may be gone so `view.hasFocus` already reads false: clear the key it published, or
+      // every editor action gated on `!embeddedEditorFocus` (Find, Replace…) stays off.
+      if (this.focused) setContext("embeddedEditorFocus", false);
+    }
+  },
+);
 
 /** Published by the custom editor owning the cell editors (a notebook); `null` once none has focus. */
 export function _setFocusedCellEditor(view: EditorView | null) {
@@ -514,7 +572,7 @@ export function editorCorner(view: EditorView): HTMLElement {
   Object.assign(el.style, {
     position: "absolute",
     top: "4px",
-    right: "16px",
+    right: "calc(var(--cm-overview-width, 12px) + 4px)",
     zIndex: "5",
     display: "flex",
     alignItems: "center",
@@ -543,9 +601,10 @@ export type ContributedFormatter = (
   state: EditorState,
   range: { from: number; to: number } | null,
 ) => Array<{ from: number; to: number; insert: string }>;
-/** Go to Declaration / ⌘-click: `true` when it handled `pos`. */
+/** Go to Declaration / ⌘-click: `true` when it handled `pos`. May be async when
+ * the answer needs a lookup; `false` hands the position back to the language server. */
 export interface ContributedDefinition {
-  (view: EditorView, pos: number): boolean;
+  (view: EditorView, pos: number): boolean | Promise<boolean>;
   /** Cheap, side-effect-free eligibility for hover underline and navigation probing. */
   canHandle?(state: EditorState, pos: number): boolean;
 }
@@ -598,7 +657,11 @@ export interface ContributedIntention {
   label: string;
   icon?: string;
   quickFix?: boolean;
+  /** The preferred fix: bold, and first among the fixes. */
+  emphasis?: boolean;
   run: () => void | Promise<void>;
+  /** A fallback for what the language server may offer itself: left out of ⌥↵ when one of its actions matches. */
+  supersededBy?: (action: CodeAction) => boolean;
 }
 
 /** A background provider has new context actions for the current document. */
@@ -670,6 +733,9 @@ export async function contributedIntentionsAsync(
 }
 
 // --- navigation history ------------------------------------------------------
+
+/** A Vim motion records its origin in the jump list without adding an IDE Back stop. */
+export const vimJumpOrigin = Annotation.define<{ line: number; col: number }>();
 
 /** One entry of the Back/Forward (⌘[ / ⌘]) history. 0-based line, UTF-16 col. */
 export interface NavigationLocation {
@@ -835,6 +901,12 @@ export interface CodeLens {
   order?: number;
   /** The Code Vision setting that places it ("usages", "author"); a lens without one goes above the line. */
   kind?: string;
+  /**
+   * Holds the row for a lens still on its way, drawn invisibly at its height (IDEA's Code Vision
+   * placeholders), so the code below does not move down when the lens arrives. A line with any
+   * other lens above it draws that one instead.
+   */
+  placeholder?: boolean;
 }
 
 export const codeLenses = Facet.define<readonly CodeLens[], readonly CodeLens[]>({
@@ -914,6 +986,11 @@ function outsideProject(path: string): boolean {
 /** Files outside the project that code navigation opened: library sources, shown read-only. */
 const navigatedLibraryFiles = new Set<string>();
 
+/** Marks `path` as a library source again, for a tab restored from a saved session. */
+export function markLibraryFile(path: string): void {
+  navigatedLibraryFiles.add(path);
+}
+
 /**
  * Opens a code location a language server or the index answered (a declaration, an
  * implementation, a documentation link) and selects `selection`. A file outside the project is a
@@ -922,11 +999,11 @@ const navigatedLibraryFiles = new Set<string>();
  */
 export async function openCodeLocation(
   path: string,
-  selection?: { line: number; col: number },
-  options: { focus?: boolean } = {},
+  selection?: { line: number; col: number; endLine?: number; endCol?: number },
+  options: { focus?: boolean; scroll?: "center" | "visible" } = {},
 ): Promise<void> {
   if (!isVirtualUri(path) && outsideProject(path)) navigatedLibraryFiles.add(path);
-  await maybeEditorService()?.openFile(path, { selection, focus: options.focus ?? true });
+  await maybeEditorService()?.openFile(path, { selection, scroll: options.scroll, focus: options.focus ?? true });
 }
 
 /**
@@ -962,6 +1039,8 @@ export interface DocumentAttachment {
   doc: number;
   /** Current document text; build the view's state from it. */
   text(): string;
+  /** Current document text as a CodeMirror snapshot, with UTF-16 offsets. */
+  contents(): Text;
   /** The document's line ending (detected on load, as the status bar shows). */
   lineEnding(): LineEnding;
   /** The document's language mode name (backend-assigned, as the editor tabs use). */
@@ -975,13 +1054,17 @@ export interface DocumentAttachment {
   subscribeExternalChanges(listener: (changes: ChangeSet) => void): () => void;
   /** Last view state, kept current while unmounted; use it when remounting this attachment. */
   editorState(): EditorState | null;
+  /** Formatting state with the document's Code Style and any contributed formatter. */
+  formattingState(): EditorState;
   /** Dispatch typing through the document history when `sharedHistory` was requested. */
   dispatchTransactions(transactions: readonly Transaction[], view: EditorView): void;
   /** Add to the view (one view at a time). */
   extension: Extension;
   save(options?: { exact?: boolean }): Promise<void>;
-  /** Resolves once local edits have reached the backend. */
+  /** Wait for the current sync attempt to settle, including recoverable failures. */
   synced(): Promise<void>;
+  /** Confirm the backend has the local text without saving the document to disk. */
+  flushDraft(): Promise<boolean>;
   /** Unsaved changes. */
   dirty(): boolean;
   /**
@@ -997,7 +1080,7 @@ export interface DocumentAttachment {
    * file, so Undo there reverts it too; else this view's. Before either exists,
    * applies the edit directly to the document.
    */
-  edit(changes: ChangeSpec, userEvent?: string): void;
+  edit(changes: ChangeSpec, userEvent?: string, annotations?: readonly Annotation<unknown>[]): void;
   /** Detach; the document closes when nothing else shows it. */
   release(): void;
 }
@@ -1005,6 +1088,8 @@ export interface DocumentAttachment {
 export interface DocumentAttachmentOptions {
   /** Record typing in the text tab's history when one exists. Use `dispatchTransactions` on the view. */
   sharedHistory?: boolean;
+  /** Load the history of an existing text tab that has yet to be shown. */
+  preserveTabHistory?: boolean;
 }
 
 let documentAttacher: ((path: string, options?: DocumentAttachmentOptions) => Promise<DocumentAttachment>) | null =

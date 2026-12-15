@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunConfig } from "@/platform/ipc";
+import { SERVER_LOG_VM_ARGS } from "@/platform/javaLaunch";
 
 const invoked: Array<[string, unknown[]]> = [];
 let shortenCommandLine: string | null = null;
 let launchProjectRoot: string | undefined = "/p";
 let kotlinFiles = false;
 let debugAdapter = "java-debug";
+let serverProject: string | null = null;
 const files: Record<string, string> = {};
 let missingTools: string[] = [];
 vi.mock("@tauri-apps/api/core", async (original) => ({
@@ -66,6 +68,10 @@ vi.mock("@/platform/ipc", async (orig) => {
         invoked.push(["javaDebugServer", a]);
         return ok(41234);
       },
+      javaProjectName: (...a: unknown[]) => {
+        invoked.push(["javaProjectName", a]);
+        return ok(serverProject);
+      },
     },
   };
 });
@@ -94,6 +100,7 @@ describe("Java debugging (java-debug through jdtls)", () => {
     launchProjectRoot = "/p";
     kotlinFiles = false;
     debugAdapter = "java-debug";
+    serverProject = null;
   });
 
   it("launches Application configs with the resolved classpath on jdtls' debug server", async () => {
@@ -101,9 +108,10 @@ describe("Java debugging (java-debug through jdtls)", () => {
     expect(isJavaDebuggable({ ...app, kind: "maven" })).toBe(false);
     const l = await javaLaunchConfig(app, "/p");
     expect(invoked).toEqual([
-      ["javaResolveLaunch", ["api", false, true, "automatic", expect.any(Number), expect.anything()]],
+      ["javaResolveLaunch", ["api", false, true, "automatic", expect.any(Number), false, expect.anything()]],
       ["javaDebugAdapter", ["api"]],
       ["javaDebugServer", ["api"]],
+      ["javaProjectName", ["/p", "a.Main"]],
     ]);
     expect(l).toMatchObject({ adapter: "java-debug", request: "launch", cwd: "/p/api", args: [], env: { A: "1" } });
     expect(JSON.parse(l.extraJson!)).toMatchObject({
@@ -119,26 +127,28 @@ describe("Java debugging (java-debug through jdtls)", () => {
     });
   });
 
-  it("echoes the equivalent Java command in the Debug console", async () => {
+  it("passes the Java command line to the host, which echoes it with the options it adds", async () => {
     const report = vi.fn();
-    await javaLaunchConfig(app, "/p", {
+    const launch = await javaLaunchConfig(app, "/p", {
       request: 1,
       signal: new AbortController().signal,
       report,
     });
-    expect(report).toHaveBeenCalledWith(
-      '/jdk21/bin/java -Xmx1g -cp /p/target/classes:/m2/a.jar a.Main --port "8081 x"\n',
+    expect(JSON.parse(launch.extraJson ?? "{}").__launchEcho).toBe(
+      '/jdk21/bin/java -Xmx1g -cp /p/target/classes:/m2/a.jar a.Main --port "8081 x"',
     );
+    expect(report).not.toHaveBeenCalledWith(expect.stringContaining("/jdk21/bin/java"));
   });
 
   it("debugs Spring Boot with coloured console output, as Run does", async () => {
     const boot = { ...app, kind: "spring-boot" };
+    const logs = SERVER_LOG_VM_ARGS.join(" ");
     expect(JSON.parse((await javaLaunchConfig(boot, "/p")).extraJson!).vmArgs).toBe(
-      "-Dspring.output.ansi.enabled=always -Xmx1g",
+      `-Dspring.output.ansi.enabled=always ${logs} -Xmx1g`,
     );
     const own = { ...boot, args: ["-Dspring.output.ansi.enabled=never", ...app.args] };
     expect(JSON.parse((await javaLaunchConfig(own, "/p")).extraJson!).vmArgs).toBe(
-      "-Dspring.output.ansi.enabled=never -Xmx1g",
+      `${logs} -Dspring.output.ansi.enabled=never -Xmx1g`,
     );
   });
 
@@ -176,6 +186,14 @@ describe("Java debugging (java-debug through jdtls)", () => {
     }
   });
 
+  it("passes the configuration's Shorten command line choice over the automatic one (#9038)", async () => {
+    shortenCommandLine = "jarmanifest";
+    const none = { ...app, params: { shortenCommandLine: "none" } };
+    expect(JSON.parse((await javaLaunchConfig(none, "/p")).extraJson!).shortenCommandLine).toBe("none");
+    const auto = { ...app, params: { shortenCommandLine: "" } };
+    expect(JSON.parse((await javaLaunchConfig(auto, "/p")).extraJson!).shortenCommandLine).toBe("jarmanifest");
+  });
+
   it("routes a Kotlin main to the Kotlin adapter and preserves JVM launch arguments", async () => {
     const config = { ...app, debugAdapter: "kotlin-debug-adapter" };
     expect(isJavaDebuggable(config)).toBe(true);
@@ -211,6 +229,7 @@ describe("Java debugging (java-debug through jdtls)", () => {
     const l = await javaLaunchConfig(app, "/p");
     expect(l).toMatchObject({ adapter: "java-analyzer", request: "launch", cwd: "/p/api", env: { A: "1" } });
     expect(JSON.parse(l.extraJson!)).toEqual({
+      __launchEcho: '/jdk21/bin/java -Xmx1g -cp /p/target/classes:/m2/a.jar a.Main --port "8081 x"',
       projectRoot: "/p/api",
       mainClass: "a.Main",
       classPaths: ["/p/target/classes", "/m2/a.jar"],
@@ -218,6 +237,8 @@ describe("Java debugging (java-debug through jdtls)", () => {
       javaExec: "/jdk21/bin/java",
       vmArgs: ["-Xmx1g"],
       args: ["--port", "8081 x"],
+      // The program runs on a terminal, so what is typed in the debug console reaches System.in.
+      console: "integratedTerminal",
     });
     const a = await javaAttachConfig({ name: "mvn test", module: "api", hostName: "remote", port: 5005 }, "/p");
     expect(a).toMatchObject({ adapter: "java-analyzer", request: "attach", cwd: "/p/api" });
@@ -250,7 +271,7 @@ it.each(["sibling", "/outside/modules"])("debugs from %s with the main class mod
     const launch = await javaLaunchConfig({ ...app, module, cwd }, "/p");
     expect(invoked).toContainEqual([
       "javaResolveLaunch",
-      ["api", false, true, "automatic", expect.any(Number), expect.anything()],
+      ["api", false, true, "automatic", expect.any(Number), false, expect.anything()],
     ]);
     expect(invoked).toContainEqual(["javaDebugServer", ["api"]]);
     expect(launch.cwd).toBe(cwd.startsWith("/") ? cwd : `/p/${cwd}`);
@@ -260,6 +281,7 @@ it.each(["sibling", "/outside/modules"])("debugs from %s with the main class mod
 describe("naming the Java project jdtls imported", () => {
   beforeEach(() => {
     invoked.length = 0;
+    serverProject = null;
     for (const key of Object.keys(files)) delete files[key];
   });
 
@@ -298,6 +320,18 @@ describe("naming the Java project jdtls imported", () => {
     files["/p/api/pom.xml"] = "<project><artifactId>api-module</artifactId></project>";
     const launch = await javaLaunchConfig({ ...app, module: "api" }, "/p");
     expect(JSON.parse(launch.extraJson!).projectName).toBe("api-module");
+  });
+
+  it("names the project jdtls reports for the main class, whatever its POM says", async () => {
+    serverProject = "com.example-corona";
+    launchProjectRoot = "/p";
+    files["/p/pom.xml"] = "<project><groupId>com.example</groupId><artifactId>corona</artifactId></project>";
+    const launch = await javaLaunchConfig(app, "/p");
+    expect(invoked).toContainEqual(["javaProjectName", ["/p", "a.Main"]]);
+    expect(JSON.parse(launch.extraJson!).projectName).toBe("com.example-corona");
+    const attach = await javaAttachConfig({ name: "remote", module: "api", hostName: "remote", port: 5005 }, "/p");
+    expect(invoked).toContainEqual(["javaProjectName", ["/p/api", null]]);
+    expect(JSON.parse(attach.extraJson!).projectName).toBe("com.example-corona");
   });
 
   it("falls back to the folder name when the project says nothing, including unresolved properties", async () => {

@@ -20,6 +20,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import styles from "../GitLog.module.css";
+import { useDiffSource } from "../diffSource";
 import { reachableFrom } from "../graph";
 import { LogIdContext } from "../logContext";
 import { loadLogDetails } from "../logDetails";
@@ -27,6 +28,7 @@ import { useLogOptions } from "../logOptions";
 import { presentLogGraph } from "../logPresentation";
 import { survivingRowShift } from "../logScrollAnchor";
 import { nextSpeedMatch } from "../logSearch";
+import { changesDiffData, showChangesDiff, useLogChanges } from "../logChanges";
 import {
   PAGE,
   extendCommitSelection,
@@ -46,6 +48,7 @@ import { currentRepo, currentRepoRoot, useVcs } from "../store";
 import { ColumnHeaders } from "./ColumnHeaders";
 import { CommitSignature } from "./CommitMessage";
 import { CommitRow } from "./CommitRow";
+import { rootSegment } from "./RootCell";
 import { ROW, SUBJECT_COLUMN, type LogColumn, type RowEvents } from "./shared";
 
 const remoteNameSets = new WeakMap<readonly string[], ReadonlySet<string>>();
@@ -96,7 +99,14 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   const speedGeneration = useRef(0);
   const speedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(speedTimer.current), []);
-  useEffect(() => () => setContext("vcsLogRevisionFocus", false), []);
+  // React reports no blur for a focused list it removes.
+  useEffect(
+    () => () => {
+      setContext("vcsLogRevisionFocus", false);
+      setContext("vcsLogCommitsFocus", false);
+    },
+    [],
+  );
   const columns = useMemo(() => {
     const builtins: LogColumn[] = [
       ...(opts.showAuthor ? [{ id: "author", title: "Author", width: 130, render: (c: Commit) => c.author }] : []),
@@ -233,6 +243,24 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   const selectedSet = useMemo(() => new Set(selection), [selection]);
   const revealTick = useGitLog((s) => s.revealTick);
   const scrollRef = useRef<HTMLDivElement>(null);
+  // Show Diff with focus in the list diffs the selected commit's changes (#7810): the changes
+  // pane's file selection when it has one, else the commit's first file with every file in the
+  // chain (F7). A file-history list keeps its own diff: its context routes Show Diff to the
+  // target file's history (vcsLogRevisionFocus).
+  const commitListDiff = useMemo(
+    () => ({
+      diff: () => {
+        const changes = useLogChanges.getState();
+        return changesDiffData(changes.selected.length ? changes.selected : changes.all, changes.all);
+      },
+      show: () => {
+        const changes = useLogChanges.getState();
+        void showChangesDiff(changes.selected.length ? changes.selected : changes.all, false, changes.all);
+      },
+    }),
+    [],
+  );
+  useDiffSource(scrollRef, fileHistoryTarget ? null : commitListDiff);
   // While a speed search is active, F3 moves between its matches instead of toggling a bookmark.
   const speedSearchRef = useRef(speedSearch);
   speedSearchRef.current = speedSearch;
@@ -276,6 +304,8 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   });
   useEffect(() => virtualizer.measure(), [virtualizer, row]);
   const items = virtualizer.getVirtualItems();
+  // IDEA names a repository on the first row of its run and on the first visible row.
+  const firstVisible = virtualizer.range?.startIndex ?? 0;
   const last = items[items.length - 1];
 
   // The next page is requested while a page of rows is still ahead, so scrolling
@@ -472,7 +502,7 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
         chain.push(current);
         current = node.parents[0];
       }
-      if (!expand || current === target) hidden.push(...chain);
+      if (!expand || current === target) for (const id of chain) hidden.push(id);
     }
     if (expand) {
       useGitLog.setState({
@@ -554,6 +584,8 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
         role="listbox"
         aria-label={tx("Commits")}
         aria-multiselectable
+        data-vcs-log-commits
+        data-active={active ? "" : undefined}
         aria-activedescendant={selectedIndex >= 0 ? `commit-${scope ?? "log"}-${selectedIndex}` : undefined}
         tabIndex={0}
         onFocusCapture={() => {
@@ -580,7 +612,7 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
         }}
         onKeyDown={onKeyDown}
         onCopy={(e) => {
-          if (window.getSelection()?.toString()) return;
+          if (e.currentTarget.ownerDocument.getSelection()?.toString()) return;
           const selected = commits.filter((c) => selectedSet.has(commitKey(c)));
           if (!selected.length) return;
           e.preventDefault();
@@ -648,6 +680,7 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
                 columns={columns}
                 bookmarked={!!bookmarks[commitKey(c)]}
                 interactive={!virtualizer.isScrolling}
+                {...rootRun(commits, v.index, firstVisible)}
               />
             );
           })}
@@ -655,4 +688,13 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
       </div>
     </div>
   );
+}
+
+/** The Repository column's stripe segment for row `index`, and whether that row names its repository. */
+function rootRun(commits: readonly Commit[], index: number, firstVisible: number) {
+  const repo = commitRepo(commits[index]!) ?? "";
+  const prev = index > 0 ? (commitRepo(commits[index - 1]!) ?? "") : null;
+  const next = index + 1 < commits.length ? (commitRepo(commits[index + 1]!) ?? "") : null;
+  const segment = rootSegment(prev, repo, next);
+  return { rootSegment: segment, rootName: index === firstVisible || segment === "start" || segment === "single" };
 }

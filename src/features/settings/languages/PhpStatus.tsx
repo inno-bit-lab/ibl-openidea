@@ -9,15 +9,12 @@ import { tx } from "@/platform/i18n";
 import { notifications, registerStatusItem } from "@/workbench/contributions";
 import { BarButton, Menu, type MenuItem } from "@/ui";
 import { phpLanguageLevel } from "./api";
-import { trackStatusWidgetAvailability } from "./statusAvailability";
-
-const isPhpPath = (path: string) => /(^|[\\/])composer\.json$|\.(php|phtml)$/.test(path);
+import { indexedExtensions, trackStatusWidgetAvailability } from "./statusAvailability";
 
 async function hasPhpFiles(): Promise<boolean> {
-  const matches = await Promise.all(
-    [".php", ".phtml", "composer.json"].map((query) => call(commands.findFiles(query, 200))),
-  );
-  return matches.some((files) => files.some((file) => isPhpPath(file.path)));
+  const extensions = await indexedExtensions();
+  if (extensions.has("php") || extensions.has("phtml")) return true;
+  return extensions.has("json") && (await call(commands.findFilesNamed("composer.json"))).length > 0;
 }
 
 /** What the widget last resolved for a file, so the popup action can read it without a render. */
@@ -30,12 +27,15 @@ const usePopup = create<{ open: boolean; status: Status | null }>(() => ({ open:
 const close = () => usePopup.setState({ open: false });
 const reset = () => usePopup.setState({ open: false, status: null });
 
+/** The languages the PHP version applies to: a Blade view holds PHP. */
+const isPhpFile = (language: unknown) => language === "php" || language === "blade";
+
 /** Whether the widget is on screen, read straight from the stores (the action runs outside a render). */
 function popupShown(): boolean {
   const root = useProject.getState().project?.root;
   const status = usePopup.getState().status;
   const context = getContext();
-  return !!root && status?.root === root && status.path === context.editorPath && context.editorLangId === "php";
+  return !!root && status?.root === root && status.path === context.editorPath && isPhpFile(context.editorLangId);
 }
 
 /** `8.1.0` as `8.1`, the way the levels are listed. */
@@ -59,7 +59,7 @@ function PhpStatus() {
   const linked = useProject((s) => s.project?.workspace?.projects);
   const configured = useProject((s) => s.settings?.languages?.php?.languageLevel ?? "");
   const path = useContextKeys((s) =>
-    s.editorLangId === "php" && typeof s.editorPath === "string" ? s.editorPath : null,
+    isPhpFile(s.editorLangId) && typeof s.editorPath === "string" ? s.editorPath : null,
   );
   const status = usePopup((s) => s.status);
   const open = usePopup((s) => s.open);

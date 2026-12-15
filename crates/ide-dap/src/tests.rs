@@ -6,6 +6,7 @@ mod stream_trace;
 
 use super::*;
 use crate::adapter::{AdapterIo, LaunchFuture};
+use base64::Engine;
 use ide_core::IdeEvent;
 use ide_core::event::DebugEvent;
 use ide_jsonrpc::framing;
@@ -120,12 +121,17 @@ async fn windows_stop_releases_the_debuggees_port_before_returning() {
 struct Script {
     /// Send a `runInTerminal` reverse request when `launch` arrives.
     run_in_terminal: Option<Vec<String>>,
+    /// Make Evaluate return array references so Java statement assignment can address them.
+    java_assignment_values: bool,
+    /// Continue thread 1 while the request is in flight and wait for the test to release the reply.
+    java_resume_during_request: Option<(&'static str, Arc<tokio::sync::Notify>)>,
     /// Send a `startDebugging` reverse request (child session) when a non-child `launch` arrives.
     start_debugging: bool,
     /// The child's `startDebugging` arguments instead of a js-debug style `launch`.
     child_request: Option<Value>,
     ignore_configuration_done: bool,
     source_path: Option<String>,
+    library_frame: Option<Value>,
     /// Fail each `stackTrace` request whose frames include this one (java-debug, one frame's source lookup throwing).
     failing_frame: Option<u64>,
     /// Report this process id in the adapter's `process` event (the program being debugged).
@@ -137,6 +143,8 @@ struct Script {
     output_after_terminate: bool,
     /// Advertise `supportsTerminateRequest` (java-debug does not, so Stop signals the program).
     supports_terminate: bool,
+    /// Answer `setBreakpoints` with unverified breakpoints and no reason (LLDB before the code loads).
+    unbound_breakpoints: bool,
     /// Answer `setBreakpoints` only once this many are waiting (a client that waits for each never gets one).
     hold_set_breakpoints: usize,
     /// Send a `continued` event right after the first `stopped` one.
@@ -195,6 +203,21 @@ struct Script {
     accept: &'static [&'static str],
     /// Requests of the adapter's own answered with a body and followed by events.
     custom: Option<fn(&Value) -> Option<CustomReply>>,
+    /// Advertise `supportsReadMemoryRequest`: memory below 0x1010 reads as its low address byte,
+    /// memory from there on is unmapped.
+    read_memory: bool,
+    /// Advertise `supportsDisassembleRequest` and `supportsSteppingGranularity`, disassembling like
+    /// this adapter: 4-byte instructions from 0x1000 to 0x1100, nothing mapped around them.
+    disassemble: Option<FakeDisassembler>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FakeDisassembler {
+    /// Negative instruction offsets work; unmapped places are `invalid` padding.
+    Lldb,
+    /// GDB 17: disassembles `instructionOffset + instructionCount` instructions from the reference and
+    /// drops the first `instructionOffset` of them, the way a Python slice does.
+    Gdb,
 }
 
 /// The answer to a request of the adapter's own: the response body, then events (name, body).
@@ -204,10 +227,14 @@ impl Default for Script {
     fn default() -> Self {
         Self {
             run_in_terminal: None,
+            java_assignment_values: false,
+            java_resume_during_request: None,
+            unbound_breakpoints: false,
             start_debugging: false,
             child_request: None,
             ignore_configuration_done: false,
             source_path: None,
+            library_frame: None,
             failing_frame: None,
             debuggee_pid: None,
             java_process_id: false,
@@ -242,6 +269,8 @@ impl Default for Script {
             empty_thread_responses: 0,
             accept: &[],
             custom: None,
+            read_memory: false,
+            disassemble: None,
         }
     }
 }
@@ -289,6 +318,7 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
     let mut thread_requests = 0;
     let mut unity = false;
     let mut breakpoints_left = script.breakpoints_after_continue;
+    let mut java_resumed = false;
     macro_rules! send {
         ($v:expr) => {{
             let mut v: Value = $v;
@@ -307,6 +337,16 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
         log.lock().push(msg.clone());
         if msg["type"] == "response" {
             continue;
+        }
+        if !java_resumed
+            && let Some((request, release)) = &script.java_resume_during_request
+            && msg["command"] == *request
+        {
+            java_resumed = true;
+            send!(
+                json!({"type": "event", "event": "continued", "body": {"threadId": 1, "allThreadsContinued": false}})
+            );
+            release.notified().await;
         }
         if script.hang_up_after_stop && stopped {
             break;
@@ -328,6 +368,9 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                         "supportsDataBreakpoints": true,
                         "supportsStepInTargetsRequest": true,
                         "supportsRestartFrame": true,
+                        "supportsReadMemoryRequest": script.read_memory,
+                        "supportsDisassembleRequest": script.disassemble.is_some(),
+                        "supportsSteppingGranularity": script.disassemble.is_some(),
                         "exceptionBreakpointFilters": [
                             {"filter": "raised", "label": "Raised"},
                             {"filter": "uncaught", "label": "Uncaught", "default": true, "description": "Uncaught exceptions"},
@@ -393,7 +436,7 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                         .unwrap()
                         .iter()
                         .enumerate()
-                        .map(|(i, b)| json!({"id": i + 1, "verified": true, "line": b["line"]}))
+                        .map(|(i, b)| json!({"id": i + 1, "verified": !script.unbound_breakpoints, "line": b["line"]}))
                         .collect();
                     ok!(msg, json!({"breakpoints": bps}));
                 }
@@ -491,9 +534,18 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                     send!(event);
                 }
                 send!(json!({"type": "event", "event": "output", "body": {"category": "stdout", "output": "hello\n"}}));
-                send!(
-                    json!({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 1, "allThreadsStopped": true}})
-                );
+                let two_threads =
+                    script.java_resume_during_request.as_ref().is_some_and(|(command, _)| *command == "variables");
+                let mut stop = json!({"reason": "breakpoint", "threadId": 1, "allThreadsStopped": !two_threads});
+                if script.library_frame.is_some() {
+                    stop["hitBreakpointIds"] = json!([1]);
+                }
+                send!(json!({"type": "event", "event": "stopped", "body": stop}));
+                if two_threads {
+                    send!(
+                        json!({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 2, "allThreadsStopped": false}})
+                    );
+                }
                 stopped = true;
                 if script.invalidated_after_stop {
                     send!(
@@ -522,6 +574,13 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                 } else {
                     ok!(msg, json!({"threads": [{"id": 1, "name": "MainThread"}]}));
                 }
+            }
+            "source" => ok!(msg, json!({"content": "package demo; public class OrderBook {}"})),
+            "stackTrace" if let Some(frame) = &script.library_frame => {
+                ok!(
+                    msg,
+                    json!({"stackFrames": [frame, {"id": 11, "name": "App.main", "line": 6, "source": {"path": "/p/App.java"}}]})
+                );
             }
             "stackTrace" if let Some(bad) = script.failing_frame => {
                 let start = msg["arguments"]["startFrame"].as_u64().unwrap();
@@ -570,7 +629,61 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                     ]})
                 ),
             },
+            "evaluate" if script.java_assignment_values && msg["arguments"]["expression"] == "args" => {
+                ok!(msg, json!({"result": "String[2]", "type": "String[]", "variablesReference": 300}))
+            }
+            "evaluate" if msg["arguments"]["expression"] == "&msg[0]" => ok!(
+                msg,
+                json!({"result": "0x1000 \"Hello\"", "type": "char *", "variablesReference": 1, "memoryReference": "0x1000"})
+            ),
             "evaluate" => ok!(msg, json!({"result": "42", "type": "int", "variablesReference": 0})),
+            "readMemory" => {
+                let args = &msg["arguments"];
+                let reference = args["memoryReference"].as_str().unwrap().trim_start_matches("0x");
+                let start = i64::from_str_radix(reference, 16).unwrap() + args["offset"].as_i64().unwrap_or(0);
+                let count = args["count"].as_i64().unwrap();
+                const END: i64 = 0x1010;
+                if start >= END {
+                    send!(
+                        json!({"type": "response", "request_seq": msg["seq"], "command": "readMemory", "success": false, "message": format!("Cannot access memory at address {start:#x}")})
+                    );
+                } else {
+                    let bytes: Vec<u8> = (start..(start + count).min(END)).map(|a| a as u8).collect();
+                    ok!(
+                        msg,
+                        json!({"address": format!("{start:#x}"), "data": base64::engine::general_purpose::STANDARD.encode(&bytes), "unreadableBytes": count - bytes.len() as i64})
+                    );
+                }
+            }
+            "disassemble" => {
+                let args = &msg["arguments"];
+                let reference = args["memoryReference"].as_str().unwrap().trim_start_matches("0x");
+                let pc = i64::from_str_radix(reference, 16).unwrap() + args["offset"].as_i64().unwrap_or(0);
+                let (offset, count) =
+                    (args["instructionOffset"].as_i64().unwrap(), args["instructionCount"].as_i64().unwrap());
+                let insn = |a: i64| {
+                    if (0x1000..0x1100).contains(&a) {
+                        json!({"address": format!("{a:#x}"), "instruction": format!("insn {}", (a - 0x1000) / 4), "instructionBytes": "90909090"})
+                    } else {
+                        json!({"address": format!("{a:#x}"), "instruction": "", "presentationHint": "invalid"})
+                    }
+                };
+                let addresses: Option<Vec<i64>> = match script.disassemble.unwrap() {
+                    FakeDisassembler::Lldb => Some((0..count).map(|i| pc + 4 * (offset + i)).collect()),
+                    FakeDisassembler::Gdb if offset + count < 0 => None,
+                    FakeDisassembler::Gdb => {
+                        let all: Vec<i64> = (0..offset + count).map(|i| pc + 4 * i).collect();
+                        let from = if offset >= 0 { offset } else { (all.len() as i64 + offset).max(0) };
+                        Some(all[from as usize..].to_vec())
+                    }
+                };
+                match addresses {
+                    Some(a) => ok!(msg, json!({"instructions": a.into_iter().map(insn).collect::<Vec<_>>()})),
+                    None => send!(
+                        json!({"type": "response", "request_seq": msg["seq"], "command": "disassemble", "success": false, "message": "Argument 'count' should be an non-negative integer."})
+                    ),
+                }
+            }
             "completions" => ok!(
                 msg,
                 json!({"targets": [
@@ -1562,10 +1675,46 @@ async fn unknown_adapter_is_unavailable() {
     assert_eq!(err.kind, ide_core::error::ErrorKind::Unavailable);
 }
 
+#[test]
+fn netcoredbg_exception_filters_take_a_list_of_types() {
+    // netcoredbg 3.2.0-1092's `initialize` response.
+    let caps = json!({
+        "supportsExceptionFilterOptions": true,
+        "exceptionBreakpointFilters": [
+            { "filter": "user-unhandled", "label": "user-unhandled" },
+            { "filter": "all", "label": "all" },
+        ],
+    });
+    let filters = exception_filters_from(&caps, "netcoredbg");
+    let shown: Vec<_> = filters.iter().map(|f| (f.label.as_str(), f.supports_condition)).collect();
+    assert_eq!(shown, [("User-Unhandled Exceptions", true), ("All Exceptions", true)]);
+    // Another adapter's filters stay as it describes them.
+    assert_eq!(exception_filters_from(&caps, "debugpy")[1].label, "all");
+
+    let both = || vec!["user-unhandled".to_owned(), "all".to_owned()];
+    let conditions = |c: &str| BTreeMap::from([("netcoredbg:all".to_owned(), c.to_owned())]);
+    assert_eq!(
+        exception_arguments(&filters, both(), &conditions(" System.ArgumentException "), "netcoredbg"),
+        json!({
+            "filters": ["user-unhandled"],
+            "filterOptions": [{ "filterId": "all", "condition": "System.ArgumentException" }],
+        })
+    );
+    // A blank condition is none, and a disabled filter's condition is not sent.
+    assert_eq!(
+        exception_arguments(&filters, both(), &conditions("   "), "netcoredbg"),
+        json!({ "filters": ["user-unhandled", "all"] })
+    );
+    assert_eq!(
+        exception_arguments(&filters, vec![], &conditions("System.ArgumentException"), "netcoredbg"),
+        json!({ "filters": [] })
+    );
+}
+
 #[tokio::test]
 async fn exception_filters_and_set_variable() {
     let h = harness(Script::default());
-    h.manager.set_exception_breakpoints(BTreeMap::from([("raised".into(), true)])).await.unwrap();
+    h.manager.set_exception_breakpoints(BTreeMap::from([("raised".into(), true)]), BTreeMap::new()).await.unwrap();
     let id = h.start(config()).await.unwrap();
     let sets = || -> Vec<Value> {
         h.log
@@ -1585,16 +1734,22 @@ async fn exception_filters_and_set_variable() {
     assert_eq!(all[0].filters[1].description.as_deref(), Some("Uncaught exceptions"));
 
     h.manager
-        .set_exception_breakpoints(BTreeMap::from([("raised".into(), false), ("uncaught".into(), false)]))
+        .set_exception_breakpoints(
+            BTreeMap::from([("raised".into(), false), ("uncaught".into(), false)]),
+            BTreeMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(sets().last().unwrap(), &json!([]), "live update");
     h.manager
-        .set_exception_breakpoints(BTreeMap::from([
-            ("debugpy:raised".into(), true),
-            ("raised".into(), false),
-            ("js-debug:uncaught".into(), true),
-        ]))
+        .set_exception_breakpoints(
+            BTreeMap::from([
+                ("debugpy:raised".into(), true),
+                ("raised".into(), false),
+                ("js-debug:uncaught".into(), true),
+            ]),
+            BTreeMap::new(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1953,6 +2108,259 @@ async fn function_and_data_breakpoints_are_stored_and_sent() {
 }
 
 #[tokio::test]
+async fn memory_view_reads_memory_from_a_reference() {
+    let h = harness(Script { read_memory: true, ..Script::default() });
+    let id = h.start(config()).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    assert_eq!(
+        h.request("initialize")["arguments"]["supportsMemoryReferences"],
+        true,
+        "adapters only send references when asked"
+    );
+    assert!(h.manager.capabilities(id).unwrap().read_memory);
+
+    let pointer = h.manager.evaluate_in(id, Some(10), "&msg[0]".into(), Some("watch".into())).await.unwrap();
+    assert_eq!(pointer.memory_reference.as_deref(), Some("0x1000"));
+    let plain = h.manager.evaluate(id, Some(10), "n".into()).await.unwrap();
+    assert_eq!(plain.memory_reference, None);
+
+    let block = h.manager.read_memory(id, "0x1000".into(), 0, 8).await.unwrap();
+    assert_eq!(block, MemoryBlock { address: "0x1000".into(), data: (0..8).collect(), unreadable_bytes: 0 });
+    assert_eq!(h.request("readMemory")["arguments"], json!({"memoryReference": "0x1000", "offset": 0, "count": 8}));
+
+    // Paging back and forth goes through `offset` on the same reference; the end of the mapping
+    // comes back as unreadable bytes.
+    let block = h.manager.read_memory(id, "0x1000".into(), 8, 16).await.unwrap();
+    assert_eq!((block.address.as_str(), block.data.len(), block.unreadable_bytes), ("0x1008", 8, 8));
+    assert_eq!(block.data[0], 0x08);
+
+    // Unmapped memory is the adapter's error, and the session goes on.
+    let err = h.manager.read_memory(id, "0x1000".into(), 0x20, 16).await.unwrap_err();
+    assert!(err.to_string().contains("Cannot access memory at address 0x1020"), "{err}");
+    assert!(!h.manager.threads(id).await.unwrap().is_empty());
+
+    let _ = h.manager.read_memory(id, "0x1000".into(), 0, u32::MAX).await;
+    let last = h.log.lock().iter().rev().find(|m| m["command"] == "readMemory").cloned().unwrap();
+    assert_eq!(last["arguments"]["count"], MAX_READ, "one read never asks for more than a few pages");
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn java_repl_executes_assignment_statements_through_set_variable() {
+    let h = harness(Script { java_assignment_values: true, ..Script::default() });
+    let id = h.start(LaunchConfig { adapter: adapter::JAVA_ANALYZER.into(), ..config() }).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    h.manager.stack_trace(id, 1).await.unwrap();
+
+    let array = h.manager.evaluate_in(id, Some(10), r#"args[1] = "sadas";"#.into(), Some("repl".into())).await.unwrap();
+    assert_eq!(array.name, r#"args[1] = "sadas";"#);
+    {
+        let log = h.log.lock();
+        let evaluate =
+            log.iter().find(|m| m["command"] == "evaluate" && m["arguments"]["expression"] == "args").unwrap();
+        assert_eq!(evaluate["arguments"], json!({"expression": "args", "context": "repl", "frameId": 10}));
+        let set = log.iter().find(|m| m["command"] == "setVariable").unwrap();
+        assert_eq!(set["arguments"], json!({"variablesReference": 300, "name": "1", "value": r#""sadas""#}));
+    }
+
+    h.manager
+        .evaluate_in(id, Some(10), "{ x = 4; service.refresh(); x = x + 1; }".into(), Some("repl".into()))
+        .await
+        .unwrap();
+    let sets: Vec<Value> = requests(&h, "setVariable");
+    assert_eq!(sets[1], json!({"variablesReference": 100, "name": "x", "value": "4"}));
+    assert_eq!(sets[2], json!({"variablesReference": 100, "name": "x", "value": "x + 1"}));
+
+    {
+        let log = h.log.lock();
+        let commands: Vec<&str> = log
+            .iter()
+            .filter_map(|m| match m["command"].as_str()? {
+                "setVariable" => m["arguments"]["value"].as_str(),
+                "evaluate" => m["arguments"]["expression"].as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands, ["args", r#""sadas""#, "4", "service.refresh()", "x + 1"]);
+    }
+
+    let evaluations = requests(&h, "evaluate").len();
+    assert!(h.manager.evaluate_in(id, Some(11), "lookup().field = x".into(), Some("repl".into())).await.is_err());
+    assert!(h.manager.evaluate_in(id, Some(11), "args[1] = x".into(), Some("repl".into())).await.is_err());
+    assert_eq!(requests(&h, "evaluate").len(), evaluations, "an unsupported frame must not invoke receiver methods");
+    for (input, context) in [("x = 3; if (true) x = 5;", "repl"), ("x = 3", "watch")] {
+        let _ = h.manager.evaluate_in(id, Some(10), input.into(), Some(context.into())).await;
+        assert_eq!(requests(&h, "evaluate").last().unwrap()["expression"], input);
+    }
+    assert_eq!(requests(&h, "setVariable").len(), 3);
+    let result =
+        h.manager.evaluate_in(id, Some(10), "{ service.refresh(); }".into(), Some("repl".into())).await.unwrap();
+    assert_eq!(result.evaluate_name, None);
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn java_repl_aborts_before_index_evaluation_when_the_receiver_outlives_the_stop() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let h = harness(Script {
+        java_assignment_values: true,
+        java_resume_during_request: Some(("evaluate", release.clone())),
+        ..Script::default()
+    });
+    let id = h.start(LaunchConfig { adapter: adapter::JAVA_ANALYZER.into(), ..config() }).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { thread_id: 1, .. })).await;
+    h.manager.stack_trace(id, 1).await.unwrap();
+
+    let mgr = h.manager.clone();
+    let pending =
+        tokio::spawn(async move { mgr.evaluate(id, Some(10), "args[nextIndex()] = replacement()".into()).await });
+    h.wait_event(|e| matches!(e, DebugEvent::Continued { thread_id: 1, .. })).await;
+    release.notify_one();
+    let result = pending.await.unwrap();
+    assert!(result.unwrap_err().message.contains("evaluation frame"));
+    let evals = requests(&h, "evaluate");
+    assert_eq!(evals.len(), 1);
+    assert_eq!(evals[0]["expression"], "args");
+    assert!(requests(&h, "setVariable").is_empty());
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn java_repl_does_not_write_a_resumed_locals_frame_while_another_thread_is_paused() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let h = harness(Script { java_resume_during_request: Some(("variables", release.clone())), ..Script::default() });
+    let id = h.start(LaunchConfig { adapter: adapter::JAVA_ANALYZER.into(), ..config() }).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { thread_id: 2, .. })).await;
+    h.manager.stack_trace(id, 1).await.unwrap();
+
+    let mgr = h.manager.clone();
+    let pending = tokio::spawn(async move { mgr.evaluate(id, Some(10), "x = 4;".into()).await });
+    h.wait_event(|e| matches!(e, DebugEvent::Continued { thread_id: 1, .. })).await;
+    assert_eq!(h.manager.session(id).unwrap().suspended.stopped_thread(), Some(2));
+    release.notify_one();
+    assert!(pending.await.unwrap().unwrap_err().message.contains("evaluation frame"));
+    assert!(requests(&h, "setVariable").is_empty());
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_view_says_when_the_adapter_cannot_read_memory() {
+    let h = harness(Script::default());
+    let id = h.start(config()).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    assert!(!h.manager.capabilities(id).unwrap().read_memory);
+    let err = h.manager.read_memory(id, "0x1000".into(), 0, 16).await.unwrap_err();
+    assert_eq!(err.kind, ide_core::error::ErrorKind::Unavailable);
+    assert!(err.to_string().contains("debug adapter `debugpy` cannot read memory"), "{err}");
+    assert!(!h.commands().iter().any(|c| c == "readMemory"), "nothing is sent to an adapter without support");
+    h.manager.stop(id).await.unwrap();
+}
+
+#[test]
+fn variables_keep_their_memory_reference() {
+    let v = variable_from(
+        &json!({"name": "words", "value": "0x4010", "variablesReference": 3, "memoryReference": "0x4010"}),
+    );
+    assert_eq!(v.memory_reference.as_deref(), Some("0x4010"));
+    assert_eq!(variable_from(&json!({"name": "n", "value": "1", "memoryReference": ""})).memory_reference, None);
+    let json = serde_json::to_value(variable_from(&json!({"name": "n", "value": "1"}))).unwrap();
+    assert!(json.get("memoryReference").is_none(), "absent, not null, for the UI's optional field");
+}
+
+#[tokio::test]
+async fn disassembly_reads_instructions_around_the_instruction_pointer() {
+    let h = harness(Script { disassemble: Some(FakeDisassembler::Lldb), ..Script::default() });
+    let id = h.start(config()).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    let caps = h.manager.capabilities(id).unwrap();
+    assert!(caps.disassemble && caps.instruction_stepping);
+
+    let list = h.manager.disassemble(id, "0x1010".into(), 2, 5).await.unwrap();
+    let addresses: Vec<&str> = list.iter().map(|i| i.address.as_str()).collect();
+    assert_eq!(addresses, ["0x1008", "0x100c", "0x1010", "0x1014", "0x1018"]);
+    assert_eq!((list[2].instruction.as_str(), list[2].bytes.as_deref()), ("insn 4", Some("90909090")));
+    assert_eq!(
+        requests(&h, "disassemble")[0],
+        json!({"memoryReference": "0x1010", "offset": 0, "instructionOffset": -2, "instructionCount": 5, "resolveSymbols": true})
+    );
+
+    // Before the first mapped instruction the adapter pads; the padding is not shown.
+    let list = h.manager.disassemble(id, "0x1004".into(), 4, 6).await.unwrap();
+    let addresses: Vec<&str> = list.iter().map(|i| i.address.as_str()).collect();
+    assert_eq!(addresses, ["0x1000", "0x1004", "0x1008"]);
+
+    let _ = h.manager.disassemble(id, "0x1000".into(), 0, u32::MAX).await;
+    assert_eq!(requests(&h, "disassemble").last().unwrap()["instructionCount"], MAX_INSTRUCTIONS);
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn disassembly_starts_at_the_instruction_pointer_when_the_adapter_cannot_go_back() {
+    let h = harness(Script { disassemble: Some(FakeDisassembler::Gdb), ..Script::default() });
+    let id = h.start(config()).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    // GDB's answer to "4 before" leaves out the instruction pointer; the view asks again from it.
+    let list = h.manager.disassemble(id, "0x1010".into(), 4, 10).await.unwrap();
+    assert_eq!(list.first().map(|i| i.address.as_str()), Some("0x1010"));
+    assert_eq!(list.len(), 6);
+    let offsets: Vec<Value> = requests(&h, "disassemble").iter().map(|r| r["instructionOffset"].clone()).collect();
+    assert_eq!(offsets, [json!(-4), json!(0)]);
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn instruction_steps_send_the_granularity_and_line_steps_do_not() {
+    let h = harness(Script { disassemble: Some(FakeDisassembler::Lldb), ..Script::default() });
+    let id = h.start(config()).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    h.manager.step_instruction(id, 1, StepKind::Into).await.unwrap();
+    assert_eq!(requests(&h, "stepIn").last().unwrap(), &json!({"threadId": 1, "granularity": "instruction"}));
+    h.manager.step(id, 1, StepKind::Over).await.unwrap();
+    assert_eq!(requests(&h, "next").last().unwrap(), &json!({"threadId": 1}));
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn disassembly_and_instruction_steps_say_when_the_adapter_cannot() {
+    let h = harness(Script::default());
+    let id = h.start(config()).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    let caps = h.manager.capabilities(id).unwrap();
+    assert!(!caps.disassemble && !caps.instruction_stepping);
+    let err = h.manager.disassemble(id, "0x1000".into(), 0, 16).await.unwrap_err();
+    assert_eq!(err.kind, ide_core::error::ErrorKind::Unavailable);
+    assert!(err.to_string().contains("debug adapter `debugpy` cannot disassemble"), "{err}");
+    let err = h.manager.step_instruction(id, 1, StepKind::Over).await.unwrap_err();
+    assert_eq!(err.kind, ide_core::error::ErrorKind::Unavailable);
+    let sent = h.commands();
+    assert!(!sent.iter().any(|c| c == "disassemble" || c == "next"), "nothing is sent to an adapter without support");
+    h.manager.stop(id).await.unwrap();
+}
+
+#[test]
+fn frames_keep_their_instruction_pointer() {
+    let f = frame_from(&json!({"id": 1, "name": "atoi", "line": 0, "instructionPointerReference": "0x7ffff7c4a2e0"}));
+    assert_eq!(f.instruction_pointer_reference.as_deref(), Some("0x7ffff7c4a2e0"));
+    let json = serde_json::to_value(frame_from(&json!({"id": 1, "name": "main"}))).unwrap();
+    assert!(json.get("instructionPointerReference").is_none());
+}
+
+#[test]
+fn frames_drop_pseudo_paths_of_referenced_sources() {
+    let frame = |path: &str, reference: i64| {
+        frame_from(&json!({"id": 1, "name": "f", "line": 1,
+            "source": {"path": path, "sourceReference": reference}}))
+        .path
+    };
+    let lldb = "/usr/lib/swift/libswiftCore.dylib`swift_willThrow";
+    assert_eq!(frame(lldb, 1), None, "lldb-dap disassembly");
+    assert_eq!(frame(lldb, 0).as_deref(), Some(Path::new(lldb)), "no reference: kept as sent");
+    let here = env!("CARGO_MANIFEST_DIR");
+    assert_eq!(frame(here, 3).as_deref(), Some(Path::new(here)), "an existing file");
+    assert!(frame("jdt://contents/rt.jar/java.lang/String.class", 2).is_some(), "not a file path");
+}
+
+#[tokio::test]
 async fn smart_step_into_and_reset_frame() {
     let h = harness(Script::default());
     let id = h.start(config()).await.unwrap();
@@ -2099,17 +2507,17 @@ async fn flutter_events_need_a_flutter_app() {
 }
 
 #[tokio::test]
-async fn hot_swap_only_for_java_debug() {
+async fn hot_swap_needs_an_adapter_that_can_redefine_classes() {
     let h = harness(Script::default());
     let id = h.start(config()).await.unwrap();
     assert!(!h.manager.capabilities(id).unwrap().hot_code_replace);
-    let err = h.manager.redefine_classes(id).await.unwrap_err();
+    let err = h.manager.redefine_classes(id, None, None).await.unwrap_err();
     assert_eq!(err.kind, ide_core::error::ErrorKind::Unavailable);
 
     let java = LaunchConfig { adapter: "java-debug".into(), extra_json: None, ..config() };
     let id = h.start(java).await.unwrap();
     assert!(h.manager.capabilities(id).unwrap().hot_code_replace);
-    let result = h.manager.redefine_classes(id).await.unwrap();
+    let result = h.manager.redefine_classes(id, None, None).await.unwrap();
     assert_eq!(result, HotSwapResult { changed_classes: vec!["com.x.App".into()], error_message: None });
     match h
         .wait_event(|e| matches!(e, DebugEvent::HotCodeReplace { change_type, .. } if change_type == "BUILD_COMPLETE"))
@@ -2120,6 +2528,39 @@ async fn hot_swap_only_for_java_debug() {
     }
     let failed = hot_swap_result(&json!({"changedClasses": [], "errorMessage": "boom"}));
     assert_eq!(failed.error_message.as_deref(), Some("boom"));
+}
+
+#[tokio::test]
+async fn java_analyzer_hot_swap_passes_the_output_directories() {
+    let h = harness(Script::default());
+    let analyzer = LaunchConfig { adapter: "java-analyzer".into(), extra_json: None, ..config() };
+    let id = h.start(analyzer).await.unwrap();
+    assert!(h.manager.capabilities(id).unwrap().hot_code_replace);
+
+    // The adapter finds what changed in these directories itself.
+    h.manager.redefine_classes(id, Some(vec!["/p/app/target/classes".into()]), None).await.unwrap();
+    assert_eq!(requests(&h, "redefineClasses").last(), Some(&json!({"outputDirs": ["/p/app/target/classes"]})));
+
+    // Without directories it falls back to the ones it recorded when the session started.
+    h.manager.redefine_classes(id, None, None).await.unwrap();
+    assert_eq!(requests(&h, "redefineClasses").last(), Some(&json!({})));
+
+    // The class files the build wrote are reloaded as they are.
+    h.manager.redefine_classes(id, None, Some(vec!["/p/app/out/A.class".into()])).await.unwrap();
+    assert_eq!(requests(&h, "redefineClasses").last(), Some(&json!({"classFiles": ["/p/app/out/A.class"]})));
+}
+
+#[test]
+fn java_analyzer_hot_swap_reports_redefined_and_failed_classes() {
+    let result = java_analyzer_hot_swap_result(&json!({
+        "classes": [
+            {"name": "com.x.A", "status": "redefined"},
+            {"name": "com.x.B", "status": "failed", "message": "ADD_METHOD_NOT_IMPLEMENTED"},
+        ],
+        "notLoaded": 1,
+    }));
+    assert_eq!(result.changed_classes, ["com.x.A"]);
+    assert_eq!(result.error_message.as_deref(), Some("com.x.B: ADD_METHOD_NOT_IMPLEMENTED"));
 }
 
 /// A loopback port nothing listens on until `listen` is called on the socket, and that no parallel
@@ -2168,6 +2609,7 @@ fn godot_registry(port: u16, command: &str, args: &[&str]) -> Arc<LanguageRegist
         formatter: None,
         scratch_template: None,
         rainbow_brackets: Default::default(),
+        editing: Default::default(),
         tree_sitter: None,
         language_servers: vec![],
         debugger: Some(ide_language::DebuggerConfig {
@@ -2418,6 +2860,42 @@ async fn java_windows_source_paths_for_launch_and_attach() {
             h.manager.stop(id).await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn library_frame_follows_the_hit_breakpoint_and_steps_on_its_own_thread() {
+    let frame = json!({"id": 10, "name": "OrderBook.place", "line": 14, "presentationHint": "subtle"});
+    let h = harness(Script { library_frame: Some(frame), ..Script::default() });
+    let file = PathBuf::from("/cache/java-analyzer/sources/src/1234567890abcdef/demo/OrderBook.java");
+    h.manager.set_breakpoints(&h.owner.key, file.clone(), vec![bp(13)]).await.unwrap();
+    let id = h.start(LaunchConfig { adapter: "java-analyzer".into(), ..config() }).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    let frames = h.manager.stack_trace(id, 1).await.unwrap();
+    assert_eq!(frames[0].path.as_deref(), Some(file.as_path()));
+    assert_eq!(frames[0].line, 13);
+    assert!(frames[1].path.as_deref().unwrap().ends_with("App.java"));
+    assert!(h.manager.stack_trace(id, 2).await.unwrap()[0].path.is_none());
+    h.manager.step(id, 1, StepKind::Over).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { reason, .. } if reason == "step")).await;
+    assert_eq!(h.manager.stack_trace(id, 1).await.unwrap()[0].path.as_deref(), Some(file.as_path()));
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn library_frame_without_a_breakpoint_reads_the_referenced_source_once() {
+    let frame = json!({"id": 10, "name": "OrderBook.place", "line": 14,
+        "source": {"name": "OrderBook.java", "sourceReference": 7, "origin": "orders-sources.jar"}});
+    let h = harness(Script { library_frame: Some(frame), ..Script::default() });
+    let id = h.start(LaunchConfig { adapter: "java-analyzer".into(), ..config() }).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    let frames = h.manager.stack_trace(id, 1).await.unwrap();
+    let path = frames[0].path.as_deref().unwrap();
+    assert!(path.ends_with("OrderBook.java"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "package demo; public class OrderBook {}");
+    assert_eq!(h.manager.stack_trace(id, 1).await.unwrap()[0].path, frames[0].path);
+    assert_eq!(requests(&h, "source").len(), 1);
+    assert_eq!(h.request("source")["arguments"]["sourceReference"], 7);
+    h.manager.stop(id).await.unwrap();
 }
 
 #[tokio::test]
@@ -3790,4 +4268,110 @@ async fn stop_detaches_from_an_attached_program() {
     assert!(alive, "Stop killed the attached program");
     assert!(!h.commands().contains(&"terminate".to_owned()));
     assert_eq!(h.request("disconnect")["arguments"]["terminateDebuggee"], false);
+}
+
+/// Xcode Debug: lldb-dap attaches to the app a run launched suspended. Stop ends the app through
+/// the debugger; detaching would leave it stopped with the run's SIGTERM, holding the simulator.
+#[tokio::test]
+async fn stop_ends_a_native_program_a_run_started_for_the_debugger() {
+    let h = harness(Script::default());
+    let linked = |adapter: &str| LaunchConfig {
+        adapter: adapter.into(),
+        request: "attach".into(),
+        extra_json: Some(json!({ RUN_LINK: 7, "pid": 4242 }).to_string()),
+        ..config()
+    };
+    let id = h.start(linked("lldb-dap")).await.unwrap();
+    h.manager.stop(id).await.unwrap();
+    assert_eq!(h.request("disconnect")["arguments"]["terminateDebuggee"], true);
+
+    // Another adapter's attach to a run (a Gradle test worker JVM) still only detaches.
+    let h = harness(Script::default());
+    let id = h.start(linked("debugpy")).await.unwrap();
+    h.manager.stop(id).await.unwrap();
+    assert_eq!(h.request("disconnect")["arguments"]["terminateDebuggee"], false);
+}
+
+/// Xcode Debug's attach goes to the shared lldb-dap server, which keeps the system libraries
+/// parsed by earlier sessions (#6665 E7); other sessions start their own adapter.
+#[tokio::test]
+async fn only_an_lldb_dap_attach_to_a_run_shares_the_server() {
+    struct CaptureLauncher {
+        inner: FakeLauncher,
+        shared: Arc<parking_lot::Mutex<Vec<bool>>>,
+    }
+    impl AdapterLauncher for CaptureLauncher {
+        fn launch(&self, spec: AdapterSpec, reuse: Option<u16>) -> LaunchFuture {
+            self.shared.lock().push(spec.shared);
+            self.inner.launch(spec, reuse)
+        }
+    }
+    let shared: Arc<parking_lot::Mutex<Vec<bool>>> = Arc::default();
+    let launcher = CaptureLauncher {
+        inner: FakeLauncher { log: Arc::default(), script: Script::default() },
+        shared: shared.clone(),
+    };
+    let manager = DebugManager::with_launcher(Arc::new(LanguageRegistry::from_configs(Vec::new())), Arc::new(launcher));
+    let session = |adapter: &str, request: &str, linked: bool, xcode: bool| LaunchConfig {
+        adapter: adapter.into(),
+        request: request.into(),
+        extra_json: Some(
+            if linked {
+                json!({ RUN_LINK: 7, XCODE_ATTACH: xcode, "pid": 4242 })
+            } else {
+                json!({ XCODE_ATTACH: xcode, "pid": 4242 })
+            }
+            .to_string(),
+        ),
+        ..config()
+    };
+    for launch in [
+        session("lldb-dap", "attach", true, true),
+        session("lldb-dap", "attach", true, false),
+        session("lldb-dap", "attach", false, true),
+        session("lldb-dap", "launch", true, true),
+        session("debugpy", "attach", true, true),
+    ] {
+        let (owner, _) = recording_owner("main");
+        manager.start(launch, owner).await.unwrap();
+    }
+    assert_eq!(*shared.lock(), [true, false, false, false, false]);
+}
+
+/// LLDB leaves a breakpoint it can't bind unverified without a reason: say what may be wrong
+/// (#6665 E1b: Xcode's debug info had `/tmp/…` for a project under `/private/tmp`).
+#[tokio::test]
+async fn an_unbound_native_breakpoint_says_why() {
+    for (adapter, hint) in [("lldb-dap", true), ("codelldb", true), ("debugpy", false)] {
+        let h = harness(Script { unbound_breakpoints: true, ..Script::default() });
+        h.start(LaunchConfig { adapter: adapter.into(), ..config() }).await.unwrap();
+        let path = PathBuf::from("/private/tmp/app/Counter.swift");
+        let states = h.manager.set_breakpoints(&h.owner.key, path, vec![bp(6)]).await.unwrap();
+        assert!(!states[0].verified);
+        assert_eq!(states[0].message.as_deref() == Some(crate::session::UNBOUND_NATIVE), hint, "{adapter}");
+    }
+
+    // Bound once the module loads (lldb-dap's `breakpoint` event has no message): the hint goes.
+    let path = PathBuf::from("/private/tmp/app/Counter.swift");
+    let h = harness(Script { unbound_breakpoints: true, ..Script::default() });
+    h.start(LaunchConfig { adapter: "lldb-dap".into(), ..config() }).await.unwrap();
+    h.manager.set_breakpoints(&h.owner.key, path.clone(), vec![bp(6)]).await.unwrap();
+    assert!(h.manager.update_breakpoint_state(&path, 0, &json!({"id": 1, "verified": true, "line": 7})));
+    assert_eq!(h.manager.breakpoint_states(&path)[0].message, None);
+}
+
+#[tokio::test]
+async fn cell_breakpoints_go_only_to_their_notebooks_kernel_session() {
+    use crate::jvm_memory::test_support::bare_session_of;
+    use std::path::Path;
+    let (a, b) = ("vscode-notebook-cell:/p/a.ipynb#c1", "vscode-notebook-cell:/p/b.ipynb#c1");
+    let mut kernel = bare_session_of(crate::NOTEBOOK_ADAPTER, "attach");
+    std::sync::Arc::get_mut(&mut kernel.session).unwrap().notebook_cells =
+        Some("vscode-notebook-cell:/p/a.ipynb#".into());
+    let python = bare_session_of("debugpy", "launch");
+    assert!(kernel.session.takes(Path::new(a)));
+    assert!(!kernel.session.takes(Path::new(b)), "another notebook's cells");
+    assert!(kernel.session.takes(Path::new("/p/lib.py")), "files the cells may call");
+    assert!(!python.session.takes(Path::new(a)));
+    assert!(python.session.takes(Path::new("/p/lib.py")));
 }

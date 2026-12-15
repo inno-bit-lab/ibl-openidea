@@ -31,10 +31,13 @@ afterEach(() => {
 });
 
 describe("caret mouse bindings", () => {
-  it.each(Object.keys(PRESETS))("%s keeps the default gesture", (preset) => {
+  it.each(Object.keys(PRESETS))("%s keeps its default gesture", (preset) => {
     useKeymap.setState({ preset });
-    expect(PRESETS[preset]!["editor.addOrRemoveCaret"]).toEqual(["Alt+Shift+Button1"]);
-    expect(styles(event({ shiftKey: true }))[0]).not.toBeNull();
+    const visualStudioWindows = preset === "visualstudio-windows" || preset === "resharper-windows";
+    expect(PRESETS[preset]!["editor.addOrRemoveCaret"]).toEqual(
+      visualStudioWindows ? ["Ctrl+Alt+Button1"] : ["Alt+Shift+Button1"],
+    );
+    expect(styles(event(visualStudioWindows ? { ctrlKey: true } : { shiftKey: true }))[0]).not.toBeNull();
   });
 
   it("matches the complete stroke and only the left button", () => {
@@ -59,6 +62,30 @@ describe("caret mouse bindings", () => {
     view.dispatch({ selection: EditorSelection.create([EditorSelection.cursor(0), EditorSelection.cursor(2)]) });
     const remove = styles(event({ clientX: 2 }))[0]!;
     expect(remove.get(event({ clientX: 2 }), false, false).ranges.map((r) => r.head)).toEqual([0]);
+  });
+
+  it("double-click selects the word under the click with a new caret", () => {
+    const press = (detail: number) =>
+      view.contentDOM.dispatchEvent(
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          button: 0,
+          altKey: true,
+          shiftKey: true,
+          clientX: 8,
+          detail,
+        }),
+      );
+    // The first click of the double-click adds an empty caret at the click position,
+    // inside "second" (6..12).
+    press(1);
+    expect(view.state.selection.ranges.map((r) => r.head)).toEqual([0, 8]);
+    // The second click selects the word with a new caret instead of removing that caret.
+    press(2);
+    expect(view.state.selection.ranges.map((r) => [r.anchor, r.head])).toEqual([
+      [0, 0],
+      [6, 12],
+    ]);
   });
 
   it("honours removal and restores Alt-drag column selection", () => {

@@ -1,7 +1,7 @@
 /**
  * Mermaid diagrams in the Markdown preview. `renderMarkdown` emits a
  * `[data-mermaid]` placeholder holding the source in `pre > code`; this module
- * turns placeholders into SVG. The library is imported on first use only.
+ * turns placeholders into SVG. Mermaid is loaded on first use only (`./mermaidRealm`).
  */
 import { fontsLoaded } from "@/platform/fonts";
 import type { Mermaid } from "mermaid";
@@ -12,6 +12,8 @@ import { attachDiagramTools, TOOLS_ATTR } from "./mermaidTools";
 import { localSvg } from "./localSvg";
 import { reid } from "./svgIds";
 import { svgElementSize } from "@/ui/svgSize";
+import { hostDrawing, hostedSvg } from "./diagramHost";
+import { loadMermaidRealm, type MermaidRealm } from "./mermaidRealm";
 
 export const MERMAID_SELECTOR = "[data-mermaid]";
 const OUTPUT_CLASS = "mermaid-output";
@@ -19,7 +21,7 @@ const RENDERED_ATTR = "data-mermaid-state";
 
 type Result = { svg: string } | { error: string };
 
-let loading: Promise<Mermaid> | null = null;
+let loading: Promise<MermaidRealm> | null = null;
 let configured = "";
 let seq = 0;
 /** Results by theme + source, so edits elsewhere in the file don't re-render diagrams. */
@@ -30,8 +32,8 @@ const drawn = new WeakMap<HTMLElement, string>();
 /** mermaid's render isn't re-entrant across configuration changes: one at a time. */
 let queue: Promise<unknown> = Promise.resolve();
 
-function loadMermaid(): Promise<Mermaid> {
-  loading ??= import("mermaid").then((m) => m.default);
+function loadMermaid(): Promise<MermaidRealm> {
+  loading ??= loadMermaidRealm();
   loading.catch(() => (loading = null));
   return loading;
 }
@@ -194,14 +196,37 @@ function configure(mermaid: Mermaid, key: string) {
   configured = key;
 }
 
-function removeTemp(id: string) {
+function removeTemp(doc: Document, id: string) {
   // mermaid measures in detached-from-preview nodes under <body>: `d<id>` (and `i<id>` when sandboxed).
-  for (const tmp of [`d${id}`, `i${id}`, id]) document.getElementById(tmp)?.remove();
+  for (const tmp of [`d${id}`, `i${id}`, id]) doc.getElementById(tmp)?.remove();
 }
 
-async function renderOne(source: string, key: string): Promise<Result> {
-  const mermaid = await loadMermaid();
-  await fontsLoaded(getComputedStyle(document.documentElement).getPropertyValue("--font-ui").trim(), 16);
+function yieldForPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    if (document.hidden) {
+      setTimeout(resolve, 0);
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      clearTimeout(deadline);
+      // The task runs after the frame, outside the browser's paint callbacks
+      setTimeout(resolve, 0);
+    });
+    const deadline = setTimeout(() => {
+      cancelAnimationFrame(frame);
+      resolve();
+    }, 100);
+  });
+}
+
+async function renderOne(source: string, key: string, live: () => boolean): Promise<Result | null> {
+  const { mermaid, document: doc } = await loadMermaid();
+  const font = getComputedStyle(document.documentElement).getPropertyValue("--font-ui").trim();
+  await fontsLoaded(font, 16);
+  if (doc !== document && font) await doc.fonts.load(`16px ${font}`).catch(() => undefined);
+  if (!live()) return null;
+  await yieldForPaint();
+  if (!live()) return null;
   configure(mermaid, key);
   const id = `openidea-mermaid-${++seq}`;
   try {
@@ -211,7 +236,7 @@ async function renderOne(source: string, key: string): Promise<Result> {
     const msg = e instanceof Error ? e.message : String(e);
     return { error: msg.trim() || "Invalid diagram" };
   } finally {
-    removeTemp(id);
+    removeTemp(doc, id);
   }
 }
 
@@ -222,8 +247,8 @@ function enqueue(source: string, key: string, live: () => boolean): Promise<Resu
     if (!live()) return null;
     const cached = cache.get(k);
     if (cached) return cached;
-    const result = await renderOne(source, key);
-    remember(k, result);
+    const result = await renderOne(source, key, live);
+    if (result) remember(k, result);
     return result;
   });
   queue = p.catch(() => undefined);
@@ -240,13 +265,15 @@ function show(block: HTMLElement, result: Result | null, stale?: Node) {
   block.querySelector(`:scope > [${TOOLS_ATTR}]`)?.remove();
   const out = document.createElement("div");
   out.className = OUTPUT_CLASS;
+  let svg: SVGSVGElement | null = null;
   if (result && "svg" in result) {
     const drawing = localSvg(reid(result.svg));
     // WebKit paints relatively positioned MathML wrappers at the SVG origin
     for (const label of drawing.querySelectorAll<HTMLElement>("foreignObject .katex:has(> math)")) {
       label.style.position = "static";
     }
-    out.append(drawing);
+    svg = drawing.querySelector("svg");
+    out.append(hostDrawing(drawing));
     block.setAttribute(RENDERED_ATTR, "ok");
   } else if (result) {
     out.setAttribute("role", "alert");
@@ -254,7 +281,13 @@ function show(block: HTMLElement, result: Result | null, stale?: Node) {
     block.setAttribute(RENDERED_ATTR, "error");
   } else if (stale) {
     // The diagram before this edit, until the new one is ready (no flicker while typing).
-    out.append(stale.cloneNode(true));
+    const copy = stale.cloneNode(true);
+    if (copy instanceof SVGSVGElement) {
+      svg = copy;
+      out.append(hostDrawing(copy));
+    } else {
+      out.append(copy);
+    }
     block.setAttribute(RENDERED_ATTR, "ok");
   } else {
     block.setAttribute(RENDERED_ATTR, "pending");
@@ -263,7 +296,6 @@ function show(block: HTMLElement, result: Result | null, stale?: Node) {
   block.append(out);
   if (block.getAttribute(RENDERED_ATTR) === "ok") {
     attachPanZoom(out);
-    const svg = out.querySelector("svg");
     if (svg) {
       const size = svgElementSize(svg);
       if (size) {
@@ -278,6 +310,34 @@ function show(block: HTMLElement, result: Result | null, stale?: Node) {
 
 export const hasMermaid = (root: ParentNode) => root.querySelector(MERMAID_SELECTOR) !== null;
 
+export type MermaidSvgResult = { svg: string; width?: number } | { error: string };
+
+/**
+ * Renders a single Mermaid diagram source to a sanitized SVG string (using the
+ * active IDE theme and shared diagram cache) for sandboxed MDX previews.
+ */
+export async function renderMermaidSvg(
+  source: string,
+  isLive: () => boolean = () => true,
+): Promise<MermaidSvgResult | null> {
+  const trimmed = source.replace(/\n+$/, "");
+  const result = await enqueue(trimmed, themeKey(), isLive);
+  if (!result) return null;
+  if ("error" in result) return result;
+  const frag = localSvg(reid(result.svg));
+  for (const label of frag.querySelectorAll<HTMLElement>("foreignObject .katex:has(> math)")) {
+    label.style.position = "static";
+  }
+  const svgEl = frag.querySelector("svg");
+  const size = svgEl ? svgElementSize(svgEl) : null;
+  const box = document.createElement("div");
+  box.append(frag);
+  return {
+    svg: box.innerHTML,
+    ...(size ? { width: Number(size.w.toFixed(2)) } : {}),
+  };
+}
+
 export interface MermaidPass {
   /** Whether some diagram renders asynchronously (it changes the layout when `done`). */
   async: boolean;
@@ -291,7 +351,11 @@ export interface MermaidPass {
  * output per block index of the same preview (updated in place) and stands in
  * while a changed diagram renders. Cached results are applied synchronously.
  */
-export function renderMermaidIn(root: HTMLElement, previous: Node[] = []): MermaidPass {
+export function renderMermaidIn(
+  root: HTMLElement,
+  previous: Node[] = [],
+  defer?: (hasPrevious: boolean) => boolean,
+): MermaidPass {
   const blocks = [...root.querySelectorAll<HTMLElement>(MERMAID_SELECTOR)];
   let live = true;
   if (!blocks.length) return { async: false, done: Promise.resolve(), cancel: () => {} };
@@ -303,8 +367,7 @@ export function renderMermaidIn(root: HTMLElement, previous: Node[] = []): Merma
     const k = `${key}\n${source}`;
     const keep = () => {
       const out = block.querySelector(`:scope > .${OUTPUT_CLASS}`);
-      if (out && block.getAttribute(RENDERED_ATTR) === "ok")
-        previous[i] = out.querySelector("svg") ?? out.firstChild ?? out;
+      if (out && block.getAttribute(RENDERED_ATTR) === "ok") previous[i] = hostedSvg(out) ?? out.firstChild ?? out;
     };
     if (drawn.get(block) === k && block.querySelector(`:scope > .${OUTPUT_CLASS}`)) {
       keep();
@@ -318,10 +381,15 @@ export function renderMermaidIn(root: HTMLElement, previous: Node[] = []): Merma
       return;
     }
     drawn.delete(block);
+    const hasPrevious = Boolean(previous[i] || block.querySelector(`:scope > .${OUTPUT_CLASS}`));
+    if (defer?.(hasPrevious)) {
+      if (!block.querySelector(`:scope > .${OUTPUT_CLASS}`)) show(block, null, previous[i]);
+      return;
+    }
     show(block, null, previous[i]);
     let result = rendering.get(k);
     if (!result) {
-      result = enqueue(source, key, () => live);
+      result = enqueue(source, key, () => live && !defer?.(hasPrevious));
       rendering.set(k, result);
     }
     pending.push(

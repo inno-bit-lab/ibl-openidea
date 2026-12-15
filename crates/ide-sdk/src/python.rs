@@ -6,6 +6,7 @@ use crate::{Sdk, bin_dir, exe, venv_of};
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,7 +30,9 @@ pub enum VenvTool {
     Uv,
     /// `poetry env use <base>` in the project, then `poetry env info --path`.
     Poetry,
-    /// `conda create -n <name> -y` for a bare name, else `-p <location>` (conda must be on PATH).
+    /// `conda create -n <name> -y` for a bare name, else `-p <location>`, with the conda of the
+    /// base interpreter's installation, else the one on PATH, `CONDA_EXE` or a default install.
+    /// The base may also be a bare version such as `3.12`, which conda downloads.
     Conda,
     /// `pipenv --python <base>` in the project (pipenv must be on PATH).
     Pipenv,
@@ -40,24 +43,29 @@ pub enum VenvTool {
 /// Creates a virtualenv at `location` with `tool` and returns its interpreter.
 /// `base` is the interpreter uv / venv build on, or the one poetry's / pipenv's / hatch's env uses.
 /// `install` also installs the packages the project declares, for the tool that reads them (pipenv).
+/// `inherit` gives a venv / uv environment the base interpreter's packages (`--system-site-packages`).
 /// For Hatch, `location` is `<project>/<environment name>`: Hatch decides where the environment goes.
 pub fn create_venv(
     tool: VenvTool,
     base: &Path,
     location: &Path,
     install: bool,
+    inherit: bool,
     cancel: &CancellationToken,
     on_line: &dyn Fn(String),
 ) -> IdeResult<Sdk> {
-    create_venv_with(tool, base, location, install, which, cancel, on_line)
+    let which = |tool: &str| if tool == "conda" { crate::discover::conda_exe_for(base) } else { which(tool) };
+    create_venv_with(tool, base, location, install, inherit, which, cancel, on_line)
 }
 
 /// [`create_venv`] with the tool lookup injectable (tests fake `uv` / `poetry`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_venv_with(
     tool: VenvTool,
     base: &Path,
     location: &Path,
     install: bool,
+    inherit: bool,
     which: impl Fn(&str) -> Option<PathBuf>,
     cancel: &CancellationToken,
     on_line: &dyn Fn(String),
@@ -70,10 +78,18 @@ pub(crate) fn create_venv_with(
                     format!("{} already contains a virtual environment", location.display()),
                 ));
             }
+            // A venv's site-packages are not passed on: venv and uv build on the Python it was made from.
+            if inherit && venv_of(base).is_some() {
+                return Err(IdeError::invalid(format!(
+                    "{} is a virtual environment, whose packages a new environment cannot inherit. \
+                     Pick the Python it was created from as the base interpreter.",
+                    base.display()
+                )));
+            }
             if let Some(parent) = location.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let (program, args) = match tool {
+            let (program, mut args) = match tool {
                 VenvTool::Uv => {
                     let uv = which("uv").ok_or_else(|| {
                         IdeError::unavailable("uv is not installed (install it from https://docs.astral.sh/uv)")
@@ -90,6 +106,9 @@ pub(crate) fn create_venv_with(
                 }
                 _ => (base.to_path_buf(), venv_args(location)),
             };
+            if inherit {
+                args.push("--system-site-packages".to_owned());
+            }
             stream(&program, &args, None, &[], cancel, on_line)?;
             let python = location.join(bin_dir()).join(exe("python"));
             crate::discover::python_sdk(&python, "venv", location.parent().and_then(Path::parent))
@@ -336,7 +355,8 @@ fn create_pipenv_env(
 /// `conda create -n <name> -y` builds a named environment in conda's envs directory when
 /// `location` is a bare name, `conda create -p <location> -y` one at that prefix otherwise.
 /// `base` pins the Python version (`python=<major.minor>`) when it reports one, so the
-/// created env matches the interpreter the user picked rather than conda's default.
+/// created env matches the interpreter the user picked rather than conda's default; a bare
+/// version such as `3.12` is used as it is, for a Python not installed on the machine.
 fn create_conda_env(
     base: &Path,
     location: &Path,
@@ -352,10 +372,15 @@ fn create_conda_env(
             format!("{} already contains a conda environment", location.display()),
         ));
     }
-    let conda = which("conda")
-        .ok_or_else(|| IdeError::unavailable("conda is not installed (install it from https://docs.conda.io)"))?;
+    let conda = which("conda").ok_or_else(|| {
+        IdeError::unavailable(
+            "conda is not installed (install it from https://docs.conda.io, or set CONDA_EXE to its conda executable)",
+        )
+    })?;
+    let env = crate::discover::conda_run_env(&conda);
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let prefixes = || {
-        query_in(&conda, &["env", "list"], None, &[], Duration::from_secs(15))
+        query_in(&conda, &["env", "list"], None, &env_refs, Duration::from_secs(15))
             .map(|list| crate::discover::conda_env_list_prefixes(&list))
             .unwrap_or_default()
     };
@@ -369,9 +394,22 @@ fn create_conda_env(
     } else if let Some(parent) = location.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let version = query_in(base, &["--version"], None, &[], Duration::from_secs(15))
-        .and_then(|v| v.strip_prefix("Python ").map(str::to_owned));
-    stream(&conda, &conda_create_args(location, version.as_deref()), None, &[], cancel, on_line)?;
+    let version = match bare_version(base) {
+        Some(version) => Some(version.to_owned()),
+        None => query_in(base, &["--version"], None, &[], Duration::from_secs(15))
+            .and_then(|v| v.strip_prefix("Python ").map(str::to_owned)),
+    };
+    let output = std::cell::RefCell::new(Vec::new());
+    let on_line = |line: String| {
+        output.borrow_mut().push(line.clone());
+        on_line(line);
+    };
+    stream(&conda, &conda_create_args(location, version.as_deref()), None, &env, cancel, &on_line).map_err(|e| {
+        match conda_error(&output.borrow()) {
+            Some(summary) => IdeError::new(e.kind, summary),
+            None => e,
+        }
+    })?;
     let prefix = match name {
         Some(name) => prefixes()
             .into_iter()
@@ -386,6 +424,30 @@ fn create_conda_env(
         .unwrap_or_else(|| prefix.join(bin_dir()).join(exe("python")));
     crate::discover::python_sdk(&python, "conda", prefix.parent().and_then(Path::parent))
         .ok_or_else(|| IdeError::internal(format!("{} was not created", python.display())))
+}
+
+/// conda's own error from its output: the `…Error:` line and what follows, up to the channel
+/// list and search hints, which would otherwise fill the end of the output (`- python=3.99`
+/// is what the user needs to see, not `https://anaconda.org`).
+pub(crate) fn conda_error(lines: &[String]) -> Option<String> {
+    let start = lines.iter().position(|l| {
+        l.split_once(':').is_some_and(|(name, _)| name.ends_with("Error") && !name.contains(char::is_whitespace))
+    })?;
+    let block: Vec<&str> = lines[start..]
+        .iter()
+        .map(|l| l.trim_end())
+        .take_while(|l| !l.starts_with("Current channels:") && !l.starts_with("To search for alternate channels"))
+        .filter(|l| !l.is_empty())
+        .take(12)
+        .collect();
+    Some(block.join("\n"))
+}
+
+/// `base` when it is a Python version (`3.12`) rather than an interpreter's path.
+pub(crate) fn bare_version(base: &Path) -> Option<&str> {
+    let text = base.to_str()?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    (text.contains('.') && text.split('.').all(digits)).then_some(text)
 }
 
 /// The environment name when `location` is a bare name rather than a path.
@@ -432,7 +494,7 @@ pub(crate) enum Installer {
     Uv(PathBuf),
 }
 
-fn has_pip(python: &Path) -> bool {
+pub(crate) fn has_pip(python: &Path) -> bool {
     let dir = neutral_dir();
     query_in(python, &["-m", "pip", "--version"], dir.as_ref().map(|d| d.path()), &[], Duration::from_secs(10))
         .is_some()
@@ -510,6 +572,11 @@ pub fn list_packages(python: &Path, outdated: bool, cancel: &CancellationToken) 
         return Err(IdeError::unavailable("pip could not reach the package index for every package"));
     }
     let mut packages = parse_pip_list(&out)?;
+    // PyPI's newer releases may not be on conda's channels yet: conda's own packages are not compared.
+    if outdated && let Some(prefix) = conda_prefix(python) {
+        let owned = conda_owned(&prefix);
+        packages.retain(|p| !owned.contains_key(&dist_key(&p.name)));
+    }
     packages.sort_by_key(|p| p.name.to_lowercase());
     Ok(packages)
 }
@@ -630,15 +697,165 @@ pub fn install_package(
         return Err(IdeError::invalid("enter a package name or requirement"));
     }
     let requirement = resolve_requirement(requirement, project_root)?;
+    // A path (a requirement never starts with a root), maybe with `[extras]` after it.
+    let path = Path::new(&requirement).has_root().then_some(requirement.as_str());
+    if let Some(path) = path {
+        let without_extras = path.strip_suffix(']').and_then(|p| p.rsplit_once('[')).map(|(p, _)| p);
+        if !Path::new(path).exists() && !without_extras.is_some_and(|p| Path::new(p).exists()) {
+            return Err(IdeError::not_found(format!("{} does not exist", without_extras.unwrap_or(path))));
+        }
+    }
     // An editable clone of a repository would go where pip runs, a temporary folder.
-    if editable && !Path::new(&requirement).is_absolute() {
+    if editable && path.is_none() {
         return Err(IdeError::invalid("only a local directory can be installed in editable mode"));
     }
-    let installer = installer(python)?;
+    if !editable && path.is_none() && conda_install(python, &requirement, upgrade, cancel, on_line)? {
+        return Ok(());
+    }
     let _busy = Busy::take(python)?;
-    let (program, args) = pip_command(python, &installer, &install_args(&requirement, upgrade, editable));
+    let installer = installer(python)?;
+    pip_install(python, &installer, &requirement, upgrade, editable, cancel, on_line)
+}
+
+/// Installs Django stubs into the IDE-owned container analysis venv. Only call on explicit install.
+pub fn install_container_django_stubs(
+    python: &Path,
+    cancel: &CancellationToken,
+    on_line: &dyn Fn(String),
+) -> IdeResult<()> {
+    let _busy = Busy::take(python)?;
+    if !has_pip(python) {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        let dir = neutral_dir();
+        let args = ["-I", "-m", "ensurepip", "--default-pip"].map(str::to_owned);
+        let bootstrap = with_deadline(cancel, Duration::from_secs(120), |cancel| {
+            stream(python, &args, dir.as_ref().map(|d| d.path()), &[], cancel, on_line)
+        });
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        if let Err(error) = bootstrap {
+            let uv = which("uv").ok_or(error)?;
+            return pip_install(python, &Installer::Uv(uv), "django-types", false, false, cancel, on_line);
+        }
+    }
+    pip_install(python, &Installer::Pip, "django-types", false, false, cancel, on_line)
+}
+
+fn pip_install(
+    python: &Path,
+    installer: &Installer,
+    requirement: &str,
+    upgrade: bool,
+    editable: bool,
+    cancel: &CancellationToken,
+    on_line: &dyn Fn(String),
+) -> IdeResult<()> {
+    if cancel.is_cancelled() {
+        return Err(IdeError::cancelled());
+    }
+    let (program, args) = pip_command(python, installer, &install_args(requirement, upgrade, editable));
     let dir = neutral_dir();
     stream(&program, &args, dir.as_ref().map(|d| d.path()), &pip_env(python), cancel, on_line).map(|_| ())
+}
+
+/// The conda to run for the conda environment `python` belongs to, and that environment's prefix.
+fn conda_of_env(python: &Path) -> Option<(PathBuf, PathBuf)> {
+    let prefix = conda_prefix(python)?;
+    Some((crate::discover::conda_exe_for(python)?, prefix))
+}
+
+/// The prefix of the conda environment `python` belongs to (it holds `conda-meta/`).
+fn conda_prefix(python: &Path) -> Option<PathBuf> {
+    crate::discover::conda_env_home(python).filter(|p| p.join("conda-meta").is_dir())
+}
+
+/// A distribution name as pip and `.dist-info` folders compare it (PEP 503, `_` for the separator).
+fn dist_key(name: &str) -> String {
+    name.to_lowercase().replace(['-', '.'], "_")
+}
+
+/// The Python distributions conda installed into the environment at `prefix`, each with the conda
+/// package that brought it: conda keeps a `conda-meta/*.json` record per package listing its
+/// files, including the distribution's `.dist-info` folder. pip-installed ones have no record.
+/// The names can differ (`torch` comes from `pytorch`, `msgpack` from `msgpack-python`).
+pub(crate) fn conda_owned(prefix: &Path) -> HashMap<String, String> {
+    #[derive(Deserialize)]
+    struct Record {
+        name: String,
+        #[serde(default)]
+        files: Vec<String>,
+    }
+    let mut owned = HashMap::new();
+    let records = std::fs::read_dir(prefix.join("conda-meta")).into_iter().flatten().flatten();
+    for entry in records.filter(|e| e.path().extension().is_some_and(|x| x == "json")) {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let Ok(record) = serde_json::from_str::<Record>(&text) else { continue };
+        for file in &record.files {
+            let folder = file.split(['/', '\\']).find(|c| c.ends_with(".dist-info") || c.ends_with(".egg-info"));
+            if let Some(dist) = folder.and_then(|f| f.split('-').next()) {
+                owned.insert(dist_key(dist), record.name.clone());
+            }
+        }
+    }
+    owned
+}
+
+/// The version constraint of a requirement conda reads the same way pip does: none, or one
+/// of `==`, `>=`, `<=`, `!=`, `>`, `<` with a plain version. `None` for what only pip reads
+/// (extras, markers, URLs, `~=`).
+pub(crate) fn conda_constraint(requirement: &str) -> Option<(&str, String)> {
+    let name_end = requirement
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .unwrap_or(requirement.len());
+    let (name, constraint) = requirement.split_at(name_end);
+    let constraint = constraint.trim();
+    let op = ["==", ">=", "<=", "!=", ">", "<"].into_iter().find(|op| constraint.starts_with(op));
+    let version = op.map(|op| constraint[op.len()..].trim());
+    let version_ok = |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '*'));
+    let valid = !name.is_empty() && (constraint.is_empty() || version.is_some_and(version_ok));
+    valid.then(|| (name, constraint.replace(' ', "")))
+}
+
+/// `conda <command> -p <prefix> -y <extra…> <spec>`.
+pub(crate) fn conda_package_args(command: &str, prefix: &Path, extra: &[&str], spec: &str) -> Vec<String> {
+    let prefix = prefix.to_string_lossy().into_owned();
+    let mut args: Vec<String> = [command, "-p", &prefix, "-y"].map(str::to_owned).into();
+    args.extend(extra.iter().map(|a| (*a).to_owned()));
+    args.push(spec.to_owned());
+    args
+}
+
+/// The conda command that changes `requirement` in a conda environment, when conda installed
+/// that package: `update` for an upgrade, `install <package><constraint>` for another version.
+/// `None` leaves it to pip: no conda environment, a package pip installed (conda would write
+/// over pip's files), a new package (a PyPI name may be another conda package: conda-forge's
+/// `graphviz` is the C library), or a requirement only pip reads.
+pub(crate) fn conda_change(prefix: &Path, requirement: &str, upgrade: bool) -> Option<Vec<String>> {
+    let (name, constraint) = conda_constraint(requirement)?;
+    let package = conda_owned(prefix).remove(&dist_key(name))?;
+    Some(if upgrade {
+        conda_package_args("update", prefix, &[], &package)
+    } else {
+        conda_package_args("install", prefix, &[], &format!("{package}{constraint}"))
+    })
+}
+
+/// Runs [`conda_change`] for `requirement` when it applies; `false` when pip should run instead.
+fn conda_install(
+    python: &Path,
+    requirement: &str,
+    upgrade: bool,
+    cancel: &CancellationToken,
+    on_line: &dyn Fn(String),
+) -> IdeResult<bool> {
+    let Some((conda, prefix)) = conda_of_env(python) else { return Ok(false) };
+    let Some(args) = conda_change(&prefix, requirement, upgrade) else { return Ok(false) };
+    let _busy = Busy::take(python)?;
+    let env = crate::discover::conda_run_env(&conda);
+    stream(&conda, &args, None, &env, cancel, on_line).map(|_| true)
 }
 
 /// The `install` sub-command for [`pip_command`].
@@ -654,43 +871,42 @@ pub(crate) fn install_args(requirement: &str, upgrade: bool, editable: bool) -> 
     sub
 }
 
-/// Run by the interpreter itself, so markers and PEP 440 specifiers are judged as pip would:
-/// prints, per requirement of `argv[1]` (a JSON list), `null` when satisfied or not applicable
-/// there, else `{"installed": <version or null>}`.
-const CHECK_REQUIREMENTS: &str = r#"
-import json, re, sys
-try:
-    from packaging.requirements import Requirement
-except Exception:
-    try:
-        from pip._vendor.packaging.requirements import Requirement
-    except Exception:
-        Requirement = None
+/// Prints the interpreter's installed distributions (PEP 503 names) and its PEP 508 marker
+/// environment, with the standard library only: uv's environments have no pip or packaging.
+const ENVIRONMENT_SCRIPT: &str = r#"
+import json, os, platform, re, sys
 from importlib import metadata
-norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+def fmt(v):
+    s = "%d.%d.%d" % (v.major, v.minor, v.micro)
+    return s if v.releaselevel == "final" else s + v.releaselevel[0] + str(v.serial)
 installed = {}
 for d in metadata.distributions():
-    name = d.metadata["Name"]
-    if name:
-        installed.setdefault(norm(name), d.version)
-out = []
-for line in json.loads(sys.argv[1]):
-    try:
-        if Requirement:
-            r = Requirement(line)
-            name, spec, applies = r.name, r.specifier, r.marker is None or r.marker.evaluate({"extra": ""})
-        else:
-            # Without packaging only names are compared; a marker can't be judged.
-            name, spec, applies = re.match(r"[A-Za-z0-9._-]+", line).group(0), None, ";" not in line
-        version = installed.get(norm(name))
-        if not applies or (version is not None and (spec is None or spec.contains(version, prereleases=True))):
-            out.append(None)
-        else:
-            out.append({"installed": version})
-    except Exception:
-        out.append(None)
-print(json.dumps(out))
+    # A broken install can lack its name or version; Python 3.15 raises KeyError for a missing field.
+    name, version = d.metadata.get("Name"), d.metadata.get("Version")
+    if name and version:
+        installed.setdefault(re.sub(r"[-_.]+", "-", name).lower(), version)
+env = {
+    "implementation_name": sys.implementation.name,
+    "implementation_version": fmt(sys.implementation.version),
+    "os_name": os.name,
+    "platform_machine": platform.machine(),
+    "platform_python_implementation": platform.python_implementation(),
+    "platform_release": platform.release(),
+    "platform_system": platform.system(),
+    "platform_version": platform.version(),
+    # A development build says "3.14.0a1+", which isn't a PEP 440 version.
+    "python_full_version": platform.python_version().rstrip("+"),
+    "python_version": ".".join(platform.python_version_tuple()[:2]),
+    "sys_platform": sys.platform,
+}
+print(json.dumps({"installed": installed, "env": env}))
 "#;
+
+#[derive(Deserialize)]
+pub(crate) struct Environment {
+    pub installed: std::collections::HashMap<String, String>,
+    pub env: std::collections::HashMap<String, String>,
+}
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Unsatisfied {
@@ -700,34 +916,87 @@ pub struct Unsatisfied {
 
 /// Which of `requirements` (PEP 508 strings) `python` doesn't satisfy, in order;
 /// `None` for satisfied ones, for ones whose marker excludes this interpreter, and
-/// for ones it can't parse.
+/// for ones that don't parse.
 pub fn unsatisfied_requirements(
     python: &Path,
     requirements: &[&str],
     cancel: &CancellationToken,
 ) -> IdeResult<Vec<Option<Unsatisfied>>> {
-    let list = serde_json::to_string(requirements).map_err(|e| IdeError::internal(e.to_string()))?;
     let dir = neutral_dir().ok_or_else(|| IdeError::internal("no temporary directory"))?;
-    let out = query_in_cancellable(
-        python,
-        &["-c", CHECK_REQUIREMENTS, &list],
-        dir.path(),
-        &[],
-        Duration::from_secs(20),
-        cancel,
-    );
+    let out =
+        query_in_cancellable(python, &["-c", ENVIRONMENT_SCRIPT], dir.path(), &[], Duration::from_secs(20), cancel);
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
     let out =
         out.ok_or_else(|| IdeError::unavailable(format!("cannot check requirements with {}", python.display())))?;
-    let json = out.lines().rev().find(|l| l.starts_with('[')).unwrap_or("");
-    let result: Vec<Option<Unsatisfied>> =
+    let json = out.lines().rev().find(|l| l.starts_with('{')).unwrap_or("");
+    let found: Environment =
         serde_json::from_str(json).map_err(|e| IdeError::internal(format!("unexpected output: {e}")))?;
-    if result.len() != requirements.len() {
-        return Err(IdeError::internal("unexpected output: wrong number of results"));
+    Ok(judge(&found, requirements))
+}
+
+pub(crate) fn judge(found: &Environment, requirements: &[&str]) -> Vec<Option<Unsatisfied>> {
+    use pep508_rs::pep440_rs::{Version, VersionSpecifiers};
+    use pep508_rs::{MarkerEnvironment, MarkerEnvironmentBuilder, Requirement, VersionOrUrl};
+    use std::str::FromStr;
+    let var = |k: &str| found.env.get(k).map(String::as_str).unwrap_or_default();
+    let env = MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
+        implementation_name: var("implementation_name"),
+        implementation_version: var("implementation_version"),
+        os_name: var("os_name"),
+        platform_machine: var("platform_machine"),
+        platform_python_implementation: var("platform_python_implementation"),
+        platform_release: var("platform_release"),
+        platform_system: var("platform_system"),
+        platform_version: var("platform_version"),
+        python_full_version: var("python_full_version"),
+        python_version: var("python_version"),
+        sys_platform: var("sys_platform"),
+    })
+    .ok();
+    requirements
+        .iter()
+        .map(|text| {
+            let requirement = Requirement::<pep508_rs::VerbatimUrl>::from_str(text).ok()?;
+            // An unknown environment (an odd version string) can't rule a marker out.
+            if env.as_ref().is_some_and(|env| !requirement.marker.evaluate(env, &[])) {
+                return None;
+            }
+            let Some(installed) = found.installed.get(requirement.name.as_ref()) else {
+                return Some(Unsatisfied { installed: None });
+            };
+            let specifiers: Option<&VersionSpecifiers> = match &requirement.version_or_url {
+                Some(VersionOrUrl::VersionSpecifier(specifiers)) => Some(specifiers),
+                _ => None,
+            };
+            // A version pip itself can't parse (legacy) isn't judged.
+            let version = Version::from_str(installed).ok()?;
+            specifiers
+                .is_some_and(|s| !s.contains(&version))
+                .then(|| Unsatisfied { installed: Some(installed.clone()) })
+        })
+        .collect()
+}
+
+/// Installs the lines of a requirements file (`-r`): global options such as `--index-url`
+/// or `-c constraints.txt` (paths absolute) and requirement lines with their `--hash`es.
+pub fn install_requirements(
+    python: &Path,
+    lines: &[String],
+    cancel: &CancellationToken,
+    on_line: &dyn Fn(String),
+) -> IdeResult<()> {
+    if lines.iter().any(|l| l.contains('\n')) {
+        return Err(IdeError::invalid("one requirement or option per line"));
     }
-    Ok(result)
+    let installer = installer(python)?;
+    let dir = neutral_dir().ok_or_else(|| IdeError::internal("no temporary directory"))?;
+    let file = dir.path().join("requirements.txt");
+    std::fs::write(&file, lines.join("\n") + "\n")?;
+    let file = file.to_string_lossy().into_owned();
+    let (program, args) = pip_command(python, &installer, &["install", "-r", &file]);
+    stream(&program, &args, Some(dir.path()), &pip_env(python), cancel, on_line).map(|_| ())
 }
 
 pub fn uninstall_package(
@@ -739,6 +1008,17 @@ pub fn uninstall_package(
     let name = name.trim();
     if name.is_empty() || name.starts_with('-') {
         return Err(IdeError::invalid("no package selected"));
+    }
+    let owner = conda_of_env(python).and_then(|(conda, prefix)| {
+        let package = conda_owned(&prefix).remove(&dist_key(name))?;
+        Some((conda, prefix, package))
+    });
+    if let Some((conda, prefix, package)) = owner {
+        let _busy = Busy::take(python)?;
+        // `--force` removes just that package, as pip does: conda would also remove what depends on it.
+        let args = conda_package_args("remove", &prefix, &["--force"], &package);
+        let env = crate::discover::conda_run_env(&conda);
+        return stream(&conda, &args, None, &env, cancel, on_line).map(|_| ());
     }
     let installer = installer(python)?;
     let _busy = Busy::take(python)?;

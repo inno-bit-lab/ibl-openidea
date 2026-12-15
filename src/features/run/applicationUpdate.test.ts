@@ -3,7 +3,7 @@ import type { RunSession } from "./store";
 const mocks = vi.hoisted(() => ({
   action: vi.fn(async () => true),
   build: vi.fn(async () => {}),
-  sync: vi.fn(async () => false),
+  sync: vi.fn(async (): Promise<false | { classFiles: string[]; outputDirs: string[] }> => false),
   update: vi.fn(async () => ({ status: "ok", data: null })),
   start: vi.fn(async () => {}),
   stop: vi.fn(async () => {}),
@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
   publish: vi.fn(async () => ({ status: "ok", data: null })),
   resolve: vi.fn(async () => ({
     status: "ok",
-    data: { build: "succeeded", classPaths: ["/p/app/bin/main"], pathListSeparator: ":" },
+    data: { build: "succeeded", classPaths: ["/p/app/bin/main"], pathListSeparator: ":", writtenClasses: [] },
   })),
   runBuild: vi.fn(async () => {}),
   buildListeners: new Set<(event: unknown) => void>(),
@@ -40,6 +40,7 @@ vi.mock("@/platform/ipc", () => ({
   },
 }));
 vi.mock("@/workbench/contributions", () => ({
+  followLaunchBuild: () => ({ onEvent() {}, finish() {} }),
   maybeEditorService: () => ({ saveAll: async () => {} }),
   notifications: () => ({ notify: mocks.notify }),
   onBuildCompleted: (listener: (event: unknown) => void) => {
@@ -79,6 +80,7 @@ import {
   updatableSessions,
   useApplicationUpdates,
 } from "./applicationUpdate";
+const outputs = { classFiles: ["/out/A.class"], outputDirs: ["/out"] };
 const session = { id: "run1", config: { id: "tomcat:one", kind: "tomcat" } } as RunSession;
 beforeEach(() => {
   vi.clearAllMocks();
@@ -93,21 +95,30 @@ beforeEach(() => {
 describe("Tomcat application updates", () => {
   it("builds and copies the deployment before requesting scoped HotSwap", async () => {
     await updateTomcat(session, "classes");
-    expect(mocks.build).toHaveBeenCalledWith(session.config);
+    expect(mocks.build).toHaveBeenCalledWith(session.config, { fullWar: true });
     expect(mocks.update).toHaveBeenCalledWith(session.config, "classes");
-    expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", { configId: "tomcat:one" });
+    expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", {
+      configId: "tomcat:one",
+      onStructuralChange: expect.any(Function),
+    });
     expect(mocks.build.mock.invocationCallOrder[0]).toBeLessThan(mocks.update.mock.invocationCallOrder[0]!);
     expect(mocks.update.mock.invocationCallOrder[0]).toBeLessThan(mocks.action.mock.invocationCallOrder[0]!);
   });
   it("copies the compiled outputs into the deployment without rebuilding the WAR when it can", async () => {
-    mocks.sync.mockResolvedValue(true);
+    mocks.sync.mockResolvedValue(outputs);
     await updateTomcat(session, "classes");
     expect(mocks.sync).toHaveBeenCalledWith(session.config, false);
     expect(mocks.build).not.toHaveBeenCalled();
     expect(mocks.update).not.toHaveBeenCalled();
-    expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", { configId: "tomcat:one" });
+    expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", {
+      configId: "tomcat:one",
+      built: true,
+      ...outputs,
+      onStructuralChange: expect.any(Function),
+    });
+    expect(mocks.notify).not.toHaveBeenCalled();
     await updateTomcat(session, "redeploy");
-    expect(mocks.build).toHaveBeenCalledWith(session.config);
+    expect(mocks.build).toHaveBeenCalledWith(session.config, { fullWar: true });
     expect(mocks.update).toHaveBeenCalledWith(session.config, "redeploy");
   });
   it("does not replace classes when updating only resources", async () => {
@@ -137,6 +148,31 @@ describe("Tomcat application updates", () => {
     await updateTomcat(session, "classes");
     expect(mocks.update).toHaveBeenLastCalledWith(session.config, "redeploy");
   });
+  it("never redeploys from a frame deactivation when HotSwap can't apply the classes", async () => {
+    mocks.sync.mockResolvedValue(outputs);
+    mocks.action.mockResolvedValue(false);
+    await updateTomcat(session, "classes", { automatic: true });
+    expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", {
+      configId: "tomcat:one",
+      built: true,
+      ...outputs,
+    });
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.build).not.toHaveBeenCalled();
+  });
+  it("requests a reload without overwriting synced classes with an older WAR", async () => {
+    mocks.sync.mockResolvedValue(outputs);
+    mocks.action.mockResolvedValue(false);
+    await updateTomcat(session, "classes");
+    expect(mocks.build).not.toHaveBeenCalled();
+    expect(mocks.update).toHaveBeenCalledTimes(1);
+    expect(mocks.update).toHaveBeenCalledWith(session.config, "reloadSynced");
+  });
+  it("builds the WAR once when it was already rebuilt for the update", async () => {
+    mocks.action.mockResolvedValue(false);
+    await updateTomcat(session, "classes");
+    expect(mocks.build).toHaveBeenCalledTimes(1);
+  });
 });
 
 const boot = {
@@ -147,7 +183,7 @@ const boot = {
 describe("Spring Boot application updates", () => {
   it("processes resources and publishes them to the resolved runtime output", async () => {
     await updateTomcat(boot, "resources");
-    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "noBuild", 1, expect.anything());
+    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "noBuild", 1, true, expect.anything());
     expect(mocks.runBuild).toHaveBeenCalledWith({ id: "build" });
     expect(mocks.publish).toHaveBeenCalledWith(boot.config, ["/p/app/bin/main"], "a.Main");
     expect(mocks.update).not.toHaveBeenCalled();
@@ -155,8 +191,12 @@ describe("Spring Boot application updates", () => {
   });
   it("compiles and invokes the existing scoped HotSwap action in debug", async () => {
     await updateTomcat(boot, "classes");
-    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "make", 1, expect.anything());
-    expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", { configId: "boot" });
+    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "make", 1, true, expect.anything());
+    expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", {
+      configId: "boot",
+      built: true,
+      classFiles: [],
+    });
   });
   it("explains compiled classes require restart without a debugger", async () => {
     mocks.debug = false;
@@ -261,7 +301,7 @@ describe("Spring Boot application updates", () => {
       config: { id: "tomcat:war", kind: "tomcat", params: { deployment: "war" } },
     } as unknown as RunSession;
     mocks.state.sessions = [tomcatSession, warSession];
-    mocks.sync.mockResolvedValue(true);
+    mocks.sync.mockResolvedValue(outputs);
 
     // Non-debugged running Tomcat notifies that outputs were synced; WAR deployments are untouched.
     mocks.debug = false;

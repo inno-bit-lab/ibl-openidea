@@ -12,7 +12,6 @@ import {
   hasRunConfiguration,
   type MenuGroupContext,
 } from "@/workbench/contributions";
-import { activateSettingsPages } from "./settingsPages";
 import {
   insertLiveTemplate,
   saveAsLiveTemplate,
@@ -22,9 +21,11 @@ import {
 } from "./editor";
 import { ChooserHost } from "./popup/Chooser";
 import { NewFileDialogHost, openNewFileDialog } from "./files/NewFileDialog";
+import { SaveFileTemplateDialogHost, openSaveFileTemplateDialog } from "./files/SaveFileTemplateDialog";
 import { defaultDirectory } from "./files/create";
 import { fileTemplates, useFileTemplates, watchTemplateProject } from "./files/store";
 import type { FileTemplate } from "./files/model";
+import { templateIcon } from "./files/icon";
 import { syncTemplatesFromStorage } from "./sync";
 import { tagAtCaret, updateTag } from "./emmet/editor";
 import { loadEmmet } from "./emmet/model";
@@ -32,7 +33,7 @@ import { promptAbbreviation, UpdateTagDialogHost } from "./emmet/UpdateTagDialog
 import { tx, txPart } from "@/platform/i18n";
 import type { ProjectType } from "@/ui/projectType";
 
-const EDITOR_WHEN = "textEditorActive && !editorReadOnly && (editorFocus || !toolWindowFocus)";
+const EDITOR_WHEN = "textEditorActive && !editorReadOnly && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus";
 const MARKUP_PATH = /\.(html?|xhtml|shtml|vue|svelte|xml)$/i;
 
 async function updateTagWithEmmet() {
@@ -87,7 +88,7 @@ function newFileAction(t: FileTemplate): Action {
     id: `templates.new.${t.id}`,
     title: t.id === "file" ? "New Empty File…" : tx`New ${txPart(t.name)}…`,
     category: "File",
-    icon: t.icon,
+    icon: templateIcon(t),
     when: "projectOpen",
     keywords: [
       ...new Set(["new", "create", "template", t.extension, ...t.kinds.map((k) => k.extension), t.defaultName]),
@@ -102,6 +103,7 @@ function newFileAction(t: FileTemplate): Action {
 // Generic templates (including JavaScript and TypeScript) and user or plugin templates
 // have no project type restriction.
 const templateProjectTypes: Partial<Record<string, readonly ProjectType[]>> = {
+  vue: ["vite", "node"],
   svelte: ["vite", "node"],
   rust: ["cargo"],
   python: ["python"],
@@ -111,8 +113,8 @@ const templateProjectTypes: Partial<Record<string, readonly ProjectType[]>> = {
   zig: ["zig"],
   php: ["php"],
   "php-class": ["php"],
-  java: ["maven", "gradle"],
-  kotlin: ["maven", "gradle"],
+  java: ["maven", "gradle", "android"],
+  kotlin: ["maven", "gradle", "android"],
 };
 
 /** New popup / New › entries: the enabled templates ("File" is the project view's own entry), then From Template…. */
@@ -138,7 +140,7 @@ function registerNewMenuGroups(): () => void {
             action: `templates.new.${t.id}`,
             arg: arg(ctx),
             label: t.name,
-            icon: t.icon,
+            icon: templateIcon(t),
           }));
       },
     }),
@@ -175,6 +177,7 @@ export function activate(): () => void {
     registerEditorContribution({ id: "templates", order: 90, extensions: templateEditorExtension }),
     registerOverlay({ id: "templates.chooser", component: ChooserHost }),
     registerOverlay({ id: "templates.newFile", component: NewFileDialogHost }),
+    registerOverlay({ id: "templates.saveFileAsTemplate", component: SaveFileTemplateDialogHost }),
     registerOverlay({ id: "templates.emmetUpdateTag", component: UpdateTagDialogHost }),
     registerMenuGroup({
       id: "templates.emmet",
@@ -225,11 +228,27 @@ export function activate(): () => void {
         id: "code.saveAsLiveTemplate",
         title: "Save as Live Template…",
         category: "Tools",
-        when: "textEditorActive && editorHasSelection && (editorFocus || !toolWindowFocus)",
+        when: "textEditorActive && editorHasSelection && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus",
         keywords: ["snippet", "template", "selection"],
         run: () => {
           const view = activeEditor()?.view;
           if (view) saveAsLiveTemplate(view);
+        },
+      },
+      {
+        id: "templates.saveFileAsTemplate",
+        title: "Save File as Template…",
+        category: "File",
+        when: "textEditorActive && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus",
+        keywords: ["file", "template", "save"],
+        enabled: () => {
+          const editor = activeEditor();
+          return !!editor?.ctx.path && !editor.ctx.virtual;
+        },
+        run: () => {
+          const editor = activeEditor();
+          if (!editor?.ctx.path || editor.ctx.virtual) return;
+          openSaveFileTemplateDialog({ path: editor.ctx.path, body: editor.view.state.doc.toString() });
         },
       },
       {
@@ -264,7 +283,6 @@ export function activate(): () => void {
     ]),
     registerFileTemplateActions(),
     registerNewMenuGroups(),
-    activateSettingsPages(),
     syncTemplatesFromStorage(),
     watchTemplateProject(),
   ];

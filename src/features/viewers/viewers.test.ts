@@ -12,10 +12,12 @@ import { activate as activateViewers } from "./index";
 import {
   associatedApplication,
   binaryInput,
+  formatDuration,
   formatSize,
   imageInput,
   isImagePath,
   isMarkdownPath,
+  isMdxPath,
   isSvgPath,
   wantsHexView,
 } from "./fileKinds";
@@ -33,7 +35,7 @@ import {
   rowCount,
   scrollTopForRow,
 } from "./hex";
-import { fitZoom, initialZoom, stepZoom, zoomAt, zoomLabel } from "./imageZoom";
+import { fitZoom, initialZoom, stepZoom, wheelZoomFactor, zoomAt, zoomLabel } from "./imageZoom";
 
 describe("file kinds", () => {
   it("routes by extension", () => {
@@ -43,6 +45,9 @@ describe("file kinds", () => {
     expect(isImagePath("/p/.png")).toBe(false);
     expect(isSvgPath("/p/x.svg")).toBe(true);
     expect(isMarkdownPath("/p/README.md")).toBe(true);
+    expect(isMarkdownPath("/p/guide.mdx")).toBe(true);
+    expect(isMdxPath("/p/guide.mdx")).toBe(true);
+    expect(isMdxPath("/p/README.md")).toBe(false);
     expect(isMarkdownPath("/p/notes.txt")).toBe(false);
   });
 
@@ -74,6 +79,12 @@ describe("file kinds", () => {
     expect(formatSize(512)).toBe("512 B");
     expect(formatSize(1536)).toBe("1.5 KB");
     expect(formatSize(300 * 1024 * 1024)).toBe("300 MB");
+  });
+
+  it("formats media lengths", () => {
+    expect(formatDuration(0)).toBe("0:00");
+    expect(formatDuration(65.9)).toBe("1:05");
+    expect(formatDuration(3723)).toBe("1:02:03");
   });
 
   it("lets a text editor wrapper take precedence over the image viewer", async () => {
@@ -113,6 +124,7 @@ describe("Markdown files follow File Types", () => {
     ["default .mkd", {}, "/p/a.mkd", true],
     ["default .mkdn", {}, "/p/a.mkdn", true],
     ["default .mdwn", {}, "/p/a.mdwn", true],
+    ["default .mdx", {}, "/p/a.mdx", true],
     ["upper-case default", {}, "/p/A.MD", true],
     ["no association", {}, "/p/a.mmd", false],
     ["added extension", toMmd, "/p/diagram.mmd", true],
@@ -237,5 +249,20 @@ describe("image zoom", () => {
     expect(next).toEqual({ z: 2, x: -90, y: -30 });
     expect(next.x + 100 * next.z).toBe(110);
     expect(next.y + 50 * next.z).toBe(70);
+  });
+
+  it("zooms a little per wheel notch, however large the delta", () => {
+    const PIXEL = 0,
+      LINE = 1,
+      PAGE = 2;
+    // A Windows mouse notch at high pointer speed or display scaling: 94% must not jump to 693%.
+    expect(wheelZoomFactor(-200, PIXEL)).toBeCloseTo(Math.exp(0.3));
+    expect(wheelZoomFactor(-2000, PIXEL)).toBe(1.5);
+    expect(wheelZoomFactor(2000, PIXEL)).toBe(2 / 3);
+    expect(wheelZoomFactor(-3, LINE)).toBeCloseTo(Math.exp(0.15));
+    expect(wheelZoomFactor(-1, PAGE)).toBeCloseTo(Math.exp(0.15));
+    // Trackpad pixel deltas stay continuous.
+    expect(wheelZoomFactor(-4, PIXEL)).toBeCloseTo(Math.exp(0.006));
+    expect(wheelZoomFactor(0, PIXEL)).toBe(1);
   });
 });

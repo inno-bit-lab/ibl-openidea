@@ -34,6 +34,8 @@ function token(
     textDecoration: variable("-effect", defaults.effect ?? "none"),
     // WebKit takes a decoration with a style or colour only through the prefixed property.
     WebkitTextDecoration: variable("-effect", defaults.effect ?? "none"),
+    // A bold effect's weight (Safari before 26.2 drops a shorthand that carries one).
+    textDecorationThickness: variable("-effect-thickness", "auto"),
   };
 }
 
@@ -53,7 +55,9 @@ export const openideaHighlightStyle = HighlightStyle.define([
   token(t.escape, "escape"),
   token(t.regexp, "regexp"),
   token([t.number, t.integer, t.float], "number"),
-  token([t.typeName, t.className, t.namespace, t.definition(t.typeName)], "type"),
+  token([t.typeName, t.className, t.definition(t.typeName)], "type"),
+  // Package references get their own scheme attribute (IDEA's Package reference), with Class name as fallback.
+  token(t.namespace, "namespace", { color: "type" }),
   token(t.standard(t.variableName), "builtin"),
   token(t.standard(t.typeName), "builtin-type", { color: "builtin" }),
   token(t.standard(t.function(t.variableName)), "builtin-function", { color: "builtin" }),
@@ -68,7 +72,10 @@ export const openideaHighlightStyle = HighlightStyle.define([
     "function",
   ),
   token([t.comment, t.lineComment, t.blockComment], "comment", { italic: "var(--syn-comment-style)" }),
-  token(t.docComment, "doc-comment", { italic: "italic" }),
+  token(t.docComment, "doc-comment", {
+    italic: "var(--syn-comment-italic, italic)",
+    bold: "var(--syn-comment-bold, inherit)",
+  }),
   token(docCommentTag, "doc-comment-tag", { italic: "normal", bold: "var(--fw-code, 400)" }),
   token(docCommentTagValue, "doc-comment-tag-value", { italic: "normal", bold: "var(--fw-code, 400)" }),
   token(docCommentMarkup, "doc-markup", { italic: "normal", bold: "var(--fw-code, 400)" }),

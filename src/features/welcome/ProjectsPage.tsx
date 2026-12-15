@@ -21,15 +21,8 @@ import {
   showContextMenu,
   T,
 } from "@/ui";
-import {
-  askRemoveRecent,
-  groupMenu,
-  ProjectBadge,
-  recentMenu,
-  RemoteHostPill,
-  splitRemoteMatch,
-  unavailableTitle,
-} from "./RecentList";
+import { askRemoveRecent, groupMenu, ProjectBadge, recentMenu, unavailableTitle } from "./RecentList";
+import { RemoteKindTag } from "@/workbench/ProjectBadge";
 import { openRecent, recentRows, setGroupExpanded, useRecent, type RecentMatch, type RecentRow } from "./recent";
 import { projectWindowOverride } from "@/workbench/projectWindow";
 import type { RecentProjectGroup } from "@/platform/ipc";
@@ -60,6 +53,16 @@ function HeaderButtons() {
   const secondary: MenuItem[] = [
     { kind: "action", action: "file.newUntitled", label: "New File", disabled: opening },
     { kind: "action", action: "file.openFile", label: "Open File", disabled: opening },
+    { kind: "separator" },
+    { kind: "action", action: "workspace.create", label: "New Workspace…", disabled: opening },
+    { kind: "action", action: "workspace.open", label: "Open Workspace…", disabled: opening },
+    { kind: "separator" },
+    {
+      kind: "action",
+      action: "file.importJetBrainsRecentProjects",
+      label: "Import Recent Projects from JetBrains IDE…",
+      disabled: opening,
+    },
   ];
   return (
     <div className={styles.headerButtons} role="group" aria-label={tx("Project actions")}>
@@ -271,7 +274,6 @@ function ProjectRow({
   const stage = progress
     ? tx(stageLabel(progress.stage)) + (progress.fraction == null ? "" : ` ${Math.round(progress.fraction * 100)}%`)
     : null;
-  const { hostMatch, locationMatch, locationText } = splitRemoteMatch(m);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (selected) ref.current?.scrollIntoView?.({ block: "nearest" });
@@ -282,7 +284,7 @@ function ProjectRow({
       id={id}
       role="option"
       aria-selected={selected}
-      title={unavailableTitle(m.project) ?? m.project.path}
+      title={unavailableTitle(m.project) ?? (m.remote ? `${m.remote.kindLabel}: ${m.displayPath}` : m.project.path)}
       className={clsx(styles.project, nested && styles.projectNested, selected && styles.projectSelected)}
       onMouseDown={(e) => e.preventDefault()}
       onClick={(e) => {
@@ -302,21 +304,21 @@ function ProjectRow({
         missing={!!m.project.missing}
       />
       <span className={styles.projectText}>
-        <HighlightedText
-          className={clsx(styles.projectName, m.project.missing && styles.unavailable)}
-          text={m.project.name}
-          indices={m.nameMatch}
-          tone="strong"
-        />
+        <span className={styles.projectTop}>
+          <HighlightedText
+            className={clsx(styles.projectName, m.project.missing && styles.unavailable)}
+            text={m.project.name}
+            indices={m.nameMatch}
+            tone="strong"
+          />
+          {m.remote && <RemoteKindTag kind={m.remote.kind} label={m.remote.kindLabel} />}
+        </span>
         {stage ? (
           <span className={styles.projectPath} role="status">
             {stage}
           </span>
         ) : (
-          <>
-            {m.remote && <RemoteHostPill remote={m.remote} hostMatch={hostMatch} />}
-            <HighlightedText className={styles.projectPath} text={locationText} indices={locationMatch} />
-          </>
+          <HighlightedText className={styles.projectPath} text={m.displayPath} indices={m.pathMatch} />
         )}
         {m.project.branch && (
           <span className={styles.projectBranch}>
@@ -384,10 +386,12 @@ export function ProjectsPage() {
       !input || (input.selectionStart === input.value.length && input.selectionEnd === input.value.length);
     const row = items[current];
     // A group folds with ← / → (and Enter, below), like a tree node.
-    if (row?.kind === "group" && !input && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
-      e.preventDefault();
-      void setGroupExpanded(row.group.name, e.key === "ArrowRight");
-      return;
+    if ((!input || !input.value) && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      if (row?.kind === "group") {
+        e.preventDefault();
+        void setGroupExpanded(row.group.name, e.key === "ArrowRight");
+        return;
+      }
     }
     const r = handleListKey(e, { items, current, caretAtEnd });
     if (!r) {

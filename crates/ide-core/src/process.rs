@@ -1,4 +1,4 @@
-//! Child-process helpers shared by every crate that spawns tools.
+//! Process startup and child-process helpers.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -11,6 +11,77 @@ pub const ASKPASS_PORT_ENV: &str = "OPENIDEA_ASKPASS_PORT";
 pub const ASKPASS_SILENT_ENV: &str = "OPENIDEA_ASKPASS_SILENT";
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+
+/// Raises the workbench's soft descriptor limit before it starts child processes.
+pub fn raise_open_file_limit() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match raise_nofile() {
+        Ok((old, new)) => tracing::info!(old, new, "open file descriptor limit"),
+        Err(error) => tracing::warn!(%error, "could not raise the open file descriptor limit"),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn nofile_limit() -> std::io::Result<libc::rlimit> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: limit is writable storage of the required type.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(limit)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_nofile_cap() -> std::io::Result<libc::rlim_t> {
+    let mut cap: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&cap);
+    // SAFETY: kern.maxfilesperproc is an int sysctl; the buffer is writable and no new value is passed.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&mut cap as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if cap <= 0 || size != std::mem::size_of_val(&cap) {
+        return Err(std::io::Error::other("invalid kern.maxfilesperproc"));
+    }
+    Ok(cap as libc::rlim_t)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn nofile_target(soft: libc::rlim_t, hard: libc::rlim_t, cap: libc::rlim_t) -> libc::rlim_t {
+    soft.max(hard.min(cap))
+}
+
+// Children inherit the limit. Avoid handing them an enormous value if they scan the full range.
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+const LINUX_NOFILE_CAP: libc::rlim_t = 65_536;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn raise_nofile() -> std::io::Result<(libc::rlim_t, libc::rlim_t)> {
+    let mut limit = nofile_limit()?;
+    let old = limit.rlim_cur;
+    #[cfg(target_os = "linux")]
+    let cap = LINUX_NOFILE_CAP;
+    // Darwin can report an unlimited hard limit but rejects an unlimited soft limit.
+    #[cfg(target_os = "macos")]
+    let cap = macos_nofile_cap()?;
+    let target = nofile_target(old, limit.rlim_max, cap);
+    if target > old {
+        limit.rlim_cur = target;
+        // SAFETY: limit is initialized and retains the current hard limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((old, limit.rlim_cur))
+}
 
 /// Windows `CREATE_NO_WINDOW` creation flag, for call sites that combine it
 /// with other flags (and then call [`host_env`] themselves). Prefer [`prepare`] otherwise.
@@ -54,42 +125,168 @@ pub fn prepare(cmd: &mut Command) -> &mut Command {
     }
     host_env(cmd);
     #[cfg(windows)]
-    compact_batch_path(cmd);
+    prepare_windows_path(cmd, true);
     cmd
 }
 
-#[cfg(windows)]
-fn compact_batch_path(cmd: &mut Command) {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Component, Prefix};
+#[cfg(any(windows, test))]
+mod mise;
+#[cfg(any(windows, test))]
+pub use mise::{resolve_mise_program, resolve_mise_shim};
 
-    // Rust runs these files through cmd.exe, which drops inherited variables over this limit.
-    const CMD_ENV_LIMIT: usize = 8191;
-    let extension = Path::new(cmd.get_program()).extension();
-    if !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")) {
-        return;
+/// Like [`prepare`] for an unpinned tool on a blocking thread. Windows may need
+/// to rebuild the command, so set cwd, args and environment first, and stdio,
+/// raw arguments and creation flags afterwards. Never use with `env_clear`.
+pub fn prepare_tool<'a>(cmd: &'a mut Command, cancel: Option<&crate::CancellationToken>) -> &'a mut Command {
+    #[cfg(windows)]
+    if let Some((program, expanded)) = resolve_mise_shim(cmd, cancel) {
+        mise::apply(cmd, &program, expanded);
     }
+    #[cfg(not(windows))]
+    let _ = cancel;
+    prepare(cmd)
+}
+
+/// [`prepare_tool`] for async callers: the bounded mise queries can block.
+pub async fn prepare_tool_async(
+    mut cmd: Command,
+    cancel: Option<&crate::CancellationToken>,
+) -> crate::IdeResult<Command> {
+    #[cfg(windows)]
+    {
+        let token = cancel.cloned();
+        cmd = tokio::task::spawn_blocking(move || {
+            prepare_tool(&mut cmd, token.as_ref());
+            cmd
+        })
+        .await
+        .map_err(|e| crate::IdeError::internal(e.to_string()))?;
+    }
+    #[cfg(not(windows))]
+    prepare(&mut cmd);
+    if cancel.is_some_and(crate::CancellationToken::is_cancelled) {
+        return Err(crate::IdeError::cancelled());
+    }
+    Ok(cmd)
+}
+
+/// cmd.exe drops an inherited variable longer than this outright.
+const CMD_ENV_LIMIT: usize = 8191;
+
+pub fn exceeds_windows_cmd_limit(path: &OsStr) -> bool {
+    path_width(path) > CMD_ENV_LIMIT
+}
+
+fn path_width(path: &OsStr) -> usize {
+    path.to_string_lossy().encode_utf16().count()
+}
+
+/// Reuses the child PATH policy after custom environment setup (e.g. an isolated run config).
+/// `inherit_path` is false when the caller used `env_clear` (std cannot expose that state).
+#[cfg(windows)]
+pub fn prepare_windows_path(cmd: &mut Command, inherit_path: bool) {
     let path = match cmd.get_envs().find(|(key, _)| key.eq_ignore_ascii_case("PATH")) {
         Some((_, path)) => path.map(OsStr::to_owned),
-        None => std::env::var_os("PATH"),
+        None if inherit_path => std::env::var_os("PATH"),
+        None => None,
     };
-    let Some(path) = path.filter(|p| p.encode_wide().count() > CMD_ENV_LIMIT) else { return };
-
-    // The IDE includes possible locations of as-yet uninstalled tools. Prune paths that are
-    // missing now, keeping search precedence and leaving UNC and relative paths alone.
-    let dirs = std::env::split_paths(&path).filter(|dir| {
-        let local = dir.is_absolute()
-            && matches!(dir.components().next(), Some(Component::Prefix(p))
-                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
-        !local
-            || !std::fs::symlink_metadata(dir)
-                .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
-    });
-    if let Ok(compact) = std::env::join_paths(dirs)
-        && compact.encode_wide().count() <= CMD_ENV_LIMIT
+    if let Some(path) = path
+        && let Some(path) = windows_child_path(cmd.get_program(), &path)
     {
-        cmd.env("PATH", compact);
+        cmd.env("PATH", path);
     }
+}
+
+/// Normalizes the effective PATH before spawning a Windows child, including PTY children.
+#[cfg(windows)]
+pub fn windows_child_path(program: &OsStr, path: &OsStr) -> Option<OsString> {
+    windows_child_path_with(Path::new(program), path, short_path)
+}
+
+#[cfg(any(windows, test))]
+fn windows_child_path_with(
+    program: &Path,
+    path: &OsStr,
+    shorten: impl Fn(&Path) -> Option<std::path::PathBuf>,
+) -> Option<OsString> {
+    let is_cmd = program
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"));
+    let is_batch =
+        program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    let deduped = deduplicate_path(path);
+    let compact = if is_cmd || is_batch {
+        let compact = compact_path_list(&deduped, CMD_ENV_LIMIT, shorten).unwrap_or(deduped);
+        if exceeds_windows_cmd_limit(&compact) {
+            tracing::warn!(
+                executable = %program.display(),
+                path_length = path_width(&compact),
+                limit = CMD_ENV_LIMIT,
+                "PATH is too long for cmd.exe; cmd.exe will ignore it"
+            );
+        }
+        compact
+    } else {
+        deduped
+    };
+    (compact != path).then_some(compact)
+}
+
+/// The 8.3 form of `dir`, when the volume has one.
+#[cfg(windows)]
+fn short_path(dir: &Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    use std::path::{Component, Prefix};
+
+    if !dir.is_absolute()
+        || !matches!(dir.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    {
+        return None;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; wide.len()];
+    let len = u32::try_from(buf.len()).ok()?;
+    // SAFETY: both buffers are valid for their lengths and `wide` is NUL-terminated.
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), len) } as usize;
+    // 0 is an error; a value of at least the buffer's length is the size a longer form needs.
+    if written == 0 || written >= buf.len() {
+        return None;
+    }
+    buf.truncate(written);
+    Some(OsString::from_wide(&buf).into())
+}
+
+/// Takes shorter 8.3 aliases, longest entries first, while keeping the search order.
+#[cfg(any(windows, test))]
+fn compact_path_list(
+    path: &OsStr,
+    limit: usize,
+    shorten: impl Fn(&Path) -> Option<std::path::PathBuf>,
+) -> Option<OsString> {
+    let original = path_width(path);
+    if original <= limit {
+        return None;
+    }
+    let mut dirs: Vec<_> = std::env::split_paths(path).collect();
+    let mut longest: Vec<_> = (0..dirs.len()).collect();
+    longest.sort_by_key(|&i| std::cmp::Reverse(path_width(dirs[i].as_os_str())));
+    for i in longest {
+        let dir = &dirs[i];
+        if let Some(short) =
+            shorten(dir).filter(|s| s.is_absolute() && path_width(s.as_os_str()) < path_width(dir.as_os_str()))
+        {
+            dirs[i] = short;
+            let joined = std::env::join_paths(&dirs).ok()?;
+            if path_width(&joined) <= limit {
+                return Some(joined);
+            }
+        }
+    }
+    let joined = std::env::join_paths(&dirs).ok()?;
+    (path_width(&joined) < original).then_some(joined)
 }
 
 /// Starts the child as the leader of its own process group on Unix, so [`kill_tree`] and
@@ -100,6 +297,24 @@ pub fn own_group(cmd: &mut Command) -> &mut Command {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    cmd
+}
+
+/// Starts the child as the leader of a session of its own on Unix. Like [`own_group`] it leads
+/// its process group, so [`kill_tree`] and [`terminate_tree`] reach what it starts; unlike it,
+/// the child has no controlling terminal, so a tool that would ask on `/dev/tty` (and be
+/// stopped there as a background job when the app was started from a shell) falls back to
+/// its pipes. Use it in place of `own_group`: a group leader cannot start a session. A no-op
+/// elsewhere.
+pub fn own_session(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` is async-signal-safe and touches none of the parent's memory.
+        unsafe {
+            cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
     }
     cmd
 }
@@ -286,6 +501,190 @@ fn taskkill_tree_of(pid: u32) {
         .stderr(Stdio::null());
     let _ = taskkill.status();
     windows_tree::wait_all(&started, TREE_EXIT_WAIT);
+}
+
+/// The registry environment behind [`registry_env_changes`], read with
+/// `CreateEnvironmentBlock` as Explorer does for the programs it starts after a
+/// `WM_SETTINGCHANGE`. It is read again only after `HKCU\Environment` or the machine's
+/// `Environment` key reports a change, so spawning a child costs two event polls.
+#[cfg(windows)]
+mod registry_env {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY};
+    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+        REG_NOTIFY_THREAD_AGNOSTIC, RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
+    };
+
+    type Vars = Vec<(OsString, OsString)>;
+
+    /// An open registry key and the event its next change signals.
+    struct Watch {
+        key: HKEY,
+        event: OwnedHandle,
+    }
+
+    // SAFETY: a registry key handle is a kernel handle, usable from any thread.
+    unsafe impl Send for Watch {}
+
+    impl Watch {
+        fn new(root: HKEY, path: &str) -> Option<Self> {
+            let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+            let mut key: HKEY = std::ptr::null_mut();
+            // SAFETY: `path` is NUL-terminated; `key` receives a handle the watch owns.
+            if unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_NOTIFY, &mut key) } != ERROR_SUCCESS {
+                return None;
+            }
+            // SAFETY: plain call; a non-null result is a manual-reset event handle owned here.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                // SAFETY: `key` was opened above and is closed once.
+                unsafe { RegCloseKey(key) };
+                return None;
+            }
+            // SAFETY: as above.
+            let watch = Watch { key, event: unsafe { OwnedHandle::from_raw_handle(event) } };
+            watch.arm().then_some(watch)
+        }
+
+        /// Asks to be told of the key's next change; `false` when it cannot be watched.
+        fn arm(&self) -> bool {
+            let filter = REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC;
+            // SAFETY: both handles are owned by the watch and open.
+            let status = unsafe { RegNotifyChangeKeyValue(self.key, 0, filter, self.event.as_raw_handle(), 1) };
+            status == ERROR_SUCCESS
+        }
+
+        /// Whether the key changed since the last call; re-arms the watch when it did.
+        fn changed(&self) -> bool {
+            let event: HANDLE = self.event.as_raw_handle();
+            // SAFETY: an event handle owned by the watch.
+            if unsafe { WaitForSingleObject(event, 0) } != WAIT_OBJECT_0 {
+                return false;
+            }
+            // SAFETY: as above.
+            unsafe { ResetEvent(event) };
+            self.arm();
+            true
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            // SAFETY: the key was opened by `Watch::new` and is closed once.
+            unsafe { RegCloseKey(self.key) };
+        }
+    }
+
+    struct State {
+        startup: Vars,
+        current: Vars,
+        watches: Vec<Watch>,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    pub(super) fn record() {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_none() {
+            *state = Some(start());
+        }
+    }
+
+    fn start() -> State {
+        // Watch before reading: a change in between is then read again, not missed.
+        let watches = [
+            (HKEY_CURRENT_USER, "Environment"),
+            (HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"),
+        ]
+        .into_iter()
+        .filter_map(|(root, path)| Watch::new(root, path))
+        .collect();
+        let startup = read().unwrap_or_default();
+        State { current: startup.clone(), startup, watches }
+    }
+
+    pub(super) fn changes() -> Vec<(OsString, Option<OsString>)> {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(start);
+        // Poll every watch: each one that fired must be re-armed.
+        let changed = state.watches.iter().fold(false, |any, watch| watch.changed() | any);
+        if changed && let Some(fresh) = read() {
+            state.current = fresh;
+        }
+        if state.current == state.startup {
+            return Vec::new();
+        }
+        super::registry_diff(&|k| std::env::var_os(k), &state.startup, &state.current)
+    }
+
+    /// The environment a program Explorer starts now would get; `None` when it cannot be read.
+    pub(super) fn read() -> Option<Vars> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE;
+        // SAFETY: this process's pseudo-handle; `token` receives a handle owned here.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
+            return None;
+        }
+        // SAFETY: as above.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut block: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: an open token; `block` receives a block destroyed below.
+        if unsafe { CreateEnvironmentBlock(&mut block, token.as_raw_handle(), 0) } == 0 || block.is_null() {
+            return None;
+        }
+        // SAFETY: the block holds `NAME=VALUE` entries, each NUL-terminated, then a final NUL.
+        let vars = unsafe { parse_block(block as *const u16) };
+        // SAFETY: the block was created above and is destroyed once.
+        unsafe { DestroyEnvironmentBlock(block) };
+        Some(vars)
+    }
+
+    /// # Safety
+    /// `block` points to UTF-16 entries, each NUL-terminated, ended by an empty one.
+    unsafe fn parse_block(block: *const u16) -> Vars {
+        let mut vars = Vars::new();
+        let mut at = block;
+        loop {
+            let mut len = 0;
+            // SAFETY: the caller guarantees the terminating NULs.
+            while unsafe { *at.add(len) } != 0 {
+                len += 1;
+            }
+            if len == 0 {
+                return vars;
+            }
+            // SAFETY: the `len` units before the NUL were just read.
+            let entry = unsafe { std::slice::from_raw_parts(at, len) };
+            // Per-drive directories (`=C:=C:\dir`) have an empty name: skip them.
+            if let Some(eq) = entry.iter().skip(1).position(|&c| c == u16::from(b'=')) {
+                let eq = eq + 1;
+                vars.push((OsString::from_wide(&entry[..eq]), OsString::from_wide(&entry[eq + 1..])));
+            }
+            // SAFETY: the entry's NUL is followed by the next entry or the final NUL.
+            at = unsafe { at.add(len + 1) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn reads_this_users_environment() {
+            let vars = super::read().expect("environment block");
+            let get = |k: &str| vars.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+            assert!(get("SystemRoot").is_some_and(|v| !v.is_empty()), "{vars:?}");
+            assert!(get("Path").is_some_and(|v| !v.is_empty()), "{vars:?}");
+            assert!(vars.iter().all(|(k, _)| !k.is_empty() && !k.to_string_lossy().contains('=')));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -608,13 +1007,14 @@ pub fn host_env(cmd: &mut Command) -> &mut Command {
         return cmd;
     }
     let explicit: Vec<OsString> = cmd.get_envs().map(|(k, _)| k.to_owned()).collect();
-    for (key, value) in fixes.into_iter().filter(|(k, _)| !explicit.contains(k)) {
+    let inherited = |key: &OsStr| !explicit.iter().any(|k| same_key(k, key));
+    for (key, value) in fixes.into_iter().filter(|(k, _)| inherited(k)) {
         match value {
             Some(v) => cmd.env(key, v),
             None => cmd.env_remove(key),
         };
     }
-    for (key, value) in shell.into_iter().filter(|(k, _)| !explicit.contains(k)) {
+    for (key, value) in shell.into_iter().filter(|(k, _)| inherited(k)) {
         cmd.env(key, value);
     }
     cmd
@@ -643,6 +1043,30 @@ pub fn host_vars_in(dir: &Path) -> impl Iterator<Item = (OsString, OsString)> {
     apply_changes(std::env::vars_os().collect(), &child_env_changes(Some(dir))).into_iter()
 }
 
+/// Whether `(key, value)` can go into a Windows environment block (`KEY=VALUE\0`
+/// entries, then a final `\0`). `CreateProcessW` / `NtCreateUserProcess` returns
+/// `ERROR_INVALID_PARAMETER` (os error 87) when an entry has an empty name or an
+/// interior NUL. That happens when a `REG_MULTI_SZ` user environment value is
+/// loaded into the process or re-read from the registry (#6806): the extra NUL
+/// is treated as an entry separator and leaves a fragment with no `=`.
+pub fn is_spawnable_env_pair(key: &OsStr, value: &OsStr) -> bool {
+    !key.is_empty() && !contains_ascii(key, 0) && !contains_ascii(key, b'=') && !contains_ascii(value, 0)
+}
+
+fn contains_ascii(s: &OsStr, byte: u8) -> bool {
+    s.as_encoded_bytes().contains(&byte)
+}
+
+/// [`host_vars`] without pairs that a Windows PTY spawn would reject.
+pub fn spawnable_host_vars() -> impl Iterator<Item = (OsString, OsString)> {
+    host_vars().filter(|(k, v)| is_spawnable_env_pair(k, v))
+}
+
+/// [`host_vars_in`] without pairs that a Windows PTY spawn would reject.
+pub fn spawnable_host_vars_in(dir: &Path) -> impl Iterator<Item = (OsString, OsString)> {
+    host_vars_in(dir).filter(|(k, v)| is_spawnable_env_pair(k, v))
+}
+
 /// [`std::env::var_os`] as a child should see it (see [`host_env`]), the login shell's value
 /// included when this process lacks the variable.
 pub fn host_var_os(key: impl AsRef<OsStr>) -> Option<OsString> {
@@ -655,7 +1079,7 @@ pub fn host_var_os_in(dir: &Path, key: impl AsRef<OsStr>) -> Option<OsString> {
 }
 
 fn host_var_os_for(dir: Option<&Path>, key: &OsStr) -> Option<OsString> {
-    match child_env_changes(dir).into_iter().find(|(k, _)| k == key) {
+    match child_env_changes(dir).into_iter().find(|(k, _)| same_key(k, key)) {
         Some((_, fixed)) => fixed,
         None => std::env::var_os(key).or_else(|| shell_env_for(dir).find(|(k, _)| k == key).map(|(_, v)| v)),
     }
@@ -667,7 +1091,7 @@ fn apply_changes(
     changes: &[(OsString, Option<OsString>)],
 ) -> Vec<(OsString, OsString)> {
     for (key, value) in changes {
-        let at = vars.iter().position(|(k, _)| k == key);
+        let at = vars.iter().position(|(k, _)| same_key(k, key));
         match (at, value) {
             (Some(i), Some(v)) => vars[i].1 = v.clone(),
             (Some(i), None) => {
@@ -680,23 +1104,157 @@ fn apply_changes(
     vars
 }
 
-/// The AppImage fixes, the overlay, the manual proxy's, then those of the project holding
-/// `dir` (a later one wins); one entry per name.
+/// The registry's changes (Windows), the AppImage fixes, the overlay, the manual proxy's,
+/// then those of the project holding `dir` (a later one wins); one entry per name.
 fn child_env_changes(dir: Option<&Path>) -> Vec<(OsString, Option<OsString>)> {
-    let mut changes = appimage_fixes();
+    let mut changes = registry_env_changes();
+    changes.extend(appimage_fixes());
     let overlay = env_overlay();
-    changes.retain(|(k, _)| !overlay.iter().any(|(o, _)| o == k));
+    changes.retain(|(k, _)| !overlay.iter().any(|(o, _)| same_key(o, k)));
     changes.extend(overlay.iter().cloned());
     // A manual HTTP proxy reaches tools that read `HTTP_PROXY` (language servers, git, curl).
     let proxy = crate::proxy_settings::proxy().child_env();
-    changes.retain(|(k, _)| !proxy.iter().any(|(p, _)| p == k));
+    changes.retain(|(k, _)| !proxy.iter().any(|(p, _)| same_key(p, k)));
     changes.extend(proxy);
     if let Some(dir) = dir {
         let project = crate::project_env::for_dir(dir);
-        changes.retain(|(k, _)| !project.iter().any(|(p, _)| p == k));
+        changes.retain(|(k, _)| !project.iter().any(|(p, _)| same_key(p, k)));
         changes.extend(project.iter().cloned());
     }
     changes
+}
+
+/// Whether two variable names are the same variable: Windows ignores case (`Path` is `PATH`).
+pub(crate) fn same_key(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// What changed in the environment Windows gives new programs (the registry's machine and
+/// user variables) since this process started. A program installed meanwhile (Node.js, a
+/// JDK) adds its folder to `Path`; a child of the IDE must find it, as a program started
+/// from Explorer would, without restarting the IDE. Empty elsewhere.
+fn registry_env_changes() -> Vec<(OsString, Option<OsString>)> {
+    #[cfg(windows)]
+    {
+        registry_env::changes()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Remembers the registry environment this process starts with, so that later changes reach
+/// new children. Call at startup (otherwise the first child spawn records it). Does nothing
+/// outside Windows.
+pub fn record_startup_registry_env() {
+    #[cfg(windows)]
+    registry_env::record();
+}
+
+/// The entry of a `PATH`-like list as compared: without a trailing separator, and on
+/// Windows without case.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn path_entry_key(dir: &Path) -> OsString {
+    normalized_path_entry(dir, cfg!(windows))
+}
+
+fn normalized_path_entry(dir: &Path, fold_case: bool) -> OsString {
+    let text = dir.as_os_str().as_encoded_bytes();
+    let end = text.iter().rposition(|&byte| !matches!(byte, b'\\' | b'/')).map_or(0, |index| index + 1);
+    // Keep drive-relative C: distinct from the root C:\, and empty PATH entries distinct from /.
+    let end = if end == 0 || (end == 2 && text[1] == b':') { text.len().min(end + 1) } else { end };
+    let mut key = text[..end].to_vec();
+    if fold_case {
+        key.make_ascii_lowercase();
+    }
+    if cfg!(windows) && !key.starts_with(br"\\?\") {
+        for byte in &mut key {
+            if *byte == b'/' {
+                *byte = b'\\';
+            }
+        }
+    }
+    // SAFETY: trimmed or replaced only ASCII separators and folded only ASCII bytes.
+    unsafe { OsString::from_encoded_bytes_unchecked(key) }
+}
+
+/// Retains the first spelling of each directory in search order. Case variants are kept
+/// because even on Windows a directory can contain distinct names that differ only in case.
+pub fn deduplicate_path(path: &OsStr) -> OsString {
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicate = false;
+    let dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|dir| {
+            let first = seen.insert(normalized_path_entry(dir, false));
+            duplicate |= !first;
+            first
+        })
+        .collect();
+    if duplicate { std::env::join_paths(dirs).unwrap_or_else(|_| path.to_owned()) } else { path.to_owned() }
+}
+
+/// `old` → `fresh` applied to this process's `PATH`-like list `process`: entries that
+/// `fresh` dropped are removed and those it added are appended, so what the IDE put on
+/// `PATH` itself (managed tools, the user's `Path`) stays where it is.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rebase_path_list(process: &OsStr, old: &OsStr, fresh: &OsStr) -> OsString {
+    let entries = |list: &OsStr| -> Vec<std::path::PathBuf> {
+        std::env::split_paths(list).filter(|d| !d.as_os_str().is_empty()).collect()
+    };
+    let old: Vec<_> = entries(old).iter().map(|d| path_entry_key(d)).collect();
+    let fresh = entries(fresh);
+    let fresh_keys: Vec<_> = fresh.iter().map(|d| path_entry_key(d)).collect();
+    let mut out: Vec<std::path::PathBuf> = entries(process)
+        .into_iter()
+        .filter(|d| {
+            let key = path_entry_key(d);
+            !old.contains(&key) || fresh_keys.contains(&key)
+        })
+        .collect();
+    for (dir, key) in fresh.into_iter().zip(fresh_keys) {
+        if !old.contains(&key) && !out.iter().any(|d| path_entry_key(d) == key) {
+            out.push(dir);
+        }
+    }
+    std::env::join_paths(out).unwrap_or_else(|_| process.to_owned())
+}
+
+/// The changes that bring this process's environment (`process`) from the registry
+/// environment it started with (`old`) to the current one (`fresh`): new and changed
+/// variables; removed ones while this process still has the value it started with; and
+/// `PATH` rebased ([`rebase_path_list`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn registry_diff(
+    process: &dyn Fn(&OsStr) -> Option<OsString>,
+    old: &[(OsString, OsString)],
+    fresh: &[(OsString, OsString)],
+) -> Vec<(OsString, Option<OsString>)> {
+    let get =
+        |vars: &[(OsString, OsString)], k: &OsStr| vars.iter().find(|(n, _)| same_key(n, k)).map(|(_, v)| v.clone());
+    let mut out = Vec::new();
+    for (key, value) in fresh {
+        let before = get(old, key);
+        if before.as_ref() == Some(value) {
+            continue;
+        }
+        let current = process(key);
+        if key.eq_ignore_ascii_case("PATH") {
+            let current = current.unwrap_or_default();
+            let rebased = rebase_path_list(&current, before.as_deref().unwrap_or_default(), value);
+            if rebased != current {
+                out.push((key.clone(), Some(rebased)));
+            }
+        } else if current.as_ref() != Some(value) {
+            out.push((key.clone(), Some(value.clone())));
+        }
+    }
+    for (key, value) in old {
+        if get(fresh, key).is_none() && process(key).as_ref() == Some(value) {
+            out.push((key.clone(), None));
+        }
+    }
+    out
 }
 
 /// Read on every call, not cached: startup rewrites `PATH` (login shell, managed tools).
@@ -836,6 +1394,83 @@ pub fn executable_names(name: &str, windows: bool, pathext: Option<&str>) -> Vec
     exts.iter().map(|e| format!("{name}{}", e.to_ascii_lowercase())).collect()
 }
 
+/// What one [`with_lookup_cache`] scope has learned about the file system.
+#[derive(Default)]
+struct Lookups {
+    /// A path's metadata: whether it is a file, and whether it is executable.
+    files: std::collections::HashMap<std::path::PathBuf, (bool, bool)>,
+    search_paths: std::collections::HashMap<Option<std::path::PathBuf>, OsString>,
+    /// [`find_executable_in`]'s answers, by its arguments.
+    found: std::collections::HashMap<FindKey, Option<std::path::PathBuf>>,
+}
+
+type FindKey = (String, OsString, bool, Option<String>);
+
+thread_local! {
+    static LOOKUPS: std::cell::RefCell<Option<Lookups>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with executable lookups on this thread answered once per path: a caller that
+/// resolves the same programs many times over (every agent's launch, sign-in and install
+/// checks) stats each candidate once. Nothing outlives the call, so a tool installed
+/// afterwards is found by the next one.
+pub fn with_lookup_cache<T>(f: impl FnOnce() -> T) -> T {
+    let outer = LOOKUPS.with(|l| {
+        let mut l = l.borrow_mut();
+        let outer = l.is_some();
+        if !outer {
+            *l = Some(Lookups::default());
+        }
+        outer
+    });
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if !self.0 {
+                LOOKUPS.with(|l| *l.borrow_mut() = None);
+            }
+        }
+    }
+    let _reset = Reset(outer);
+    f()
+}
+
+/// `path`'s (is a file, is executable), from the [`with_lookup_cache`] scope when one is active.
+pub(crate) fn file_kind(path: &std::path::Path) -> (bool, bool) {
+    let read = || match path.metadata() {
+        Ok(m) => {
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = true;
+            (m.is_file(), m.is_file() && executable)
+        }
+        Err(_) => (false, false),
+    };
+    LOOKUPS.with(|l| match l.borrow_mut().as_mut() {
+        Some(lookups) => *lookups.files.entry(path.to_path_buf()).or_insert_with(read),
+        None => read(),
+    })
+}
+
+/// `compute`d once per `dir` in a [`with_lookup_cache`] scope.
+pub(crate) fn cached_search_path(dir: Option<&std::path::Path>, compute: impl FnOnce() -> OsString) -> OsString {
+    let key = dir.map(std::path::Path::to_path_buf);
+    if let Some(hit) = LOOKUPS.with(|l| l.borrow().as_ref().and_then(|l| l.search_paths.get(&key).cloned())) {
+        return hit;
+    }
+    let value = compute();
+    LOOKUPS.with(|l| {
+        if let Some(l) = l.borrow_mut().as_mut() {
+            l.search_paths.insert(key, value.clone());
+        }
+    });
+    value
+}
+
 /// First `search` directory holding `name` (see [`executable_names`]).
 pub fn find_executable_in(
     name: &str,
@@ -843,10 +1478,20 @@ pub fn find_executable_in(
     windows: bool,
     pathext: Option<&str>,
 ) -> Option<std::path::PathBuf> {
+    let key = || (name.to_owned(), search.to_owned(), windows, pathext.map(str::to_owned));
+    if let Some(hit) = LOOKUPS.with(|l| l.borrow().as_ref().and_then(|l| l.found.get(&key()).cloned())) {
+        return hit;
+    }
     let names = executable_names(name, windows, pathext);
-    std::env::split_paths(search)
+    let found = std::env::split_paths(search)
         .filter(|d| !d.as_os_str().is_empty())
-        .find_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| p.is_file()))
+        .find_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| file_kind(p).0));
+    LOOKUPS.with(|l| {
+        if let Some(l) = l.borrow_mut().as_mut() {
+            l.found.insert(key(), found.clone());
+        }
+    });
+    found
 }
 
 /// Whether `program` is a script to start as `/bin/sh <program>`: on Unix, a `#!` script
@@ -965,7 +1610,143 @@ fn append_path_entries(path: &OsStr, extra: &OsStr) -> OsString {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lookup_scope_answers_each_path_once_and_forgets_it_afterwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let search = dir.path().as_os_str().to_owned();
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, "").unwrap();
+        super::with_lookup_cache(|| {
+            assert_eq!(super::find_executable_in("tool", &search, false, None), Some(tool.clone()));
+            std::fs::remove_file(&tool).unwrap();
+            // Nested scopes share the outer one.
+            super::with_lookup_cache(|| {
+                assert_eq!(super::find_executable_in("tool", &search, false, None), Some(tool.clone()));
+            });
+        });
+        assert_eq!(super::find_executable_in("tool", &search, false, None), None);
+    }
+
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn startup_raises_the_soft_file_limit_in_a_child_process() {
+        const CHILD_FLAG: &str = "OPENIDEA_TEST_RAISE_NOFILE_CHILD";
+        if std::env::var_os(CHILD_FLAG).is_none() {
+            let result = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"ulimit -Sn 64 && exec "$0" --exact process::tests::startup_raises_the_soft_file_limit_in_a_child_process"#,
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD_FLAG, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let before = nofile_limit().unwrap();
+        assert_eq!(before.rlim_cur, 64);
+        #[cfg(target_os = "linux")]
+        let target = before.rlim_max.min(65_536);
+        #[cfg(target_os = "macos")]
+        let target = before.rlim_max.min(macos_nofile_cap().unwrap());
+        assert!(target > before.rlim_cur);
+
+        raise_open_file_limit();
+        let after = nofile_limit().unwrap();
+        assert_eq!(after.rlim_cur, target);
+        assert_eq!(after.rlim_max, before.rlim_max);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn linux_file_limit_raise_respects_the_cap_and_inherited_limits() {
+        assert_eq!(nofile_target(64, 524_288, LINUX_NOFILE_CAP), 65_536);
+        assert_eq!(nofile_target(64, 8_192, LINUX_NOFILE_CAP), 8_192);
+        assert_eq!(nofile_target(131_072, 524_288, LINUX_NOFILE_CAP), 131_072);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_session_leaves_the_controlling_terminal_behind() {
+        // `ps` prints `?` (Linux) or `??` (macOS) for a process without a controlling terminal.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ps -o tty= -p $$"]);
+        let out = own_session(&mut cmd).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).trim().chars().all(|c| c == '?'), "{:?}", out.stdout);
+        // Without a terminal (CI) the line above holds anyway: the child must lead a session
+        // of its own, which only `setsid` makes it.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let mut child = own_session(&mut cmd).spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: plain syscall on a child not reaped yet.
+        let session = unsafe { libc::getsid(pid) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(session, pid, "the child leads its own session");
+    }
+
+    #[test]
+    fn deduplicating_path_preserves_differently_cased_directories() {
+        let path = std::env::join_paths(["Tools/Bin", "Tools/Bin", "Tools/bin"]).unwrap();
+        let expected = std::env::join_paths(["Tools/Bin", "Tools/bin"]).unwrap();
+        assert_eq!(deduplicate_path(&path), expected);
+    }
+
+    #[test]
+    fn compacts_a_path_too_long_for_cmd() {
+        use std::path::PathBuf;
+
+        let root = if cfg!(windows) { "C:/tools" } else { "/tools" };
+        let root = Path::new(root);
+        let long = |name| root.join("x".repeat(40)).join(name);
+        let (a, b, c) = (long("a"), long("b-longer"), long("c"));
+        let join = |dirs: &[&PathBuf]| std::env::join_paths(dirs).unwrap();
+        let never = |_: &Path| None;
+        let path = join(&[&a, &b, &c]);
+        assert_eq!(compact_path_list(&path, 200, never), None);
+        assert_eq!(compact_path_list(&path, 130, never), None, "keep distinct entries");
+        let shorten = |d: &Path| Some(root.join(d.file_name()?));
+        assert_eq!(compact_path_list(&path, 130, shorten), Some(join(&[&a, &root.join("b-longer"), &c])));
+        assert_eq!(
+            compact_path_list(&path, 60, shorten),
+            Some(join(&[&root.join("a"), &root.join("b-longer"), &root.join("c")]))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_batch_receives_deduplicated_path_and_keeps_each_distinct_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("show-path.cmd");
+        std::fs::write(&script, "@echo off\r\nset PATH\r\n").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(r"C:\My Tools").chain(std::iter::repeat_n(r"C:/My Tools/", 800)).chain([r"C:\Later"]),
+        )
+        .unwrap();
+        assert!(exceeds_windows_cmd_limit(&path));
+        let mut cmd = Command::new(script);
+        cmd.env("Path", &path);
+        let output = prepare(&mut cmd).output().unwrap();
+        assert!(output.status.success());
+        let output = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        assert!(output.lines().any(|line| line == r"path=c:\my tools;c:\later"), "{output}");
+
+        // Even when irreducibly long, retain an entry that can appear after launch.
+        let unique = std::env::join_paths((0..100).map(|i| format!(r"C:\{}\{i}", "x".repeat(90)))).unwrap();
+        assert!(exceeds_windows_cmd_limit(&unique));
+        assert_eq!(windows_child_path(OsStr::new("cmd.exe"), &unique), None);
+    }
 
     #[test]
     fn process_alive_tells_live_from_dead_pids() {
@@ -985,28 +1766,48 @@ mod tests {
         assert!(!process_alive(pid));
     }
 
+    fn oversized_runtime_paths(root: &Path) -> (OsString, OsString) {
+        let selected = root.join("Selected Runtime");
+        let fallback = root.join("Fallback Runtime");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&fallback).unwrap();
+        let relative = Path::new("relative");
+        let unc = Path::new(r"\\openidea-test\share\bin");
+        let missing = root.join("uninstalled-".repeat(12));
+        assert!(!missing.exists());
+        let tail = [unc, relative, fallback.as_path()];
+        let path = std::env::join_paths(
+            std::iter::once(selected.as_path()).chain(std::iter::repeat_n(missing.as_path(), 60)).chain(tail),
+        )
+        .unwrap();
+        let deduplicated =
+            std::env::join_paths([selected.as_path(), missing.as_path()].into_iter().chain(tail)).unwrap();
+        assert!(exceeds_windows_cmd_limit(&path));
+        assert!(!exceeds_windows_cmd_limit(&deduplicated));
+        (path, deduplicated)
+    }
+
+    #[test]
+    fn windows_child_policy_deduplicates_an_oversized_path_without_dropping_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, deduplicated) = oversized_runtime_paths(root.path());
+        let shorten = |_: &Path| panic!("deduplication alone fits the cmd.exe limit");
+        for program in ["server.CMD", "cmd.exe", "server.exe"] {
+            assert_eq!(
+                windows_child_path_with(Path::new(program), &path, shorten).as_ref(),
+                Some(&deduplicated),
+                "{program}"
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn batch_launch_keeps_runtime_paths_when_cmd_would_drop_path() {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("server.CMD");
         std::fs::write(&script, "@echo off\r\nif not defined PATH exit /b 42\r\n").unwrap();
-        let selected = root.path().join("Selected Runtime");
-        let fallback = root.path().join("Fallback Runtime");
-        std::fs::create_dir(&selected).unwrap();
-        std::fs::create_dir(&fallback).unwrap();
-        let relative = Path::new("relative");
-        let unc = Path::new(r"\\openidea-test\share\bin");
-        let missing = root.path().join("uninstalled-".repeat(12));
-        let path = std::env::join_paths(
-            std::iter::once(selected.as_path()).chain(std::iter::repeat_n(missing.as_path(), 60)).chain([
-                unc,
-                relative,
-                fallback.as_path(),
-            ]),
-        )
-        .unwrap();
-        let compact = std::env::join_paths([selected.as_path(), unc, relative, fallback.as_path()]).unwrap();
+        let (path, deduplicated) = oversized_runtime_paths(root.path());
 
         let path_in = |cmd: &Command| {
             cmd.get_envs()
@@ -1016,11 +1817,11 @@ mod tests {
         let mut cmd = Command::new(&script);
         cmd.current_dir(root.path()).env("PATH", &path);
         prepare(&mut cmd);
-        assert_eq!(path_in(&cmd), Some(compact));
+        assert_eq!(path_in(&cmd), Some(deduplicated.clone()));
         assert!(cmd.status().unwrap().success());
 
         let mut native = Command::new(root.path().join("server.exe"));
-        assert_eq!(path_in(prepare(native.env("PATH", &path))), Some(path));
+        assert_eq!(path_in(prepare(native.env("PATH", &path))), Some(deduplicated));
     }
 
     #[cfg(unix)]
@@ -1198,6 +1999,29 @@ mod tests {
     }
 
     #[test]
+    fn a_child_inside_a_project_gets_its_xcode() {
+        let root = std::path::Path::new("/openidea-test-process/xcode");
+        let xcode = "/Applications/Xcode-beta.app/Contents/Developer";
+        crate::project_env::set_developer_dir(root, Some(xcode.into()));
+        let developer_dir = |cmd: &Command| {
+            cmd.get_envs().find(|(n, _)| *n == "DEVELOPER_DIR").and_then(|(_, v)| v.map(OsStr::to_owned))
+        };
+        // xcodebuild, xcrun, a language server: a `Command` started in the project.
+        let mut tool = Command::new("xcodebuild");
+        prepare(tool.current_dir(root.join("App")));
+        assert_eq!(developer_dir(&tool), Some(xcode.into()));
+        // A terminal: a PTY applies the fixes itself.
+        assert!(host_env_fixes_in(root).contains(&("DEVELOPER_DIR".into(), Some(xcode.into()))));
+        let mut elsewhere = Command::new("xcodebuild");
+        prepare(elsewhere.current_dir("/openidea-test-process/other"));
+        assert_eq!(developer_dir(&elsewhere), None);
+        crate::project_env::set_developer_dir(root, None);
+        let mut tool = Command::new("xcodebuild");
+        prepare(tool.current_dir(root));
+        assert_eq!(developer_dir(&tool), None, "empty: the system default");
+    }
+
+    #[test]
     fn a_child_inside_a_project_gets_its_environment() {
         let root = std::path::Path::new("/openidea-test-process/project");
         // Absolute on the platform: the search path drops relative entries.
@@ -1236,6 +2060,35 @@ mod tests {
         assert_eq!(std::env::split_paths(&search).next(), Some(devshell.into()));
         crate::project_env::remove(root);
         assert!(host_vars_in(root).all(|(k, _)| k != "OPENIDEA_PROJECT_VAR"));
+    }
+
+    fn os_from_bytes(bytes: &[u8]) -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(bytes.to_vec())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&bytes.iter().copied().map(u16::from).collect::<Vec<_>>())
+        }
+    }
+
+    #[test]
+    fn spawnable_env_pairs_reject_empty_keys_equals_and_interior_nuls() {
+        let ok_key = OsString::from("PATH");
+        let ok_val = OsString::from("/bin");
+        assert!(is_spawnable_env_pair(&ok_key, &ok_val));
+        assert!(!is_spawnable_env_pair(OsStr::new(""), &ok_val));
+        assert!(!is_spawnable_env_pair(OsStr::new("FOO=BAR"), &ok_val));
+        // A REG_MULTI_SZ value's interior NUL would split the environment block,
+        // leaving a fragment with no `=` (#6806). An empty name is also rejected.
+        assert!(!is_spawnable_env_pair(&os_from_bytes(b""), &os_from_bytes(b"132786")));
+        assert!(!is_spawnable_env_pair(&ok_key, &os_from_bytes(b"1788051509\x00132786")));
+        assert!(!is_spawnable_env_pair(&os_from_bytes(b"132786\x00"), &ok_val));
+        assert!(spawnable_host_vars().all(|(k, v)| is_spawnable_env_pair(&k, &v)));
+        assert!(spawnable_host_vars().any(|(k, _)| k == "PATH" || k == "Path"));
     }
 
     #[test]
@@ -1362,6 +2215,118 @@ mod tests {
         assert!(fixes(&plain).is_empty());
         assert!(fixes(&[("APPDIR", ""), ("PATH", "/usr/bin")]).is_empty());
         assert!(fixes(&[("APPDIR", "/"), ("PATH", "/usr/bin")]).is_empty());
+    }
+
+    fn os(vars: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        vars.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+    }
+
+    fn list(dirs: &[&str]) -> OsString {
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    #[test]
+    fn registry_path_changes_keep_what_the_ide_added_to_path() {
+        // The IDE put `tools` first at startup; meanwhile an installer appended `node`
+        // and an uninstaller removed `old`.
+        let process = list(&["tools", "sys", "old", "user"]);
+        let rebased = rebase_path_list(&process, &list(&["sys", "old", "user"]), &list(&["sys", "user", "node"]));
+        assert_eq!(rebased, list(&["tools", "sys", "user", "node"]));
+        // Nothing to add when the entry is already there (a trailing separator aside).
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        let rebased =
+            rebase_path_list(&list(&["sys", "node"]), &list(&["sys"]), &list(&["sys", &format!("node{sep}")]));
+        assert_eq!(rebased, list(&["sys", "node"]));
+    }
+
+    #[test]
+    fn registry_changes_are_new_changed_and_removed_variables() {
+        let old = os(&[("KEEP", "1"), ("CHANGED", "a"), ("GONE", "x"), ("OVERRIDDEN", "y"), ("PATH", "sys")]);
+        let fresh = os(&[("KEEP", "1"), ("CHANGED", "b"), ("NEW", "n"), ("PATH", "sys")]);
+        // The IDE was launched with `OVERRIDDEN` set otherwise: that value stays.
+        let process = |k: &OsStr| match k.to_str()?.to_ascii_uppercase().as_str() {
+            "KEEP" => Some("1".into()),
+            "CHANGED" => Some("a".into()),
+            "GONE" => Some("x".into()),
+            "OVERRIDDEN" => Some("launcher".into()),
+            "PATH" => Some(list(&["tools", "sys"])),
+            _ => None,
+        };
+        let got = registry_diff(&process, &old, &fresh);
+        let want: Vec<(OsString, Option<OsString>)> =
+            vec![("CHANGED".into(), Some("b".into())), ("NEW".into(), Some("n".into())), ("GONE".into(), None)];
+        assert_eq!(got, want);
+        assert!(registry_diff(&process, &old, &old).is_empty());
+        // A `Path` change reaches the process `PATH` (another case of the same variable).
+        let got = registry_diff(&process, &os(&[("Path", "sys")]), &os(&[("Path", "sys;node")]));
+        if cfg!(windows) {
+            assert_eq!(got, vec![("Path".into(), Some(list(&["tools", "sys", "node"])))]);
+        }
+    }
+
+    #[test]
+    fn changes_match_variable_names_as_the_platform_does() {
+        let vars = os(&[("Path", "a")]);
+        let got = apply_changes(vars, &[("PATH".into(), Some("b".into()))]);
+        if cfg!(windows) {
+            assert_eq!(got, os(&[("Path", "b")]));
+        } else {
+            assert_eq!(got, os(&[("Path", "a"), ("PATH", "b")]));
+        }
+    }
+
+    /// A variable set in `HKCU\Environment` after startup (as an installer or the System
+    /// Properties dialog does) reaches the next child without a restart.
+    #[cfg(windows)]
+    #[test]
+    fn a_user_variable_set_after_startup_reaches_new_children() {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(Some(0)).collect()
+        }
+        struct Cleanup(Vec<u16>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                // SAFETY: NUL-terminated names of a value this test created.
+                unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, wide("Environment").as_ptr(), self.0.as_ptr()) };
+            }
+        }
+
+        record_startup_registry_env();
+        let name = format!("OPENIDEA_REGISTRY_ENV_TEST_{}", std::process::id());
+        let value = wide("installed");
+        let wide_name = wide(&name);
+        // SAFETY: NUL-terminated names; the data is `value`'s bytes, NUL included.
+        let status = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                wide("Environment").as_ptr(),
+                wide_name.as_ptr(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        let cleanup = Cleanup(wide_name);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let seen = loop {
+            let seen = host_var_os(&name);
+            if seen.is_some() || std::time::Instant::now() >= deadline {
+                break seen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(seen.as_deref(), Some(OsStr::new("installed")));
+        assert!(spawnable_host_vars().any(|(k, v)| k == name.as_str() && v == "installed"));
+        drop(cleanup);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host_var_os(&name).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(host_var_os(&name), None, "a removed variable is gone again");
     }
 
     #[test]

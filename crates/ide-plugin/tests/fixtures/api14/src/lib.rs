@@ -73,6 +73,21 @@ impl Plugin for Api14 {
                 let response = host::fetch(&openidea_plugin::HttpRequest::get(arg))?;
                 Ok(Some(String::from_utf8_lossy(&response.body).into()))
             }
+            "fetch-stream" => {
+                // `<count> <url>`: the first `count` events, then the stream is dropped.
+                let (count, url) = arg.split_once(' ').unwrap_or(("1", arg));
+                let stream = host::fetch_stream(&openidea_plugin::HttpRequest::get(url))?;
+                let mut out = vec![stream.status().to_string()];
+                let mut events = stream.events();
+                for _ in 0..count.parse::<usize>().unwrap_or(1) {
+                    out.push(match events.next(5_000)? {
+                        Some(event) => format!("{}:{}", event.event, event.data),
+                        None if events.is_done() => "done".into(),
+                        None => "timeout".into(),
+                    });
+                }
+                Ok(Some(out.join("|")))
+            }
             "global-status" | "window-status" => {
                 let item = StatusItem { text: arg.into(), tooltip: None, command: Some("events".into()) };
                 if id == "global-status" {
@@ -159,6 +174,7 @@ impl Plugin for Api14 {
                             .into_iter()
                             .map(|r| [r.start.line, r.start.character, r.end.line, r.end.character])
                             .collect::<Vec<_>>(),
+                        e.visible_lines().unwrap(),
                     )
                 });
                 received.push(serde_json::json!({ "kind": kind, "data": data, "editor": editor }));
@@ -176,3 +192,19 @@ impl openidea_plugin::TestResults for Api14 {
     }
 }
 register_plugin!(Api14, test_results);
+
+#[test]
+fn ipc_command_reads_the_peers_reply() {
+    use openidea_plugin::mock::MockHost;
+
+    let mock = MockHost::install().with_capabilities(&["ipc:$TMPDIR/api14-*"]);
+    mock.on_ipc("$TMPDIR/api14-demo", |_, request| {
+        assert_eq!(request, b"echo");
+        Ok(b"pong".to_vec())
+    });
+    let result = Api14.run_command("ipc", &mock.invocation(), Some("/tmp/api14-demo")).unwrap();
+    assert_eq!(result.as_deref(), Some("pong"));
+    let connections = mock.ipc_connections();
+    assert_eq!(connections[0].reads, [(4, 2000)]);
+    assert!(connections[0].closed);
+}

@@ -99,8 +99,8 @@ fn get_repositories() -> Tool {
         "get_repositories",
         "Retrieves the list of VCS roots in the project.
 This is useful to detect all repositories in a multi-repository project.
-In OpenIDEA each root also tells its current `branch` (absent when HEAD is detached), `headCommit` and a merge, \
-rebase or cherry-pick in progress (`operationInProgress`).",
+In OpenIDEA each root also tells its current `branch` (absent when HEAD is detached or the repository is unavailable), \
+`headCommit`, a merge, rebase or cherry-pick in progress (`operationInProgress`), and `unavailable` (`true` when the repository directory cannot be reached).",
         |call| async move {
             let roots = crate::ops::vcs::vcs_roots(&call.host(), &call.window).await?;
             let list: Vec<Value> = roots
@@ -116,6 +116,9 @@ rebase or cherry-pick in progress (`operationInProgress`).",
                     }
                     if let Some(op) = r.operation {
                         v["operationInProgress"] = op.into();
+                    }
+                    if r.unavailable {
+                        v["unavailable"] = true.into();
                     }
                     v
                 })
@@ -159,7 +162,10 @@ fn parse_status(out: &str) -> Vec<StatusEntry> {
         let mut chars = field.chars();
         let (Some(index), Some(work_tree)) = (chars.next(), chars.next()) else { continue };
         let path = field.get(3..).unwrap_or_default().to_owned();
-        let orig_path = matches!(index, 'R' | 'C').then(|| fields.next().map(str::to_owned)).flatten();
+        // Git can pair an intent-to-add file with a source in the worktree column too.
+        let orig_path = (matches!(index, 'R' | 'C') || matches!(work_tree, 'R' | 'C'))
+            .then(|| fields.next().map(str::to_owned))
+            .flatten();
         entries.push(StatusEntry { index, work_tree, path, orig_path });
     }
     entries
@@ -251,14 +257,15 @@ fn git_status() -> Tool {
 Returns porcelain-style index/worktree status codes and summary counters.
 By default all Git repositories are returned.",
         |call| async move {
+            call.host.ensure_git_enabled(&call.window)?;
             let include_untracked = call.flag("includeUntracked", true)?;
             let include_ignored = call.flag("includeIgnored", false)?;
             let page = Page::of(&call, STATUS_DEFAULT_LIMIT)?;
             let host = call.host();
-            let repos: Vec<(PathBuf, Option<String>)> = crate::ops::vcs::vcs_roots(&host, &call.window)
+            let repos: Vec<(PathBuf, (Option<String>, bool))> = crate::ops::vcs::vcs_roots(&host, &call.window)
                 .await?
                 .into_iter()
-                .map(|r| (r.root.into_path_buf(), r.head))
+                .map(|r| (r.root.into_path_buf(), (r.head, r.unavailable)))
                 .collect();
             let wanted = call.opt_str("repositoryPathRelativeToProject")?;
             let paths = super::search::PathScope::of(&call)?;
@@ -270,12 +277,25 @@ By default all Git repositories are returned.",
             };
             let mut roots: Vec<(PathBuf, Option<String>)> = if targets.is_empty() {
                 repos
+                    .into_iter()
+                    .filter(|(_, (_, unavailable))| !unavailable)
+                    .map(|(root, (head, _))| (root, head))
+                    .collect()
             } else {
                 let mut picked: Vec<(PathBuf, Option<String>)> = Vec::new();
                 for path in targets {
                     // The innermost repository containing the path.
                     let repo = match innermost_repo(repos.clone(), &path) {
-                        Some(repo) => repo,
+                        Some((root, (_, true))) => {
+                            if wanted.is_some() {
+                                return Err(IdeError::unavailable(format!(
+                                    "Git repository '{}' is currently unavailable",
+                                    relative_to_project(&call, &root)
+                                )));
+                            }
+                            continue;
+                        }
+                        Some((root, (head, false))) => (root, head),
                         None => match find_git_root(call.root(), &path) {
                             Some(root) => {
                                 // JetBrains reads the branch of any repository it reports.
@@ -360,6 +380,7 @@ By default all Git repositories are returned.",
 
 fn git_diff() -> Tool {
     Tool::new("git_diff", "Read a Git diff for a file or the working tree. staged=true compares the index with HEAD; otherwise compares disk with the index. Unsaved editor text is not part of this diff.", |call| async move {
+        call.host.ensure_git_enabled(&call.window)?;
         let wanted = call.opt_str("repositoryPathRelativeToProject")?;
         let path = wanted.as_deref().map(|p| call.resolve_inside(p)).transpose()?.unwrap_or_else(|| call.root().to_path_buf());
         let root = find_git_root(call.root(), &path).ok_or_else(|| IdeError::not_found("No git repository found"))?;
@@ -390,6 +411,26 @@ mod tests {
         assert!(e[0].staged() && !e[0].unstaged());
         assert!(e[2].untracked() && !e[2].staged());
         assert!(e[3].conflicted() && !e[3].staged() && !e[3].unstaged());
+    }
+
+    #[test]
+    fn parses_a_worktree_rename_with_its_source() {
+        // git's answer after `mv b.txt a.txt && git add -N a.txt`.
+        let e = parse_status(" R a.txt\0b.txt\0M  c.txt\0");
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert_eq!((e[0].path.as_str(), e[0].orig_path.as_deref()), ("a.txt", Some("b.txt")));
+        assert!(e[0].unstaged() && !e[0].staged());
+        assert_eq!(e[1].path, "c.txt");
+    }
+
+    #[test]
+    fn parses_a_worktree_copy_with_its_source() {
+        // With status.renames=copies, an intent-to-add copy of a modified file.
+        let e = parse_status(" C a.txt\0b.txt\0 M b.txt\0");
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert_eq!((e[0].path.as_str(), e[0].orig_path.as_deref()), ("a.txt", Some("b.txt")));
+        assert_eq!(e[1].path, "b.txt");
+        assert!(e[1].unstaged());
     }
 
     /// Security audit lead 2 (variant): reading status or a diff must not run the repository's filters.

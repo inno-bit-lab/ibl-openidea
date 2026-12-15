@@ -1,7 +1,7 @@
 use super::page::{OFFSET, Page};
 use super::search::{PathScope, paths_param};
 use super::tool::{Call, Output, Param, ParamType, Tool};
-use ide_core::{Diagnostic, IdeError, IdeResult, Severity};
+use ide_core::{Diagnostic, IdeResult, Severity};
 use serde_json::{Map, Value, json};
 
 /// Problems `get_project_problems` lists by default.
@@ -51,30 +51,18 @@ Lines and UTF-16 columns are 1-based.",
     ]
 }
 
-/// Editors and the Problems view are reported by a window: a project served in the
-/// background has none, and says so instead of answering as if nothing were open.
-fn reported_by_a_window(call: &Call) -> IdeResult<()> {
-    if !super::BackgroundProjects::is_key(call.window()) {
-        return Ok(());
-    }
-    let (tool, root) = (&call.tool, call.root().display());
-    Err(IdeError::unavailable(format!(
-        "{tool} needs the project open in a window: {root} is served in the background."
-    )))
-}
-
-/// [`reported_by_a_window`] for the Problems view, which `check_files` stands in for.
+/// [`Call::needs_window`] for the Problems view, which `check_files` stands in for.
 fn problems_reported_by_a_window(call: &Call) -> IdeResult<()> {
-    reported_by_a_window(call).map_err(|mut error| {
+    call.needs_window().map_err(|mut error| {
         error.message.push_str(" Use check_files for diagnostics.");
         error
     })
 }
 
 async fn open_editors(call: Call) -> IdeResult<Output> {
-    reported_by_a_window(&call)?;
+    call.needs_window()?;
     let paths = PathScope::of(&call)?;
-    let windows = call.host.mcp_windows(call.root());
+    let windows = call.host.windows_for_root(call.root());
     let open = call.host.mcp_reports.editors(&windows);
     let active = call.host.mcp_reports.focused(call.window()).filter(|e| paths.matches_path(&e.path.0));
     Output::json(json!({
@@ -84,7 +72,7 @@ async fn open_editors(call: Call) -> IdeResult<Output> {
 }
 
 async fn current_file(call: Call) -> IdeResult<Output> {
-    reported_by_a_window(&call)?;
+    call.needs_window()?;
     let editor = call.host.mcp_reports.focused(call.window());
     Output::json(match editor {
         None => json!({}),
@@ -110,7 +98,7 @@ async fn file_problems(call: Call) -> IdeResult<Output> {
     problems_reported_by_a_window(&call)?;
     let path = call.resolve_readable(&call.str("filePath")?).await?;
     let errors_only = call.flag("errorsOnly", true)?;
-    let files = call.host.mcp_reports.problems(&call.host.mcp_windows(call.root()));
+    let files = call.host.mcp_reports.problems(&call.host.windows_for_root(call.root()));
     let (project, file) = (call.project.clone(), path.clone());
     let text = call.host.blocking(move || project.text_of(&file)).await.unwrap_or_default();
     let errors: Vec<_> = files
@@ -128,7 +116,7 @@ async fn project_problems(call: Call) -> IdeResult<Output> {
     let page = Page::of(&call, PROBLEMS_LIMIT)?;
     let errors_only = call.flag("errorsOnly", true)?;
     let paths = PathScope::of(&call)?;
-    let files = call.host.mcp_reports.problems(&call.host.mcp_windows(call.root()));
+    let files = call.host.mcp_reports.problems(&call.host.windows_for_root(call.root()));
     let problems: Vec<(String, Value)> = files
         .into_iter()
         .filter(|f| paths.matches_path(&f.path.0))

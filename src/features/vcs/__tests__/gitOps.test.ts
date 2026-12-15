@@ -7,9 +7,9 @@ const vcsStatus = vi.fn();
 const vcsRemote = vi.fn();
 const vcsLog = vi.fn();
 const branchInfo = vi.fn((_repo: string | null) => info());
-const vcsRoots = vi.fn((): Array<{ root: string; operation: null; head?: string; headCommit?: string }> => [
-  { root: "/p", operation: null },
-]);
+// Fork wiring: the mocks give the data, the ipc mock wraps it (a throw is a rejected command).
+type RootRow = { root: string; operation: string | null; head?: string; headCommit?: string; kind?: string };
+const vcsRoots = vi.fn((): RootRow[] => [{ root: "/p", operation: null }]);
 const branchesOf = vi.fn((_repo: string | null): Branch[] => []);
 const remotesOf = vi.fn((_repo: string | null) => [{ name: "origin", url: "https://example.com/r.git" }]);
 /** Repository-scoped git calls of the dialogs: `[command, repo, ...args]`. */
@@ -69,7 +69,7 @@ import { useProject } from "@/platform/project";
 import { provideNotificationService } from "@/workbench/contributions";
 import { registerVcsActions } from "../actions";
 import { addToVcsTargets, rollbackPlan, stashChanges } from "../changeOps";
-import { planCommit, renamedFromPath } from "../changes";
+import { commitRepos, planCommit, renamedFromPath } from "../changes";
 import { VcsDialogHost } from "../dialogs";
 import { showManageRemotes, showMergeDialog, showPullDialog, showRebaseDialog } from "../gitMenuDialogs";
 import { showNewWorktree } from "../NewWorktreeDialog";
@@ -156,6 +156,19 @@ describe("commit plan and rollback with renames", () => {
     expect(renamedFromPath(fs("a.ts"))).toBeNull();
   });
 
+  it("resolves the source of a rename whose path is spelled like the disk", () => {
+    // macOS file APIs write "é" decomposed where Git stores it composed; a case-only rename differs the same way.
+    const [disk, git] = ["Résumé".normalize("NFD"), "Résumé".normalize("NFC")];
+    const decomposed = fs(`${git}/new.ts`, {
+      path: `/p/${disk}/new.ts`,
+      staged: "renamed",
+      renamedFrom: `${git}/old.ts`,
+    });
+    expect(renamedFromPath(decomposed)).toBe(`/p/${git}/old.ts`);
+    const recased = fs("src/new.ts", { path: "/p/Src/new.ts", staged: "renamed", renamedFrom: "src/old.ts" });
+    expect(renamedFromPath(recased)).toBe("/p/src/old.ts");
+  });
+
   it("leaves both sides of an excluded rename out so the deletion is not committed alone", () => {
     const plan = planCommit([renamed], new Map([[renamed.path, "none"]]));
     expect(plan.exclude).toEqual(["/p/src/new.ts", "/p/src/old.ts"]);
@@ -171,6 +184,34 @@ describe("commit plan and rollback with renames", () => {
       discard: ["/p/src/new.ts", "/p/src/old.ts", "/p/m.ts", "/p/c.ts"],
     });
     expect(rollbackPlan([added], true).discard).toEqual(["/p/added.ts"]);
+  });
+
+  it("unstages intent-to-add and edited staged additions without restoring empty or stale index content", () => {
+    const intent = fs("new.ts", { unstaged: "added" });
+    const staged = fs("edited.ts", { staged: "added", unstaged: "modified" });
+    const paths = [intent.path, staged.path];
+    expect(rollbackPlan([intent, staged], false)).toEqual({ unstage: paths, discard: [] });
+    expect(rollbackPlan([intent, staged], true)).toEqual({ unstage: paths, discard: paths });
+  });
+
+  it("keeps a Subversion working copy's added file unless asked to delete it (Review #3 High 2)", () => {
+    useVcs.setState({ roots: ["/p/app", "/p/wc"], kinds: { "/p/app": "git", "/p/wc": "subversion" } });
+    try {
+      // svn's rows have no staged side: an added file is `unstaged: added`.
+      const added = fs("wc/new.txt", { unstaged: "added" });
+      const modified = fs("wc/m.txt", { unstaged: "modified" });
+      expect(rollbackPlan([added, modified], false)).toEqual({ unstage: ["/p/wc/new.txt"], discard: ["/p/wc/m.txt"] });
+      expect(rollbackPlan([added], true)).toEqual({ unstage: [], discard: ["/p/wc/new.txt"] });
+      // The same status in Git has an index entry even when the user also wants to delete the file.
+      const intent = fs("app/n.ts", { unstaged: "added" });
+      expect(rollbackPlan([intent, added], false)).toEqual({ unstage: [intent.path, added.path], discard: [] });
+      expect(rollbackPlan([intent, added], true)).toEqual({
+        unstage: [intent.path],
+        discard: [intent.path, added.path],
+      });
+    } finally {
+      useVcs.setState({ roots: [], kinds: {} });
+    }
   });
 });
 
@@ -480,7 +521,74 @@ describe("log ordering and staleness", () => {
 describe("status refresh", () => {
   beforeEach(() => {
     vcsStatus.mockReset();
+    branchInfo.mockReset().mockImplementation(() => info());
+    vcsRoots.mockReset().mockImplementation(() => [{ root: "/p", operation: null }]);
     useVcs.setState({ available: true, branchesLoaded: false, stashesLoaded: false, status: [] });
+  });
+
+  afterEach(() => {
+    branchInfo.mockReset().mockImplementation(() => info());
+    vcsRoots.mockReset().mockImplementation(() => [{ root: "/p", operation: null }]);
+  });
+
+  it("does not leave another repository's branch metadata selected after a failed refresh", async () => {
+    const first = "/p/a";
+    const second = "/p/b";
+    useVcs.setState({
+      roots: [first, second],
+      repo: first,
+      branchRoot: first,
+      branch: info({ head: "feature-a", operation: "rebase" }),
+      operations: { [first]: "rebase" },
+      status: [fs("a/committed.ts", { staged: "modified" })],
+    });
+    vcsRoots.mockReturnValue([
+      { root: first, head: "feature-a", operation: null, kind: "git" },
+      { root: second, head: "feature-b", operation: "rebase", kind: "git" },
+    ]);
+    vcsStatus.mockResolvedValue({ status: "ok", data: [] });
+    branchInfo.mockImplementation((repo) => {
+      if (repo === first) throw new Error("first repository refs unavailable");
+      return info({ head: "feature-b", operation: "rebase" });
+    });
+
+    await refreshNow();
+    expect(useVcs.getState()).toMatchObject({
+      repo: first,
+      branchRoot: first,
+      branch: { head: "feature-a" },
+      status: [],
+      error: "first repository refs unavailable",
+    });
+
+    branchInfo.mockReturnValueOnce(info({ head: "feature-a" }));
+    await refreshNow();
+    await vi.waitFor(() =>
+      expect(useVcs.getState()).toMatchObject({ repo: second, branchRoot: second, branch: { head: "feature-b" } }),
+    );
+  });
+
+  it("keeps newly discovered worktree rows routed to their repository when metadata fails", async () => {
+    const first = "/p";
+    const second = "/p/sub";
+    useVcs.setState({ roots: [first], repo: first, branchRoot: first, branch: info(), operations: {} });
+    vcsRoots.mockReturnValue([
+      { root: first, head: "main", operation: null, kind: "git" },
+      { root: second, head: "main", operation: null, kind: "git" },
+    ]);
+    vcsStatus.mockResolvedValue({
+      status: "ok",
+      data: [fs("sub/main.ts", { relPath: "main.ts", unstaged: "modified" })],
+    });
+    branchInfo.mockImplementation(() => {
+      throw new Error("selected repository refs unavailable");
+    });
+
+    await refreshNow();
+    const state = useVcs.getState();
+    expect(state).toMatchObject({ repo: first, branchRoot: first, kinds: { [first]: "git", [second]: "git" } });
+    expect(state.status.map((f) => f.path)).toEqual([second + "/main.ts"]);
+    expect(commitRepos(state.status, state.roots, state.repo)).toEqual([second]);
   });
 
   it("a refresh requested while one is running resolves only after a newer refresh", async () => {

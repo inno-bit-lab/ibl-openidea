@@ -13,7 +13,7 @@ use crate::server::{Running, Server};
 use crate::text::DocText;
 use crate::types::{HierarchyItem, ReferencesIncomplete};
 use crate::{DocSnap, LspManager, Target};
-use futures::StreamExt;
+use futures::{StreamExt, TryFutureExt};
 use ide_core::{CancellationToken, IdeError, IdeResult, LanguageId, Location, Pos};
 use lsp_types as lsp;
 use serde_json::json;
@@ -116,7 +116,7 @@ impl LspManager {
     /// Runs `query` on `t`; then again with the project files that mention the
     /// symbol at `pos` outside `covered(first)` and the server's analysis scope opened.
     /// A first answer that is empty while the server indexes is retried once
-    /// indexing ends. `first_found` gets the first answer before the other files are searched.
+    /// indexing ends. `first_found` can show the answer while candidate discovery is still running.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn widened<R, F, Fut>(
         &self,
@@ -138,15 +138,29 @@ impl LspManager {
         let word = search_word(snap, pos).filter(|_| t.caps().open_close && snap.language.as_str() != "go");
         let reports_scope = has_command(t, COVERED_FILES);
         let limit = if reports_scope { MAX_SCOPE_CANDIDATES } else { MAX_CANDIDATES };
+        let widening = word.is_some() && self.candidates_hook.read().is_some();
+        let initial = query().map_ok(|first| {
+            // A retry replaces the initial answer, including any virtual locations.
+            let retry = indexing && covered(&first).is_empty();
+            if widening && !retry && !cancel.is_cancelled() {
+                first_found(&first);
+            }
+            (first, retry)
+        });
         let candidates = async {
             let w = word?;
             let skip = if reports_scope { self.covered_roots(t, cancel).await } else { Vec::new() };
             self.candidates(t, w, limit, skip, cancel).await
         };
-        let (first, candidates) = futures::join!(query(), candidates);
-        let mut first = first?;
-        if indexing && covered(&first).is_empty() && t.server.wait_indexed(INDEX_WAIT, cancel).await {
-            first = query().await?;
+        let (first, candidates) = futures::join!(initial, candidates);
+        let (mut first, retry) = first?;
+        if retry {
+            if t.server.wait_indexed(INDEX_WAIT, cancel).await {
+                first = query().await?;
+            }
+            if candidates.is_some() && !cancel.is_cancelled() {
+                first_found(&first);
+            }
         }
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
@@ -158,9 +172,6 @@ impl LspManager {
         if candidates.limit_hit {
             incomplete = incomplete.or(Some(ReferencesIncomplete::TooManyFiles));
         }
-        // Opening the other candidate files and asking again takes the server a while: what it
-        // found in its own scope can be shown meanwhile.
-        first_found(&first);
         let known: HashSet<PathBuf> = covered(&first).into_iter().chain([snap.path.clone()]).collect();
         let files: Vec<PathBuf> = candidates.files.into_iter().filter(|f| !known.contains(f)).collect();
         let mut files = self.files_beyond_scope(t, files, cancel).await;
@@ -208,7 +219,8 @@ impl LspManager {
         let roots: IdeResult<Vec<String>> =
             self.call(t, "workspace/executeCommand", params, Some(cancel), crate::DEFAULT_TIMEOUT).await;
         match roots {
-            Ok(roots) => roots.iter().filter_map(|uri| crate::uri::uri_to_path(uri)).collect(),
+            // java-usages answers Java's `file:/p`.
+            Ok(roots) => roots.iter().filter_map(|uri| crate::jdtls::project_path(uri)).collect(),
             Err(e) => {
                 tracing::debug!("{}: covered roots unavailable: {}", t.server.name, e.message);
                 Vec::new()
@@ -454,10 +466,15 @@ impl LspManager {
                 continue;
             }
             let uri = crate::uri::path_to_uri(&path);
+            let language = self.languages.detect(&path, text.lines().next());
+            if language.as_str() == "razor" && t.server.name == crate::razor::ROSLYN {
+                self.open_razor_document(uri.as_str(), false);
+                guard.razor.push(uri.clone());
+            }
             if t.server.hold_transient(&path, t.run.generation) {
-                let language = self.languages.detect(&path, text.lines().next());
+                let language = self.languages.server_language_id(&language, &t.server.name);
                 let params = json!({
-                    "textDocument": { "uri": uri, "languageId": language.as_str(), "version": 0, "text": text }
+                    "textDocument": { "uri": uri, "languageId": language, "version": 0, "text": text }
                 });
                 if let Err(e) = t.run.peer.notify("textDocument/didOpen", params) {
                     tracing::debug!("{}: didOpen: {e}", t.server.name);
@@ -491,6 +508,10 @@ pub(crate) struct TransientFiles<'a> {
     server: Arc<Server>,
     run: Running,
     pub files: Vec<(PathBuf, lsp::Uri)>,
+    /// The Razor documents among `files` held on Roslyn, whose HTML Roslyn sends
+    /// ([`crate::razor`]): each hold keeps the document's projection until this guard drops,
+    /// whichever holder opens or closes the file on Roslyn (or an editor takes it over).
+    razor: Vec<lsp::Uri>,
     /// Candidates that could not be opened.
     pub skipped: bool,
 }
@@ -510,6 +531,21 @@ impl TransientFiles<'_> {
         self.hold_file(path, language, text, true).expect("diagnostics subscription")
     }
 
+    /// Opens `path` only when nothing else has it open on this server, so `text` is what the
+    /// server sees: not held by another request (which may have sent other text) nor opened
+    /// by an editor. False when it was left alone.
+    pub(crate) fn hold_alone(&mut self, path: &Path, language: &LanguageId, text: &str) -> bool {
+        let docs = self.mgr.docs.lock();
+        let opened = docs.values().any(|d| {
+            d.path == path && d.servers.iter().any(|a| a.server.id == self.server.id && a.opened_gen.is_some())
+        });
+        if opened || self.server.holds_transient(path) {
+            return false;
+        }
+        self.hold_locked(path, language, text, false);
+        true
+    }
+
     fn hold_file(
         &mut self,
         path: &Path,
@@ -518,12 +554,27 @@ impl TransientFiles<'_> {
         diagnostics: bool,
     ) -> Option<tokio::sync::watch::Receiver<Vec<lsp::Diagnostic>>> {
         let _docs = self.mgr.docs.lock();
+        self.hold_locked(path, language, text, diagnostics)
+    }
+
+    /// [`Self::hold_file`] under the documents lock.
+    fn hold_locked(
+        &mut self,
+        path: &Path,
+        language: &LanguageId,
+        text: &str,
+        diagnostics: bool,
+    ) -> Option<tokio::sync::watch::Receiver<Vec<lsp::Diagnostic>>> {
         let uri = crate::uri::path_to_uri(path);
+        if language.as_str() == "razor" && self.server.name == crate::razor::ROSLYN {
+            self.mgr.open_razor_document(uri.as_str(), false);
+            self.razor.push(uri.clone());
+        }
         let open = self.server.hold_transient(path, self.run.generation);
         let receiver = diagnostics.then(|| self.server.watch_transient_diagnostics(path));
         if open {
-            let params =
-                json!({ "textDocument": { "uri": uri, "languageId": language.as_str(), "version": 0, "text": text } });
+            let language = self.mgr.languages.server_language_id(language, &self.server.name);
+            let params = json!({ "textDocument": { "uri": uri, "languageId": language, "version": 0, "text": text } });
             if let Err(e) = self.run.peer.notify("textDocument/didOpen", params) {
                 tracing::debug!("{}: didOpen: {e}", self.server.name);
             }
@@ -535,23 +586,27 @@ impl TransientFiles<'_> {
 
 impl<'a> TransientFiles<'a> {
     pub(crate) fn empty(mgr: &'a LspManager, t: &Target) -> Self {
-        Self { mgr, server: t.server.clone(), run: t.run.clone(), files: Vec::new(), skipped: false }
+        Self { mgr, server: t.server.clone(), run: t.run.clone(), files: Vec::new(), razor: Vec::new(), skipped: false }
     }
 }
 
 impl Drop for TransientFiles<'_> {
     fn drop(&mut self) {
-        if self.files.is_empty() {
-            return;
-        }
-        // Under the documents lock, so a user `didOpen` of the same file can't interleave.
-        let _docs = self.mgr.docs.lock();
-        for (path, uri) in self.files.drain(..) {
-            if self.server.release_transient(&path, self.run.generation)
-                && let Err(e) = self.run.peer.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }))
-            {
-                tracing::debug!("{}: didClose: {e}", self.server.name);
+        if !self.files.is_empty() {
+            // Under the documents lock, so a user `didOpen` of the same file can't interleave.
+            let _docs = self.mgr.docs.lock();
+            for (path, uri) in self.files.drain(..) {
+                if self.server.release_transient(&path, self.run.generation)
+                    && let Err(e) =
+                        self.run.peer.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }))
+                {
+                    tracing::debug!("{}: didClose: {e}", self.server.name);
+                }
             }
+        }
+        // After Roslyn's `didClose`, if this was the last holder of the file.
+        for uri in self.razor.drain(..) {
+            self.mgr.close_razor_document(uri.as_str(), std::slice::from_ref(&self.server));
         }
     }
 }

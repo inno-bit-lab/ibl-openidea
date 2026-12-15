@@ -5,7 +5,9 @@
  */
 import {
   Fragment,
+  useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -13,10 +15,13 @@ import {
 } from "react";
 import clsx from "clsx";
 import { create } from "zustand";
-import { getAction, isActionEnabled, executeActionFrom, actionToggled } from "@/platform/actions";
-import { useContextKeys } from "@/platform/context";
+import { useFormFactor } from "@/platform/formFactor";
+import { getAction, isActionEnabled, isActionVisible, executeActionFrom, actionToggled } from "@/platform/actions";
+import { getContext, useContextKeys, type ContextKeys } from "@/platform/context";
 import { hasPrimaryModifier, shortcutLabel } from "@/platform/keymap";
 import { Icon, type IconName } from "./icons";
+import { focusedPopupDocument, PopupDocument } from "./popupDocument";
+import { PickerPopup } from "./PickerPopup";
 import { Popup, type PopupAnchor } from "./Popup";
 import type { Placement } from "@floating-ui/react-dom";
 import styles from "./Menu.module.css";
@@ -25,7 +30,7 @@ import { isSubmenuAim, type MenuPointer } from "./menuAim";
 
 export type MenuItem =
   | { kind: "separator" }
-  | { kind: "header"; label: string; asTitle?: boolean }
+  | { kind: "header"; label: string; asTitle?: boolean; verbatim?: boolean }
   | {
       kind: "action";
       action: string;
@@ -38,6 +43,10 @@ export type MenuItem =
       /** Overrides the action's icon; `null` shows the row without one. */
       icon?: IconName | (string & {}) | null;
       disabled?: boolean;
+      /** Context keys the row is shown and enabled in, laid over the current ones. */
+      context?: Partial<ContextKeys>;
+      /** Runs before the action (e.g. selects the repository the row is for). */
+      before?: () => void | Promise<void>;
     }
   | {
       kind?: "item";
@@ -53,9 +62,16 @@ export type MenuItem =
       checked?: boolean;
       current?: boolean;
       danger?: boolean;
-      run?: () => void;
+      /** `row`: the menu row that ran it, for a popup that opens next to it. */
+      run?: (row?: HTMLElement) => void;
       /** Run instead of `run` on ⌘-click (macOS) / Ctrl-click, e.g. "only this one" in a multi-choice filter. */
       runWithModifier?: () => void;
+      /**
+       * Leave the menu open after running, as IntelliJ keeps popups open for toggles
+       * (`KeepPopupOnPerform`): a choice in a multi-choice filter. The menu's owner passes the
+       * items again with the new `checked` states.
+       */
+      keepOpen?: boolean;
       /** Tooltip of the whole row (the label's own tooltip shows a truncated label). */
       hint?: string;
       /** The pointer or the keyboard made it the active item (not on opening the menu). */
@@ -78,8 +94,9 @@ interface Resolved {
   checked?: boolean;
   current?: boolean;
   danger?: boolean;
-  run?: () => void;
+  run?: (row?: HTMLElement) => void;
   runWithModifier?: () => void;
+  keepOpen?: boolean;
   hint?: string;
   onActive?: () => void;
   submenu?: MenuItem[];
@@ -95,21 +112,33 @@ export function resolveMenuItems(items: MenuItem[]): Resolved[] {
       return;
     }
     if (item.kind === "header") {
-      out.push({ kind: item.asTitle ? "title" : "header", key: `h${i}`, label: tx(item.label) });
+      out.push({
+        kind: item.asTitle ? "title" : "header",
+        key: `h${i}`,
+        label: item.verbatim ? item.label : tx(item.label),
+      });
       return;
     }
     if (item.kind === "action") {
       const a = getAction(item.action);
-      if (!a) return;
+      const ctx = item.context && { ...getContext(), ...item.context };
+      if (!a || !isActionVisible(a, ctx, item.arg)) return;
       out.push({
         kind: "item",
         key: typeof item.arg === "string" ? `${item.action}|${item.arg}` : item.action,
         label: (item.verbatim ? item.label : tx(item.label)) ?? a.title,
         icon: item.icon === null ? undefined : (item.icon ?? a.icon),
         shortcut: shortcutLabel(item.action),
-        disabled: !!item.disabled || !isActionEnabled(a, undefined, item.arg),
+        disabled: !!item.disabled || !isActionEnabled(a, ctx, item.arg),
         checked: item.checked ?? actionToggled(a),
-        run: () => void executeActionFrom("menu", item.action, item.arg),
+        // A failed `before` (selecting a repository whose server is down) still runs the action.
+        run: item.before
+          ? () =>
+              void Promise.resolve()
+                .then(item.before)
+                .catch(() => undefined)
+                .then(() => executeActionFrom("menu", item.action, item.arg))
+          : () => void executeActionFrom("menu", item.action, item.arg),
       });
       return;
     }
@@ -137,7 +166,7 @@ const selectable = (r: Resolved | undefined) => !!r && r.kind === "item" && !r.d
 function focusMenuItem(item: HTMLButtonElement | null | undefined) {
   if (!item) return;
   item.focus({ preventScroll: true });
-  const popup = item.closest<HTMLElement>("[data-popup]");
+  const popup = item.closest<HTMLElement>("[data-popup], [data-phone-sheet] > [data-dialog-body]");
   if (popup && popup.scrollHeight > popup.clientHeight) {
     item.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
@@ -174,10 +203,13 @@ export function MenuList({
 }: MenuListProps) {
   // Action enablement follows the context keys: opening the menu moves focus
   // (e.g. editorTextFocus → popupOpen) right after the first render.
+  const document = useContext(PopupDocument) ?? globalThis.document;
   useContextKeys();
+  const phone = useFormFactor((s) => s.formFactor === "phone");
   const resolved = resolveMenuItems(items);
   const title = resolved.find((item) => item.kind === "title")?.label;
-  const hasSubmenus = resolved.some((item) => item.submenu);
+  // Shortcuts sit flush right; only when a submenu row also has one do the others leave room for its chevron.
+  const shortcutBesideArrow = resolved.some((item) => item.submenu && item.shortcut);
   // IDEA numeric mnemonics: the first nine selectable rows, in display order.
   const numbersOf: Array<number | undefined> = [];
   if (numbers) {
@@ -242,9 +274,10 @@ export function MenuList({
       setOpenSub(i);
       return;
     }
-    onDone();
+    const row = itemRefs.current[i] ?? undefined;
+    if (!item!.keepOpen) onDone();
     if (item!.runWithModifier && modifiers && hasPrimaryModifier(modifiers)) item!.runWithModifier();
-    else item!.run?.();
+    else item!.run?.(row);
   };
 
   const cancelHover = () => {
@@ -299,19 +332,21 @@ export function MenuList({
   };
 
   // Track movement across the gap too; submenu portals are outside this level's DOM.
+  const onDocumentPointerMove = useEffectEvent((e: PointerEvent) => {
+    if (submenuRef.current?.parentElement?.contains(e.target as Node)) enterSubmenu();
+    else pointerMove({ x: e.clientX, y: e.clientY });
+  });
+  const submenuOpen = openSub !== null;
   useEffect(() => {
-    if (openSub === null) return;
-    const onMove = (e: PointerEvent) => {
-      if (submenuRef.current?.parentElement?.contains(e.target as Node)) enterSubmenu();
-      else pointerMove({ x: e.clientX, y: e.clientY });
-    };
+    if (!submenuOpen) return;
+    const onMove = (e: PointerEvent) => onDocumentPointerMove(e);
     document.addEventListener("pointermove", onMove);
     return () => document.removeEventListener("pointermove", onMove);
-  });
+  }, [submenuOpen, document]);
 
   const hover = (i: number, point: MenuPointer) => {
     const item = resolved[i];
-    if (!selectable(item) || hovered.current === i) return;
+    if (phone || !selectable(item) || hovered.current === i) return;
     hovered.current = i;
     recordPointer(point);
     if (openSub !== null && openSub !== i && aiming()) deferHover(i);
@@ -461,15 +496,17 @@ export function MenuList({
                   {r.shortcut}
                 </span>
               )}
-              {hasSubmenus && (
+              {(hasSub || (shortcutBesideArrow && r.shortcut)) && (
                 <span className={styles.subArrow} aria-hidden="true" data-menu-submenu-arrow={hasSub || undefined}>
                   {hasSub && <Icon name="chevron-right" size={14} />}
                 </span>
               )}
             </button>
             {hasSub && openSub === i && subAnchor && (
-              <Popup
+              <PickerPopup
+                phoneView="actions"
                 open
+                aria-label={r.label}
                 anchor={subAnchor}
                 placement="right-start"
                 offset={2}
@@ -481,6 +518,7 @@ export function MenuList({
                 <div ref={submenuRef} onPointerEnter={enterSubmenu}>
                   <MenuList
                     items={r.submenu!}
+                    aria-label={phone ? r.label : undefined}
                     onDone={onDone}
                     onCloseLevel={() => {
                       setOpenSub(null);
@@ -488,7 +526,7 @@ export function MenuList({
                     }}
                   />
                 </div>
-              </Popup>
+              </PickerPopup>
             )}
           </Fragment>
         );
@@ -525,8 +563,12 @@ export function Menu({
   ...aria
 }: MenuProps) {
   const heading = title ? tx(title) : undefined;
+  const side = placement.startsWith("right") || placement.startsWith("left");
+  const phone = useFormFactor((s) => s.formFactor === "phone");
+  const Surface = side && phone ? PickerPopup : Popup;
   return (
-    <Popup
+    <Surface
+      {...(side && phone && { phoneView: "actions" as const, "aria-label": aria["aria-label"] ?? heading })}
       open={open}
       onClose={onClose}
       anchor={anchor}
@@ -544,11 +586,12 @@ export function Menu({
       <MenuList
         items={items}
         onDone={onClose}
+        onCloseLevel={side && phone ? onClose : undefined}
         iconColumn={iconColumn}
         numbers={numbers}
         aria-label={aria["aria-label"] ?? heading}
       />
-    </Popup>
+    </Surface>
   );
 }
 
@@ -562,15 +605,43 @@ interface ContextMenuState {
   menu:
     | (ContextMenuPosition & {
         items: MenuItem[];
+        document: Document;
         title?: string;
         numbers: boolean;
         id: number;
         /** The text selection the menu was opened on (see `restoreSelection`). */
         selection: Range[] | null;
         owner: Element | null;
+        /** Where the right button went down when the press itself opened the menu (macOS). */
+        press: { x: number; y: number } | null;
       })
     | null;
 }
+
+/**
+ * The right button's press while it is held. macOS opens context menus on the press, and like
+ * its native menus, releasing the button over a row after dragging there runs that row.
+ */
+let rightPress: { x: number; y: number } | null = null;
+if (typeof window !== "undefined") {
+  window.addEventListener(
+    "mousedown",
+    (e) => {
+      if (e.button === 2) rightPress = { x: e.clientX, y: e.clientY };
+    },
+    true,
+  );
+  window.addEventListener(
+    "mouseup",
+    (e) => {
+      if (e.button === 2) queueMicrotask(() => (rightPress = null));
+    },
+    true,
+  );
+}
+
+/** A release farther than this from the press is a drag onto a row, not a plain right-click. */
+const DRAG_RELEASE_DISTANCE = 4;
 
 export const useContextMenuStore = create<ContextMenuState>(() => ({ menu: null }));
 let menuSeq = 0;
@@ -585,21 +656,25 @@ export function showContextMenu(
       ? { centered: true }
       : { x: "clientX" in at ? at.clientX : at.x, y: "clientY" in at ? at.clientY : at.y };
   const title = options?.title;
+  const target = typeof at === "object" && "target" in at ? (at.target as Node | null) : null;
+  const doc = options?.owner?.ownerDocument ?? target?.ownerDocument ?? focusedPopupDocument();
   useContextMenuStore.setState({
     menu: {
       ...position,
+      document: doc,
       items: title ? [{ kind: "header", label: title }, ...items] : items,
       title,
       numbers: !!options?.numbers,
       id: ++menuSeq,
-      selection: textSelection(),
+      selection: textSelection(doc),
       owner: options?.owner ?? null,
+      press: rightPress,
     },
   });
 }
 
 /** The page's text selection, unless it is in an editable element (editors keep their own). */
-function textSelection(): Range[] | null {
+function textSelection(document: Document): Range[] | null {
   const sel = document.getSelection();
   if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
   const node = sel.anchorNode;
@@ -617,11 +692,11 @@ function isEditable(el: Element | null): boolean {
  * focuses its first row and when it gives focus back: put the selection the menu was opened on
  * back, so it stays highlighted while its Copy / Quote apply to it.
  */
-function restoreSelection(ranges: readonly Range[]) {
-  const sel = document.getSelection();
+function restoreSelection(doc: Document, ranges: readonly Range[]) {
+  const sel = doc.getSelection();
   if (!sel || !sel.isCollapsed) return;
   // The chosen item moved focus into a field (Quote focuses the composer): its caret wins.
-  if (isEditable(document.activeElement)) return;
+  if (isEditable(doc.activeElement)) return;
   if (!ranges.every((r) => r.startContainer.isConnected && r.endContainer.isConnected)) return;
   sel.removeAllRanges();
   for (const r of ranges) sel.addRange(r);
@@ -635,6 +710,8 @@ export function hideContextMenu() {
 export function ContextMenuHost() {
   const menu = useContextMenuStore((s) => s.menu);
   const selection = menu?.selection ?? null;
+  // The document the menu opened in: a detached tool window has a selection of its own.
+  const menuDocument = menu?.document ?? document;
   const owner = menu?.owner ?? null;
   useLayoutEffect(() => {
     if (!owner) return;
@@ -644,29 +721,47 @@ export function ContextMenuHost() {
   // After the rows' layout effects: the first row has taken focus.
   useLayoutEffect(() => {
     if (!selection) return;
-    restoreSelection(selection);
+    restoreSelection(menuDocument, selection);
     // After the popup has given focus back; a click elsewhere selects afresh after this.
-    return () => queueMicrotask(() => restoreSelection(selection));
-  }, [selection]);
+    return () => queueMicrotask(() => restoreSelection(menuDocument, selection));
+  }, [selection, menuDocument]);
+  const press = menu?.press ?? null;
+  useEffect(() => {
+    if (!press) return;
+    const onUp = (e: MouseEvent) => {
+      if (e.button !== 2) return;
+      window.removeEventListener("mouseup", onUp, true);
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) <= DRAG_RELEASE_DISTANCE) return;
+      const target = e.target instanceof Element ? e.target : null;
+      const row = target?.closest<HTMLElement>('[role="menuitem"], [role="menuitemcheckbox"]');
+      if (row) {
+        if (row.getAttribute("aria-disabled") !== "true" && !row.hasAttribute("aria-haspopup")) row.click();
+      } else if (!target?.closest('[role="menu"]')) hideContextMenu();
+    };
+    window.addEventListener("mouseup", onUp, true);
+    return () => window.removeEventListener("mouseup", onUp, true);
+  }, [press]);
   if (!menu) return null;
   return (
-    <Popup
-      key={menu.id}
-      open
-      anchor={menu.centered ? "center" : { x: menu.x, y: menu.y }}
-      placement="bottom-start"
-      offset={2}
-      role="presentation"
-      autoFocus={false}
-      onClose={hideContextMenu}
-      className={styles.popup}
-    >
-      <MenuList
-        items={menu.items}
-        numbers={menu.numbers}
-        onDone={hideContextMenu}
-        aria-label={menu.title ? tx(menu.title) : "Context menu"}
-      />
-    </Popup>
+    <PopupDocument.Provider value={menu.document}>
+      <Popup
+        key={menu.id}
+        open
+        anchor={menu.centered ? "center" : { x: menu.x, y: menu.y }}
+        placement="bottom-start"
+        offset={2}
+        role="presentation"
+        autoFocus={false}
+        onClose={hideContextMenu}
+        className={styles.popup}
+      >
+        <MenuList
+          items={menu.items}
+          numbers={menu.numbers}
+          onDone={hideContextMenu}
+          aria-label={menu.title ? tx(menu.title) : "Context menu"}
+        />
+      </Popup>
+    </PopupDocument.Provider>
   );
 }

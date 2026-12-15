@@ -6,8 +6,9 @@
 import { useState } from "react";
 import { create } from "zustand";
 import type { CapabilityInfo, Consent } from "@/bindings";
-import { tx, txPart } from "@/platform/i18n";
+import { tx, txPart, useI18n, useTx, VerbatimTextContext } from "@/platform/i18n";
 import { Badge, Checkbox, Dialog, T } from "@/ui";
+import { localizePluginText } from "./pluginMarkdown";
 import { setConsentPrompt, type ConsentRequest } from "./store";
 import styles from "./PluginsPage.module.css";
 
@@ -18,16 +19,39 @@ interface Pending {
 
 const usePending = create<{ queue: Pending[] }>(() => ({ queue: [] }));
 
-export const RISK_LABEL: Record<CapabilityInfo["risk"], { label: string; tone: "neutral" | "warning" | "danger" }> = {
+const RISK_LABEL: Record<CapabilityInfo["risk"], { label: string; tone: "neutral" | "warning" | "danger" }> = {
   low: { label: "Low", tone: "neutral" },
   medium: { label: "Medium", tone: "warning" },
   high: { label: "High", tone: "danger" },
 };
 
+export function RiskBadge({ risk }: { risk: CapabilityInfo["risk"] }) {
+  const { tone, label } = RISK_LABEL[risk];
+  return <Badge tone={tone}>{tx(label)}</Badge>;
+}
+
 const RISK_ORDER = { high: 0, medium: 1, low: 2 } as const;
 
 export function sortByRisk(caps: readonly CapabilityInfo[]): CapabilityInfo[] {
   return [...caps].sort((a, b) => RISK_ORDER[a.risk] - RISK_ORDER[b.risk] || a.id.localeCompare(b.id));
+}
+
+/**
+ * The plugin's own words on why it asks (`[capabilities.reasons]`), below the host's description
+ * and marked as the plugin's: it explains, it never replaces what the permission allows.
+ */
+export function CapabilityReason({ cap }: { cap: CapabilityInfo }) {
+  const locale = useI18n((s) => s.locale);
+  const reason = localizePluginText(cap.reason, cap.reasonLocales, locale);
+  if (!reason) return null;
+  return (
+    <p className={styles.capabilityReason}>
+      <span className={styles.capabilityReasonLabel}>
+        <T>The plugin says:</T>
+      </span>{" "}
+      <VerbatimTextContext.Provider value={true}>{reason}</VerbatimTextContext.Provider>
+    </p>
+  );
 }
 
 const JVM_OPTIONS = "; JVM options: ";
@@ -53,6 +77,18 @@ export function capabilityDescription(cap: CapabilityInfo): string {
       "Ask to connect to a host that is not on the list the first time it tries; you allow or refuse each host, and can revoke the allowed ones",
     );
   }
+  if (cap.id.startsWith("net.http:setting:")) {
+    const key = cap.id.slice("net.http:setting:".length);
+    return tx`Connect to the host set in the \`${key}\` setting over unencrypted HTTP (from the machine the project is on)`;
+  }
+  if (cap.id.startsWith("net:setting:")) {
+    const key = cap.id.slice("net:setting:".length);
+    return tx`Connect to the host set in the \`${key}\` setting (from the machine the project is on)`;
+  }
+  if (cap.id.startsWith("net:")) {
+    const host = cap.id.slice(4);
+    return tx`Connect to ${host} (from the machine the project is on)`;
+  }
   if (cap.id.startsWith("net.http:")) {
     const host = cap.id.slice(9);
     return tx`Connect to ${host} over unencrypted HTTP (from the machine the project is on)`;
@@ -60,6 +96,18 @@ export function capabilityDescription(cap: CapabilityInfo): string {
   if (cap.id.startsWith("ipc:")) {
     const path = cap.id.slice(4);
     return tx`Connect to local socket ${path} — equivalent to running arbitrary code on the project machine`;
+  }
+  if (cap.id.startsWith("process:")) {
+    const bin = cap.id.slice(8);
+    return tx`Run ${bin} — equivalent to running arbitrary code on this machine`;
+  }
+  if (cap.id.startsWith("fs.read:")) {
+    const path = cap.id.slice(8);
+    return tx`Read files under ${path}, outside the project`;
+  }
+  if (cap.id.startsWith("fs.write:")) {
+    const path = cap.id.slice(9);
+    return tx`Change files under ${path}, outside the project`;
   }
   if (cap.id.startsWith("lsp:")) {
     const server = cap.id.slice(4);
@@ -73,6 +121,7 @@ function ask(req: ConsentRequest): Promise<Consent | null> {
 }
 
 function ConsentDialog({ pending, onDone }: { pending: Pending; onDone: () => void }) {
+  const tx = useTx();
   const { req } = pending;
   const caps = sortByRisk(req.capabilities);
   const optional = caps.filter((c) => c.optional);
@@ -159,9 +208,10 @@ function ConsentDialog({ pending, onDone }: { pending: Pending; onDone: () => vo
                       </span>
                     )}
                     <span className={styles.mono}>{c.id}</span>
-                    <Badge tone={RISK_LABEL[c.risk].tone}>{RISK_LABEL[c.risk].label}</Badge>
+                    <RiskBadge risk={c.risk} />
                   </div>
                   <p className={styles.capabilityDescription}>{capabilityDescription(c)}</p>
+                  <CapabilityReason cap={c} />
                 </li>
               ))}
             </ul>

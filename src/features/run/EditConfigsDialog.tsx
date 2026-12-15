@@ -1,11 +1,19 @@
 /** Sidebar rows: type groups, their folders (first), then loose configurations; collapsed nodes hide their children. */
 import { useRunTargets } from "@/platform/pluginRunTargets";
-import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import clsx from "clsx";
 import { executeAction } from "@/platform/actions";
 import { call, commands, isTauri, type RunConfig, type RunImportSource } from "@/platform/ipc";
 import { letterOf } from "@/platform/keymap";
-import { Button, Dialog, Icon, IconButton, Input, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
+import { Button, Dialog, Icon, IconButton, Input, SplitGroup, SplitHandle, SplitPanel, T, Toast } from "@/ui";
 import {
   notifications,
   useRunConfigTypes,
@@ -26,10 +34,10 @@ import {
   validateConfig,
   type ConfigErrors,
 } from "./configs";
-import { importConfigs, importLabel } from "./importConfigs";
+import { importConfigs, importLabel, type ImportFeedback } from "./importConfigs";
 import { targetName } from "./remote";
 import { saveEditedConfigs, selectConfig, useRun } from "./store";
-import { blankTemplate, COMPOUND, missingParams, newConfigOfType, templateId, typeFor } from "./types";
+import { blankTemplate, COMPOUND, missingParams, newConfigOfType, templateId, typeFor, typeForConfig } from "./types";
 import { cacheRunTemplates } from "./runTemplates";
 import styles from "./Run.module.css";
 import { tx } from "@/platform/i18n";
@@ -132,12 +140,31 @@ function EditConfigsDialog() {
   // "Modify Run Configuration…": the would-be configuration is saved on OK even when unedited.
   const [dirty, setDirty] = useState(() => useRun.getState().editDirty);
   const [removedDetectedIds, setRemovedDetectedIds] = useState<string[]>([]);
+  const [formErrorsById, setFormErrorsById] = useState<Record<string, ConfigErrors>>({});
+  const setFormErrors = useCallback((id: string, next: ConfigErrors) => {
+    setFormErrorsById((prev) => {
+      const existing = prev[id];
+      const keys = Object.keys(next);
+      if (keys.length === 0) {
+        if (!existing) return prev;
+        const copy = { ...prev };
+        delete copy[id];
+        return copy;
+      }
+      if (existing && Object.keys(existing).length === keys.length && keys.every((k) => existing[k] === next[k])) {
+        return prev;
+      }
+      return { ...prev, [id]: next };
+    });
+  }, []);
   const [saving, setSaving] = useState(false);
   const runTargets = useRunTargets();
   const [adding, setAdding] = useState<{ x: number; y: number } | null>(null);
   const [modifyRequest, setModifyRequest] = useState(0);
+  const [draggingConfigId, setDraggingConfigId] = useState<string | null>(null);
+  const [dropFolderKey, setDropFolderKey] = useState<string | null>(null);
   const addRef = useRef<HTMLButtonElement>(null);
-  const dragged = useRef<string | null>(null);
+  const pointerDrag = useRef<{ id: string; pointerId: number; x: number; y: number; active: boolean } | null>(null);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -157,10 +184,17 @@ function EditConfigsDialog() {
   // "Import from .vscode/launch.json": offered only when the project has the file.
   const [importSources, setImportSources] = useState<RunImportSource[]>([]);
   const [importing, setImporting] = useState(false);
+  const [importFeedback, setImportFeedback] = useState<ImportFeedback | null>(null);
+  const [toastHovered, setToastHovered] = useState(false);
+  useEffect(() => {
+    if (!importFeedback || importFeedback.sticky || toastHovered) return;
+    const timer = setTimeout(() => setImportFeedback(null), 5000);
+    return () => clearTimeout(timer);
+  }, [importFeedback, toastHovered]);
   const runImport = async (source: RunImportSource, from: readonly RunConfig[]) => {
     setImporting(true);
     try {
-      const added = await importConfigs(source, from);
+      const added = await importConfigs(source, from, setImportFeedback);
       if (!added?.length) return;
       setDraft((d) => [...d, ...added]);
       setMode("configs");
@@ -204,14 +238,39 @@ function EditConfigsDialog() {
     const out: Record<string, ConfigErrors> = {};
     for (const c of draft) {
       if (c.detected) continue;
-      const e: ConfigErrors = { ...validateConfig(c, draft), ...missingParams(c) };
-      if (Object.keys(missingParams(c)).length) delete e.command;
+      const type = typeForConfig(c, types);
+      const paramErrs = missingParams(c, type);
+      const formErrs = formErrorsById[c.id] ?? {};
+      const e: ConfigErrors = { ...validateConfig(c, draft), ...paramErrs, ...formErrs };
+      if (Object.keys(paramErrs).length || Object.keys(formErrs).length) delete e.command;
       if (hasErrors(e)) out[c.id] = e;
     }
     return out;
-  }, [draft]);
-  const invalid = Object.keys(errorsById).length > 0;
+  }, [draft, formErrorsById, types]);
+  // Only configurations added or changed here keep the dialog from saving: one that was already
+  // invalid when it opened (an older temporary, a project file) doesn't block the others.
+  // What the form on screen reports about itself (a plugin's `setErrors`) blocks too.
+  const [opened] = useState(() => new Map(initialConfigs.map((c) => [c.id, JSON.stringify(c)])));
+  const [savedUnedited] = useState(() => (useRun.getState().editDirty ? target : null));
+  const shownId = mode === "configs" && selection?.type === "config" ? selection.id : null;
+  const blocking = useMemo(
+    () =>
+      draft
+        .filter(
+          (c) =>
+            errorsById[c.id] &&
+            (c.id === savedUnedited ||
+              (c.id === shownId && formErrorsById[c.id]) ||
+              opened.get(c.id) !== JSON.stringify(c)),
+        )
+        .map((c) => c.id),
+    [draft, errorsById, formErrorsById, opened, savedUnedited, shownId],
+  );
+  const invalid = blocking.length > 0;
   const errors = (current && errorsById[current.id]) ?? {};
+  const cannotLaunch = invalid || (!!current && !!errorsById[current.id]);
+  const currentType = current ? typeForConfig(current, types) : undefined;
+  const currentTemplateType = currentTemplate ? typeFor(currentTemplate.kind) : undefined;
 
   const replace = (next: RunConfig) => {
     setDraft((d) => upsertConfig(d, next));
@@ -260,6 +319,7 @@ function EditConfigsDialog() {
     const index = draft.findIndex((c) => c.id === current.id);
     const next = removeConfig(draft, current.id);
     setDraft(next);
+    setFormErrors(current.id, {});
     const neighbour = next[Math.min(index, next.length - 1)];
     setSelection(neighbour ? { type: "config", id: neighbour.id } : null);
     setDirty(true);
@@ -300,7 +360,7 @@ function EditConfigsDialog() {
 
   const save = async (andClose: boolean): Promise<boolean> => {
     if (invalid) {
-      const firstBad = Object.keys(errorsById)[0];
+      const firstBad = blocking[0];
       if (firstBad) {
         setMode("configs");
         setSelection({ type: "config", id: firstBad });
@@ -350,13 +410,43 @@ function EditConfigsDialog() {
       return next;
     });
 
-  const onDrop = (e: DragEvent, kind: string, folder: string | null) => {
-    const id = dragged.current;
-    dragged.current = null;
-    const c = draft.find((x) => x.id === id);
-    if (!c || c.kind !== kind) return;
+  const startPointerDrag = (e: ReactPointerEvent<HTMLButtonElement>, id: string) => {
+    if (e.button !== 0) return;
+    pointerDrag.current = { id, pointerId: e.pointerId, x: e.clientX, y: e.clientY, active: false };
+  };
+  const movePointerDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = pointerDrag.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (!drag.active) {
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 5) return;
+      drag.active = true;
+      setDraggingConfigId(drag.id);
+    }
+    const target = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-run-config-drop]") : null;
+    const config = draft.find((x) => x.id === drag.id);
+    const kind = target?.dataset.runConfigKind;
+    const folder = target?.dataset.runConfigFolder;
+    setDropFolderKey(
+      config && target?.dataset.runConfigDrop === "folder" && kind === config.kind && folder
+        ? `f:${kind}:${folder}`
+        : null,
+    );
     e.preventDefault();
-    replace({ ...c, folder });
+  };
+  const finishPointerDrag = (e: ReactPointerEvent<HTMLDivElement>, canceled = false) => {
+    const drag = pointerDrag.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    pointerDrag.current = null;
+    setDraggingConfigId(null);
+    setDropFolderKey(null);
+    if (!drag.active || canceled) return;
+
+    const target = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-run-config-drop]") : null;
+    const config = draft.find((x) => x.id === drag.id);
+    const kind = target?.dataset.runConfigKind;
+    if (config && target && (!kind || kind === config.kind)) {
+      replace({ ...config, folder: target.dataset.runConfigFolder ?? null });
+    }
   };
 
   // IDEA: ⌘N / Alt+Insert adds a configuration, ⌥M opens "Modify options".
@@ -391,14 +481,14 @@ function EditConfigsDialog() {
         <span className={styles.footerRun}>
           <Button
             icon="run"
-            disabled={!current || saving || invalid || mode !== "configs"}
+            disabled={!current || saving || cannotLaunch || mode !== "configs"}
             onClick={() => void launch(false)}
           >
             <T>Run</T>
           </Button>
           <Button
             icon="debug"
-            disabled={!current || saving || invalid || mode !== "configs"}
+            disabled={!current || saving || cannotLaunch || mode !== "configs"}
             onClick={() => void launch(true)}
           >
             <T>Debug</T>
@@ -493,6 +583,10 @@ function EditConfigsDialog() {
                   role="tree"
                   tabIndex={0}
                   aria-label={tx("Run configurations")}
+                  data-run-config-drop="root"
+                  onPointerMove={movePointerDrag}
+                  onPointerUp={finishPointerDrag}
+                  onPointerCancel={(e) => finishPointerDrag(e, true)}
                   onKeyDown={(e) => {
                     if (e.key === "Delete" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && canRemove) {
                       e.preventDefault();
@@ -513,8 +607,7 @@ function EditConfigsDialog() {
                           style={{ paddingLeft: 6 }}
                           title={tx(r.label)}
                           onClick={() => toggle(r.key)}
-                          onDragOver={(e) => e.preventDefault()}
-                          onDrop={(e) => onDrop(e, r.kind, null)}
+                          data-run-config-drop="root"
                         >
                           <Icon name={collapsed.has(r.key) ? "chevron-right" : "chevron-down"} size={12} />
                           <Icon name={r.icon} size={13} className={styles.chooserIcon} />
@@ -533,15 +626,33 @@ function EditConfigsDialog() {
                           role="treeitem"
                           aria-selected={sel}
                           aria-expanded={!collapsed.has(r.key)}
-                          className={clsx(styles.editItem, sel && styles.editItemSelected)}
+                          className={clsx(
+                            styles.editItem,
+                            sel && styles.editItemSelected,
+                            dropFolderKey === r.key && styles.editItemDropTarget,
+                          )}
                           style={{ paddingLeft: 22 }}
                           title={r.name}
-                          onClick={() => setSelection({ type: "folder", kind: r.kind, name: r.name })}
-                          onDoubleClick={() => toggle(r.key)}
-                          onDragOver={(e) => e.preventDefault()}
-                          onDrop={(e) => onDrop(e, r.kind, r.name)}
+                          data-run-config-drop="folder"
+                          data-run-config-kind={r.kind}
+                          data-run-config-folder={r.name}
+                          onClick={(e) => {
+                            if (e.detail === 0) {
+                              setSelection({ type: "folder", kind: r.kind, name: r.name });
+                              return;
+                            }
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            if (e.clientX <= rect.left + 34) toggle(r.key);
+                            else setSelection({ type: "folder", kind: r.kind, name: r.name });
+                          }}
+                          onDoubleClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            if (e.clientX > rect.left + 34) toggle(r.key);
+                          }}
                         >
-                          <Icon name={collapsed.has(r.key) ? "chevron-right" : "chevron-down"} size={12} />
+                          <span className={styles.editDisclosure} aria-hidden="true">
+                            <Icon name={collapsed.has(r.key) ? "chevron-right" : "chevron-down"} size={12} />
+                          </span>
                           <Icon name="folder" size={13} className={styles.chooserIcon} />
                           <span className={styles.chooserName}>{r.name}</span>
                         </button>
@@ -563,17 +674,18 @@ function EditConfigsDialog() {
                         type="button"
                         role="treeitem"
                         aria-selected={current?.id === c.id}
-                        className={clsx(styles.editItem, current?.id === c.id && styles.editItemSelected)}
+                        className={clsx(
+                          styles.editItem,
+                          current?.id === c.id && styles.editItemSelected,
+                          draggingConfigId === c.id && styles.editItemDragging,
+                        )}
                         style={{ paddingLeft: r.depth === 2 ? 50 : 34 }}
                         onClick={() => setSelection({ type: "config", id: c.id })}
                         title={[name + (target ? ` @ ${target}` : "") + (scope ? ` (${scope})` : ""), commandLine(c)]
                           .filter(Boolean)
                           .join("\n")}
-                        draggable
-                        onDragStart={(e) => {
-                          dragged.current = c.id;
-                          e.dataTransfer.effectAllowed = "move";
-                        }}
+                        draggable={false}
+                        onPointerDown={(e) => startPointerDrag(e, c.id)}
                       >
                         <span className={styles.tomcatTreeIconWrap}>
                           <Icon
@@ -647,7 +759,7 @@ function EditConfigsDialog() {
                         onClick={() => setSelection({ type: "template", kind: t.id })}
                       >
                         <Icon name={t.icon} size={13} className={styles.chooserIcon} />
-                        <span className={styles.chooserName}>{t.label}</span>
+                        <span className={styles.chooserName}>{tx(t.label)}</span>
                       </button>
                     );
                   })}
@@ -670,7 +782,9 @@ function EditConfigsDialog() {
             <div
               className={clsx(
                 styles.editForm,
-                mode === "configs" && current?.kind === "tomcat" && styles.editFormTomcat,
+                ((mode === "configs" && (current?.kind === "tomcat" || currentType?.customFormLayout === "full")) ||
+                  (mode === "templates" && currentTemplateType?.customFormLayout === "full")) &&
+                  styles.editFormTomcat,
               )}
             >
               {mode === "templates" ? (
@@ -683,7 +797,7 @@ function EditConfigsDialog() {
                       key={`template:${currentTemplate.kind}`}
                       config={currentTemplate}
                       all={draft}
-                      type={typeFor(currentTemplate.kind)}
+                      type={currentTemplateType}
                       errors={{}}
                       template
                       modifyRequest={modifyRequest}
@@ -700,10 +814,11 @@ function EditConfigsDialog() {
                   key={current.id}
                   config={current}
                   all={draft}
-                  type={typeFor(current.kind)}
+                  type={currentType}
                   errors={errors}
                   modifyRequest={modifyRequest}
                   onChange={replace}
+                  onFormErrors={(errs) => setFormErrors(current.id, errs)}
                 />
               ) : selection?.type === "folder" ? (
                 <FolderName
@@ -722,6 +837,20 @@ function EditConfigsDialog() {
             </div>
           </SplitPanel>
         </SplitGroup>
+        {importFeedback && (
+          <div
+            className={styles.editFloatingToast}
+            onPointerEnter={() => setToastHovered(true)}
+            onPointerLeave={() => setToastHovered(false)}
+          >
+            <Toast
+              level={importFeedback.toastLevel}
+              title={importFeedback.title}
+              body={importFeedback.body}
+              onClose={() => setImportFeedback(null)}
+            />
+          </div>
+        )}
       </div>
       {adding && <AddConfigPopup anchor={adding} onPick={add} onClose={() => setAdding(null)} />}
     </Dialog>

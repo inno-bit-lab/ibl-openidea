@@ -36,9 +36,9 @@ import {
   type MenuItem,
   T,
 } from "@/ui";
-import { RISK_LABEL, sortByRisk, capabilityDescription } from "./consent";
+import { CapabilityReason, RiskBadge, sortByRisk, capabilityDescription } from "./consent";
 import { pluginIconName } from "./pluginIcon";
-import { formatDownloads, groupMarket, isExample, monogram, suggestedFor, suggestionPaths } from "./market";
+import { formatDownloads, groupMarket, monogram, suggestedFor, suggestionPaths } from "./market";
 import { projectHas } from "./workspaceContains";
 import { localizeContributions, usePluginCatalogs, usePluginT } from "./pluginText";
 import { itemsOf, uiPoint } from "./projection";
@@ -63,6 +63,7 @@ import {
   uninstallPlugin,
   updateAllPlugins,
   usePlugins,
+  PERMISSIONS_FOCUS,
 } from "./store";
 import { useProject } from "@/platform/project";
 import { openExternalUrl } from "@/platform/openUrl";
@@ -73,7 +74,8 @@ import { createPortal } from "react-dom";
 import styles from "./PluginsPage.module.css";
 import { pluginsBackend } from "./backend";
 import { confirm } from "@/workbench/messages";
-import { tx } from "@/platform/i18n";
+import { tx, useI18n, useTx } from "@/platform/i18n";
+import { PluginMarkdown, localizePluginText } from "./pluginMarkdown";
 
 const STATUS: Record<
   PluginStatus,
@@ -111,7 +113,10 @@ const POINT_TITLES: Record<string, string> = {
   locales: "Translations",
 };
 
-const pointTitle = (point: string) => uiPoint(point)?.title ?? POINT_TITLES[point] ?? point;
+function pointTitle(point: string) {
+  const title = uiPoint(point)?.title ?? POINT_TITLES[point];
+  return title ? tx(title) : point;
+}
 
 export const NO_REPOSITORY = "There is no online plugin repository";
 
@@ -124,14 +129,26 @@ export function filterPlugins(plugins: readonly PluginInfo[], query: string): Pl
   const q = query.trim().toLowerCase();
   if (!q) return [...plugins];
   return plugins.filter((p) =>
-    matches([p.name, p.id, p.description, ...p.authors, ...p.contributions.map((c) => c.label)], q),
+    matches(
+      [
+        p.name,
+        p.id,
+        p.description,
+        ...Object.values(p.descriptionLocales ?? {}),
+        ...p.authors,
+        ...p.contributions.map((c) => c.label),
+      ],
+      q,
+    ),
   );
 }
 
 export function filterCatalog(catalog: readonly CatalogPlugin[], query: string): CatalogPlugin[] {
   const q = query.trim().toLowerCase();
   if (!q) return [...catalog];
-  return catalog.filter((p) => matches([p.name, p.id, p.description, ...p.authors], q));
+  return catalog.filter((p) =>
+    matches([p.name, p.id, p.description, ...Object.values(p.descriptionLocales ?? {}), ...p.authors], q),
+  );
 }
 
 /** What the Available tab offers for a catalog package given what is installed. */
@@ -194,16 +211,6 @@ function PluginIcon({
   );
 }
 
-function ExampleTag() {
-  return (
-    <span className={styles.exampleTag} title={exampleNote()}>
-      <T>Example</T>
-    </span>
-  );
-}
-
-const exampleNote = () => tx("Shows how to use the plugin API; not maintained as a product.");
-
 function ListHeader({
   title,
   count,
@@ -261,7 +268,6 @@ function InstalledRow({ plugin, selected, onSelect }: { plugin: PluginInfo; sele
         <span className={styles.rowText}>
           <span className={styles.rowTitle}>
             <span className={styles.rowName}>{plugin.name}</span>
-            {plugin.source === "installed" && isExample(plugin) && <ExampleTag />}
           </span>
           <span className={styles.rowMeta}>
             <span className={styles.rowVendor}>{vendorOf(plugin.authors) || plugin.id}</span>
@@ -293,6 +299,10 @@ function InstalledRow({ plugin, selected, onSelect }: { plugin: PluginInfo; sele
   );
 }
 
+function installActionLabel(name: string, update: boolean) {
+  return update ? tx`Update ${name}` : tx`Install ${name}`;
+}
+
 function CatalogButton({ entry, compact }: { entry: CatalogPlugin; compact?: boolean }) {
   const plugins = usePlugins((s) => s.plugins);
   const installing = usePlugins((s) => s.installing);
@@ -307,7 +317,7 @@ function CatalogButton({ entry, compact }: { entry: CatalogPlugin; compact?: boo
       variant={compact ? "secondary" : "primary"}
       disabled={installing || !!entry.problem}
       title={entry.problem ?? undefined}
-      aria-label={`${label} ${entry.name}`}
+      aria-label={installActionLabel(entry.name, state === "update")}
       onClick={(e) => {
         e.stopPropagation();
         void installFromDisk(entry.path);
@@ -341,9 +351,9 @@ function CatalogRow({ entry, selected, onSelect }: { entry: CatalogPlugin; selec
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, anchor, children }: { title: string; anchor?: string; children: ReactNode }) {
   return (
-    <section className={styles.section} aria-label={title}>
+    <section className={styles.section} aria-label={title} data-anchor={anchor}>
       <h3 className={styles.sectionTitle}>{title}</h3>
       {children}
     </section>
@@ -355,7 +365,7 @@ function Relations({ plugin }: { plugin: PluginInfo }) {
   return (
     <>
       {plugin.depends.length > 0 && (
-        <Section title="Requires">
+        <Section title={tx("Requires")}>
           <ul className={styles.items} aria-label={tx("Required plugins")}>
             {plugin.depends.map((dep) => (
               <li key={dep.id} className={styles.item}>
@@ -364,14 +374,14 @@ function Relations({ plugin }: { plugin: PluginInfo }) {
                   {dep.version ? ` ${dep.version}` : ""}
                   {dep.optional ? ` ${tx("(optional)")}` : ""}
                 </span>
-                <Badge tone={DEPENDENCY_STATE[dep.state].tone}>{DEPENDENCY_STATE[dep.state].label}</Badge>
+                <Badge tone={DEPENDENCY_STATE[dep.state].tone}>{tx(DEPENDENCY_STATE[dep.state].label)}</Badge>
               </li>
             ))}
           </ul>
         </Section>
       )}
       {plugin.dependents.length > 0 && (
-        <Section title="Required by">
+        <Section title={tx("Required by")}>
           <ul className={styles.items} aria-label={tx("Plugins that require this one")}>
             {plugin.dependents.map((dependent) => (
               <li key={dependent.id} className={styles.item}>
@@ -383,7 +393,7 @@ function Relations({ plugin }: { plugin: PluginInfo }) {
         </Section>
       )}
       {plugin.extensionPoints.length > 0 && (
-        <Section title="Extension points">
+        <Section title={tx("Extension points")}>
           <ul className={styles.items} aria-label={tx("Extension points this plugin offers")}>
             {plugin.extensionPoints.map((point) => (
               <li key={point.id} className={styles.item}>
@@ -441,8 +451,8 @@ function DetailTabs({ notes, overview }: { notes: string | null; overview: React
       />
       {tab === "overview" ? (
         overview
-      ) : notes ? (
-        <pre className={styles.notes}>{notes.trim()}</pre>
+      ) : notes?.trim() ? (
+        <PluginMarkdown text={notes} className={styles.notes} />
       ) : (
         <p className={styles.muted}>
           <T>This version has no release notes.</T>
@@ -488,9 +498,10 @@ function CapabilityRow({ cap, children, program }: { cap: CapabilityInfo; childr
       <div className={styles.capabilityHeader}>
         {children}
         <span className={styles.mono}>{cap.id}</span>
-        <Badge tone={RISK_LABEL[cap.risk].tone}>{RISK_LABEL[cap.risk].label}</Badge>
+        <RiskBadge risk={cap.risk} />
       </div>
       <p className={styles.capabilityDescription}>{capabilityDescription(cap)}</p>
+      <CapabilityReason cap={cap} />
       {program}
     </li>
   );
@@ -631,7 +642,7 @@ function NetSettingRow({
     <li className={styles.capabilityItem}>
       <div className={styles.capabilityHeader}>
         <span className={styles.mono}>{label}</span>
-        <Badge tone={RISK_LABEL.medium.tone}>{RISK_LABEL.medium.label}</Badge>
+        <RiskBadge risk="medium" />
       </div>
       {pending ? (
         <>
@@ -712,7 +723,7 @@ function NetHostRow({ plugin, host, disabled }: { plugin: PluginInfo; host: stri
     <li className={styles.capabilityItem}>
       <div className={styles.capabilityHeader}>
         <span className={styles.mono}>{`net:${host}`}</span>
-        <Badge tone={RISK_LABEL.medium.tone}>{RISK_LABEL.medium.label}</Badge>
+        <RiskBadge risk="medium" />
       </div>
       <p className={styles.capabilityDescription}>
         {tx("Allowed when the plugin asked at first use. Remove it to be asked again.")}
@@ -775,14 +786,20 @@ function authorContacts(entries: readonly string[]) {
 }
 
 function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
+  const locale = useI18n((s) => s.locale);
+  const t = usePluginT(plugin.id);
   const busy = usePlugins((s) => !!s.busy[plugin.id]);
-  const installing = usePlugins((s) => s.installing);
   const update = useMarketUpdate(plugin);
+  const updating = usePlugins((s) => !!update && !!s.downloading[update.id]);
   const homepage = useHomepage(plugin);
   const status = STATUS[plugin.status];
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const { authors, emails } = authorContacts(plugin.authors);
   const author = vendorOf(authors) || plugin.publisher;
+  const description =
+    localizePluginText(null, plugin.descriptionLocales, locale) ?? (plugin.description ? t(plugin.description) : null);
+  const notes =
+    localizePluginText(null, plugin.changeNotesLocales, locale) ?? (plugin.changeNotes ? t(plugin.changeNotes) : null);
   const toggle = (
     <Button
       variant={plugin.enabled ? "secondary" : "primary"}
@@ -800,7 +817,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
           {plugin.error}
         </div>
       )}
-      {plugin.description && <p className={styles.description}>{plugin.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
 
       <dl className={styles.facts}>
         <dt>
@@ -864,7 +881,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
 
       <Relations plugin={plugin} />
 
-      <Section title="Permissions">
+      <Section title={tx("Permissions")} anchor="permissions">
         <CapabilityList plugin={plugin} busy={busy} />
       </Section>
 
@@ -873,7 +890,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
       ))}
 
       {plugin.hasCode && plugin.stats.activations > 0 && (
-        <Section title="Statistics">
+        <Section title={tx("Statistics")}>
           <div className={styles.muted}>
             {tx`Activated ${plugin.stats.activations}× (last in ${(plugin.stats.activationMs ?? 0).toFixed(1)} ms), ${plugin.stats.calls} calls, ${plugin.stats.errors} errors, slowest ${(plugin.stats.maxCallMs ?? 0).toFixed(1)} ms`}
           </div>
@@ -886,7 +903,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
   );
 
   return (
-    <div className={styles.details} aria-label={`${plugin.name} details`}>
+    <div className={styles.details} aria-label={tx`${plugin.name} details`}>
       <header className={styles.header}>
         <div className={clsx(styles.detailHeader, styles.installedHeader)}>
           <div className={styles.detailIdentity}>
@@ -906,13 +923,12 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
                 )}
               </div>
               <div className={styles.titleLine}>
-                <Badge tone={status.tone}>{status.label}</Badge>
+                <Badge tone={status.tone}>{tx(status.label)}</Badge>
                 {plugin.source !== "installed" && (
                   <Badge tone="warning">
                     {plugin.source === "linked" ? tx("Linked plugin") : tx("Project plugin")}
                   </Badge>
                 )}
-                {plugin.source === "installed" && isExample(plugin) && <ExampleTag />}
               </div>
             </div>
           </div>
@@ -949,7 +965,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
         {(update || plugin.previousVersion || busy) && (
           <div className={styles.installedActions}>
             {update && (
-              <Button variant="primary" disabled={busy || installing} onClick={() => void installFromMarket(update.id)}>
+              <Button variant="primary" disabled={busy || updating} onClick={() => void installFromMarket(update.id)}>
                 {tx`Update to ${update.version}`}
               </Button>
             )}
@@ -958,16 +974,19 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
                 {tx`Roll Back to ${plugin.previousVersion}`}
               </Button>
             )}
-            {busy && <Spinner size={14} label="Working" />}
+            {busy && <Spinner size={14} label={tx("Working")} />}
           </div>
         )}
       </header>
-      <DetailTabs notes={plugin.changeNotes} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
 
 function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
+  const locale = useI18n((s) => s.locale);
+  const description = localizePluginText(entry.description, entry.descriptionLocales, locale);
+  const notes = localizePluginText(entry.changeNotes, entry.changeNotesLocales, locale);
   const contributes = entry.contributions.map((c) => `${pointTitle(c.point)}: ${c.count}`);
   const overview = (
     <>
@@ -976,7 +995,7 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
           {entry.problem}
         </div>
       )}
-      {entry.description && <p className={styles.description}>{entry.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
       <dl className={styles.facts}>
         <dt>
           <T>ID:</T>
@@ -1010,7 +1029,7 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
         )}
       </dl>
       {entry.capabilities.length > 0 && (
-        <Section title="Permissions">
+        <Section title={tx("Permissions")}>
           <ul className={styles.items}>
             {sortByRisk(entry.capabilities).map((c) => (
               <CapabilityRow key={c.id} cap={c} />
@@ -1021,7 +1040,7 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
     </>
   );
   return (
-    <div className={styles.details} aria-label={`${entry.name} details`}>
+    <div className={styles.details} aria-label={tx`${entry.name} details`}>
       <header className={styles.header}>
         <h2 className={styles.title}>{entry.name}</h2>
         {entry.authors.length > 0 && <div className={styles.authors}>{vendorOf(entry.authors)}</div>}
@@ -1030,7 +1049,7 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
           <span className={styles.version}>{entry.version}</span>
         </div>
       </header>
-      <DetailTabs notes={entry.changeNotes} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
@@ -1205,7 +1224,7 @@ function MarketAction({
   selected?: boolean;
   onInstalled?: (id: string) => void;
 }) {
-  const installing = usePlugins((s) => s.installing);
+  const downloading = usePlugins((s) => !!s.downloading[entry.id]);
   const update = isUpdate(entry);
   if (!entry.compatible) {
     return compact ? <Badge tone="warning">{tx("Incompatible")}</Badge> : null;
@@ -1219,8 +1238,8 @@ function MarketAction({
       size={compact ? "small" : "normal"}
       variant={update || !compact || selected ? "primary" : "secondary"}
       className={selected && !update ? styles.selectedInstall : undefined}
-      disabled={installing}
-      aria-label={compact ? `${update ? tx("Update") : tx("Install")} ${entry.name}` : undefined}
+      disabled={downloading}
+      aria-label={compact ? installActionLabel(entry.name, update) : undefined}
       onClick={(e) => {
         e.stopPropagation();
         void installFromMarket(entry.id).then((id) => id && onInstalled?.(id));
@@ -1232,7 +1251,6 @@ function MarketAction({
 }
 
 function MarketRow({ entry, selected, onSelect }: { entry: MarketPlugin; selected: boolean; onSelect: () => void }) {
-  const example = isExample(entry);
   return (
     <li className={clsx(styles.row, selected && styles.rowSelected)}>
       <button
@@ -1246,19 +1264,16 @@ function MarketRow({ entry, selected, onSelect }: { entry: MarketPlugin; selecte
         <span className={styles.rowText}>
           <span className={styles.rowTitle}>
             <span className={styles.rowName}>{entry.name}</span>
-            {example && <ExampleTag />}
           </span>
-          {(entry.downloads != null || !example) && (
-            <span className={styles.rowMeta}>
-              {entry.downloads != null && (
-                <span className={styles.downloads} title={tx`${entry.downloads} downloads`}>
-                  <Icon name="download" size={12} />
-                  {formatDownloads(entry.downloads)}
-                </span>
-              )}
-              {!example && <span className={styles.rowVendor}>{publisherOf(entry)}</span>}
-            </span>
-          )}
+          <span className={styles.rowMeta}>
+            {entry.downloads != null && (
+              <span className={styles.downloads} title={tx`${entry.downloads} downloads`}>
+                <Icon name="download" size={12} />
+                {formatDownloads(entry.downloads)}
+              </span>
+            )}
+            <span className={styles.rowVendor}>{publisherOf(entry)}</span>
+          </span>
         </span>
       </button>
       <MarketAction entry={entry} compact selected={selected} />
@@ -1271,7 +1286,6 @@ function MarketGroup({
   entries,
   selectedId,
   onSelect,
-  note,
   idPrefix,
   collapsed,
   onToggle,
@@ -1280,7 +1294,6 @@ function MarketGroup({
   entries: readonly MarketPlugin[];
   selectedId: string | undefined;
   onSelect: (id: string) => void;
-  note?: string;
   idPrefix: string;
   collapsed: boolean;
   onToggle: () => void;
@@ -1289,7 +1302,6 @@ function MarketGroup({
   return (
     <>
       <ListHeader title={title} count={entries.length} collapsed={collapsed} onToggle={onToggle} />
-      {!collapsed && note && <li className={styles.groupNote}>{note}</li>}
       {!collapsed &&
         entries.map((m) => (
           <MarketRow
@@ -1312,11 +1324,13 @@ function MarketDetails({
   suggestedBy: string | undefined;
   onInstalled: (id: string) => void;
 }) {
-  const example = isExample(entry);
+  const locale = useI18n((s) => s.locale);
+  const description = localizePluginText(entry.description, entry.descriptionLocales, locale);
+  const notes = localizePluginText(entry.notes, entry.notesLocales, locale);
   const { authors, emails } = authorContacts(entry.authors ?? []);
   const overview = (
     <>
-      {entry.description && <p className={styles.description}>{entry.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
       <dl className={styles.facts}>
         <dt>
           <T>ID:</T>
@@ -1352,7 +1366,7 @@ function MarketDetails({
         )}
       </dl>
       {(entry.capabilities?.length ?? 0) > 0 && (
-        <Section title="Permissions">
+        <Section title={tx("Permissions")}>
           <ul className={styles.items}>
             {(entry.capabilities ?? []).map((c) => (
               <li key={c} className={clsx(styles.item, styles.mono)}>
@@ -1365,7 +1379,7 @@ function MarketDetails({
     </>
   );
   return (
-    <div className={styles.details} aria-label={`${entry.name} details`}>
+    <div className={styles.details} aria-label={tx`${entry.name} details`}>
       <header className={styles.detailHeader}>
         <div className={styles.detailIdentity}>
           <PluginIcon id={entry.id} icon={entry.icon} name={entry.name} detail />
@@ -1391,7 +1405,6 @@ function MarketDetails({
               {categoriesOf(entry).map((category) => (
                 <Badge key={category}>{categoryLabel(category)}</Badge>
               ))}
-              {example && <ExampleTag />}
             </div>
           </div>
         </div>
@@ -1403,23 +1416,13 @@ function MarketDetails({
           <span>{tx`Needs plugin API ${entry.engine}. Update OpenIDEA to install it.`}</span>
         </p>
       )}
-      {example && (
-        <p className={clsx(styles.notice, styles.detailsNotice)} role="note">
-          <Icon name="info" size={14} />
-          <span>
-            {tx(
-              "This plugin shows how to use the plugin API and is not maintained as a product. Build on it in your own repository.",
-            )}
-          </span>
-        </p>
-      )}
       {suggestedBy && (
         <p className={clsx(styles.notice, styles.suggestNotice, styles.detailsNotice)} role="note">
           <Icon name="info" size={14} />
           <span>{tx`Suggested because this project has ${suggestedBy}.`}</span>
         </p>
       )}
-      <DetailTabs notes={entry.notes ?? null} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
@@ -1450,8 +1453,10 @@ function useSuggestions(market: readonly MarketPlugin[] | null): Map<string, str
  * `initialTab` picks the one shown first (the marketplace by default).
  */
 export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab } = {}) {
+  const tx = useTx();
   const { plugins, loaded, loading, error, installing, catalog, catalogError, market, marketUrl, marketError } =
     usePlugins();
+  const downloading = usePlugins((s) => Object.keys(s.downloading).length > 0);
   const [tab, setTab] = useState<Tab>(initialTab);
   const [collapsed, toggleGroup] = useCollapsed();
   const [query, setQuery] = useState("");
@@ -1501,13 +1506,32 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
     () => groupMarket(marketShown, query, browsing, suggestions),
     [marketShown, query, browsing, suggestions],
   );
-  const marketOrder = [...groups.suggested, ...groups.featured, ...groups.community, ...groups.examples];
+  const marketOrder = [...groups.suggested, ...groups.featured, ...groups.community];
 
   const shown = useMemo(() => filterPlugins(plugins, query), [plugins, query]);
   const downloaded = shown.filter((p) => p.source === "installed");
   const dev = shown.filter((p) => p.source === "dev");
   const linked = shown.filter((p) => p.source === "linked");
   const selected = shown.find((p) => p.id === selectedId) ?? shown[0] ?? null;
+
+  // `settings.open-permissions`: select the plugin, then bring its Permissions into view.
+  const [revealPermissionsOf, setRevealPermissionsOf] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus?.startsWith(PERMISSIONS_FOCUS)) return;
+    const id = focus.slice(PERMISSIONS_FOCUS.length);
+    consume();
+    setTab("installed");
+    setQuery("");
+    setSelectedId(id);
+    setRevealPermissionsOf(id);
+  }, [focus, consume]);
+  useEffect(() => {
+    if (!revealPermissionsOf || selected?.id !== revealPermissionsOf) return;
+    const section = pageRef.current?.querySelector('[data-anchor="permissions"]');
+    if (!section) return;
+    section.scrollIntoView({ block: "start" });
+    setRevealPermissionsOf(null);
+  }, [revealPermissionsOf, selected?.id]);
 
   // Local packages have no categories: shown only without a category filter.
   const catalogShown = useMemo(
@@ -1580,7 +1604,9 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
           },
         ]}
       />
-      {(loading || installing) && <Spinner size={14} label={installing ? "Installing plugin" : "Loading plugins"} />}
+      {(loading || installing || downloading) && (
+        <Spinner size={14} label={installing || downloading ? tx("Installing plugin") : tx("Loading plugins")} />
+      )}
       <IconButton icon="settings" title="Manage Plugins" aria-haspopup="menu" onClick={openGear} />
     </div>
   );
@@ -1616,9 +1642,9 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
           </div>
           {tab === "installed" ? (
             <ul className={styles.list} aria-label={tx("Installed plugins")}>
-              {installedGroup("installed", "Installed", downloaded)}
-              {installedGroup("linked", "Linked for development", linked)}
-              {installedGroup("dev", "Project (.openidea/plugins)", dev)}
+              {installedGroup("installed", tx("Installed"), downloaded)}
+              {installedGroup("linked", tx("Linked for development"), linked)}
+              {installedGroup("dev", tx("Project (.openidea/plugins)"), dev)}
               {loaded && shown.length === 0 && (
                 <li className={styles.listEmpty}>
                   {plugins.length === 0 ? tx("No plugins installed.") : tx("No plugins match.")}
@@ -1655,19 +1681,9 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
                 selectedId={selectedMarket?.id}
                 onSelect={selectMarket}
               />
-              <MarketGroup
-                idPrefix="examples"
-                collapsed={collapsed.has("examples")}
-                onToggle={() => toggleGroup("examples")}
-                title={tx("Examples")}
-                note={exampleNote()}
-                entries={groups.examples}
-                selectedId={selectedMarket?.id}
-                onSelect={selectMarket}
-              />
               {catalogShown.length > 0 && (
                 <ListHeader
-                  title="Local"
+                  title={tx("Local")}
                   count={catalogShown.length}
                   collapsed={collapsed.has("local")}
                   onToggle={() => toggleGroup("local")}

@@ -52,6 +52,67 @@ fn auth_required_matches_authentication_words_and_sign_in_phrases() {
     }
 }
 
+#[test]
+fn service_warming_up_matches_opencode_startup_races_only() {
+    for (code, message, data, expected) in [
+        (
+            codes::INTERNAL_ERROR,
+            "Internal error: Internal service failure",
+            Some(json!({"errorName": "ServiceUnavailableError"})),
+            true,
+        ),
+        (
+            codes::INTERNAL_ERROR,
+            "Internal error: OpenCode server is unavailable",
+            Some(json!({"errorName": "ServerUnavailable"})),
+            true,
+        ),
+        (codes::INTERNAL_ERROR, "Location plugins did not finish activating", None, true),
+        (
+            codes::INTERNAL_ERROR,
+            "Internal error: Internal service failure",
+            Some(json!({"errorName": "SQLiteError"})),
+            false,
+        ),
+        (codes::INTERNAL_ERROR, "Internal error: Internal service failure", None, false),
+        (codes::INTERNAL_ERROR, "boom", None, false),
+        (AUTH_REQUIRED, "Authentication required", None, false),
+    ] {
+        assert_eq!(
+            service_warming_up(&RpcError::Server { code, message: message.into(), data: data.clone() }),
+            expected,
+            "code={code}, message={message:?}, data={data:?}"
+        );
+    }
+}
+
+#[test]
+fn session_gone_matches_missing_session_ids_in_message_and_data_details() {
+    for (code, message, data, expected) in [
+        (codes::INVALID_PARAMS, "Unknown session: s1", None, true),
+        (codes::INTERNAL_ERROR, "session not found: s1", None, true),
+        (codes::INTERNAL_ERROR, "Session is not resumable", None, true),
+        // OMP reports a generic message and names the missing session in `data.details`.
+        (codes::INTERNAL_ERROR, "Internal error", Some(json!({ "details": "ACP session not found: s1" })), true),
+        (codes::INVALID_PARAMS, "Invalid params", Some(json!({ "details": "Unknown session s1" })), true),
+        (codes::INTERNAL_ERROR, "Internal error", Some(json!("ACP session not found: s1")), true),
+        (-32002, "Resource not found", Some(json!({ "sessionId": "s1" })), true),
+        (-32002, "Resource not found", None, true),
+        (-32002, "MCP resource not found", None, false),
+        (codes::INTERNAL_ERROR, "Resource not found", None, false),
+        (codes::INTERNAL_ERROR, "Internal error", Some(json!({ "errorName": "SessionNotFoundError" })), false),
+        (codes::INTERNAL_ERROR, "Internal error: handler panicked", None, false),
+        (codes::INTERNAL_ERROR, "Internal error", Some(json!({ "details": "Model catalog is empty" })), false),
+        (AUTH_REQUIRED, "session not found: s1", None, false),
+    ] {
+        assert_eq!(
+            discover::session_gone(&RpcError::Server { code, message: message.into(), data: data.clone() }),
+            expected,
+            "code={code}, message={message:?}, data={data:?}"
+        );
+    }
+}
+
 /// The messages of a fixture going `dir` (`in` or `out`).
 pub(crate) fn frames(fixture: &str, dir: &str) -> Vec<Value> {
     fixture
@@ -99,11 +160,22 @@ fn the_negotiating_request_carries_both_versions() {
     );
     // Forms only: URL mode would open pages the agent names.
     assert_eq!(p["clientCapabilities"]["elicitation"], json!({ "form": {} }));
+    // Boolean `type: "boolean"` config options are only sent to a client that says it renders
+    // them. The spec nests the flag under `configOptions`; agents whose binding names it flat
+    // read `booleanConfig`, so both go out.
+    let session = json!({
+        "promptSuggestions": {},
+        "booleanConfig": true,
+        "configOptions": { "boolean": {} },
+    });
+    assert_eq!(p["clientCapabilities"]["session"], session);
+    assert_eq!(p["capabilities"]["session"], session);
     // What we sent in the capture is what claude-agent-acp negotiated v2 and v1 from.
     let sent = frames(TURN, "out")[0]["params"]["clientCapabilities"].clone();
     let mut expected = sent;
     expected["_meta"] = p["clientCapabilities"]["_meta"].clone();
     expected["elicitation"] = p["clientCapabilities"]["elicitation"].clone();
+    expected["session"] = p["clientCapabilities"]["session"].clone();
     assert_eq!(expected, p["clientCapabilities"]);
 }
 
@@ -121,7 +193,7 @@ async fn discovery_reads_effort_and_fast_from_session_new_then_stops_the_agent()
             match method {
                 "initialize" => Ok(json!({
                     "protocolVersion": 1,
-                    "agentCapabilities": { "loadSession": true }
+                    "agentCapabilities": { "loadSession": true, "sessionCapabilities": { "close": {} } }
                 })),
                 "session/new" => Ok(json!({
                     "sessionId": "discover",
@@ -155,6 +227,7 @@ async fn discovery_reads_effort_and_fast_from_session_new_then_stops_the_agent()
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: None,
             home_dir: None,
             env_secrets: None,
@@ -165,8 +238,13 @@ async fn discovery_reads_effort_and_fast_from_session_new_then_stops_the_agent()
     );
     mgr.commands("cursor", None).await.unwrap();
     let calls = agent.calls.lock();
-    assert_eq!(calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["initialize", "session/new"]);
+    assert_eq!(
+        calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+        ["initialize", "session/new", "session/close"]
+    );
     assert_eq!(calls[1].1["mcpServers"], json!([]));
+    assert_eq!(calls[1].1["_meta"]["openidea"]["ephemeral"], json!(true));
+    assert_eq!(calls[2].1, json!({ "sessionId": "discover" }));
     let cursor = mgr.providers().into_iter().find(|p| p.id == "cursor").unwrap();
     // Per-model options (`effort`, `fast`, `context`) belong to the session's model, not provider-wide config.
     assert!(!cursor.config.iter().any(|o| o.id == "fast"));

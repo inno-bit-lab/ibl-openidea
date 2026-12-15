@@ -1,4 +1,6 @@
 import { ContributedToolbar } from "@/workbench/ContributedToolbar";
+import { useFormFactor } from "@/platform/formFactor";
+import { setTouchEditing, useTouchEditing } from "../cm/touchReadMode";
 import { useFilePresentations } from "@/ui/filePresentation";
 /**
  * The editor area: split layout of panes, each with IDEA-style tabs (preview
@@ -8,6 +10,7 @@ import { useFilePresentations } from "@/ui/filePresentation";
  */
 import {
   Fragment,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -17,11 +20,18 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
+import type { GroupImperativeHandle } from "react-resizable-panels";
 import { useShallow } from "zustand/react/shallow";
 import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { useEditorPrefs } from "@/platform/editorSettings";
 import { basename, dirname } from "@/platform/project";
+import {
+  isMaterializedJavaCandidate,
+  requestLibrarySourceOrigin,
+  sourceOriginContainer,
+  useLibrarySourceOrigins,
+} from "@/platform/libraryOrigin";
 import { gitRevisionOf } from "@/platform/virtualDocs";
 import {
   EDITOR_TAB_MIME,
@@ -37,18 +47,22 @@ import {
   useEditorGroupPanels,
   useFileDecorations,
   useEditorDocumentRevision,
+  useEditorTabTints,
   useEditorTabTitles,
   useTextEditorWrappers,
   type EditorInput,
   type EditorKindContribution,
-  useEditorShown,
+  usePaneShown,
   type TextEditorWrapperContribution,
 } from "@/workbench/contributions";
 import { useDistractionFree } from "@/workbench/distractionFree";
 import { useFileColors } from "@/workbench/fileColors";
 import { EmptyEditor } from "@/workbench/EditorArea";
+import { EDITOR_AREA_SELECTOR, onFocusElement } from "@/workbench/focus";
 import {
+  acquirePopup,
   EmptyState,
+  fileIconName,
   IconButton,
   Menu,
   SplitGroup,
@@ -59,6 +73,7 @@ import {
   registerDropTarget,
   useSelectionVisibility,
   FILES_DRAG,
+  type MenuItem,
   type TabItem,
   type TabsDnd,
 } from "@/ui";
@@ -67,13 +82,16 @@ import {
   isTextInput,
   tabIcon,
   tabTitle,
+  tabTint,
   tabTrailing,
+  useTabRename,
   useTabs,
   type VirtualInputData,
 } from "../controller";
 import { useDocMeta } from "../model/document";
+import { MIN_SPLIT_SIZE, registerSplit } from "../splitSizes";
 import { inputDirty } from "../model/customDocuments";
-import type { LayoutNode, SplitEdge, Tab } from "../model/tabs";
+import { nodeId, type LayoutNode, type SplitEdge, type Tab } from "../model/tabs";
 import { dropZoneAt } from "@/ui/pointerDrag";
 import { disambiguateTitles } from "../model/tabTitles";
 import { TextEditorHost } from "./TextEditorHost";
@@ -92,6 +110,25 @@ function droppedFiles(payload: string): string[] {
 export function EditorAreaView() {
   const layout = useTabs((s) => s.layout);
   const empty = useTabs((s) => Object.values(s.panes).every((p) => p.tabs.length === 0));
+
+  // Sandboxed plugin iframes do not bubble `focusin` to their parent `<section data-pane-id>`,
+  // so subscribe to explicit focus reports to keep `activePane` and `editorFocus` in sync.
+  useEffect(
+    () =>
+      onFocusElement((el) => {
+        const paneId = el?.closest?.("[data-pane-id]")?.getAttribute("data-pane-id");
+        const ctrl = editorController();
+        if (!paneId || !useTabs.getState().panes[paneId]) {
+          if (el && !el.closest?.(EDITOR_AREA_SELECTOR)) setContext("editorFocus", false);
+          return;
+        }
+        setContext("editorFocus", true);
+        if (useTabs.getState().activePane !== paneId) ctrl.focusPane(paneId);
+        ctrl.publishContext();
+      }),
+    [],
+  );
+
   if (empty && layout.kind === "pane") return <EmptyEditorArea />;
   return (
     <div className={styles.area}>
@@ -137,13 +174,39 @@ function EmptyEditorArea() {
 }
 
 function LayoutView({ node }: { node: LayoutNode }): ReactNode {
-  if (node.kind === "pane") return <PaneView paneId={node.paneId} />;
+  return node.kind === "pane" ? <PaneView paneId={node.paneId} /> : <SplitView node={node} />;
+}
+
+function SplitView({ node }: { node: Extract<LayoutNode, { kind: "split" }> }) {
+  const group = useRef<GroupImperativeHandle | null>(null);
+  const element = useRef<HTMLDivElement | null>(null);
+  const { id, dir } = node;
+  // A layout effect, so Maximize Editor run right after a split finds it.
+  useLayoutEffect(
+    () =>
+      registerSplit(id, {
+        getLayout: () => group.current?.getLayout() ?? {},
+        setLayout: (layout) => group.current?.setLayout(layout),
+        // The offset size, as react-resizable-panels measures panels against `minSize` (also under zoom).
+        size: (childId) => {
+          const panel = [...(element.current?.children ?? [])].find((c) => c.id === childId);
+          return panel instanceof HTMLElement ? (dir === "row" ? panel.offsetWidth : panel.offsetHeight) : 0;
+        },
+      }),
+    [id, dir],
+  );
   return (
-    <SplitGroup orientation={node.dir === "row" ? "horizontal" : "vertical"} className={styles.group} id={node.id}>
+    <SplitGroup
+      orientation={dir === "row" ? "horizontal" : "vertical"}
+      className={styles.group}
+      id={id}
+      groupRef={group}
+      elementRef={element}
+    >
       {node.children.map((child, i) => (
-        <Fragment key={child.kind === "pane" ? child.paneId : child.id}>
+        <Fragment key={nodeId(child)}>
           {i > 0 && <SplitHandle />}
-          <SplitPanel id={child.kind === "pane" ? child.paneId : child.id} minSize={120}>
+          <SplitPanel id={nodeId(child)} minSize={MIN_SPLIT_SIZE}>
             <LayoutView node={child} />
           </SplitPanel>
         </Fragment>
@@ -182,6 +245,64 @@ function useTitleHints(): Map<string, string> {
 
 const virtualData = (input: EditorInput) => input.data as VirtualInputData | undefined;
 
+/** In-place name of a renamable tab. Enter commits, Escape cancels, a blank name restores the automatic title. */
+function TabRenameField({
+  initial,
+  onCommit,
+  onCancel,
+}: {
+  initial: string;
+  onCommit: (title: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const ref = useRef<HTMLInputElement>(null);
+  const done = useRef(false);
+  useLayoutEffect(() => {
+    const input = ref.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+  }, []);
+  // Global Escape (focus the editor) stands down while the field owns the keyboard.
+  useEffect(() => acquirePopup(), []);
+  const finish = (commit: boolean) => {
+    if (done.current) return;
+    done.current = true;
+    const next = value.trim();
+    // An unchanged name is a cancel, so opening the field and clicking away does not lock the automatic title.
+    if (commit && next !== initial.trim()) onCommit(next);
+    else onCancel();
+  };
+  return (
+    <input
+      ref={ref}
+      className={styles.tabRename}
+      aria-label="New name"
+      spellCheck={false}
+      autoComplete="off"
+      autoCorrect="off"
+      autoCapitalize="off"
+      value={value}
+      onChange={(e) => setValue(e.target.value)}
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") {
+          e.preventDefault();
+          finish(true);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          finish(false);
+        }
+      }}
+      onBlur={() => finish(true)}
+    />
+  );
+}
+
 function PaneView({ paneId }: { paneId: string }) {
   const ctrl = editorController();
   const pane = useTabs((s) => s.panes[paneId]);
@@ -190,6 +311,7 @@ function PaneView({ paneId }: { paneId: string }) {
   const kinds = useContributions((s) => s.editorKinds);
   const wrappers = useTextEditorWrappers((s) => s.wrappers);
   const titleRevision = useEditorTabTitles((s) => s.revision);
+  const tintRevision = useEditorTabTints((s) => s.revision);
   const tabs = useMemo(() => pane?.tabs ?? [], [pane]);
   const paths = tabs.map((t) => t.input.path ?? "");
   const textDirty = useDocMeta(useShallow((s) => paths.map((p) => !!s[p]?.dirty)));
@@ -201,9 +323,43 @@ function PaneView({ paneId }: { paneId: string }) {
   const tabIcons = useFileDecorations(useShallow(() => paths.map((p) => getFileDecoration(p)?.tabIcon)));
   const errors = useFileDecorations(useShallow(() => paths.map((p) => !!p && !!getFileDecoration(p)?.error)));
   const fileColors = useFileColors("editorTabs");
+  const origins = useLibrarySourceOrigins(useShallow((s) => paths.map((p) => (p ? (s.byPath[p] ?? null) : null))));
+  const originVersion = useLibrarySourceOrigins((s) => s.version);
+
+  useEffect(() => {
+    for (const t of tabs) {
+      if (t.input.kind === "file" && isMaterializedJavaCandidate(t.input.path)) {
+        void requestLibrarySourceOrigin(t.input.path);
+      }
+    }
+  }, [tabs, originVersion]);
 
   const hints = useTitleHints();
   const [dropZone, setDropZone] = useState<DropZone | null>(null);
+  const renameTarget = useTabRename((s) => (s.target?.paneId === paneId ? s.target : null));
+  // The nonce of a rename the user already committed or cancelled. A later request has a new nonce.
+  const [closedNonce, setClosedNonce] = useState<number | null>(null);
+  const editing =
+    renameTarget && closedNonce !== renameTarget.nonce && tabs.some((t) => t.id === renameTarget.tabId)
+      ? renameTarget
+      : null;
+  const commitRename = useCallback(
+    (tabId: string, title: string) => {
+      const request = useTabRename.getState().target;
+      if (request?.paneId === paneId && request.tabId === tabId) setClosedNonce(request.nonce);
+      const tab = useTabs.getState().panes[paneId]?.tabs.find((t) => t.id === tabId);
+      const rename = tab && useContributions.getState().editorKinds.get(tab.input.kind)?.rename;
+      if (tab && rename) void Promise.resolve(rename(tab.input, title));
+    },
+    [paneId],
+  );
+  const cancelRename = useCallback(
+    (tabId: string) => {
+      const request = useTabRename.getState().target;
+      if (request?.paneId === paneId && request.tabId === tabId) setClosedNonce(request.nonce);
+    },
+    [paneId],
+  );
   const tabPrefs = useEditorPrefs().tabs;
   const distractionFree = useDistractionFree((s) => s.active);
   const { showExtension, markModified, showCloseButton, showFileIcon, showDirectoryForNonUnique, showFullPathOnHover } =
@@ -215,10 +371,20 @@ function PaneView({ paneId }: { paneId: string }) {
   const items: TabItem[] = useMemo(() => {
     // A kind's title may change without the tab state (a renamed agent task).
     void titleRevision;
+    // A kind's tab tint comes from its own store (a data source's colour), which the tab
+    // state knows nothing about: `tintRevision` says it moved.
+    void tintRevision;
     const names = tabs.map((t) => tabTitle(t.input, kinds));
     return tabs.map((t, i) => {
-      const full = names[i]!;
+      const origin = t.input.kind === "file" ? origins[i] : null;
+      const rawName = names[i]!;
+      const full = origin?.decompiled ? rawName.replace(/\.java$/i, ".class") : rawName;
       const dot = full.lastIndexOf(".");
+      const kindTint = tabTint(t.input, kinds);
+      const tint =
+        tints[i] ||
+        kindTint ||
+        (fileColors && t.input.kind === "file" && t.input.path ? fileColors(t.input.path) : undefined);
       const name = tabLabels[i] ?? (t.input.kind === "file" && !showExtension && dot > 0 ? full.slice(0, dot) : full);
       const dupe = !showDirectoryForNonUnique
         ? null
@@ -231,6 +397,11 @@ function PaneView({ paneId }: { paneId: string }) {
       const file = t.input.kind === "file" && t.input.path ? files.get(t.input.path) : undefined;
       const title = markModified && dirty[i] ? `*${name}` : name;
       const prefix = t.input.kind === "file" && dupe ? (dupe.endsWith("/") ? dupe : `${dupe}/`) : null;
+      const originTooltip = origin
+        ? showFullPathOnHover
+          ? `${sourceOriginContainer(origin)}\n${t.input.path ?? name}`
+          : sourceOriginContainer(origin)
+        : null;
       return {
         id: t.id,
         label: prefix ? (
@@ -250,7 +421,7 @@ function PaneView({ paneId }: { paneId: string }) {
         verbatim: true,
         icon: showFileIcon
           ? t.input.kind === "file" && t.input.path
-            ? (tabIcons[i] ?? file?.icon)
+            ? (tabIcons[i] ?? (origin?.decompiled ? fileIconName(full) : file?.icon))
             : tabIcon(t.input, kinds)
           : undefined,
         italic: t.preview,
@@ -261,11 +432,21 @@ function PaneView({ paneId }: { paneId: string }) {
         // (middle click, Shift+click, Delete) alive when its position is None.
         showCloseButton,
         color: colors[i] || undefined,
-        tint:
-          tints[i] || (fileColors && t.input.kind === "file" && t.input.path ? fileColors(t.input.path) : undefined),
-        tintStrength: tints[i] ? undefined : "var(--file-tint-strength)",
-        tooltip: virtualTooltip(t.input) ?? (showFullPathOnHover ? (t.input.path ?? name) : undefined),
+        tint,
+        // A decoration-tinted tab keeps the full `--tint-strength`; only the softer file
+        // colour drops to `--file-tint-strength`, so a table matches its console.
+        tintStrength: tints[i] || kindTint ? undefined : "var(--file-tint-strength)",
+        tooltip: originTooltip ?? virtualTooltip(t.input) ?? (showFullPathOnHover ? (t.input.path ?? name) : undefined),
         trailing: kindMark,
+        editor:
+          editing?.tabId === t.id ? (
+            <TabRenameField
+              key={editing.nonce}
+              initial={kinds.get(t.input.kind)?.renameInitial?.(t.input) ?? name}
+              onCommit={(title) => commitRename(t.id, title)}
+              onCancel={() => cancelRename(t.id)}
+            />
+          ) : undefined,
       };
     });
   }, [
@@ -273,12 +454,14 @@ function PaneView({ paneId }: { paneId: string }) {
     tabs,
     kinds,
     titleRevision,
+    tintRevision,
     dirty,
     colors,
     errors,
     tints,
     tabLabels,
     tabIcons,
+    origins,
     fileColors,
     hints,
     showExtension,
@@ -287,6 +470,9 @@ function PaneView({ paneId }: { paneId: string }) {
     showFileIcon,
     showDirectoryForNonUnique,
     showFullPathOnHover,
+    editing,
+    commitRename,
+    cancelRename,
   ]);
 
   const pinnedCount = tabs.filter((t) => t.pinned).length;
@@ -365,6 +551,9 @@ function PaneView({ paneId }: { paneId: string }) {
   };
   const onBlur = (e: FocusEvent) => {
     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setContext("editorFocus", false);
+    // CodeMirror reports a blur only for a focus it has registered: focus a menu gives back and
+    // another field takes at once would otherwise leave `editorTextFocus` set.
+    ctrl.publishContext();
   };
 
   const hidden = tabPrefs.placement === "none" || distractionFree;
@@ -386,6 +575,8 @@ function PaneView({ paneId }: { paneId: string }) {
       onCloseOthers={(id) => void ctrl.closeOthers(paneId, id)}
       onTogglePin={(id) => ctrl.togglePin(paneId, id)}
       closeOnShiftClick
+      // IDEA: a double click on the strip's empty part maximizes the editor, as on a tab.
+      onBlankDoubleClick={() => void executeAction("toolwindow.hideAll")}
       onDoubleClick={(id) => {
         // IDEA: a preview tab becomes a regular one; any other tab maximizes the editor.
         if (pane.tabs.find((t) => t.id === id)?.preview) ctrl.keepTab(paneId, id);
@@ -510,13 +701,14 @@ function PaneBreadcrumbs({
 }
 
 function PaneContent({ paneId, tab, tabsVisible }: { paneId: string; tab: Tab; tabsVisible: boolean }) {
-  const shown = useEditorShown();
+  const shown = usePaneShown();
   const crumbs = !useDistractionFree((s) => s.active) && shown;
   const wrappers = useTextEditorWrappers((s) => s.wrappers);
   if (isTextInput(tab.input)) {
     const virtual = tab.input.kind === "virtual" ? virtualData(tab.input) : undefined;
-    const wrapper = tab.input.kind === "file" ? textEditorWrapperFor(wrappers, tab.input.path) : undefined;
+    const wrapper = wrapperForInput(wrappers, tab.input);
     const host = shown && <TextEditorHost key={tab.id} tabId={tab.id} />;
+    const findBar = shown && <FindBar paneId={paneId} />;
     return (
       <>
         {shown &&
@@ -525,7 +717,7 @@ function PaneContent({ paneId, tab, tabsVisible }: { paneId: string; tab: Tab; t
           ) : (
             <EditorBanners path={tab.input.path} />
           ))}
-        {shown && <FindBar paneId={paneId} />}
+        {!wrapper?.findBarInSource && findBar}
         {crumbs && (
           <PaneBreadcrumbs
             key={`top:${wrapper?.id}`}
@@ -542,6 +734,7 @@ function PaneContent({ paneId, tab, tabsVisible }: { paneId: string; tab: Tab; t
             tabId={tab.id}
             actionsInTabs={tabsVisible && !!wrapper.tabActions}
           >
+            {wrapper.findBarInSource && findBar}
             {host}
           </wrapper.component>
         ) : (
@@ -578,12 +771,7 @@ function keptTabs(
   const recent = mru
     .map((id) => tabs.find((t) => t.id === id))
     .filter(
-      (t): t is Tab =>
-        !!t &&
-        (!!kinds.get(t.input.kind)?.keepAlive ||
-          (t.input.kind === "file" &&
-            t.input.path !== undefined &&
-            !!textEditorWrapperFor(wrappers, t.input.path)?.keepAlive)),
+      (t): t is Tab => !!t && (!!kinds.get(t.input.kind)?.keepAlive || !!wrapperForInput(wrappers, t.input)?.keepAlive),
     )
     .slice(0, KEPT_TABS);
   // In tab order, so switching tabs doesn't move their DOM (which would lose scroll offsets).
@@ -649,25 +837,69 @@ function KindEditor({ tab }: { tab: Tab }) {
 function EditorTabActions({ paneId, tab }: { paneId: string; tab: Tab }) {
   const ctrl = editorController();
   const wrappers = useTextEditorWrappers((s) => s.wrappers);
-  const LayoutActions =
-    tab.input.kind === "file" && tab.input.path
-      ? textEditorWrapperFor(wrappers, tab.input.path)?.tabActions
-      : undefined;
+  const LayoutActions = wrapperForInput(wrappers, tab.input)?.tabActions;
   const [open, setOpen] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
+  const phone = useFormFactor((s) => s.formFactor === "phone");
+  const touch = useFormFactor((s) => s.touch);
+  const editing = useTouchEditing((s) => s.editing);
+  const text = isTextInput(tab.input);
+  const items: MenuItem[] = [];
+  if (open) {
+    if (phone && text) {
+      if (editing) {
+        const history = (action: string) => {
+          ctrl.focus();
+          void executeAction(action);
+        };
+        items.push(
+          { label: "Undo", run: () => history("edit.undo") },
+          { label: "Redo", run: () => history("edit.redo") },
+        );
+      }
+      items.push(
+        { kind: "action", action: "find.inFile" },
+        { kind: "action", action: "find.replaceInFile" },
+        { kind: "action", action: "find.inPath" },
+        { kind: "action", action: "find.replaceInPath" },
+        { kind: "separator" },
+      );
+    }
+    items.push(...ctrl.tabMenu(paneId, tab));
+  }
   return (
     <div className={styles.tabActions}>
       <ContributedToolbar slot="editor.title" />
       {LayoutActions && <LayoutActions path={tab.input.path!} tabId={tab.id} />}
-      <IconButton
-        icon="split"
-        title="Split Right"
-        size="small"
-        onClick={() => {
-          ctrl.activate(paneId, tab.id, false);
-          ctrl.split(paneId, "row");
-        }}
-      />
+      {phone && text && !LayoutActions && <IconButton icon="search" action="find.inFile" title="Find" size="small" />}
+      {touch && (!phone || text) && (
+        // A touch screen's editors open for reading (`touchReadMode`).
+        <IconButton
+          icon={editing ? "check" : "edit"}
+          title={editing ? "Done" : "Edit"}
+          size="small"
+          pressed={editing}
+          onClick={() => {
+            setTouchEditing(!editing);
+            const content = document.querySelector<HTMLElement>(`[data-pane-id="${CSS.escape(paneId)}"] .cm-content`);
+            // Focused in the tap itself, or iOS keeps the keyboard down.
+            if (!editing) content?.focus();
+            else content?.blur();
+          }}
+        />
+      )}
+      {/* A phone has no room for splits. */}
+      {!phone && (
+        <IconButton
+          icon="split"
+          title="Split Right"
+          size="small"
+          onClick={() => {
+            ctrl.activate(paneId, tab.id, false);
+            ctrl.split(paneId, "row");
+          }}
+        />
+      )}
       <IconButton
         ref={moreRef}
         icon="more"
@@ -683,9 +915,14 @@ function EditorTabActions({ paneId, tab }: { paneId: string; tab: Tab }) {
         anchor={moreRef}
         placement="bottom-end"
         aria-label="Tab actions"
-        // Built when shown: every tab render (each open and switch) would otherwise assemble the whole menu.
-        items={open ? ctrl.tabMenu(paneId, tab) : []}
+        items={items}
       />
     </div>
   );
+}
+
+function wrapperForInput(wrappers: ReadonlyMap<string, TextEditorWrapperContribution>, input: EditorInput) {
+  if (input.path && (input.kind === "file" || input.kind === "virtual")) {
+    return textEditorWrapperFor(wrappers, input.path, input.kind === "virtual");
+  }
 }

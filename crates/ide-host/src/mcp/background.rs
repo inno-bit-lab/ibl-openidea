@@ -172,15 +172,15 @@ impl Policy {
         })
     }
 
-    fn resolve(&self, path: &Path) -> Option<PathBuf> {
-        policy::resolve(self.mode, &self.listed, &self.decisions, &self.recents, self.home.as_deref(), path)
+    fn resolve(&self, path: &Path, within: Option<&Path>) -> Option<PathBuf> {
+        policy::resolve(self.mode, &self.listed, &self.decisions, &self.recents, self.home.as_deref(), path, within)
     }
 }
 
 /// The root of the project that serves `path` in the background under the current
-/// settings and trust decisions. Opens nothing.
-pub(crate) fn serving_root(host: &Host, path: &Path) -> Option<PathBuf> {
-    Policy::current(host)?.resolve(path)
+/// settings and trust decisions; with `within`, only a root strictly inside it. Opens nothing.
+pub(crate) fn serving_root(host: &Host, path: &Path, within: Option<&Path>) -> Option<PathBuf> {
+    Policy::current(host)?.resolve(path, within)
 }
 
 /// How long a project may stay idle; `None` when `minutes` is 0 (never unloaded).
@@ -268,8 +268,11 @@ impl BackgroundProjects {
         if let Some((project, call)) = self.reach(host, root, key) {
             return Ok((key.to_owned(), project, Some(call)));
         }
-        if let Some((window, project)) = host.window_project(root) {
-            return Ok((window, project, None));
+        let existing = host.window_project(root);
+        if let Some((window, project)) = existing.as_ref()
+            && !Host::is_retained(window)
+        {
+            return Ok((window.clone(), project.clone(), None));
         }
         let _opening = {
             let mut state = self.state.lock();
@@ -283,8 +286,12 @@ impl BackgroundProjects {
             state.opening = Some(root.to_path_buf());
             Opening(self)
         };
-        if serving_root(host, root).as_deref() != Some(root) {
+        if serving_root(host, root, None).as_deref() != Some(root) {
             return Err(IdeError::unavailable(format!("{} is not served in the background", root.display())));
+        }
+        // Reuse the phone's silent view only if background policy allows this root.
+        if let Some((holder, project)) = existing {
+            return Ok((holder, project, None));
         }
         let limit = project_limit(host.global_settings.effective().mcp_server.background_project_limit);
         while self.state.lock().entries.len() >= limit {
@@ -443,11 +450,11 @@ impl BackgroundProjects {
 }
 
 impl Host {
-    /// The window, and its project, that has `root` open as a project (not in LightEdit).
-    fn window_project(&self, root: &Path) -> Option<(String, Arc<Project>)> {
+    /// A window with `root` open, falling back to a retained view if no window remains.
+    pub(crate) fn window_project(&self, root: &Path) -> Option<(String, Arc<Project>)> {
         let projects = self.projects.read();
         let windows = projects.iter().filter(|(w, p)| !BackgroundProjects::is_key(w) && !p.light && p.root == root);
-        windows.min_by_key(|(w, _)| w.as_str()).map(|(w, p)| (w.clone(), p.clone()))
+        windows.min_by_key(|(w, _)| (Self::is_retained(w), w.as_str())).map(|(w, p)| (w.clone(), p.clone()))
     }
 
     /// Unloads the background projects the settings and trust decisions no longer serve:
@@ -463,7 +470,7 @@ impl Host {
         }
         let policy = Policy::current(self);
         for root in roots {
-            if policy.as_ref().and_then(|policy| policy.resolve(&root)).as_deref() != Some(&root) {
+            if policy.as_ref().and_then(|policy| policy.resolve(&root, None)).as_deref() != Some(&root) {
                 self.mcp_background.detach(self, &root, None);
             }
         }

@@ -1,16 +1,15 @@
 import { tx, txPart } from "@/platform/i18n";
-import { call, commands } from "@/platform/ipc";
 import { getAction, isActionEnabled } from "@/platform/actions";
 import { useContextKeys } from "@/platform/context";
-import { isMacHost } from "@/platform/keymap";
-import { Icon, IconButton, SearchField, Spinner, type MenuItem } from "@/ui";
+import { Icon, IconButton, Menu, SearchField, Spinner, type MenuItem } from "@/ui";
 import clsx from "clsx";
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { BranchFilterPopup } from "../BranchFilterPopup";
+import { PathsFilterPopup } from "../PathsFilterPopup";
 import { chooseDateRange, chooseMany } from "../dialogs";
 import styles from "../GitLog.module.css";
 import { LogIdContext } from "../logContext";
-import { refreshLogDetails } from "../logDetails";
+import { refreshLogView } from "../logRefresh";
 import { useLogOptions, type LogOptions } from "../logOptions";
 import {
   ME,
@@ -19,7 +18,6 @@ import {
   openLogTab,
   recentFilterValues,
   recentLogFilters,
-  reloadLog,
   recentFilterKey,
   setLogBranches,
   setLogFilters,
@@ -27,12 +25,13 @@ import {
   updateLogOptions,
   useGitLog,
 } from "../logStore";
-import { relTo } from "../model";
+import { authorLabel, relTo } from "../model";
 import { branchesByRepo } from "../multiRoot";
 import { LogPathsEditor, chooseLogPaths } from "../PathFilterDialog";
 import { openExternalLog } from "../RevisionBrowser";
-import { currentRepo, repoName, useVcs } from "../store";
+import { currentRepo, repoName, useVcs, useVcsKind } from "../store";
 import { useDropdownMenu, useLogRepositories, useReadOnlyLog } from "./logHooks";
+import { fetchLogUsers, knownLogUsers } from "./logUsers";
 import { toggle } from "./shared";
 
 // --- filters ----------------------------------------------------------------
@@ -109,6 +108,8 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
   const [branches, setBranches] = useState(selectedBranches);
   const version = useVcs((s) => s.version);
   const root = useVcs((s) => s.root);
+  // A Subversion log is searched by message or revision number (`123`, `r123`).
+  const svn = useVcsKind() === "subversion";
   const repositories = useLogRepositories();
   const readOnly = useReadOnlyLog();
   useGitLog((s) => s.selection);
@@ -148,6 +149,14 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
   const pathEditorAnchor = overflowTrigger ?? pathsTrigger;
   if (!active && pathEditor) setPathEditor(null);
   const [menuBelow, dropdown] = useDropdownMenu();
+  const [pathsMenu, setPathsMenu] = useState<HTMLElement | null>(null);
+  // Select None in the open Paths menu: every row shows unchecked, and the next ticked repository
+  // becomes the filter. The log keeps its filter until then (no filter means every repository).
+  const [pathsCleared, setPathsCleared] = useState(false);
+  const closePathsMenu = () => {
+    setPathsMenu(null);
+    setPathsCleared(false);
+  };
   // Filters that do not fit move behind a chevron, like a toolbar's overflow.
   const groupRef = useRef<HTMLSpanElement>(null);
   const [hiddenFrom, setHiddenFrom] = useState(Infinity);
@@ -199,43 +208,50 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
     if (r) setLogBranches(r);
   };
 
-  const openUser = async (anchor: HTMLElement) => {
+  const openUser = (anchor: HTMLElement) => {
     const roots = filters.repositories?.length
       ? filters.repositories
       : repositories.length
         ? repositories
         : [currentRepo()];
-    const users = await Promise.all(roots.map((repo) => call(commands.vcsLogUsers(repo)).catch(() => [] as string[])));
-    const authors = [...new Set(users.flat().concat(commits.map((c) => `${c.author} <${c.email}>`)))].sort((a, b) =>
-      a.localeCompare(b),
-    );
+    // Listing every author of a large history takes seconds: open with the authors known so far
+    // (loaded commits and earlier lists) and let only Select… wait for the full list.
+    const fetching = Promise.all(roots.map((repo) => fetchLogUsers(repo)));
+    const authorsOf = (users: readonly (readonly string[])[]) =>
+      [...new Set(users.flat().concat(commits.map((c) => authorLabel(c.author, c.email))))].sort((a, b) =>
+        a.localeCompare(b),
+      );
+    const authors = authorsOf(roots.map((repo) => knownLogUsers(repo)));
+    const recent: MenuItem[] = recentFilterValues("authors").map((authors) => ({
+      verbatim: true,
+      label: authors.join(", "),
+      run: () => setLogFilters({ authors }),
+    }));
+    // IDEA's order: Select… and me first, so both stay in view however many authors follow,
+    // then the recent filters (several users apply in one click).
     menuBelow(anchor, [
-      ...recentFilterValues("authors").map((authors) => ({
-        verbatim: true,
-        label: authors.join(", "),
-        run: () => setLogFilters({ authors }),
-      })),
-      { label: ME, checked: filters.authors.includes(ME), run: () => setLogFilters({ authors: [ME] }) },
-      ...(authors.length ? [{ kind: "separator" as const }] : []),
-      ...authors.slice(0, 30).map((a) => ({
-        verbatim: true,
-        label: a,
-        checked: filters.authors.includes(a),
-        run: () => setLogFilters({ authors: [a] }),
-      })),
-      { kind: "separator" },
       {
         label: "Select…",
         run: async () => {
           const r = await chooseMany({
             title: "Filter by User",
-            options: [ME, ...authors],
+            options: [ME, ...authorsOf(await fetching)],
             initial: filters.authors,
             customLabel: "Other names or emails (comma-separated):",
           });
           if (r) setLogFilters({ authors: r });
         },
       },
+      // A click sets the filter to that user alone, as IDEA does (several users go through Select…), so the
+      // rows carry no check marks that would read as a multi-select.
+      { label: ME, run: () => setLogFilters({ authors: [ME] }) },
+      ...(recent.length ? [{ kind: "header" as const, label: "Recent" }, ...recent] : []),
+      ...(authors.length ? [{ kind: "separator" as const }] : []),
+      ...authors.slice(0, 30).map((a) => ({
+        verbatim: true,
+        label: a,
+        run: () => setLogFilters({ authors: [a] }),
+      })),
     ]);
   };
 
@@ -275,67 +291,38 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
     setPathEditor(null);
     return true;
   };
-  const openPaths = (anchor: HTMLElement) => {
-    if (closePathEditorAt(anchor)) return;
-    const modifier = isMacHost() ? "⌘" : "Ctrl";
-    const repositoryItems: MenuItem[] =
-      repositories.length > 1
-        ? [
-            { kind: "header", label: "Repositories" },
-            ...[...repositories]
-              .sort((a, b) => repoName(a).localeCompare(repoName(b)))
-              .map((repo) => {
-                const name = repoName(repo);
-                const checked = !paths.length && selectedRepositories.includes(repo);
-                return {
-                  label: name,
-                  verbatim: true,
-                  checked,
-                  hint: tx`${modifier}+Click to only see "${name}"`,
-                  run: () => {
-                    const selected = paths.length ? [repo] : toggleRepository(selectedRepositories, repo);
-                    if (selected.length) selectRepositories(selected);
-                  },
-                  runWithModifier: () => selectRepositories([repo]),
-                };
-              }),
-          ]
-        : [];
+  const openPathTextEditor = () => setPathEditor({ roots: pathRoots, initial: paths });
+  const openPathTreeDialog = async () => {
+    const selected = await chooseLogPaths(pathRoots, paths, readOnly);
+    if (selected) selectPaths(selected);
+  };
+  const recentPathSets = () => {
     const pathKey = recentFilterKey("paths", paths);
     const history = recentFilterValues("paths");
-    const recentSets = paths.length
+    const sets = paths.length
       ? [paths, ...history.filter((recent) => recentFilterKey("paths", recent) !== pathKey)].slice(0, 10)
       : history;
-    const recentItems: MenuItem[] = recentSets.flatMap((recent) =>
-      recent?.length
-        ? [
-            {
-              label: recent.map(pathLabel).join(", "),
-              verbatim: true,
-              checked: recent.length === paths.length && recent.every((path) => paths.includes(path)),
-              run: () => selectPaths(recent),
-            },
-          ]
-        : [],
-    );
+    return sets.filter((recent): recent is string[] => !!recent?.length);
+  };
+  const pathsMenuItems = (): MenuItem[] => {
+    const recentItems: MenuItem[] = recentPathSets().map((recent) => ({
+      label: recent.map(pathLabel).join(", "),
+      verbatim: true,
+      checked: recent.length === paths.length && recent.every((path) => paths.includes(path)),
+      run: () => selectPaths(recent),
+    }));
     if (recentItems.length) recentItems.unshift({ kind: "header", label: "Recent" });
-    menuBelow(anchor, [
-      {
-        label: "Select…",
-        run: () => setPathEditor({ roots: pathRoots, initial: paths }),
-      },
-      {
-        label: "Select in Tree…",
-        run: async () => {
-          const selected = await chooseLogPaths(pathRoots, paths, readOnly);
-          if (selected) selectPaths(selected);
-        },
-      },
-      ...(repositories.length > 15 ? [...recentItems, ...repositoryItems] : [...repositoryItems, ...recentItems]),
-      ...(paths.length || filters.repositories?.length
-        ? [{ kind: "separator" as const }, { label: "All", run: () => selectPaths([]) }]
-        : []),
-    ]);
+    return [
+      { label: "Select…", run: openPathTextEditor },
+      { label: "Select in Tree…", run: () => void openPathTreeDialog() },
+      ...recentItems,
+      ...(paths.length ? [{ kind: "separator" as const }, { label: "All", run: () => selectPaths([]) }] : []),
+    ];
+  };
+  const openPaths = (anchor: HTMLElement) => {
+    if (closePathEditorAt(anchor)) return;
+    setPathsCleared(false);
+    setPathsMenu((open) => (open === anchor ? null : anchor));
   };
 
   const logFilters: LogFilter[] = [
@@ -368,9 +355,19 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
       onClear: () => selectPaths([]),
     },
   ];
+  const pathsIndex = logFilters.findIndex((f) => f.label === "Paths");
+  const pathsMenuAnchor =
+    pathsMenu === pathsTrigger && hiddenFrom <= pathsIndex && overflowTrigger ? overflowTrigger : pathsMenu;
+  const hiddenActive = hiddenFrom < logFilters.length && logFilters.slice(hiddenFrom).some((f) => f.value);
 
   return (
-    <div className={styles.filters} role="toolbar" aria-label={tx("Log filters")}>
+    <div
+      className={styles.filters}
+      role="toolbar"
+      aria-label={tx("Log filters")}
+      data-vcs-log-filters
+      data-active={active ? "" : undefined}
+    >
       <div className={styles.filterControls}>
         {!fileHistory && !comparison && !showBranches && (
           <IconButton icon="chevron-right" title="Show Branches" size="small" action="vcs.log.showBranches" />
@@ -379,7 +376,7 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
           className={styles.textFilter}
           value={text}
           onChange={setText}
-          placeholder="Text or hash"
+          placeholder={svn ? "Text or revision" : "Text or hash"}
           aria-label="Filter by message"
           toggles={[
             {
@@ -411,6 +408,7 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
         {hiddenFrom < logFilters.length && (
           <IconButton
             ref={setOverflowTrigger}
+            className={clsx(hiddenActive && styles.filterActive)}
             icon="chevron-right"
             title="More Filters"
             size="small"
@@ -418,6 +416,11 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
             onClick={(e) => {
               const anchor = e.currentTarget;
               if (closePathEditorAt(anchor)) return;
+              // The Paths menu opened from here: a second click closes it, as for the other filters.
+              if (pathsMenu === anchor || pathsMenuAnchor === anchor) {
+                closePathsMenu();
+                return;
+              }
               menuBelow(
                 anchor,
                 logFilters.slice(hiddenFrom).map((f) => ({
@@ -430,6 +433,36 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
         )}
       </div>
       {dropdown}
+      {pathsMenuAnchor &&
+        (repositories.length > 1 ? (
+          <PathsFilterPopup
+            anchor={pathsMenuAnchor}
+            repositories={repositories}
+            selectedRepositories={selectedRepositories}
+            paths={paths}
+            recentSets={recentPathSets()}
+            pathLabel={pathLabel}
+            hasFilter={!!(paths.length || filters.repositories?.length)}
+            cleared={pathsCleared}
+            onToggleRepository={(repo) => {
+              const selected = paths.length || pathsCleared ? [repo] : toggleRepository(selectedRepositories, repo);
+              setPathsCleared(false);
+              if (selected.length) selectRepositories(selected);
+            }}
+            onOnlyRepository={(repo) => {
+              setPathsCleared(false);
+              selectRepositories([repo]);
+            }}
+            onSelectRecent={selectPaths}
+            onSelectPathsText={openPathTextEditor}
+            onSelectPathsTree={() => void openPathTreeDialog()}
+            onSelectAll={() => selectPaths([])}
+            onSelectNone={() => setPathsCleared(true)}
+            onClose={closePathsMenu}
+          />
+        ) : (
+          <Menu open anchor={pathsMenuAnchor} items={pathsMenuItems()} onClose={closePathsMenu} />
+        ))}
       {pathEditor && pathEditorAnchor && (
         <LogPathsEditor
           {...pathEditor}
@@ -444,6 +477,7 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
         <BranchFilterPopup
           anchor={branchAnchor}
           branches={branches}
+          repos={filters.repositories?.length ? filters.repositories : repositories}
           selected={filters.branches}
           onClose={() => setBranchAnchor(null)}
           onSelect={(branch) => {
@@ -521,15 +555,7 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
             )
           }
         />
-        <IconButton
-          icon="refresh"
-          title="Refresh"
-          size="small"
-          onClick={() => {
-            void reloadLog({ preserve: true }, scope ?? undefined);
-            void refreshLogDetails(repositories);
-          }}
-        />
+        <IconButton icon="refresh" title="Refresh" size="small" onClick={() => refreshLogView(scope ?? undefined)} />
         {!readOnly && !fileHistory && (
           <IconButton icon="cherry-pick" size="small" action="vcs.log.cherryPick" disabled={!canCherryPick} />
         )}
@@ -590,6 +616,8 @@ export function graphOptionsMenu(o: LogOptions): MenuItem[] {
 export function viewOptionsMenu(o: LogOptions): MenuItem[] {
   return [
     { kind: "header", label: "Show" },
+    // IDEA offers Root Names only when the log shows several repositories.
+    ...(useVcs.getState().roots.length > 1 ? [toggle("Root Names", o, "showRootNames")] : []),
     toggle("Compact References View", o, "compactRefs"),
     toggle("Tag Names", o, "tagNames"),
     toggle("Long Edges", o, "longEdges"),

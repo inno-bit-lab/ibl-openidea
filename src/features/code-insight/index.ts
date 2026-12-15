@@ -3,6 +3,7 @@
  * type hierarchies, and language server status. Editor-side LSP features live
  * in `editor/lsp`; the two talk only through actions.
  */
+import { alsoInDiff } from "@/editor/lsp/lsp";
 import { registerActions } from "@/platform/actions";
 import { useProject } from "@/platform/project";
 import {
@@ -30,14 +31,16 @@ import {
   showUsageResults,
   showUsagesPopup,
 } from "./usages";
+import { viewContext, type CaretContext } from "./ipc";
 import { HierarchyTabs, HierarchyView } from "./HierarchyView";
+import { showBytecode } from "./bytecode";
 import { resetHierarchy, showHierarchy } from "./hierarchy";
 import { installServerEvents, linterCovers } from "./servers";
 import { ServerStatus } from "./ServerStatus";
 import { reportProblems } from "./problemsReport";
 import { installWorkspaceEditUndo } from "./workspaceUndo";
 
-const EDITOR_WHEN = "textEditorActive && (editorFocus || !toolWindowFocus)";
+const EDITOR_WHEN = "textEditorActive && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus";
 
 /** Recent Find Usages: IDEA's list of the last searches; the chosen one runs again in the tool window. */
 function showRecentUsages() {
@@ -135,20 +138,33 @@ export function activate(): () => void {
     registerStatusItem({
       id: "code-insight.servers",
       align: "right",
-      priority: 5,
+      // IDEA: after Position, before LineSeparator.
+      priority: 25,
       component: ServerStatus,
       title: "Language Services",
     }),
     registerOverlay({ id: "code-insight.usagesPopup", component: UsagesPopup }),
     registerActions([
-      { id: "find.usages", title: "Find Usages", category: "Find", when: EDITOR_WHEN, run: () => findUsages() },
-      {
-        id: "find.showUsages",
-        title: "Show Usages",
-        category: "Find",
-        when: EDITOR_WHEN,
-        run: () => showUsagesPopup(),
-      },
+      alsoInDiff(
+        {
+          id: "find.usages",
+          title: "Find Usages",
+          category: "Find",
+          when: EDITOR_WHEN,
+          run: ({ arg }: { arg?: unknown }) => findUsages(arg as CaretContext | undefined),
+        },
+        (view) => findUsages(viewContext(view)),
+      ),
+      alsoInDiff(
+        {
+          id: "find.showUsages",
+          title: "Show Usages",
+          category: "Find",
+          when: `${EDITOR_WHEN} || usagesWidenable`,
+          run: () => showUsagesPopup(),
+        },
+        (view) => showUsagesPopup(viewContext(view)),
+      ),
       {
         id: "find.recentUsages",
         title: "Recent Find Usages",
@@ -200,6 +216,22 @@ export function activate(): () => void {
         category: "Navigate",
         when: EDITOR_WHEN,
         run: () => showHierarchy("type"),
+      },
+      {
+        id: "navigate.methodHierarchy",
+        title: "Method Hierarchy",
+        category: "Navigate",
+        when: EDITOR_WHEN,
+        run: () => showHierarchy("method"),
+      },
+      {
+        id: "view.showBytecode",
+        title: "Show Bytecode",
+        description: "Shows the javap output of the compiled class at the caret",
+        category: "View",
+        when: `${EDITOR_WHEN} && editorLangId == java`,
+        keywords: ["javap", "class file", "disassemble"],
+        run: () => showBytecode(),
       },
     ]),
   ];

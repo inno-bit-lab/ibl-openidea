@@ -5,6 +5,7 @@ import {
   checkEditingName,
   copySelection,
   importExternal,
+  openCopyDialog,
   paste,
   refreshOsClipboard,
   revealablePath,
@@ -16,7 +17,11 @@ import { IpcError } from "@/platform/ipc";
 import { closeFileRefactorDialog, pendingFileRefactorDialog } from "./FileRefactorDialogs";
 import { useRemote } from "@/platform/remote";
 import { usePlatform } from "@/platform/platformInfo";
-import { provideNotificationService } from "@/workbench/contributions";
+import { provideEditorService, provideNotificationService, type EditorService } from "@/workbench/contributions";
+import { getAction } from "@/platform/actions";
+import { getContext } from "@/platform/context";
+import { useEditorRegistry } from "@/editor/api";
+import { registerProjectActions } from "./actions";
 import { MemoryFs, setProjectFsForTests } from "./fs";
 import { initProjectTree, loadDir, setClipboard, setSelection, useProjectTree } from "./store";
 import { setOsClipboardForTests } from "./clipboard";
@@ -107,7 +112,12 @@ describe("Unity asset selections", () => {
       "/p",
     );
     setProjectFsForTests(fs, "/p");
-    initProjectTree("/p", "Game", null, { editorVersion: "6000.0.1f1", projects: [], solutions: [] });
+    initProjectTree("/p", "Game", null, {
+      editorVersion: "6000.0.1f1",
+      projects: [],
+      solutions: [],
+      package: "installed",
+    });
     provideNotificationService({ notify });
     notify.mockClear();
     await loadDir("/p/Assets");
@@ -301,6 +311,14 @@ describe("OS file imports", () => {
     roots.mockReturnValue([]);
   });
 
+  it("skips Java parsing for a clipboard larger than one million characters", async () => {
+    setOsClipboardForTests({});
+    clipboardText.mockResolvedValueOnce("class Huge {}" + " ".repeat(1_000_000));
+    await paste("/p/target");
+    expect(fs.nodes.has("/p/target/Huge.java")).toBe(false);
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ title: "No files on the clipboard" }));
+  });
+
   it("says the clipboard is empty when it holds neither files nor an image", async () => {
     setOsClipboardForTests({});
     await paste("/p/target");
@@ -347,6 +365,16 @@ describe("OS file imports", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it("names a file dropped from Windows by its file name, not its whole path", async () => {
+    const imported = vi.spyOn(fs, "importLocal").mockResolvedValueOnce([]);
+    await importExternal(["E:\\Users\\me\\Downloads\\gdb-18.1.tar.gz"], "/p/target");
+    expect(imported).toHaveBeenCalledWith(
+      "E:/Users/me/Downloads/gdb-18.1.tar.gz",
+      "/p/target/gdb-18.1.tar.gz",
+      expect.anything(),
+    );
+  });
+
   it("reports skipped entries while keeping the imported folder", async () => {
     vi.spyOn(fs, "importLocal").mockResolvedValueOnce(["bundle/pipe: skipped special file"]);
     expect(await transfer(["/bundle"], "/p/target", "copy", undefined, "local")).toBe("/p/target/bundle");
@@ -380,6 +408,22 @@ describe("project clipboard ownership", () => {
     closeFileRefactorDialog();
   });
 
+  it.each(["text", "files", "image", "empty"])("probes only clipboard types on focus (%s)", async (type) => {
+    const invoke = vi.fn(async (command: string) =>
+      command === "clipboard_file_list" ? [] : command === `clipboard_has_${type}`,
+    );
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    clipboardText.mockClear();
+    await refreshOsClipboard();
+    expect(clipboardText).not.toHaveBeenCalled();
+    expect(invoke.mock.calls.map(([command]) => command).sort()).toEqual([
+      "clipboard_has_files",
+      "clipboard_has_image",
+      "clipboard_has_text",
+    ]);
+    expect(canPaste()).toBe(type !== "empty");
+  });
+
   const cases = [false, true].flatMap((handedOff) =>
     ["same", "other", "empty", "error"].flatMap((osList) =>
       [false, true].flatMap((cut) => ["focus", "paste"].map((entry) => ({ handedOff, osList, cut, entry }))),
@@ -404,7 +448,7 @@ describe("project clipboard ownership", () => {
     expect(canPaste()).toBe(!(handedOff && osList === "empty"));
     // canPaste only consults cached state, even when called repeatedly by menus.
     canPaste();
-    expect(files).toHaveBeenCalledTimes(1);
+    expect(files).toHaveBeenCalledTimes(entry === "paste" || handedOff ? 1 : 0);
     if (entry === "paste") {
       if (osList === "other") {
         expect(fs.nodes.has("/p/target/other.txt")).toBe(true);
@@ -472,7 +516,7 @@ describe("project clipboard ownership", () => {
       else await paste("/p/target");
       expect(writeText).toHaveBeenCalledWith("/p/source.txt");
       expect(setFiles).not.toHaveBeenCalled();
-      expect(files).toHaveBeenCalledTimes(1);
+      expect(files).toHaveBeenCalledTimes(entry === "paste" || handedOff ? 1 : 0);
       expect(useProjectTree.getState().clipboard).toBe(stale ? null : clipboard);
       expect(canPaste()).toBe(true);
       if (entry === "paste") {
@@ -536,24 +580,24 @@ describe("project clipboard ownership", () => {
   });
 
   it("joins a refresh that is still reading instead of reading again", async () => {
-    let finish!: (paths: string[]) => void;
-    const files = vi.fn(
+    let finish!: (available: boolean) => void;
+    const hasFiles = vi.fn(
       () =>
-        new Promise<string[]>((r) => {
+        new Promise<boolean>((r) => {
           finish = r;
         }),
     );
-    setOsClipboardForTests({ files, hasFiles: async () => false, setFiles: async () => true });
+    setOsClipboardForTests({ hasFiles });
     const first = refreshOsClipboard();
     const second = refreshOsClipboard();
     expect(second).toBe(first);
-    await vi.waitFor(() => expect(files).toHaveBeenCalledTimes(1));
-    finish([]);
+    await vi.waitFor(() => expect(hasFiles).toHaveBeenCalledTimes(1));
+    finish(false);
     await first;
     // Settled: the next focus reads again.
     void refreshOsClipboard();
-    await vi.waitFor(() => expect(files).toHaveBeenCalledTimes(2));
-    finish([]);
+    await vi.waitFor(() => expect(hasFiles).toHaveBeenCalledTimes(2));
+    finish(false);
   });
 
   it("waits for the hand-off before reading the OS clipboard", async () => {
@@ -595,6 +639,97 @@ describe("project clipboard ownership", () => {
     await refreshing;
     expect(useProjectTree.getState().clipboard).toBe(newer);
     expect(canPaste()).toBe(true);
+  });
+});
+
+describe("Copy dialog buffer copies and Save As", () => {
+  let disposeActions: () => void;
+  let copyAs: ReturnType<typeof vi.fn>;
+  let openFile: ReturnType<typeof vi.fn>;
+
+  beforeEach(async () => {
+    fs = new MemoryFs({ "/p/source.txt": "saved\n", "/p/other.txt": "other\n", "/p/target": null }, "/p");
+    setProjectFsForTests(fs, "/p");
+    initProjectTree("/p", "p");
+    await loadDir("/p");
+    provideNotificationService({ notify });
+    notify.mockClear();
+    copyAs = vi.fn(async () => true);
+    openFile = vi.fn(async () => {});
+    provideEditorService({ copyAs, openFile, activePath: () => "/p/source.txt" } as unknown as EditorService);
+    disposeActions = registerProjectActions();
+  });
+
+  afterEach(() => {
+    disposeActions();
+    closeFileRefactorDialog();
+    provideEditorService(undefined as unknown as EditorService);
+    useEditorRegistry.setState({ active: null });
+    setProjectFsForTests(null);
+    initProjectTree(null);
+    vi.restoreAllMocks();
+  });
+
+  it("copies one open file through its document buffer and opens the copy on request", async () => {
+    const filesystemCopy = vi.spyOn(fs, "copy");
+    openCopyDialog([node("/p/source.txt")]);
+    const request = pendingFileRefactorDialog();
+    expect(request).toMatchObject({ kind: "copy", paths: ["/p/source.txt"], target: "/p" });
+    if (request?.kind !== "copy") throw new Error("no copy dialog");
+
+    expect(await request.copy("/p/target", "source copy.txt", true)).toBe(true);
+    expect(copyAs).toHaveBeenCalledExactlyOnceWith("/p/source.txt", "/p/target/source copy.txt");
+    expect(filesystemCopy).not.toHaveBeenCalled();
+    expect(openFile).toHaveBeenCalledExactlyOnceWith("/p/target/source copy.txt", { focus: true });
+  });
+
+  it("keeps the filesystem copy path when the source is not open", async () => {
+    copyAs.mockResolvedValue(null);
+    const filesystemCopy = vi.spyOn(fs, "copy");
+    openCopyDialog([node("/p/source.txt")]);
+    const request = pendingFileRefactorDialog();
+    if (request?.kind !== "copy") throw new Error("no copy dialog");
+
+    expect(await request.copy("/p/target", "source copy.txt", false)).toBe(true);
+    expect(copyAs).toHaveBeenCalledExactlyOnceWith("/p/source.txt", "/p/target/source copy.txt");
+    expect(filesystemCopy).toHaveBeenCalledExactlyOnceWith("/p/source.txt", "/p/target/source copy.txt");
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("reports a buffer copy failure without falling back to stale disk contents", async () => {
+    copyAs.mockRejectedValue(new Error("disk full"));
+    const filesystemCopy = vi.spyOn(fs, "copy");
+    openCopyDialog([node("/p/source.txt")]);
+    const request = pendingFileRefactorDialog();
+    if (request?.kind !== "copy") throw new Error("no copy dialog");
+
+    expect(await request.copy("/p/target", "source copy.txt", false)).toBe(false);
+    expect(filesystemCopy).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({ level: "error", title: "Some items could not be copied", body: "disk full" }),
+    );
+  });
+
+  it("opens the same Copy dialog for Save As and F5 using the active editor's file", async () => {
+    setSelection(new Set(["/p/other.txt"]), "/p/other.txt");
+    useEditorRegistry.setState({ active: { ctx: { path: "/p/source.txt" } } as never });
+
+    await getAction("file.saveAs")!.run({ ctx: getContext() });
+    expect(pendingFileRefactorDialog()).toMatchObject({
+      kind: "copy",
+      paths: ["/p/source.txt"],
+      target: "/p",
+      forceOpenInEditor: true,
+    });
+    closeFileRefactorDialog();
+
+    await getAction("project.copyElement")!.run({ ctx: { ...getContext(), projectViewFocus: false } });
+    expect(pendingFileRefactorDialog()).toMatchObject({
+      kind: "copy",
+      paths: ["/p/source.txt"],
+      target: "/p",
+      forceOpenInEditor: false,
+    });
   });
 });
 

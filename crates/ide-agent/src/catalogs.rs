@@ -6,7 +6,7 @@ use crate::{
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -25,6 +25,9 @@ type Key = (PathBuf, PathBuf, String);
 #[derive(Default)]
 pub struct AgentCatalogs {
     state: Mutex<State>,
+    copilot_catalogs: Arc<native::copilot::CatalogCache>,
+    /// Orders model requests by when they were made, not when they reach `state`.
+    tickets: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     clock_ms: std::sync::atomic::AtomicU64,
 }
@@ -35,6 +38,7 @@ struct State {
     entries: HashMap<Key, Entry>,
     subscribers: Vec<Weak<Shared>>,
     generation: u64,
+    claimed_sessions: HashSet<Key>,
 }
 
 struct Entry {
@@ -52,6 +56,8 @@ struct Entry {
     flight_epoch: Option<CancellationToken>,
     flight_model: Option<String>,
     requested_model: Option<String>,
+    /// Ticket of the newest model request applied: an older one arriving late can't supersede it.
+    model_ticket: u64,
     model_failures: HashMap<String, ModelFailure>,
     catalog: Option<CatalogData>,
 }
@@ -71,7 +77,7 @@ pub(crate) struct CatalogData {
 }
 
 impl CatalogData {
-    fn model_option(&self) -> Option<&AgentConfigOption> {
+    pub(crate) fn model_option(&self) -> Option<&AgentConfigOption> {
         self.config.iter().find(|o| o.category.as_deref() == Some("model"))
     }
 
@@ -87,8 +93,20 @@ pub(crate) struct SavedCatalog {
     fingerprint: String,
     #[serde(default)]
     schema: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unused_session: Option<ReservedSession>,
     #[serde(flatten)]
     catalog: CatalogData,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReservedSession {
+    pub id: String,
+    pub default_model: Option<crate::AgentConfigChoice>,
+    pub reset_model: Option<String>,
+    #[serde(default)]
+    pub needs_model_restore: bool,
 }
 
 #[derive(PartialEq)]
@@ -138,6 +156,9 @@ impl LaunchContext {
             field(&mut hash, name.as_bytes());
             field(&mut hash, value.as_bytes());
         }
+        if let Some(service) = &self.spec.service {
+            field(&mut hash, &serde_json::to_vec(service).expect("serializable model service"));
+        }
         field(&mut hash, self.executable.to_string_lossy().as_bytes());
         if let Some(modified) = self.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
             hash.update(&modified.as_nanos().to_le_bytes());
@@ -150,6 +171,8 @@ impl LaunchContext {
 }
 
 pub(crate) struct Discovered {
+    /// A resumed ACP session may omit the model list even after the update wait.
+    pub resumed_without_models: bool,
     pub config: Vec<AgentConfigOption>,
     pub commands: Option<Vec<AgentCommand>>,
     pub levels: BTreeMap<String, Vec<AgentConfigOption>>,
@@ -163,7 +186,45 @@ impl Drop for KillPeer {
     }
 }
 
+pub(crate) struct DiscoverySession<'a> {
+    shared: &'a Shared,
+    key: Key,
+    pub id: String,
+    pub default_model: Option<crate::AgentConfigChoice>,
+}
+
+impl DiscoverySession<'_> {
+    /// A task owns this session now. Remove the persisted reservation before its first prompt.
+    pub fn consume(self) -> Result<(), String> {
+        let mut cache = self.shared.known.lock();
+        let root = self.shared.root_key();
+        let saved = cache
+            .get_mut(&self.key.2)
+            .and_then(|known| known.catalogs.get_mut(&root))
+            .ok_or("The discovery reservation disappeared.")?;
+        if saved.unused_session.as_ref().map(|session| session.id.as_str()) != Some(&self.id) {
+            return Err("The discovery reservation changed.".into());
+        }
+        let reservation = saved.unused_session.take();
+        if let Err(e) = self.shared.write_known(&cache) {
+            cache.get_mut(&self.key.2).unwrap().catalogs.get_mut(&root).unwrap().unused_session = reservation;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DiscoverySession<'_> {
+    fn drop(&mut self) {
+        self.shared.paths.catalogs.state.lock().claimed_sessions.remove(&self.key);
+    }
+}
+
 impl AgentCatalogs {
+    pub(crate) fn copilot_catalogs(&self) -> &Arc<native::copilot::CatalogCache> {
+        &self.copilot_catalogs
+    }
+
     fn now(&self) -> Instant {
         let now = Instant::now();
         #[cfg(test)]
@@ -227,6 +288,70 @@ impl AgentCatalogs {
             .unwrap_or_else(|| Self::saved(shared, provider))
     }
 
+    /// Returns a cached catalog (in-memory or persisted `models.json`) only when its schema
+    /// and launch fingerprint match `spec`, safe for cold-start seeding of native drivers.
+    pub(crate) fn cached_matching(&self, shared: &Shared, spec: &provider::ProviderSpec) -> Option<CatalogData> {
+        let context = LaunchContext::new(spec.clone(), &shared.paths.project_root);
+        if let Some(entry) = self.state.lock().entries.get(&Self::key(shared, &spec.id))
+            && entry.context == context
+            && let Some(catalog) = entry.catalog.as_ref().filter(|c| c.refreshed_at_ms.is_some())
+        {
+            return Some(catalog.clone());
+        }
+        let cache = shared.known.lock();
+        let saved = cache.get(&spec.id)?.catalogs.get(&shared.root_key())?;
+        (saved.schema == CATALOG_SCHEMA && saved.fingerprint == context.fingerprint()).then(|| saved.catalog.clone())
+    }
+
+    pub(crate) fn is_reserved_session(shared: &Shared, provider: &str, session_id: &str) -> bool {
+        shared
+            .known
+            .lock()
+            .get(provider)
+            .and_then(|known| known.catalogs.get(&shared.root_key()))
+            .and_then(|saved| saved.unused_session.as_ref())
+            .map(|session| session.id.as_str())
+            == Some(session_id)
+    }
+
+    /// Claim an unused ACP session for one task; discovery and other tasks cannot claim it
+    /// until this task either consumes it or releases the claim after a failed resume.
+    pub(crate) fn claim_session<'a>(
+        &self,
+        shared: &'a Shared,
+        spec: &provider::ProviderSpec,
+        cwd: &std::path::Path,
+        fingerprint: &str,
+    ) -> Option<DiscoverySession<'a>> {
+        if cwd != dunce::canonicalize(&shared.paths.project_root).ok()?.as_path() {
+            return None;
+        }
+        let key = Self::key(shared, &spec.id);
+        let mut state = self.state.lock();
+        if state.claimed_sessions.contains(&key) || state.entries.get(&key).is_some_and(|entry| entry.flight.is_some())
+        {
+            return None;
+        }
+        let cache = shared.known.lock();
+        let saved = cache.get(&spec.id)?.catalogs.get(&shared.root_key())?;
+        if saved.fingerprint != fingerprint || saved.schema < CATALOG_SCHEMA {
+            return None;
+        }
+        let reserved = saved.unused_session.as_ref().filter(|session| !session.needs_model_restore)?;
+        let id = reserved.id.clone();
+        let default_model = saved
+            .catalog
+            .model_option()
+            .and_then(|model| Some(crate::AgentConfigChoice { id: model.id.clone(), value: model.current.clone()? }))
+            .or_else(|| reserved.default_model.clone());
+        state.claimed_sessions.insert(key.clone());
+        Some(DiscoverySession { shared, key, id, default_model })
+    }
+
+    pub(crate) fn launch_fingerprint(spec: &provider::ProviderSpec, root: &std::path::Path) -> String {
+        LaunchContext::new(spec.clone(), root).fingerprint()
+    }
+
     /// The entry a chat may switch to: exactly what the picker offers from the cached catalog,
     /// however long ago it was read. Refreshing keeps that catalog current; a listed model is
     /// never refused because the catalog aged.
@@ -260,7 +385,16 @@ impl AgentCatalogs {
         let restricted = || crate::RESTRICTED_EXECUTION.to_owned();
         shared.admit().map_err(|_| restricted())?;
         let spec = shared.spec(provider).ok_or_else(unavailable)?;
-        let (_, flight) = self.request(shared, spec, false, Some(model));
+        // Taken now: the blocking task may run after a newer selection's request.
+        let ticket = self.ticket();
+        let flight = {
+            let catalogs = self.clone();
+            let shared = shared.clone();
+            let model = model.to_owned();
+            tokio::task::spawn_blocking(move || catalogs.request_with(&shared, spec, false, Some(&model), ticket).1)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         if let Some(mut ready) = flight {
             while !*ready.borrow_and_update() {
                 if ready.changed().await.is_err() {
@@ -336,6 +470,29 @@ impl AgentCatalogs {
     }
 
     /// Start or join a lookup. No queued refresh can outlive the request that asked for it.
+    /// The model the running discovery of `provider` looks up, if one is running.
+    #[cfg(test)]
+    pub(crate) fn flight_model(&self, shared: &Shared, provider: &str) -> Option<Option<String>> {
+        let state = self.state.lock();
+        let entry = state.entries.get(&Self::key(shared, provider))?;
+        entry.flight.as_ref().map(|_| entry.flight_model.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_as_of(
+        self: &Arc<Self>,
+        shared: &Arc<Shared>,
+        spec: provider::ProviderSpec,
+        model: &str,
+        ticket: u64,
+    ) -> Option<watch::Receiver<bool>> {
+        self.request_with(shared, spec, false, Some(model), ticket).1
+    }
+
+    pub(crate) fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
     pub(crate) fn request(
         self: &Arc<Self>,
         shared: &Arc<Shared>,
@@ -343,12 +500,27 @@ impl AgentCatalogs {
         force: bool,
         model: Option<&str>,
     ) -> (AgentModelCatalog, Option<watch::Receiver<bool>>) {
+        let ticket = self.ticket();
+        self.request_with(shared, spec, force, model, ticket)
+    }
+
+    /// [`Self::request`] for a request made when `ticket` was taken. A model request older than
+    /// the newest one applied neither changes the requested model nor supersedes its flight.
+    fn request_with(
+        self: &Arc<Self>,
+        shared: &Arc<Shared>,
+        spec: provider::ProviderSpec,
+        force: bool,
+        model: Option<&str>,
+        ticket: u64,
+    ) -> (AgentModelCatalog, Option<watch::Receiver<bool>>) {
         // Fork (trust races): a lookup starts the agent in the project (and `LaunchContext`
         // resolves its program, which can run `--version`): admitted like a session, a probe or
         // a completion. Restricted Mode, LightEdit and a closed project get what is known.
         let Ok(epoch) = shared.admit() else {
             return (self.unadmitted(shared, &spec.id), None);
         };
+        let acp = spec.driver == provider::Driver::Acp;
         let key = Self::key(shared, &spec.id);
         let context = LaunchContext::new(spec.clone(), &shared.paths.project_root);
         let now = self.now();
@@ -372,7 +544,13 @@ impl AgentCatalogs {
                 .map(|at| self.epoch_ms() - at)
                 .filter(|age| *age >= 0.0 && *age < FRESH_FOR.as_millis() as f64)
                 .map(|age| Duration::from_secs_f64(age / 1000.0));
-            let successful = age.and_then(|age| now.checked_sub(age));
+            let successful = if acp && matching && saved.as_ref().is_some_and(|s| s.catalog.refreshed_at_ms.is_some()) {
+                // ACP discovery can create a session. A matching catalog is reusable across
+                // restarts until a manual refresh or a model needs more information.
+                Some(now)
+            } else {
+                age.and_then(|age| now.checked_sub(age))
+            };
             let completed = age.filter(|age| *age < COOLDOWN).and_then(|age| now.checked_sub(age));
             let retry_at_ms = completed
                 .and_then(|_| saved.as_ref().and_then(|s| s.catalog.refreshed_at_ms))
@@ -400,12 +578,14 @@ impl AgentCatalogs {
                     flight_epoch: None,
                     flight_model: None,
                     requested_model: None,
+                    model_ticket: 0,
                     model_failures: HashMap::new(),
                 },
             );
         }
         state.generation += 1;
         let generation = state.generation;
+        let claimed = state.claimed_sessions.contains(&key);
         let entry = state.entries.get_mut(&key).expect("catalog entry");
         // Fork (trust races): a flight of a revoked admission is ending; a later grant never
         // joins it (it would get no result), it starts its own.
@@ -420,17 +600,22 @@ impl AgentCatalogs {
         }
         let empty = CatalogData::default();
         let catalog = entry.catalog.as_ref().unwrap_or(&empty);
-        let fresh = entry.successful.is_some_and(|at| now.duration_since(at) < FRESH_FOR);
+        let fresh = entry.successful.is_some_and(|at| acp || now.duration_since(at) < FRESH_FOR);
         let target = model
             .filter(|model| {
                 (catalog.lists(model) && !catalog.thought_levels.contains_key(*model))
                     || (!fresh && catalog.model_option().is_none())
             })
             .map(str::to_owned);
-        if model.is_some() && entry.requested_model.as_deref() != model {
-            entry.requested_model = model.map(str::to_owned);
+        let stale = model.is_some() && ticket < entry.model_ticket;
+        if model.is_some() && !stale {
+            entry.model_ticket = ticket;
+            if entry.requested_model.as_deref() != model {
+                entry.requested_model = model.map(str::to_owned);
+            }
         }
-        let superseded = model.is_some()
+        let superseded = !stale
+            && model.is_some()
             && entry.flight.is_some()
             && (entry.flight_model.is_some() || target.is_some())
             && entry.flight_model.as_deref() != target.as_deref();
@@ -447,7 +632,7 @@ impl AgentCatalogs {
             Some(model) => entry.model_failures.get(model).is_some_and(|f| now.duration_since(f.completed) < COOLDOWN),
             None => entry.completed.is_some_and(|at| now.duration_since(at) < COOLDOWN),
         };
-        let eligible = !cooling && (target.is_some() || force || !fresh);
+        let eligible = !claimed && !cooling && (target.is_some() || force || !fresh);
         let mut start = None;
         if entry.flight.is_none() && eligible {
             let (done, ready) = watch::channel(false);
@@ -461,7 +646,18 @@ impl AgentCatalogs {
             entry.retry_at_ms = None;
             // Every flight has its own generation, including superseded model selections.
             entry.generation = generation;
-            start = Some((entry.generation, target, done));
+            let reserved = if acp {
+                shared
+                    .known
+                    .lock()
+                    .get(&spec.id)
+                    .and_then(|known| known.catalogs.get(&shared.root_key()))
+                    .filter(|saved| saved.schema >= CATALOG_SCHEMA && saved.fingerprint == entry.context.fingerprint())
+                    .and_then(|saved| saved.unused_session.clone())
+            } else {
+                None
+            };
+            start = Some((entry.generation, target, reserved, done));
         }
         let snapshot = self.snapshot(shared, &spec.id, entry);
         let flight = entry.flight.clone();
@@ -469,17 +665,38 @@ impl AgentCatalogs {
         if superseded && start.is_none() {
             self.broadcast(shared, &snapshot);
         }
-        if let Some((generation, model, done)) = start {
+        if let Some((generation, model, reserved, done)) = start {
             self.broadcast(shared, &snapshot);
             let coordinator = self.clone();
             let shared = shared.clone();
             let flight_key = key.clone();
             let task = shared.runtime.clone().spawn(async move {
-                let result = discover(&shared, &epoch, spec, model.as_deref()).await;
+                let reserve = |session| coordinator.reserve_session(&shared, &flight_key, generation, session);
+                let result = discover(&shared, &epoch, spec, model.as_deref(), reserved.as_ref(), Some(&reserve)).await;
                 if epoch.is_cancelled() {
                     coordinator.cancelled(&shared, flight_key, generation);
                 } else {
-                    coordinator.complete(&shared, flight_key, generation, model, result);
+                    let current = {
+                        let shared = shared.clone();
+                        let provider_id = flight_key.2.clone();
+                        tokio::task::spawn_blocking(move || {
+                            shared
+                                .paths
+                                .provider_specs()
+                                .into_iter()
+                                .find(|spec| spec.id == provider_id)
+                                .map(|spec| LaunchContext::new(spec, &shared.paths.project_root))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+                    // Fork (trust races): a revocation while the launch context was read.
+                    if epoch.is_cancelled() {
+                        coordinator.cancelled(&shared, flight_key, generation);
+                    } else {
+                        coordinator.complete(&shared, flight_key, generation, model, current, result);
+                    }
                 }
                 let _ = done.send(true);
             });
@@ -533,18 +750,44 @@ impl AgentCatalogs {
         self.broadcast(shared, &snapshot);
     }
 
+    fn reserve_session(
+        &self,
+        shared: &Shared,
+        key: &Key,
+        generation: u64,
+        session: ReservedSession,
+    ) -> Result<(), String> {
+        let state = self.state.lock();
+        let entry =
+            state.entries.get(key).filter(|e| e.generation == generation).ok_or("Model discovery was superseded")?;
+        let fingerprint = entry.context.fingerprint();
+        let mut cache = shared.known.lock();
+        let saved =
+            cache.entry(key.2.clone()).or_default().catalogs.entry(shared.root_key()).or_insert_with(|| SavedCatalog {
+                fingerprint: fingerprint.clone(),
+                schema: CATALOG_SCHEMA,
+                catalog: CatalogData::default(),
+                unused_session: None,
+            });
+        if saved.fingerprint != fingerprint || saved.schema < CATALOG_SCHEMA {
+            saved.fingerprint = fingerprint;
+            saved.schema = CATALOG_SCHEMA;
+            saved.catalog.refreshed_at_ms = None;
+            saved.catalog.thought_levels.clear();
+        }
+        saved.unused_session = Some(session);
+        shared.write_known(&cache)
+    }
+
     fn complete(
         &self,
         shared: &Shared,
         key: Key,
         generation: u64,
         model: Option<String>,
+        current: Option<LaunchContext>,
         result: Result<Discovered, String>,
     ) {
-        let current = provider::load(shared.paths.custom_agents_dir.as_deref(), shared.env_secrets())
-            .into_iter()
-            .find(|spec| spec.id == key.2)
-            .map(|spec| LaunchContext::new(spec, &shared.paths.project_root));
         let mut state = self.state.lock();
         let Some(entry) = state.entries.get_mut(&key).filter(|e| e.generation == generation) else { return };
         // Configuration may have changed without another refresh request arriving.
@@ -572,6 +815,13 @@ impl AgentCatalogs {
         entry.flight_epoch = None;
         entry.flight_model = None;
         let success = match result {
+            Ok(found)
+                if found.resumed_without_models
+                    && entry.catalog.as_ref().and_then(CatalogData::model_option).is_some() =>
+            {
+                tracing::info!(provider = %key.2, "keeping the previous catalog because discovery resumed without models");
+                false
+            }
             Ok(found) => {
                 let previous = entry.catalog.take().unwrap_or_default();
                 let mut cache = shared.known.lock();
@@ -590,11 +840,32 @@ impl AgentCatalogs {
                 if let Some(commands) = found.commands {
                     known.commands.insert(shared.root_key(), commands);
                 }
+                let root = shared.root_key();
+                let reserved = known.catalogs.get_mut(&root).and_then(|saved| {
+                    if saved.fingerprint == entry.context.fingerprint() { saved.unused_session.take() } else { None }
+                });
+                // Resume can report a changed model. Keep the original selection for
+                // new tasks while retaining levels read from the actual model.
+                if let Some(session) = &reserved
+                    && let Some(default) = &session.default_model
+                    && let Some(model) =
+                        catalog.config.iter_mut().find(|o| o.id == default.id && o.category.as_deref() == Some("model"))
+                    && model.values.iter().any(|value| value.value == default.value)
+                {
+                    model.current = Some(default.value.clone());
+                    model.default_value = session
+                        .reset_model
+                        .as_ref()
+                        .filter(|reset| model.values.iter().any(|value| &value.value == *reset))
+                        .cloned()
+                        .or_else(|| model.current.clone());
+                }
                 known.catalogs.insert(
-                    shared.root_key(),
+                    root,
                     SavedCatalog {
                         fingerprint: entry.context.fingerprint(),
                         schema: CATALOG_SCHEMA,
+                        unused_session: reserved,
                         catalog: catalog.clone(),
                     },
                 );
@@ -674,6 +945,21 @@ impl AgentCatalogs {
         }
     }
 
+    // Signing out affects all projects using this account, even when the initiating project had no limits.
+    pub(crate) fn clear_peer_limits(&self, shared: &Shared, provider: &str) {
+        let peers: Vec<_> = self
+            .state
+            .lock()
+            .subscribers
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|s| s.paths.models_file == shared.paths.models_file && !std::ptr::eq(s.as_ref(), shared))
+            .collect();
+        for peer in peers {
+            peer.clear_limits(provider);
+        }
+    }
+
     fn subscribers(&self, shared: &Shared) -> Vec<Arc<Shared>> {
         self.state
             .lock()
@@ -697,8 +983,7 @@ impl crate::AgentManager {
     /// Return cached choices immediately and schedule discovery when eligible.
     pub fn refresh_models(&self, provider: &str, force: bool, model: Option<&str>) -> IdeResult<AgentModelCatalog> {
         // Settings and environment secrets can change while this window is open.
-        *self.shared.providers.write() =
-            provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets());
+        self.shared.replace_providers(self.shared.paths.provider_specs());
         let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
         Ok(self.shared.paths.catalogs.request(&self.shared, spec, force, model).0)
     }
@@ -706,7 +991,10 @@ impl crate::AgentManager {
     /// Probes Copilot's model catalog for a staged `account` selection (`""` = Copilot CLI
     /// default) without mutating `models.json` or broadcasting to active sessions before Apply.
     pub async fn preview_copilot_models(&self, account: &str, model: Option<&str>) -> IdeResult<AgentModelCatalog> {
-        let mut spec = provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets())
+        let mut spec = self
+            .shared
+            .paths
+            .provider_specs()
             .into_iter()
             .find(|p| p.id == "copilot")
             .ok_or_else(|| IdeError::not_found("unknown agent 'copilot'"))?;
@@ -717,7 +1005,7 @@ impl crate::AgentManager {
         }
         // Fork (trust races): starts Copilot in the project, so admitted and raced like a lookup.
         let epoch = self.shared.admit()?;
-        match discover(&self.shared, &epoch, spec, model).await {
+        match discover(&self.shared, &epoch, spec, model, None, None).await {
             Ok(found) => Ok(AgentModelCatalog {
                 provider: "copilot".into(),
                 config: self.shared.config_for_new_task(found.config, "copilot"),
@@ -747,11 +1035,13 @@ async fn discover(
     epoch: &CancellationToken,
     spec: provider::ProviderSpec,
     model: Option<&str>,
+    reserved: Option<&ReservedSession>,
+    reserve: Option<&(dyn Fn(ReservedSession) -> Result<(), String> + Sync)>,
 ) -> Result<Discovered, String> {
     tokio::select! {
         biased;
         _ = epoch.cancelled() => Err(crate::RESTRICTED_EXECUTION.to_owned()),
-        found = discover_admitted(shared, spec, model) => found,
+        found = discover_admitted(shared, spec, model, reserved, reserve) => found,
     }
 }
 
@@ -759,26 +1049,26 @@ async fn discover_admitted(
     shared: &Arc<Shared>,
     spec: provider::ProviderSpec,
     model: Option<&str>,
+    reserved: Option<&ReservedSession>,
+    reserve: Option<&(dyn Fn(ReservedSession) -> Result<(), String> + Sync)>,
 ) -> Result<Discovered, String> {
     match spec.driver {
-        provider::Driver::Acp => acp::discover::run(shared, &spec, model).await,
+        provider::Driver::Acp => acp::discover::run(shared, &spec, model, reserved, reserve).await,
         provider::Driver::Codex => native::codex::discover(spec, shared.paths.project_root.clone()).await,
         provider::Driver::Claude => {
             let found = native::claude::discover(spec.clone(), shared.paths.project_root.clone()).await?;
             Ok(Discovered {
+                resumed_without_models: false,
                 commands: Some(config::commands_of(
                     &serde_json::json!({ "availableCommands": found.commands }),
-                    &spec.id,
+                    spec.base_id(),
                 )),
                 config: config::options_of(&serde_json::json!({ "configOptions": found.options })),
                 levels: found
-                    .efforts
+                    .settings
                     .into_iter()
-                    .map(|(model, option)| {
-                        let levels = option
-                            .map(|o| config::options_of(&serde_json::json!({ "configOptions": [o] })))
-                            .unwrap_or_default();
-                        (model, levels)
+                    .map(|(model, options)| {
+                        (model, config::options_of(&serde_json::json!({ "configOptions": options })))
                     })
                     .collect(),
             })
@@ -786,13 +1076,20 @@ async fn discover_admitted(
         provider::Driver::Copilot => {
             if shared.uses_copilot_acp_fallback(&spec) {
                 let acp_spec = native::copilot::acp_fallback_spec(&spec);
-                return acp::discover::run(shared, &acp_spec, model).await;
+                return acp::discover::run(shared, &acp_spec, model, None, None).await;
             }
-            match native::copilot::discover(spec.clone(), shared.paths.project_root.clone()).await {
+            match native::copilot::discover(
+                spec.clone(),
+                shared.paths.project_root.clone(),
+                shared.paths.catalogs.copilot_catalogs().clone(),
+            )
+            .await
+            {
                 Ok(found) => Ok(Discovered {
+                    resumed_without_models: false,
                     commands: Some(config::commands_of(
                         &serde_json::json!({ "availableCommands": found.commands }),
-                        &spec.id,
+                        spec.base_id(),
                     )),
                     config: config::options_of(&serde_json::json!({ "configOptions": found.options })),
                     levels: found
@@ -808,14 +1105,19 @@ async fn discover_admitted(
                         })
                         .collect(),
                 }),
-                Err(err) if err.allow_acp_fallback => {
+                Err(err) if err.acp_fallback != native::copilot::AcpFallback::None => {
                     tracing::warn!(
                         "Copilot headless catalog discovery failed ({}); falling back to `copilot --acp`",
                         err.message
                     );
-                    shared.mark_copilot_acp_fallback(&spec);
                     let acp_spec = native::copilot::acp_fallback_spec(&spec);
-                    acp::discover::run(shared, &acp_spec, model).await
+                    let fallback = acp::discover::run(shared, &acp_spec, model, None, None).await;
+                    if fallback.is_ok() && err.acp_fallback == native::copilot::AcpFallback::Sticky {
+                        shared.mark_copilot_acp_fallback(&spec);
+                    }
+                    fallback.map_err(|acp_err| {
+                        format!("{} (fallback to `copilot --acp` also failed: {acp_err})", err.message)
+                    })
                 }
                 Err(err) => Err(err.message),
             }

@@ -8,18 +8,32 @@ const files: Record<string, string> = {
   "/p/src/main/java/com/acme/Util.java": "package com.acme;\nclass Util {}",
   "/p/other/Util.java": "package org.other;\nclass Util {}",
   "/p/src/main/kotlin/Orders.kt": "package com.acme.orders\nfun main() {}",
+  "/p/aaa/main.py": "print('another main.py')",
+  "/p/pkg/main.py": "raise SystemExit(1)",
+  "/p/pkg/__init__.py": "",
   "/p/cypress/e2e/cart.cy.ts":
     'describe("cart", () => {\n  it("adds", () => {});\n  context("totals", () => {\n    it("adds", () => {});\n  });\n});',
 };
 const symbols = vi.hoisted(() => ({ list: [] as unknown[] }));
+/** The files read to look for a package declaration. */
+const reads = vi.hoisted(() => [] as string[]);
 
 vi.mock("@/platform/ipc", () => ({
   isTauri: () => true,
   nextRequestId: () => 1,
   call: async (v: unknown) => v,
   commands: {
-    fsReadDir: async () => [],
-    fsReadText: async (path: string) => files[path] ?? "",
+    // A host file at a container path (Homebrew's Python on an Intel Mac has this folder too).
+    fsReadDir: async (dir: string) =>
+      dir === "/usr/lib/site-packages/requests"
+        ? [{ name: "api.py", kind: "file" }]
+        : Object.keys(files)
+            .filter((path) => path.slice(0, path.lastIndexOf("/")) === dir)
+            .map((path) => ({ name: path.split("/").pop(), kind: "file" })),
+    fsReadText: async (path: string) => {
+      reads.push(path);
+      return files[path] ?? "";
+    },
     findFilesNamed: async (name: string) => Object.keys(files).filter((p) => p.endsWith(`/${name}`)),
     indexStatus: async () => ({ files: Object.keys(files).length }),
     findFiles: async (name: string, limit: number) =>
@@ -28,10 +42,62 @@ vi.mock("@/platform/ipc", () => ({
         .slice(0, limit)
         .map((path) => ({ path, relPath: path.slice(3) })),
     lspWorkspaceSymbols: async () => symbols.list,
+    runContainerPath: async (path: string, target: string) =>
+      (target === "web"
+        ? {
+            "/app/pkg/main.py": "/p/pkg/main.py",
+            "/usr/lib/site-packages/requests/api.py": "/snap/fs/usr/lib/site-packages/requests/api.py",
+          }
+        : {})[path as "/app/pkg/main.py"] ?? null,
   },
 }));
 
-const { declarationLine, resolveTarget } = await import("./navigate");
+const { declarationLine, nameCandidates, resolveTarget } = await import("./navigate");
+
+describe("JVM frame candidates", () => {
+  it("lists every project file a frame can be, for a chooser", async () => {
+    const free = "/p/app/src/free/java/com/acme/flavor/Config.kt";
+    const paid = "/p/app/src/paid/java/com/acme/flavor/Config.kt";
+    const moved = "/p/app/src/main/kotlin/Config.kt";
+    files[free] = files[paid] = "package com.acme.flavor\nobject Config";
+    files[moved] = "package com.acme.moved\nobject Config";
+    const header = "/p/core/src/main/kotlin/Config.kt";
+    files[header] = "// Sources: src/main/*.kt\npackage com.acme.header\n/** Configuration. */\nobject Config";
+    const commented = "/p/lib/src/main/kotlin/Config.kt";
+    files[commented] = "/*\npackage com.acme.flavor\n*/\n// package com.acme.flavor\npackage org.other\nobject Config";
+    try {
+      expect((await nameCandidates(jvmFrameTarget("com.acme.flavor.Config", "Config.kt", 9))).sort()).toEqual([
+        free,
+        paid,
+      ]);
+      // Not under its package directory: the declared package decides.
+      expect(await nameCandidates(jvmFrameTarget("com.acme.moved.Config", "Config.kt", 9))).toEqual([moved]);
+      // Under its package directory in one source set, outside it in another: both, path first.
+      const paidFlat = "/p/app/src/paid/kotlin/Config.kt";
+      files[paidFlat] = "package com.acme.flavor\nobject Config";
+      delete files[paid];
+      try {
+        expect(await nameCandidates(jvmFrameTarget("com.acme.flavor.Config", "Config.kt", 9))).toEqual([
+          free,
+          paidFlat,
+        ]);
+      } finally {
+        delete files[paidFlat];
+        files[paid] = files[free];
+      }
+      // A `/*` inside a line comment does not hide the package line after it.
+      expect(await nameCandidates(jvmFrameTarget("com.acme.header.Config", "Config.kt", 9))).toEqual([header]);
+      // A framework class the project does not have.
+      expect(await nameCandidates(jvmFrameTarget("android.app.Activity", "Activity.java", 1))).toEqual([]);
+    } finally {
+      delete files[free];
+      delete files[paid];
+      delete files[moved];
+      delete files[commented];
+      delete files[header];
+    }
+  });
+});
 
 describe("JS tests without a line", () => {
   it("are found in their file by describe chain and name", async () => {
@@ -40,6 +106,61 @@ describe("JS tests without a line", () => {
     expect(await declarationLine("/p/cypress/e2e/cart.cy.ts", ["cart", "gone"])).toBeUndefined();
     // The first call loads the run targets' parsers.
   }, 60_000);
+});
+
+describe("Django test modules without a reported file", () => {
+  const at = (path: string) => ({ path, resolve: "pythonModule" as const, test: ["ProductPagesTests", "test_detail"] });
+
+  it("resolves the full module and declaration, not a same-named file", async () => {
+    const source = "/p/website/shop/tests.py";
+    files[source] =
+      "from django.test import SimpleTestCase\n\nclass ProductPagesTests(SimpleTestCase):\n    def test_detail(self):\n        pass";
+    files["/p/other/tests.py"] = files[source]!;
+    files["/p/other/shop/tests.py"] = files[source]!;
+    try {
+      expect(await resolveTarget(at("shop.tests"), "/p/website")).toBe(source);
+      expect(await declarationLine(source, at("shop.tests").test)).toBe(4);
+      expect(await resolveTarget(at("shop.tests"), "/p")).toBeNull();
+      expect(await resolveTarget(at("missing.tests"), "/p/website")).toBeNull();
+    } finally {
+      delete files[source];
+      delete files["/p/other/tests.py"];
+      delete files["/p/other/shop/tests.py"];
+    }
+  });
+
+  it("finds the package module's __init__.py in a src layout", async () => {
+    const source = "/p/src/shop/tests/__init__.py";
+    files[source] = "class ProductPagesTests(SimpleTestCase):\n    def test_detail(self):\n        pass";
+    try {
+      expect(await resolveTarget(at("shop.tests"), "/p")).toBe(source);
+      expect(await declarationLine(source, at("shop.tests").test)).toBe(2);
+    } finally {
+      delete files[source];
+    }
+  });
+});
+
+describe("paths printed in a container", () => {
+  const at = (path: string) => ({ path, line: 3, resolve: "path" as const });
+
+  it("open the mounted project file or the copied library, not any file of that name", async () => {
+    expect(await resolveTarget(at("/app/pkg/main.py"), "/p", null, "web")).toBe("/p/pkg/main.py");
+    expect(await resolveTarget(at("/usr/lib/site-packages/requests/api.py"), "/p", null, "web")).toBe(
+      "/snap/fs/usr/lib/site-packages/requests/api.py",
+    );
+  });
+
+  it("never open a host file or a same-named project file instead", async () => {
+    // Not copied (the standard library), or another target's run: nothing, not /p/pkg/__init__.py.
+    expect(await resolveTarget(at("/usr/local/lib/python3.12/json/__init__.py"), "/p", null, "web")).toBeNull();
+    expect(await resolveTarget(at("/app/pkg/main.py"), "/p", null, "worker")).toBeNull();
+    // A local run keeps the host file and the name search.
+    expect(await resolveTarget(at("/usr/lib/site-packages/requests/api.py"), "/p")).toBe(
+      "/usr/lib/site-packages/requests/api.py",
+    );
+    expect(await resolveTarget(at("/usr/local/lib/python3.12/json/__init__.py"), "/p")).toBe("/p/pkg/__init__.py");
+  });
 });
 
 describe("JVM stack frame resolution", () => {
@@ -75,7 +196,10 @@ describe("JVM stack frame resolution", () => {
       },
     ];
     try {
+      reads.length = 0;
       expect(await resolveTarget(jvmFrameTarget("com.example.AService", `AService.${ext}`, 52), "/p")).toBe(source);
+      // The file is in its package directory: the others aren't read.
+      expect(reads).toEqual([]);
     } finally {
       for (const path of [...otherPaths, source]) delete files[path];
     }
@@ -150,6 +274,7 @@ function moduleProject(dir: string, artifactId: string, dependsOn: string[] = []
     })),
     profiles: [],
     javaVersion: 8,
+    sourceEncoding: null,
     command: "mvn",
     options: [],
     env: {},

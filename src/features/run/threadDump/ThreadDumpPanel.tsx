@@ -38,7 +38,7 @@ async function saveDump(tab: ThreadDumpTab) {
     // The save dialog already confirmed replacing the file, and the backend only creates new ones.
     const kind = await call(commands.fsEntryKind(path)).catch(() => null);
     if (kind === "dir") throw new Error(tx`${path} is a directory`);
-    if (kind === "file") await call(commands.fsDelete(path));
+    if (kind === "file") await call(commands.fsDelete(path, true));
     await call(commands.fsCreateFileBytes(path, toBase64(new TextEncoder().encode(tab.text))));
   } catch (e) {
     notifications().notify({
@@ -93,8 +93,8 @@ function DeadlockBanner({ dump, onSelect }: { dump: ThreadDump; onSelect: (name:
   );
   return (
     <div role="alert" className={styles.banner}>
-      {dump.deadlocks.map((cycle, i) => (
-        <div key={i} className={styles.cycle}>
+      {dump.deadlocks.map((cycle) => (
+        <div key={cycle.map((link) => link.thread).join("\u0000")} className={styles.cycle}>
           <span className={styles.cycleLabel}>
             <T>Deadlock:</T>
           </span>

@@ -22,12 +22,14 @@ import { Button, Checkbox, Dialog, List, Radio, Select, Spinner, T, Tree } from 
 import { ask } from "@/workbench/messages";
 import { isProtectedBranch } from "./branches";
 import { validateBranchName } from "./branchOps";
-import { openDialog } from "./dialogs";
+import { isDialogOpen, openDialog } from "./dialogs";
 import { useBranches } from "./gitMenuDialogs";
 import { saveVcsSetting } from "./settingsUi";
 import { formatTime } from "./model";
+import { githubHttpsFailureHelp } from "./githubHttpsFailure";
 import {
   allRepos,
+  gitRepos,
   errorMessage,
   gitConsoleNotificationAction,
   notifyPushResults,
@@ -40,8 +42,9 @@ import {
 } from "./ops";
 import { PushChanges, pushChangesKey } from "./PushChanges";
 import { PushCheckStatus } from "./PushCheckStatus";
-import { PushTagOptions, usePushTagOptions } from "./PushTagOptions";
-import { PushReview, usePushDiff } from "./PushDiff";
+import { PushTagOptions, projectPushStorageKey, usePushTagOptions } from "./PushTagOptions";
+import { RepoColor } from "./RepoColor";
+import { MULTI_REPO_SIDES, PushReview, usePushDiff } from "./PushDiff";
 import {
   PushInspectionBanner,
   pushesCurrentUpstream,
@@ -52,7 +55,15 @@ import {
 } from "./pushInspection";
 import { splitTracked, type PushOp } from "./pushTarget";
 import { formatPushOutcomes, partialPushReport, type RepoPushOutcome } from "./pushReport";
-import { currentRepo, currentRepoRoot, refreshNow, repoName, useVcs } from "./store";
+import {
+  currentRepo,
+  currentRepoRoot,
+  notifySvnProjectUpdated,
+  refreshNow,
+  repoName,
+  useVcs,
+  vcsKindOf,
+} from "./store";
 import { stripRemotePrefix, TargetBranchInput } from "./TargetBranchInput";
 import styles from "./common.module.css";
 import { useRowHeight } from "@/ui/density";
@@ -84,7 +95,10 @@ export function showUpdateDialog(target: UpdateTarget = {}): Promise<void> | voi
   const { vcs } = workflowSettings();
   // Every repository: [] lets the update plan add submodules (upstream); fork: a `repos` subset is listed as is.
   const repos = target.repo === undefined && !target.repos?.length ? [] : updateRepos(target);
-  if (!vcs.confirmation.showUpdateOptions) return updateProject(vcs.git.updateMethod === "rebase", repos);
+  // Merge or rebase is Git's question: a Subversion working copy just updates.
+  const onlyOtherSystems = updateRepos(target).every((repo) => vcsKindOf(repo) !== "git");
+  if (onlyOtherSystems || !vcs.confirmation.showUpdateOptions)
+    return updateProject(vcs.git.updateMethod === "rebase", repos);
   const scope = updateScope(target, repos);
   openDialog((close) => <UpdateDialog repos={repos} scope={scope} onClose={close} />);
 }
@@ -93,17 +107,25 @@ async function updateProject(rebase: boolean, repos: Array<string | null>) {
   const project = useProject.getState().project;
   await saveAll();
   if (project !== useProject.getState().project) return;
-  const { branch, repo } = useVcs.getState();
-  const plan = await runOp(tx("Updating project"), () => call(commands.vcsProjectUpdatePlan(repos)), {
-    refresh: false,
-  });
+  const { branch, repo: selectedRepo } = useVcs.getState();
+  // Git repositories are planned (submodules, detached heads); a working copy of another
+  // system updates as it is (`svn update`).
+  const roots = repos.length ? repos : allRepos();
+  const others = roots.filter((repo) => vcsKindOf(repo) !== "git");
+  const git = roots.filter((repo) => vcsKindOf(repo) === "git");
+  const plan = !git.length
+    ? []
+    : await runOp(tx("Updating project"), () => call(commands.vcsProjectUpdatePlan(others.length ? git : repos)), {
+        refresh: false,
+      });
   if (!plan || project !== useProject.getState().project) return;
-  // Fork: another repository than the selected one is named instead of the selected branch.
+  // Fork: a named Git repository other than the selected one is named instead of the selected branch.
+  const named = repos.length ? git[0] : undefined;
   const detail =
     plan.length > 1
       ? tx`${plan.length} repositories`
-      : repos[0] && repos[0] !== repo
-        ? repoName(repos[0])
+      : named && named !== selectedRepo
+        ? repoName(named)
         : branch?.upstream
           ? `${branch.head} ← ${branch.upstream}`
           : undefined;
@@ -112,7 +134,13 @@ async function updateProject(rebase: boolean, repos: Array<string | null>) {
     parent,
     op: detachedSubmodule && parent ? { op: "updateSubmodule", parent } : { op: "updateProjectBranch", rebase },
   }));
-  await runRemoteRound(targets, detail);
+  targets.push(
+    ...others.map((repo): RemoteTarget<RemoteOp> => ({ repo, op: { op: "updateProjectBranch", rebase: false } })),
+  );
+  await runRemoteRound(targets, plan.length ? detail : undefined);
+  if (others.some((repo) => vcsKindOf(repo) === "subversion")) {
+    notifySvnProjectUpdated();
+  }
 }
 
 /** Reset to the Remote Branch: after confirming, drops local commits and takes the tracked branch. */
@@ -288,10 +316,24 @@ function targetOnRemote(choices: PushTargetChoices | null | undefined, remote: s
 interface TargetEdit {
   text: string;
   remote: string | null;
+  /** The user selected a branch from the suggestions. */
+  branch?: boolean;
+}
+
+const branchRefPrefix = "refs/heads/";
+
+// A typed full ref is independent of the remote branch list. Selecting a branch from the
+// list or typing its full refs/heads/ name uses the normal branch checks.
+function typedSpecialRef(edit: TargetEdit) {
+  const text = edit.text.trim();
+  return !edit.branch && text.startsWith("refs/") && !text.startsWith(branchRefPrefix);
 }
 
 function editedTarget(edit: TargetEdit) {
-  return stripRemotePrefix(edit.text.trim(), edit.remote);
+  const text = edit.text.trim();
+  if (edit.branch || typedSpecialRef(edit)) return text;
+  if (text.startsWith(branchRefPrefix)) return text.slice(branchRefPrefix.length);
+  return stripRemotePrefix(text, edit.remote);
 }
 
 function targetField(edit: TargetEdit | undefined | null, remote: string | null, initial: string) {
@@ -324,31 +366,101 @@ export interface PushReviewTarget extends InspectionTarget {
   repo: string;
 }
 
-export async function showPushDialog(target: PushTarget = {}) {
+const PUSH_DIALOG = "push";
+
+/**
+ * Opens the Push dialog at once and refreshes the repository state inside it, like IDEA. While a
+ * Push dialog is open (or still loading), invoking Push again keeps that one: the request, even
+ * with another branch or revision, opens no second dialog. Resolves once the refresh is done.
+ */
+export function showPushDialog(target: PushTarget = {}): Promise<void> {
   const project = useProject.getState().project;
   const roots = target.review?.map(({ repo }) => repo) ?? target.repositories;
   const repositories = roots ? [...new Set(roots)] : undefined;
-  if (repositories?.length === 0) return;
+  if (repositories?.length === 0) return Promise.resolve();
   const only = repositories?.length === 1 ? repositories[0] : target.repo;
   const repo = only === undefined ? undefined : (only ?? currentRepoRoot() ?? undefined);
-  await refreshNow();
-  if (useProject.getState().project !== project) return;
-  const multi = repositories
-    ? repositories.length > 1
-    : useVcs.getState().roots.length > 1 && !target.branch && !target.revision;
-  openDialog((close) =>
-    multi ? (
-      <MultiPushDialog
-        only={target.review ? undefined : repo}
+  if (isDialogOpen(PUSH_DIALOG)) return Promise.resolve();
+  const refreshed = refreshNow();
+  openDialog(
+    (close) => (
+      <RefreshedPushDialog
+        refreshed={refreshed}
+        project={project}
+        target={target}
         repositories={repositories}
-        branch={target.branch}
-        selected={target.selected}
-        review={target.review}
+        repo={repo}
         onClose={close}
       />
-    ) : (
-      <PushDialog target={{ ...target, repo }} reviewed={target.review?.[0]?.selection} onClose={close} />
     ),
+    PUSH_DIALOG,
+  );
+  return refreshed;
+}
+
+function RefreshedPushDialog({
+  refreshed,
+  project,
+  target,
+  repositories,
+  repo,
+  onClose,
+}: {
+  refreshed: Promise<void>;
+  project: unknown;
+  target: PushTarget;
+  repositories: string[] | undefined;
+  repo: string | undefined;
+  onClose: () => void;
+}) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const done = () => {
+      if (!alive) return;
+      if (useProject.getState().project !== project) onClose();
+      else setReady(true);
+    };
+    void refreshed.then(done, done);
+    return () => {
+      alive = false;
+    };
+  }, [refreshed, project, onClose]);
+  const isMulti = () =>
+    repositories ? repositories.length > 1 : useVcs.getState().roots.length > 1 && !target.branch && !target.revision;
+  if (!ready)
+    return (
+      <Dialog
+        open
+        title="Push Commits"
+        onClose={onClose}
+        width={isMulti() ? MULTI_PUSH_DIALOG_WIDTH : PUSH_DIALOG_WIDTH}
+        minWidth={PUSH_DIALOG_MIN_WIDTH}
+        minHeight={340}
+        maxHeight={PUSH_DIALOG_MAX_HEIGHT}
+        className={styles.pushDialog}
+        buttons={[
+          { label: "Push", role: "default", disabled: true },
+          { label: "Cancel", role: "cancel" },
+        ]}
+      >
+        <div className={styles.empty} aria-busy="true">
+          <Spinner size={14} />
+        </div>
+      </Dialog>
+    );
+  // Read after the refresh: the repositories and branches are the ones it found.
+  return isMulti() ? (
+    <MultiPushDialog
+      only={target.review ? undefined : repo}
+      repositories={repositories}
+      branch={target.branch}
+      selected={target.selected}
+      review={target.review}
+      onClose={onClose}
+    />
+  ) : (
+    <PushDialog target={{ ...target, repo }} reviewed={target.review?.[0]?.selection} onClose={onClose} />
   );
 }
 
@@ -394,6 +506,8 @@ interface PushNode {
 
 const PUSH_DIALOG_MAX_HEIGHT = 720;
 const PUSH_DIALOG_WIDTH = 800;
+/** Each repository row names the repository, its branch, the remote and the target branch. */
+const MULTI_PUSH_DIALOG_WIDTH = 1000;
 const PUSH_DIALOG_MIN_WIDTH = 420;
 const EMPTY_PUSH_COMMITS: Commit[] = [];
 
@@ -456,6 +570,16 @@ function hasReviewedRemoteTip(inspection: PushInspection | undefined) {
   return !!inspection?.remoteChecked && inspection.remoteTip !== null && inspection.state !== "fetchRequired";
 }
 
+/** The Push dialog's repositories: Git's only (a working copy of another system has nothing to push). */
+export function pushDialogRoots(
+  repositories: readonly string[] | undefined,
+  only: string | null | undefined,
+  s: { roots: readonly string[]; kinds: Readonly<Record<string, string>> },
+): string[] {
+  const listed = repositories ?? (only === undefined ? s.roots : s.roots.filter((r) => r === only));
+  return listed.filter((r) => (s.kinds[r] ?? "git") === "git");
+}
+
 function MultiPushDialog({
   only,
   repositories,
@@ -466,9 +590,10 @@ function MultiPushDialog({
 }: MultiPushDialogProps) {
   const rowHeight = useRowHeight(22);
   const allRoots = useVcs((s) => s.roots);
+  const kinds = useVcs((s) => s.kinds);
   const roots = useMemo(
-    () => repositories ?? (only === undefined ? allRoots : allRoots.filter((r) => r === only)),
-    [repositories, allRoots, only],
+    () => pushDialogRoots(repositories, only, { roots: allRoots, kinds }),
+    [repositories, allRoots, only, kinds],
   );
   const [repos, setRepos] = useState<RepoPush[] | null>(null);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
@@ -485,12 +610,7 @@ function MultiPushDialog({
   const [runHooks, setRunHooks] = useState(true);
   const [remotesOf, setRemotesOf] = useState<Record<string, string[]>>({});
   const [edits, setEdits] = useState<Record<string, PushRowEdit>>(() =>
-    Object.fromEntries(
-      (review ?? []).map(({ repo, selection }) => [
-        repo,
-        { remote: selection.remote, target: { text: selection.target, remote: null } },
-      ]),
-    ),
+    Object.fromEntries((review ?? []).map(({ repo, selection }) => [repo, { remote: selection.remote }])),
   );
   const edit = (root: string, change: PushRowEdit) =>
     setEdits((prev) => ({ ...prev, [root]: { ...prev[root], ...change } }));
@@ -588,17 +708,18 @@ function MultiPushDialog({
     "detached";
   const targetNameOf = (r: RepoPush) => {
     const target = edits[r.root]?.target;
-    return target ? editedTarget(target) : targetOf(r);
+    return target ? editedTarget(target) : (r.review?.target ?? targetOf(r));
   };
   const specialTarget = (r: RepoPush) => {
-    const reviewed = r.review;
-    if (reviewed && reviewed.remote === shownRemoteOf(r) && reviewed.target === targetNameOf(r)) {
-      return reviewed.specialRef;
-    }
-    return targetNameOf(r) === targetOf(r) && destinationOf(r)?.selection.specialRef;
+    const typed = edits[r.root]?.target;
+    if (typed) return typedSpecialRef(typed);
+    return r.review ? !!r.review.specialRef : !!destinationOf(r)?.selection.specialRef;
   };
+  // A typed ref is checked like a branch name; a refspec destination is taken as configured.
   const targetError = (r: RepoPush) =>
-    shownRemoteOf(r) && !specialTarget(r) ? validateBranchName(targetNameOf(r), true, []) : null;
+    shownRemoteOf(r) && (!specialTarget(r) || edits[r.root]?.target)
+      ? validateBranchName(targetNameOf(r), true, [])
+      : null;
   const reloadDestination = async (r: RepoPush) => {
     if (useProject.getState().project !== project) return;
     try {
@@ -630,7 +751,10 @@ function MultiPushDialog({
     tags,
     noVerify: hasHook && !runHooks,
   });
-  const retargetedRepo = (r: RepoPush) => shownRemoteOf(r) !== defaultRemoteOf(r) || targetNameOf(r) !== targetOf(r);
+  const retargetedRepo = (r: RepoPush) =>
+    shownRemoteOf(r) !== defaultRemoteOf(r) ||
+    targetNameOf(r) !== targetOf(r) ||
+    specialTarget(r) !== !!destinationOf(r)?.selection.specialRef;
   // Push… from one repository always pushes it, like the single-repository dialog: an up-to-date
   // branch may still go to another target or carry tags.
   const picked = only === undefined ? (repos ?? []).filter((r) => checked.has(r.root)) : (repos ?? []);
@@ -706,14 +830,15 @@ function MultiPushDialog({
     if (inspection.needsFetch) return inspection.fetch();
     // Like the single-repository dialog: each forced target is confirmed first (once, when several
     // repositories push to the same one), and declining one pushes nothing.
-    const forced = new Set<string>();
+    const forced = new Map<string, [remote: string, target: string]>();
     for (const r of force && forceAvailable ? picked : []) {
       const target = targetNameOf(r);
-      const remote = shownRemoteOf(r);
-      if (!isProtectedBranch(target) && !specialTarget(r)) forced.add(remote ? `${remote}/${target}` : target);
+      const remote = shownRemoteOf(r) ?? "";
+      if (!isProtectedBranch(target) && !specialTarget(r))
+        forced.set(JSON.stringify([remote, target]), [remote, target]);
     }
-    for (const target of forced) if (!(await confirmForcePush(target))) return;
-    if (useProject.getState().project !== project) return;
+    for (const [remote, target] of forced.values())
+      if (!(await confirmForcePush(remote, target)) || useProject.getState().project !== project) return;
     const tags = tagOptions.rememberForPush();
     onClose();
     await pushTargets(
@@ -757,7 +882,8 @@ function MultiPushDialog({
       open
       title={only === undefined ? "Push Commits" : tx`Push Commits to ${repoName(only)}`}
       onClose={onClose}
-      width={PUSH_DIALOG_WIDTH}
+      primaryEnter
+      width={MULTI_PUSH_DIALOG_WIDTH}
       minWidth={PUSH_DIALOG_MIN_WIDTH}
       minHeight={340}
       maxHeight={PUSH_DIALOG_MAX_HEIGHT}
@@ -805,6 +931,7 @@ function MultiPushDialog({
       <PushReview
         diff={diff}
         onClose={closeDiff}
+        sides={MULTI_REPO_SIDES}
         commits={
           <div
             className={styles.pushTreeWrap}
@@ -879,12 +1006,17 @@ function MultiPushDialog({
                           aria-label={repoName(n.repo.root)}
                         />
                       )}
+                      <RepoColor root={n.repo.root} className={styles.pushRepoColor} />
                       <span className={styles.pushRepoLabel} title={repoName(n.repo.root)}>
                         {repoName(n.repo.root)}
                       </span>
                       <span
                         className={styles.pushSourceBranch}
                         title={n.repo.review?.revision ?? n.repo.branch.head ?? detachedTitle(n.repo.branch.headCommit)}
+                        // A proportional font: about half an em a letter, so a short name gets no more room than its text.
+                        style={{
+                          minWidth: `min(4em, ${((n.repo.review?.revision?.slice(0, 8) ?? sourceLabel(n.repo.branch))?.length ?? 0) / 2}em)`,
+                        }}
                       >
                         {n.repo.review?.revision?.slice(0, 8) ?? sourceLabel(n.repo.branch)}
                       </span>
@@ -898,8 +1030,10 @@ function MultiPushDialog({
                         remotes={remotesOf[n.repo.root] ?? []}
                         remote={shownRemoteOf(n.repo)}
                         onRemote={(remote) => edit(n.repo.root, { remote })}
-                        target={targetField(edits[n.repo.root]?.target, shownRemoteOf(n.repo), targetOf(n.repo))}
-                        onTarget={(text) => edit(n.repo.root, { target: { text, remote: shownRemoteOf(n.repo) } })}
+                        target={targetField(edits[n.repo.root]?.target, shownRemoteOf(n.repo), targetNameOf(n.repo))}
+                        onTarget={(text, branch) =>
+                          edit(n.repo.root, { target: { text, remote: shownRemoteOf(n.repo), branch } })
+                        }
                         changed={retargetedRepo(n.repo)}
                         canSetUpstream={canSetUpstream(n.repo)}
                         tracked={!!n.repo.branch.upstream}
@@ -917,9 +1051,9 @@ function MultiPushDialog({
                           if (canPush) void push();
                         }}
                       />
-                      {shownRemoteOf(n.repo) && !n.repo.branch.upstream && (
+                      {shownRemoteOf(n.repo) && !n.repo.branch.upstream && !specialTarget(n.repo) && (
                         <span className={styles.pushSourceBranch} title={tx("new remote branch")}>
-                          {tx("new remote branch")}
+                          {tx("New")}
                         </span>
                       )}
                     </span>
@@ -997,7 +1131,7 @@ function PushRowTarget(props: {
   remote: string | null;
   onRemote: (remote: string) => void;
   target: string;
-  onTarget: (target: string) => void;
+  onTarget: (target: string, branch?: boolean) => void;
   /** Pushed elsewhere than to the upstream: the field is marked so the difference is not missed. */
   changed: boolean;
   /** Fork: the row pushes a branch to a branch, so Set upstream applies. */
@@ -1167,15 +1301,20 @@ function PushDialog({
     (remote === trackedRemote ? trackedBranch : null) ??
     head ??
     (revision ? "detached" : null);
-  const [targetOverride, setTargetName] = useState<TargetEdit | null>(
-    reviewed ? { text: reviewed.target, remote: null } : null,
-  );
-  const targetName = targetField(targetOverride, remote, defaultTarget ?? "");
-  const target = targetOverride ? editedTarget(targetOverride) : defaultTarget;
-  const retarget = targetOverride !== null && target !== defaultTarget;
-  const sameReview = reviewed && remote === reviewed.remote && target === reviewed.target;
-  const specialRef = sameReview ? !!reviewed.specialRef : !retarget && !!remoteDestination?.selection.specialRef;
-  const targetError = remote && target !== null && !specialRef ? validateBranchName(target, true, []) : null;
+  const [targetOverride, setTargetName] = useState<TargetEdit | null>(null);
+  const proposedTarget = reviewed?.target ?? defaultTarget;
+  const targetName = targetField(targetOverride, remote, proposedTarget ?? "");
+  const target = targetOverride ? editedTarget(targetOverride) : proposedTarget;
+  const remoteBranchNames = useMemo(() => remoteTargetNames(branches, remote), [branches, remote]);
+  const specialRef = targetOverride
+    ? typedSpecialRef(targetOverride)
+    : reviewed
+      ? !!reviewed.specialRef
+      : !!remoteDestination?.selection.specialRef;
+  const retarget = target !== defaultTarget || specialRef !== !!remoteDestination?.selection.specialRef;
+  // A typed ref is checked like a branch name; a refspec destination is taken as configured.
+  const targetError =
+    remote && target !== null && (!specialRef || targetOverride !== null) ? validateBranchName(target, true, []) : null;
   // Fork (owner, stage 2): on and locked for a branch with no upstream (the push records one), off and
   // changeable for a tracked branch, as in the multi-repository dialog.
   const setUpstream = !!head && !revision && !specialRef && (!tracked || (upstreamOverride ?? false));
@@ -1190,14 +1329,13 @@ function PushDialog({
   const checked = inspection.resultOf(selection);
   const inspectedTip = checked?.state === "fetchRequired" ? null : checked?.remoteTip;
 
-  const remoteBranchNames = useMemo(() => remoteTargetNames(branches, remote), [branches, remote]);
-  const isTrackedTarget = remote === trackedRemote && target === trackedBranch;
+  const isTrackedTarget = !specialRef && remote === trackedRemote && target === trackedBranch;
   const sourceOutgoing =
     branch && "outgoing" in branch && branch.head === head
       ? branch.outgoing
       : branches.find((b) => !b.remote && b.name === head)?.outgoing;
   const configuredTrackingRef = specialRef ? null : knownPushRef(sourceOutgoing, remote, target);
-  const hasTrackingRef = !!configuredTrackingRef || (!!target && remoteBranchNames.includes(target));
+  const hasTrackingRef = !!configuredTrackingRef || (!specialRef && !!target && remoteBranchNames.includes(target));
 
   useEffect(() => {
     if (waitingForCommit) return;
@@ -1261,7 +1399,7 @@ function PushDialog({
   const push = async () => {
     if (!selection || inspection.fetching || useProject.getState().project !== project) return;
     if (inspection.needsFetch) return inspection.fetch();
-    if (force && forceAvailable && !(await confirmForcePush(remote ? `${remote}/${target}` : (target ?? "")))) return;
+    if (force && forceAvailable && !(await confirmForcePush(remote ?? "", target ?? ""))) return;
     if (useProject.getState().project !== project) return;
     const options = {
       forceWithLease: force && forceAvailable,
@@ -1308,6 +1446,7 @@ function PushDialog({
           : "Push"
       }
       onClose={onClose}
+      primaryEnter
       width={commits?.length ? PUSH_DIALOG_WIDTH : 620}
       minWidth={PUSH_DIALOG_MIN_WIDTH}
       minHeight={340}
@@ -1396,7 +1535,7 @@ function PushDialog({
                 </span>
                 <TargetBranchInput
                   value={targetName}
-                  onChange={(text) => setTargetName({ text, remote })}
+                  onChange={(text, branch) => setTargetName({ text, remote, branch })}
                   branches={remoteBranchNames}
                   remote={remote}
                   repo={root}
@@ -1405,9 +1544,11 @@ function PushDialog({
                 />
               </>
             )}
-            {retarget && (checked?.remoteTip === "" || (checked?.remoteTip == null && !hasTrackingRef)) && (
-              <span className={styles.hint}>{tx("New")}</span>
-            )}
+            {retarget &&
+              !specialRef &&
+              (checked?.remoteTip === "" || (checked?.remoteTip == null && !hasTrackingRef)) && (
+                <span className={styles.hint}>{tx("New")}</span>
+              )}
           </div>
         )}
       </div>
@@ -1438,31 +1579,39 @@ function PushDialog({
   );
 }
 
-const SILENT_FORCE_PUSH_KEY = "openidea.vcs.silentForcePushTargets";
+type ForcePushTarget = [remote: string, branch: string];
 
-function silentForcePushTargets(): string[] {
+/** The project's silenced (remote, branch) pairs: a joined `remote/branch` would be ambiguous. */
+function silentForcePushTargets(key: string | null): ForcePushTarget[] {
   try {
-    const v: unknown = JSON.parse(localStorage.getItem(SILENT_FORCE_PUSH_KEY) ?? "[]");
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    const v: unknown = key ? JSON.parse(localStorage.getItem(key) ?? "[]") : [];
+    return Array.isArray(v)
+      ? v.filter(
+          (x): x is ForcePushTarget => Array.isArray(x) && x.length === 2 && x.every((s) => typeof s === "string"),
+        )
+      : [];
   } catch {
     return [];
   }
 }
 
-/** IDEA's force push confirmation, with "Don't warn about this target". */
-async function confirmForcePush(target: string): Promise<boolean> {
-  if (target && silentForcePushTargets().includes(target)) return true;
+/** IDEA's force push confirmation, with "Don't warn about this target" remembered per project. */
+async function confirmForcePush(remote: string, branch: string): Promise<boolean> {
+  // Taken before asking: the project may change while the confirmation is open.
+  const key = branch ? projectPushStorageKey("openidea.vcs.silentForcePushTargets") : null;
+  if (silentForcePushTargets(key).some(([r, b]) => r === remote && b === branch)) return true;
+  const target = remote ? `${remote}/${branch}` : branch;
   const r = await ask({
     title: "Force Push",
     body: tx`You're going to force push to '${target}'. It may overwrite commits at the remote. Are you sure you want to proceed?`,
     icon: "warning",
-    checkbox: target ? "Don't warn about this target" : undefined,
+    checkbox: key ? "Don't warn about this target" : undefined,
     buttons: [{ id: "force", label: "Force Push", primary: true }],
   });
   if (r.button !== "force") return false;
-  if (r.checked && target) {
+  if (r.checked && key) {
     try {
-      localStorage.setItem(SILENT_FORCE_PUSH_KEY, JSON.stringify([...silentForcePushTargets(), target]));
+      localStorage.setItem(key, JSON.stringify([...silentForcePushTargets(key), [remote, branch]]));
     } catch {
       // Not remembered: the next force push asks again.
     }
@@ -1508,7 +1657,7 @@ function rejectedSelection({ target: { repo, op }, error }: RemoteFailure<PushOp
 }
 
 function pushReviewTarget(repo: string | null, selection: PushSelection): PushReviewTarget[] {
-  const root = repo ?? allRepos()[0] ?? useVcs.getState().root;
+  const root = repo ?? gitRepos()[0] ?? useVcs.getState().root;
   return root ? [{ repo: root, selection }] : [];
 }
 
@@ -1535,12 +1684,13 @@ function pushReviewActions(review: readonly PushReviewTarget[]) {
   ];
 }
 
-function pushFailed(
+async function pushFailed(
   failures: RemoteFailure<PushOp>[],
   total: number,
   rejected: boolean,
   pushed: readonly RepoPushOutcome[],
-): false {
+): Promise<false> {
+  const project = useProject.getState().project;
   const isPartial = ({ error }: RemoteFailure<PushOp>) => !!partialPushReport(error);
   const names = (items: RemoteFailure<PushOp>[]) =>
     items.flatMap(({ target }) => (target.repo ? [repoName(target.repo)] : [])).join(", ");
@@ -1563,7 +1713,11 @@ function pushFailed(
         : tx(errorMessage(failures[0]!.error)),
     );
   }
-  const actions = pushReviewActions(review);
+  const help = await githubHttpsFailureHelp(failures.map(({ error }) => errorMessage(error)));
+  if (useProject.getState().project !== project) return false;
+  if (help) lines.push(help.message);
+  const actions = [...(pushReviewActions(review) ?? []), ...(help ? [help.action] : [])];
+  if (partiallyApplied.length) actions.push(gitConsoleNotificationAction());
   notifications().notify({
     group: "vcs",
     level: "error",
@@ -1576,7 +1730,7 @@ function pushFailed(
           ? "Push rejected"
           : "Push failed",
     body: lines.join("\n"),
-    actions: partiallyApplied.length ? [...(actions ?? []), gitConsoleNotificationAction()] : actions,
+    actions: actions.length ? actions : undefined,
   });
   return false;
 }
@@ -1653,7 +1807,7 @@ export async function pushTargets(targets: readonly RemoteTarget<PushOp>[]): Pro
     const rejected = (await Promise.all(failures.map(rejectedTrackedPush))).filter((r) => r !== null);
     if (rejected.length !== failures.length || attempt >= MAX_PUSH_ATTEMPTS)
       return pushFailed(failures, targets.length, rejected.length === failures.length, pushed);
-    const roots = allRepos();
+    const roots = gitRepos();
     // oxlint-disable-next-line no-await-in-loop -- the recovery choice is a user dialog that depends on the inspected rejections
     const choice: UpdateMethod | "force" | null = method ?? (await choosePushRecovery(rejected, roots));
     if (useProject.getState().project !== project) return false;

@@ -39,6 +39,10 @@ pub(crate) fn server(name: &str) -> LanguageServerConfig {
         connect: None,
         fallback: false,
         replaces: Vec::new(),
+        dynamic_documents: false,
+        language_id: None,
+        joins: None,
+        files: Vec::new(),
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -46,6 +50,7 @@ pub(crate) fn server(name: &str) -> LanguageServerConfig {
         tsserver_project: false,
         tsserver_project_extras: Default::default(),
         resync_on_configuration: false,
+        ignored_progress_token_prefixes: vec![],
         display_name: None,
         pinned: None,
     }
@@ -377,6 +382,47 @@ fn java_analyzer_gets_the_project_jdk_and_maven_local_repository() {
 }
 
 #[test]
+fn java_analyzer_gets_a_project_encoding_other_than_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    let configured = |s: &Settings| {
+        let mut cfg = server("java-analyzer");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), s);
+        server_protocol_overrides(&mut cfg, s);
+        cfg
+    };
+    let mut s = Settings::default();
+    for utf8 in ["utf-8", "UTF-8", "utf8", ""] {
+        s.editor.encodings.project = utf8.into();
+        assert_eq!(configured(&s).initialization_options, None, "{utf8:?}");
+    }
+    // Only the project encoding counts: the other two are for files outside it and `.properties`.
+    s.editor.encodings.global = "gbk".into();
+    s.editor.encodings.properties = "gbk".into();
+    assert_eq!(configured(&s).initialization_options, None);
+    for (project, sent) in [
+        (" GBK ", "gbk"),
+        ("gb18030", "gb18030"),
+        ("shift_jis", "shift_jis"),
+        ("big5", "big5"),
+        ("windows-1252", "windows-1252"),
+    ] {
+        s.editor.encodings.project = project.into();
+        let options = serde_json::to_value(configured(&s).initialization_options).unwrap();
+        assert_eq!(options, serde_json::json!({ "encoding": sent }));
+    }
+    // An `encoding` in the server's own settings wins.
+    s.language_servers.insert(
+        "java-analyzer".into(),
+        ide_core::settings::LanguageServerSettings {
+            initialization_options: Some(serde_json::json!({ "encoding": "EUC-KR" })),
+            ..Default::default()
+        },
+    );
+    let options = serde_json::to_value(configured(&s).initialization_options).unwrap();
+    assert_eq!(options, serde_json::json!({ "encoding": "EUC-KR" }));
+}
+
+#[test]
 fn jdtls_m2e_gets_effective_settings_with_local_repository() {
     fn user_settings(cfg: &LanguageServerConfig) -> Option<std::path::PathBuf> {
         let opts = serde_json::to_value(cfg.initialization_options.clone()?).ok()?;
@@ -565,6 +611,7 @@ fn run_configs_use_selected_interpreter_and_package_manager() {
         run("django-test", ".venv/bin/python", &["manage.py", "test", "polls"]),
         run("python", "uv", &["run", "--with", "rich", "--no-sync", "main.py"]),
         run("unittest", "uv", &["run", "python", "-m", "unittest", "tests"]),
+        run("celery", "python3", &["-m", "celery", "-A", "proj", "worker"]),
     ];
     apply_to_run_configs(&mut configs, tmp.path(), &s);
     assert_eq!(configs[0].command, python);
@@ -584,6 +631,33 @@ fn run_configs_use_selected_interpreter_and_package_manager() {
     assert_eq!(configs[7].args, ["run", "--with", "rich", "--no-sync", "main.py"]);
     assert_eq!(configs[8].command, python);
     assert_eq!(configs[8].args, ["-m", "unittest", "tests"]);
+    assert_eq!(configs[9].command, python);
+    assert_eq!(configs[9].args, ["-m", "celery", "-A", "proj", "worker"]);
+}
+
+#[test]
+fn package_manager_override_updates_detected_npm_config_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Settings::default();
+    s.languages.node.package_manager = "npm".into();
+
+    let mut install = run("npm", "bun", &["install"]);
+    install.name = "bun install".into();
+    let mut dev = run("npm", "bun", &["run", "dev"]);
+    dev.name = "bun run dev".into();
+    let mut workspace = run("npm", "bun", &["run", "build"]);
+    workspace.name = "packages/web: bun run build".into();
+    let mut user = run("npm", "bun", &["run", "custom"]);
+    user.name = "bun run custom".into();
+    user.detected = false;
+
+    let mut configs = vec![install, dev, workspace, user];
+    apply_to_run_configs(&mut configs, tmp.path(), &s);
+
+    assert_eq!((configs[0].command.as_str(), configs[0].name.as_str()), ("npm", "npm install"));
+    assert_eq!((configs[1].command.as_str(), configs[1].name.as_str()), ("npm", "npm run dev"));
+    assert_eq!((configs[2].command.as_str(), configs[2].name.as_str()), ("npm", "packages/web: npm run build"));
+    assert_eq!((configs[3].command.as_str(), configs[3].name.as_str()), ("bun", "bun run custom"));
 }
 
 #[test]
@@ -733,6 +807,37 @@ fn project_jdk_and_maven_settings() {
 
     s.languages.java.jdk = "missing".into();
     assert_eq!(project_jdk(tmp.path(), &s), None);
+}
+
+/// A plugin's run of `mvn` (a Maven Helper goal) gets the Maven runner JRE like the IDE's own
+/// Maven runs; its approved program is not replaced, and other programs keep their environment.
+#[test]
+fn a_plugin_maven_goal_runs_on_the_maven_runner_jre() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    for name in ["project-jdk", "runner-jdk"] {
+        fake_jdk(&root.join(name));
+    }
+    let settings: Settings = serde_json::from_value(serde_json::json!({
+        "languages": { "java": { "jdk": "project-jdk", "maven": { "runnerJre": "runner-jdk" } } }
+    }))
+    .unwrap();
+    for program in ["/opt/maven/bin/mvn", "mvnw", "C:\\maven\\bin\\mvn.cmd"] {
+        let mut config = run("plugin", program, &["package"]);
+        crate::apply::apply_build_tool_env(&mut config, &root, &settings);
+        assert_eq!(config.env["JAVA_HOME"], root.join("runner-jdk").to_string_lossy(), "{program}");
+        assert_eq!(config.command, program);
+    }
+    let mut gradle = run("plugin", "gradlew", &["build"]);
+    crate::apply::apply_build_tool_env(&mut gradle, &root, &settings);
+    assert_eq!(gradle.env["JAVA_HOME"], root.join("project-jdk").to_string_lossy());
+    let mut other = run("plugin", "bazel", &["build"]);
+    crate::apply::apply_build_tool_env(&mut other, &root, &settings);
+    assert!(other.env.is_empty());
+    let mut explicit = run("plugin", "mvn", &["package"]);
+    explicit.env.insert("JAVA_HOME".into(), "/plugin/chosen-jdk".into());
+    crate::apply::apply_build_tool_env(&mut explicit, &root, &settings);
+    assert_eq!(explicit.env["JAVA_HOME"], "/plugin/chosen-jdk");
 }
 
 #[test]
@@ -1558,6 +1663,53 @@ fn venv_creation_ignores_modules_in_the_working_directory() {
 }
 
 #[test]
+fn a_virtualenv_inherits_the_base_packages_only_when_asked() {
+    let Some(python) = crate::exec::which("python3") else { return };
+    let dir = tempfile::tempdir().unwrap();
+    for inherit in [false, true] {
+        let location = dir.path().join(format!("venv-{inherit}"));
+        let which = |tool: &str| crate::exec::which(tool);
+        let venv = crate::python::VenvTool::Venv;
+        crate::python::create_venv_with(venv, &python, &location, false, inherit, which, &Default::default(), &|_| {})
+            .unwrap();
+        let cfg = std::fs::read_to_string(location.join("pyvenv.cfg")).unwrap();
+        assert!(cfg.contains(&format!("include-system-site-packages = {inherit}")), "{cfg}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uv_inherits_the_base_packages_and_no_venv_base_is_inherited_from() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    // A fake uv that records its arguments and fails, so nothing else runs.
+    let uv = tmp.path().join("uv");
+    let log = tmp.path().join("args");
+    std::fs::write(&uv, format!("#!/bin/sh\necho \"$@\" > '{}'\nexit 1\n", log.display())).unwrap();
+    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let which = |tool: &str| (tool == "uv").then(|| uv.clone());
+    let base = tmp.path().join("python3");
+    let create = |tool, base: &Path, inherit| {
+        let location = tmp.path().join("new");
+        crate::python::create_venv_with(tool, base, &location, false, inherit, which, &Default::default(), &|_| {})
+    };
+    assert!(create(crate::python::VenvTool::Uv, &base, true).is_err());
+    assert!(std::fs::read_to_string(&log).unwrap().trim_end().ends_with("--system-site-packages"));
+    assert!(create(crate::python::VenvTool::Uv, &base, false).is_err());
+    assert!(!std::fs::read_to_string(&log).unwrap().contains("--system-site-packages"));
+    // A virtualenv as the base: refused before any tool runs, as its packages would not be inherited.
+    let venv = tmp.path().join("venv");
+    std::fs::create_dir_all(venv.join("bin")).unwrap();
+    std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin").unwrap();
+    std::fs::remove_file(&log).unwrap();
+    for tool in [crate::python::VenvTool::Uv, crate::python::VenvTool::Venv] {
+        let err = create(tool, &venv.join("bin/python"), true).unwrap_err();
+        assert!(err.message.contains("is a virtual environment"), "{}", err.message);
+    }
+    assert!(!log.exists());
+}
+
+#[test]
 fn env_tools_are_reported_missing_before_they_run() {
     // Without uv / Poetry on PATH the error names the install, not a spawn failure.
     let dir = tempfile::tempdir().unwrap();
@@ -1571,6 +1723,7 @@ fn env_tools_are_reported_missing_before_they_run() {
         &base,
         &location,
         false,
+        false,
         none,
         &Default::default(),
         &|_| {},
@@ -1581,6 +1734,7 @@ fn env_tools_are_reported_missing_before_they_run() {
         crate::python::VenvTool::Poetry,
         &base,
         &location,
+        false,
         false,
         none,
         &Default::default(),
@@ -1593,6 +1747,7 @@ fn env_tools_are_reported_missing_before_they_run() {
         &base,
         &location,
         false,
+        false,
         none,
         &Default::default(),
         &|_| {},
@@ -1604,6 +1759,7 @@ fn env_tools_are_reported_missing_before_they_run() {
         &base,
         &location,
         true,
+        false,
         none,
         &Default::default(),
         &|_| {},
@@ -1615,6 +1771,7 @@ fn env_tools_are_reported_missing_before_they_run() {
         crate::python::VenvTool::Hatch,
         &base,
         &location,
+        false,
         false,
         none,
         &Default::default(),
@@ -1632,6 +1789,7 @@ fn env_tools_are_reported_missing_before_they_run() {
         crate::python::VenvTool::Uv,
         &base,
         &location,
+        false,
         false,
         none,
         &Default::default(),
@@ -1656,12 +1814,54 @@ fn an_existing_conda_environment_is_not_recreated() {
         &base,
         &location,
         false,
+        false,
         none,
         &Default::default(),
         &|_| {},
     )
     .unwrap_err();
     assert!(err.message.contains("already contains a conda environment"), "{}", err.message);
+}
+
+#[test]
+fn a_conda_error_shows_what_is_missing_not_the_channel_hints() {
+    // conda 26's output for an unavailable Python, as it streams it.
+    let lines: Vec<String> = [
+        "Channels:",
+        " - conda-forge",
+        "Solving environment: ...working... failed",
+        "",
+        "PackagesNotFoundInChannelsError: The following packages are not available from current channels:",
+        "",
+        "  - python=3.99",
+        "",
+        "Current channels:",
+        "",
+        "  - https://conda.anaconda.org/conda-forge",
+        "",
+        "To search for alternate channels that may provide the conda package you're",
+        "looking for, navigate to",
+        "",
+        "    https://anaconda.org",
+    ]
+    .map(str::to_owned)
+    .into();
+    assert_eq!(
+        crate::python::conda_error(&lines).as_deref(),
+        Some(
+            "PackagesNotFoundInChannelsError: The following packages are not available from current channels:\n  - python=3.99"
+        )
+    );
+    assert_eq!(crate::python::conda_error(&["Solving environment: done".to_owned()]), None);
+}
+
+#[test]
+fn a_bare_python_version_is_passed_to_conda_as_it_is() {
+    use crate::python::bare_version;
+    assert_eq!(bare_version(Path::new("3.10")), Some("3.10"));
+    for base in ["3", "3.", "/usr/bin/python3.12", "python3.12", "3.12a1", ""] {
+        assert_eq!(bare_version(Path::new(base)), None, "{base}");
+    }
 }
 
 #[test]
@@ -1673,6 +1873,85 @@ fn conda_creates_named_environments_in_its_envs_directory() {
     for path in [r"C:\envs\demo", "envs/demo", "D:demo", ".."] {
         assert_eq!(conda_create_args(Path::new(path), None)[1], "-p", "{path}");
     }
+}
+
+/// A conda record of `package` in the environment at `prefix`, holding the `.dist-info` of `dist`.
+fn conda_record(prefix: &Path, package: &str, dist: &str) {
+    std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+    let files = [format!("lib/python3.12/site-packages/{dist}-1.0.dist-info/METADATA"), format!("bin/{package}")];
+    let record = serde_json::json!({ "name": package, "version": "1.0", "files": files });
+    std::fs::write(prefix.join(format!("conda-meta/{package}-1.0-py_0.json")), record.to_string()).unwrap();
+}
+
+#[test]
+fn conda_changes_only_the_packages_conda_installed() {
+    use crate::python::{conda_change, conda_constraint, conda_owned};
+    assert_eq!(conda_constraint("Django == 5.0"), Some(("Django", "==5.0".to_owned())));
+    assert_eq!(conda_constraint("numpy>=2.1"), Some(("numpy", ">=2.1".to_owned())));
+    for pip_only in
+        ["requests[socks]", "pkg; python_version<'3.12'", "pkg~=1.0", "git+https://x/y", "pkg @ https://x", ""]
+    {
+        assert_eq!(conda_constraint(pip_only), None, "{pip_only}");
+    }
+    let env = tempfile::tempdir().unwrap();
+    let prefix = env.path();
+    conda_record(prefix, "pytorch", "torch");
+    conda_record(prefix, "typing_extensions", "typing_extensions");
+    std::fs::write(prefix.join("conda-meta/history"), "").unwrap();
+    let owned = conda_owned(prefix);
+    assert_eq!(owned.get("torch").map(String::as_str), Some("pytorch"));
+    assert_eq!(owned.get("typing_extensions").map(String::as_str), Some("typing_extensions"));
+    let p = prefix.display().to_string();
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Through the PyPI name, to the conda package; a new version or an upgrade.
+    assert_eq!(conda_change(prefix, "torch==2.5", false), Some(args(&["install", "-p", &p, "-y", "pytorch==2.5"])));
+    assert_eq!(
+        conda_change(prefix, "Typing-Extensions", true),
+        Some(args(&["update", "-p", &p, "-y", "typing_extensions"]))
+    );
+    // New packages and pip's are pip's; so is a requirement conda can't read.
+    assert_eq!(conda_change(prefix, "graphviz", false), None);
+    assert_eq!(conda_change(prefix, "torch[cuda]", false), None);
+}
+
+#[test]
+#[cfg(unix)]
+fn conda_environments_change_condas_packages_with_conda_and_the_rest_with_pip() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let script = |path: &Path, body: String| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // An installation with an environment where conda installed `six`.
+    let root = tmp.path().join("miniforge3");
+    std::fs::create_dir_all(root.join("condabin")).unwrap();
+    let env = root.join("envs/demo");
+    conda_record(&env, "six", "six");
+    let conda_log = tmp.path().join("conda.log");
+    let pip_log = tmp.path().join("pip.log");
+    script(&root.join("bin/conda"), format!("#!/bin/sh\necho \"$@\" >> '{}'\n", conda_log.display()));
+    let python = env.join("bin/python");
+    script(&python, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", pip_log.display()));
+    let log = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let cancel = Default::default();
+    let prefix = env.display();
+
+    // A new package goes to pip, and conda is not asked.
+    crate::python::install_package(&python, "requests", false, false, None, &cancel, &|_| {}).unwrap();
+    assert!(log(&pip_log).contains("-m pip install requests"), "{}", log(&pip_log));
+    assert!(log(&conda_log).is_empty(), "{}", log(&conda_log));
+    // conda's own package: another version, an upgrade and removal (only that package) by conda.
+    crate::python::install_package(&python, "six==1.16.0", false, false, None, &cancel, &|_| {}).unwrap();
+    assert!(log(&conda_log).contains(&format!("install -p {prefix} -y six==1.16.0")), "{}", log(&conda_log));
+    crate::python::install_package(&python, "six", true, false, None, &cancel, &|_| {}).unwrap();
+    assert!(log(&conda_log).contains(&format!("update -p {prefix} -y six")));
+    crate::python::uninstall_package(&python, "six", &cancel, &|_| {}).unwrap();
+    assert!(log(&conda_log).contains(&format!("remove -p {prefix} -y --force six")));
+    crate::python::uninstall_package(&python, "requests", &cancel, &|_| {}).unwrap();
+    assert!(log(&pip_log).contains("-m pip uninstall -y requests"), "{}", log(&pip_log));
+    assert!(!log(&conda_log).contains("requests"));
 }
 
 #[test]
@@ -1706,6 +1985,7 @@ fn a_named_conda_environment_is_found_where_conda_put_it() {
             crate::python::VenvTool::Conda,
             &base,
             Path::new("ds"),
+            false,
             false,
             which,
             &Default::default(),
@@ -1753,6 +2033,7 @@ fn pipenv_creates_the_projects_environment_and_never_replaces_one() {
             &python,
             &project.join(".venv"),
             install,
+            false,
             which,
             &Default::default(),
             &|_| {},
@@ -1865,6 +2146,7 @@ fn hatch_creates_the_selected_environment_on_the_base_interpreter() {
             &python,
             &project.join(env),
             false,
+            false,
             which,
             &Default::default(),
             &|_| {},
@@ -1917,6 +2199,32 @@ fn editable_installs_put_e_right_before_the_path() {
     assert_eq!(program, Path::new("/bin/uv"));
     assert_eq!(args, ["pip", "install", "--python", "/env/bin/python", "-e", "/work/lib"]);
     assert_eq!(install_args("six", true, false), ["install", "--upgrade", "six"]);
+}
+
+#[test]
+fn a_missing_local_path_is_reported_before_pip_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let install = |requirement: &str| {
+        crate::python::install_package(
+            Path::new("/nonexistent/python"),
+            requirement,
+            false,
+            false,
+            Some(root.path()),
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(install("./mylib").contains("does not exist"), "{}", install("./mylib"));
+    assert!(install("./mylib[dev]").contains("does not exist"));
+    // An existing folder gets as far as looking for pip.
+    std::fs::create_dir(root.path().join("mylib")).unwrap();
+    assert!(!install("./mylib[dev]").contains("does not exist"));
+    // A folder whose name has brackets is a folder, not extras.
+    std::fs::create_dir(root.path().join("lib[1]")).unwrap();
+    assert!(!install("./lib[1]").contains("does not exist"), "{}", install("./lib[1]"));
 }
 
 #[test]
@@ -2064,6 +2372,59 @@ fn typescript_7_runs_its_own_language_server() {
     let mut cfg = server("vtsls");
     configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
     assert_eq!(cfg.command, "vtsls");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn typescript_7_runs_its_own_language_server_from_a_linked_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("workspace");
+    let workspace_modules = workspace.join("node_modules");
+    let store_modules = tmp.path().join("store/node_modules");
+    let package = store_modules.join("typescript");
+    std::fs::create_dir_all(&workspace_modules).unwrap();
+    std::fs::create_dir_all(package.join("lib")).unwrap();
+    std::fs::write(package.join("package.json"), r#"{"name":"typescript","version":"7.0.2"}"#).unwrap();
+    let link = workspace_modules.join("typescript");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&package, &link).unwrap();
+    #[cfg(windows)]
+    {
+        // pnpm uses a junction on Windows, which does not require symlink privileges.
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:OPENIDEA_TEST_JUNCTION -Target $env:OPENIDEA_TEST_TARGET -ErrorAction Stop | Out-Null",
+            ])
+            .env("OPENIDEA_TEST_JUNCTION", &link)
+            .env("OPENIDEA_TEST_TARGET", &package)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        os => os,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        arch => arch,
+    };
+    let native = store_modules.join(format!("@typescript/typescript-{os}-{arch}/lib")).join(exe("tsc"));
+    std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+    std::fs::write(&native, "").unwrap();
+
+    let mut s = Settings::default();
+    s.languages.typescript.version = "workspace".into();
+    let mut cfg = server("vtsls");
+    configure_server(&mut cfg, &workspace, &workspace, &s);
+    assert_eq!(Path::new(&cfg.command), dunce::canonicalize(&native).unwrap());
+    assert_eq!(cfg.args, ["--lsp", "--stdio"]);
 }
 
 #[test]
@@ -2251,6 +2612,49 @@ fn libraries_include_nested_packages_and_refresh_after_install() {
 }
 
 #[test]
+fn libraries_skip_a_walk_that_starts_in_a_skipped_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("node_modules/dep")).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"dependencies":{"dep":"1"}}"#).unwrap();
+    let skip_dir = |dir: &Path| dir == root;
+    let groups = crate::libraries::project_libraries_stream(
+        root,
+        &Settings::default(),
+        &[],
+        &skip_dir,
+        &ide_core::CancellationToken::new(),
+        &|_| {},
+    );
+    assert!(!groups.iter().flat_map(|g| &g.roots).any(|r| r.path.0.starts_with(root)), "{groups:?}");
+}
+
+#[test]
+fn libraries_skip_workspace_members_in_skipped_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("package.json"), r#"{"workspaces":["packages/*","scratch/*"]}"#).unwrap();
+    for dir in ["packages/app", "scratch/clone"] {
+        let package = root.join(dir);
+        std::fs::create_dir_all(package.join("node_modules/dep")).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"dependencies":{"dep":"1"}}"#).unwrap();
+    }
+    let scratch = root.join("scratch");
+    let skip_dir = |dir: &Path| dir.starts_with(&scratch);
+    let groups = crate::libraries::project_libraries_stream(
+        root,
+        &Settings::default(),
+        &[],
+        &skip_dir,
+        &ide_core::CancellationToken::new(),
+        &|_| {},
+    );
+    let paths: Vec<_> = groups.iter().flat_map(|g| &g.roots).map(|r| r.path.0.clone()).collect();
+    assert!(paths.contains(&root.join("packages/app/node_modules/dep")), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.starts_with(&scratch)), "{paths:?}");
+}
+
+#[test]
 fn cargo_metadata_lists_registry_and_non_workspace_path_dependencies() {
     let tmp = tempfile::tempdir().unwrap();
     let serde = tmp.path().join("registry/src/index/serde-1.0.200");
@@ -2266,6 +2670,22 @@ fn cargo_metadata_lists_registry_and_non_workspace_path_dependencies() {
         [("local 0.2.0".to_owned(), tmp.path().join("local")), ("serde 1.0.200".to_owned(), serde),]
     );
     assert!(crate::libraries::parse_cargo_metadata("error: no Cargo.toml").is_none());
+}
+
+#[test]
+fn cargo_path_dependencies_inside_the_project_are_not_libraries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().canonicalize().unwrap();
+    let roots = vec![
+        ("vpn-core 0.3.37".to_owned(), project.clone()),
+        ("sibling 0.1.0".to_owned(), project.join("crates/sibling")),
+        ("serde 1.0.200".to_owned(), project.parent().unwrap().join("registry/serde-1.0.200")),
+        ("vendored 1.0.0".to_owned(), project.join("vendor/vendored")),
+        ("other 0.1.0".to_owned(), std::path::PathBuf::from(format!("{}-other", project.display()))),
+    ];
+    let kept = crate::libraries::outside_project(roots, &project);
+    let names: Vec<_> = kept.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["serde 1.0.200", "vendored 1.0.0", "other 0.1.0"]);
 }
 
 #[test]
@@ -2905,6 +3325,44 @@ fn node_on_the_search_path_keeps_its_version_manager_as_source() {
 }
 
 #[test]
+fn nvm_windows_discovers_inactive_versions_in_the_configured_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("nvm home");
+    let root = tmp.path().join("Node Versions");
+    let symlink_location = tmp.path().join("nodejs");
+    for version in [home.join("v16.20.2"), root.join("v20.18.2"), root.join("v22.20.0"), root.join("not-a-version")] {
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("node.exe"), "").unwrap();
+    }
+    std::fs::create_dir(root.join("v24.1.0")).unwrap();
+    std::fs::create_dir(&symlink_location).unwrap();
+    let settings = format!("\u{feff}path: {}\r\nroot: {}\r\n", symlink_location.display(), root.display());
+    std::fs::write(home.join("settings.txt"), &settings).unwrap();
+    std::fs::write(symlink_location.join("settings.txt"), &settings).unwrap();
+    let found = crate::discover::nvm_windows_nodes(Some(&home), Some(&symlink_location), None);
+    assert_eq!(found, [home.join("v16.20.2/node.exe"), root.join("v20.18.2/node.exe"), root.join("v22.20.0/node.exe")]);
+    let found = crate::discover::nvm_windows_nodes(None, Some(&symlink_location), None);
+    assert_eq!(found, [root.join("v20.18.2/node.exe"), root.join("v22.20.0/node.exe")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn nvm_windows_finds_other_versions_from_the_active_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap().join("nvm");
+    let link = tmp.path().join("nodejs");
+    for version in ["v16.20.2", "v22.20.0"] {
+        std::fs::create_dir_all(root.join(version)).unwrap();
+        std::fs::write(root.join(version).join("node.exe"), "").unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("v16.20.2"), &link).unwrap();
+    assert_eq!(
+        crate::discover::nvm_windows_nodes(None, Some(&link), None),
+        [root.join("v16.20.2/node.exe"), root.join("v22.20.0/node.exe")]
+    );
+}
+
+#[test]
 fn php_sources_and_selected_interpreter() {
     let home = Path::new("/home/me");
     let source = |p: &str| crate::discover::php_source(Path::new(p), Some(home));
@@ -3031,6 +3489,100 @@ fn intelephense_gets_the_required_stubs_and_include_paths() {
     let mut other = server("phpactor");
     configure_server(&mut other, tmp.path(), tmp.path(), &s);
     assert_eq!(other.initialization_options, None);
+}
+
+#[test]
+fn phoxite_gets_the_php_settings_at_startup_and_on_every_configuration_change() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    // Auto: Phoxite reads the version and the `ext-*` stubs from composer.json itself.
+    std::fs::write(tmp.path().join("composer.json"), r#"{"require": {"php": "^8.1", "ext-redis": "*"}}"#).unwrap();
+    let mut cfg = server("phoxite");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!((cfg.initialization_options, cfg.settings), (None, None));
+
+    let mut s = Settings::default();
+    s.languages.php.language_level = "8.3".into();
+    s.languages.php.stubs = vec!["wordpress".into(), " ".into()];
+    s.languages.php.include_paths = vec!["../platform".into()];
+    s.languages.php.interpreter = "/opt/php83/bin/php".into();
+    // As the settings resolve it (a drive is added on Windows).
+    let interpreter = crate::apply::setting_path(tmp.path(), "/opt/php83/bin/php").unwrap();
+    let own = json!({
+        "phpVersion": "8.3",
+        "includePaths": [tmp.path().join("../platform").to_string_lossy()],
+        "stubs": ["wordpress"],
+        "analyzers": {"phpPath": interpreter.to_string_lossy()},
+    });
+    let mut cfg = server("phoxite");
+    cfg.initialization_options = Some(toml::Value::try_from(json!({"cacheDir": "/cache"})).unwrap());
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(
+        serde_json::to_value(&cfg.initialization_options).unwrap(),
+        json!({"cacheDir": "/cache", "settings": own})
+    );
+    // What `workspace/didChangeConfiguration` carries: Phoxite reads the `phoxite` section.
+    assert_eq!(cfg.settings, Some(json!({"phoxite": own})));
+
+    // The server's own settings in Settings › Language Servers go on top, wrapped or not.
+    for user in [
+        json!({"frameworks": {"wordpress": "enabled"}, "phpVersion": "8.4"}),
+        json!({"phoxite": {"frameworks": {"wordpress": "enabled"}, "phpVersion": "8.4"}}),
+    ] {
+        let mut s = s.clone();
+        s.language_servers.entry("phoxite".into()).or_default().settings = Some(user);
+        let mut cfg = server("phoxite");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+        let sent = &cfg.settings.as_ref().unwrap()["phoxite"];
+        assert_eq!(sent["frameworks"], json!({"wordpress": "enabled"}));
+        assert_eq!((&sent["phpVersion"], &sent["stubs"]), (&json!("8.4"), &json!(["wordpress"])));
+        assert_eq!(&serde_json::to_value(&cfg.initialization_options).unwrap()["settings"], sent);
+    }
+
+    let mut other = server("intelephense");
+    configure_server(&mut other, tmp.path(), tmp.path(), &s);
+    assert_eq!(other.settings, None);
+}
+
+#[test]
+fn phpantom_is_trusted_and_gets_the_file_filters_at_startup_and_on_every_configuration_change() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Settings::default();
+    s.project_structure.excluded = vec!["storage/".into()];
+    s.files.file_types.insert(
+        "php".into(),
+        ide_core::settings::FileTypeAssociation {
+            // Only the patterns that name an extension: `inc`, `module`.
+            patterns: vec![
+                "*.inc".into(),
+                " *.module ".into(),
+                "*.blade.php".into(),
+                "Jenkinsfile".into(),
+                "*.".into(),
+            ],
+            ..Default::default()
+        },
+    );
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    let options = serde_json::to_value(&cfg.initialization_options).unwrap();
+    assert_eq!(options["workspaceTrusted"], json!(true));
+    let indexing = &options["indexing"];
+    assert_eq!(indexing["extensions"], json!(["inc", "module"]));
+    assert_eq!(indexing["exclude"], json!(s.exclude_globs()));
+    assert!(s.exclude_globs().contains(&"/storage".to_owned()));
+    // What `workspace/didChangeConfiguration` carries: PHPantom reads the `phpantom` section.
+    assert_eq!(cfg.settings, Some(json!({"phpantom": {"indexing": indexing}})));
+
+    // An empty list is sent too: it clears what an earlier notification set.
+    let mut cfg = server("phpantom");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!(cfg.settings.unwrap()["phpantom"]["indexing"]["extensions"], json!([]));
+
+    let mut other = server("phoxite");
+    configure_server(&mut other, tmp.path(), tmp.path(), &s);
+    assert_eq!(other.settings, None);
 }
 
 #[test]
@@ -3449,6 +4001,22 @@ fn project_structure_module_jdk_language_level_and_external_libraries() {
     });
     let groups = crate::libraries::project_libraries(root, &settings, &[]);
     assert!(groups.iter().any(|g| g.name == "servlet-api" && g.kind == "library" && g.roots.len() == 1));
+
+    let web_lib = root.join("WebRoot/WEB-INF/lib");
+    std::fs::create_dir_all(&web_lib).unwrap();
+    std::fs::write(web_lib.join("a.jar"), b"").unwrap();
+    std::fs::write(web_lib.join("b.jar"), b"").unwrap();
+    settings.project_structure.libraries.push(ide_core::settings::ProjectLibrary {
+        name: "web-lib".into(),
+        classes: vec!["WebRoot/WEB-INF/lib".into()],
+        sources: vec![],
+        javadocs: vec![],
+        scope: ide_core::settings::DependencyScope::Runtime,
+    });
+    let groups = crate::libraries::project_libraries(root, &settings, &[]);
+    let web = groups.iter().find(|g| g.name == "web-lib" && g.kind == "library").unwrap();
+    let names: Vec<&str> = web.roots.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["a.jar", "b.jar"]);
 }
 
 #[test]
@@ -3615,16 +4183,13 @@ fn server_command_paths_report_executables_set_for_built_in_servers() {
 }
 
 #[test]
-fn unsatisfied_requirements_are_judged_by_the_interpreter() {
+fn unsatisfied_requirements_are_judged_without_pip_or_packaging() {
     let Some(base) = crate::exec::which("python3").or_else(|| crate::exec::which("python")) else { return };
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("env");
-    // System site packages: pip's vendored `packaging` when the base has pip.
-    let status = std::process::Command::new(base)
-        .args(["-I", "-m", "venv", "--without-pip", "--system-site-packages"])
-        .arg(&home)
-        .status()
-        .unwrap();
+    // Like a uv environment: neither pip nor packaging.
+    let status =
+        std::process::Command::new(base).args(["-I", "-m", "venv", "--without-pip"]).arg(&home).status().unwrap();
     assert!(status.success());
     let python = home.join(bin_dir()).join(exe("python"));
     let site = std::process::Command::new(&python)
@@ -3635,11 +4200,17 @@ fn unsatisfied_requirements_are_judged_by_the_interpreter() {
     let info = site.join("Fake.Dist_Pkg-1.0.dist-info");
     std::fs::create_dir_all(&info).unwrap();
     std::fs::write(info.join("METADATA"), "Metadata-Version: 2.1\nName: Fake.Dist_Pkg\nVersion: 1.0\n").unwrap();
-    let packaging = std::process::Command::new(&python)
-        .args(["-c", "import pip._vendor.packaging.requirements"])
-        .status()
-        .is_ok_and(|s| s.success());
-    let cancel = CancellationToken::new();
+    let this_platform = if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    // A broken install without a version neither fails the check nor counts as installed.
+    let broken = site.join("Broken_Pkg-0.dist-info");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("METADATA"), "Metadata-Version: 2.1\nName: Broken_Pkg\n").unwrap();
     let found = crate::python::unsatisfied_requirements(
         &python,
         &[
@@ -3648,13 +4219,61 @@ fn unsatisfied_requirements_are_judged_by_the_interpreter() {
             "fake-dist-pkg>=2",
             "openidea-not-installed-xyz[extra]==1",
             "openidea-not-installed-xyz; sys_platform == 'nowhere'",
+            &format!("openidea-not-installed-xyz; sys_platform == '{this_platform}'"),
+            "broken-pkg",
         ],
-        &cancel,
+        &CancellationToken::new(),
     )
     .unwrap();
     let missing = || Some(crate::python::Unsatisfied { installed: None });
-    let old = packaging.then(|| crate::python::Unsatisfied { installed: Some("1.0".into()) });
-    assert_eq!(found, [None, None, old, missing(), None]);
+    let old = Some(crate::python::Unsatisfied { installed: Some("1.0".into()) });
+    assert_eq!(found, [None, None, old, missing(), None, missing(), missing()]);
+}
+
+#[test]
+fn requirements_are_judged_by_pep_440_and_pep_508() {
+    let env: std::collections::HashMap<String, String> = [
+        ("implementation_name", "cpython"),
+        ("implementation_version", "3.12.1"),
+        ("os_name", "posix"),
+        ("platform_machine", "arm64"),
+        ("platform_python_implementation", "CPython"),
+        ("platform_release", "24.0.0"),
+        ("platform_system", "Darwin"),
+        ("platform_version", "Darwin Kernel"),
+        ("python_full_version", "3.12.1"),
+        ("python_version", "3.12"),
+        ("sys_platform", "darwin"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let installed = [("django", "4.2"), ("numpy", "2.0.0rc1"), ("legacy", "not a version")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let found = crate::python::Environment { installed, env };
+    let old = |v: &str| Some(crate::python::Unsatisfied { installed: Some(v.into()) });
+    let missing = Some(crate::python::Unsatisfied { installed: None });
+    let cases: [(&str, Option<crate::python::Unsatisfied>); 13] = [
+        ("Django>=5", old("4.2")),
+        ("django~=4.1", None),
+        ("Django==4.*", None),
+        ("django!=4.2", old("4.2")),
+        ("numpy>=2.0.0rc1", None),
+        // An installed prerelease counts, as pip judges it; PEP 440 still keeps 2.0 prereleases out of <2.
+        ("numpy>=1.0", None),
+        ("numpy<2", old("2.0.0rc1")),
+        ("missing-pkg; sys_platform == 'darwin'", missing),
+        ("missing-pkg; python_version < '3.8'", None),
+        ("missing-pkg; extra == 'docs'", None),
+        ("legacy>=1", None),
+        ("django @ https://example.com/django.zip", None),
+        ("not a requirement !!", None),
+    ];
+    for (requirement, expected) in cases {
+        assert_eq!(crate::python::judge(&found, &[requirement]), [expected], "{requirement}");
+    }
 }
 
 #[test]
@@ -3830,4 +4449,56 @@ fn css_modules_kit_stays_the_ides_copy_when_the_project_declares_or_installs_it(
     let location = Path::new(paths[0].as_str().unwrap());
     assert!(location.join("node_modules/project-plugin").exists());
     assert!(!location.join("node_modules/@css-modules-kit").exists());
+}
+
+#[test]
+fn vtsls_gets_the_styled_plugin_where_a_package_uses_styled_components_or_emotion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, tools) = (tmp.path().join("app"), tmp.path().join("tools"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("package.json"), r#"{ "dependencies": { "react": "^19.0.0" } }"#).unwrap();
+    let mut cfg = server("vtsls");
+    cfg.tsserver_project = true;
+    assert!(!crate::apply::configure_styled(&mut cfg, &root, Some(&tools)), "no CSS-in-JS library");
+    assert!(cfg.initialization_options.is_none());
+    std::fs::write(root.join("package.json"), r#"{ "dependencies": { "@emotion/styled": "^11.14.0" } }"#).unwrap();
+    assert!(!crate::apply::configure_styled(&mut cfg, &root, None), "plugin not installed");
+    let mut native = server("vtsls");
+    assert!(!crate::apply::configure_styled(&mut native, &root, Some(&tools)), "TypeScript 7 hosts no plugins");
+    for _ in 0..2 {
+        assert!(crate::apply::configure_styled(&mut cfg, &root, Some(&tools)));
+    }
+    let init = serde_json::to_value(cfg.initialization_options.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        init.pointer("/vtsls/tsserver/globalPlugins").unwrap(),
+        &serde_json::json!([{
+            "name": "@styled/typescript-styled-plugin",
+            "location": tools.to_string_lossy(),
+            "enableForWorkspaceTypeScriptVersions": true,
+        }]),
+        "once"
+    );
+}
+
+#[test]
+fn the_styled_plugin_stays_one_ides_copy_when_the_tsconfig_declares_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, tools, data) = (tmp.path().join("app"), tmp.path().join("tools"), tmp.path().join("data"));
+    std::fs::create_dir_all(root.join("node_modules/@styled/typescript-styled-plugin")).unwrap();
+    std::fs::write(root.join("package.json"), r#"{ "dependencies": { "styled-components": "^6.1.0" } }"#).unwrap();
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "plugins": [{ "name": "@styled/typescript-styled-plugin" }] } }"#,
+    )
+    .unwrap();
+    let mut cfg = server("vtsls");
+    cfg.tsserver_project = true;
+    // In the host's order: the global plugins, then the tsconfig's.
+    assert!(crate::apply::configure_styled(&mut cfg, &root, Some(&tools)));
+    assert!(!crate::apply::configure_tsconfig_plugins(&mut cfg, &root, &data), "no probe location for it");
+    let init = serde_json::to_value(cfg.initialization_options.as_ref().unwrap()).unwrap();
+    let plugins = init.pointer("/vtsls/tsserver/globalPlugins").unwrap().as_array().unwrap();
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0]["location"], tools.to_string_lossy().as_ref());
+    assert!(init.pointer("/typescript/tsserver/pluginPaths").is_none());
 }

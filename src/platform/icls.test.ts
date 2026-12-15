@@ -6,6 +6,7 @@ import {
   customSchemes,
   effectiveScheme,
   listSchemes,
+  resolvedAttribute,
   SCHEMES,
   schemeCss,
 } from "./colorScheme";
@@ -118,6 +119,29 @@ describe(".icls schemes", () => {
     expect(scheme.attributes["php.string"]).toBeUndefined();
   });
 
+  it.each(["DEFAULT_DOC_COMMENT", "DOC_COMMENT"])(
+    "keeps JavaDoc linked to %s unless it has a Java value (#9781)",
+    (base) => {
+      const parse = (entry: string) =>
+        parseIcls(`<scheme name="Docs"><attributes>
+      <option name="${base}"><value><option name="FONT_TYPE" value="1"/></value></option>
+      <option name="JAVA_DOC_COMMENT" baseAttributes="${base}">${entry}</option>
+    </attributes></scheme>`).scheme;
+      const overrides = { docComment: { bold: false } };
+      const java = (entry: string) =>
+        resolvedAttribute(
+          "custom-test",
+          "java.docComment",
+          { "custom-test": parse(entry) },
+          false,
+          undefined,
+          overrides,
+        );
+      expect(java("").bold).toBe(false);
+      expect(java('<value><option name="FONT_TYPE" value="1"/></value>').bold).toBe(true);
+    },
+  );
+
   it("maps doc comment tags, tag values and markup per language", () => {
     const fg = (c: string) => `<value><option name="FOREGROUND" value="${c}"/></value>`;
     const { scheme } = parseIcls(`<scheme name="Docs" parent_scheme="Darcula"><attributes>
@@ -208,6 +232,36 @@ describe(".icls schemes", () => {
     expect(scheme.attributes["kotlin.enumEntry"]).toEqual({ foreground: "#c77dbb", bold: false, italic: true });
   });
 
+  it("imports IntelliJ's Java Class Fields and the default static field into their own entries (#7643)", () => {
+    const opt = (name: string, value: string, font = "0") =>
+      `<option name="${name}"><value><option name="FOREGROUND" value="${value}"/><option name="FONT_TYPE" value="${font}"/></value></option>`;
+    const { scheme } = parseIcls(
+      `<scheme name="J"><attributes>${opt("STATIC_FINAL_FIELD_ATTRIBUTES", "871094", "3")}${opt(
+        "STATIC_FIELD_ATTRIBUTES",
+        "871094",
+        "2",
+      )}${opt("INSTANCE_FINAL_FIELD_ATTRIBUTES", "871094", "1")}${opt("INSTANCE_FIELD_ATTRIBUTES", "871094")}${opt(
+        "DEFAULT_STATIC_FIELD",
+        "9876aa",
+        "2",
+      )}</attributes></scheme>`,
+    );
+    expect(scheme.attributes["java.staticFinalField"]).toEqual({ foreground: "#871094", bold: true, italic: true });
+    expect(scheme.attributes["java.staticField"]).toEqual({ foreground: "#871094", bold: false, italic: true });
+    expect(scheme.attributes["java.instanceFinalField"]).toEqual({ foreground: "#871094", bold: true, italic: false });
+    expect(scheme.attributes["java.instanceField"]).toEqual({ foreground: "#871094", bold: false, italic: false });
+    expect(scheme.attributes.staticField).toEqual({ foreground: "#9876aa", bold: false, italic: true });
+  });
+
+  it("imports IntelliJ's reassigned local variable and parameter attributes", () => {
+    const value = '<value><option name="EFFECT_COLOR" value="aa1122"/><option name="EFFECT_TYPE" value="2"/></value>';
+    const { scheme } = parseIcls(
+      `<scheme name="R"><attributes><option name="REASSIGNED_LOCAL_VARIABLE_ATTRIBUTES">${value}</option><option name="REASSIGNED_PARAMETER_ATTRIBUTES">${value}</option></attributes></scheme>`,
+    );
+    expect(scheme.attributes["java.reassignedLocal"]?.effectColor).toBe("#aa1122");
+    expect(scheme.attributes["java.reassignedParameter"]?.effectColor).toBe("#aa1122");
+  });
+
   it("reads colours written with a leading # or 0x, as IntelliJ does (#5619)", () => {
     // One Dark writes most of its values as `#rrggbb`.
     const { scheme } = parseIcls(`<scheme name="One" parent_scheme="Darcula"><colors>
@@ -239,6 +293,7 @@ describe(".icls schemes", () => {
     expect(fg("javascript.instanceMethod")).toBe("#e06c75");
     expect(fg("javascript.functionDeclaration")).toBeUndefined();
     expect(fg("javascript.globalVariable")).toBe("#c678dd");
+    expect(fg("javascript.exportedVariable")).toBe("#b07ad8");
     expect(fg("javascript.field")).toBe("#ef8a80");
     expect(fg("javascript.constant")).toBe("#c580ea");
     // JS.INTERFACE has its own entry; Class name falls back to the shared default.
@@ -249,7 +304,7 @@ describe(".icls schemes", () => {
     // Superseded keys and DEFAULT_SEMICOLON are counted as skipped.
     expect(scheme.attributes.operator).toEqual(DARCULA_ATTRIBUTES.operator);
     // The member function key no longer also sets the generic function call.
-    expect([applied, skipped]).toEqual([11, 4]);
+    expect([applied, skipped]).toEqual([12, 3]);
   });
 
   it("imports WebStorm's decorator and global keys into the JavaScript and TypeScript page (#4059)", () => {
@@ -413,8 +468,8 @@ describe(".icls schemes", () => {
     ["1", "underline"],
     ["2", "wave"],
     ["3", "strikeout"],
-    ["4", "underline"],
-    ["5", "underline"],
+    ["4", "boldUnderline"],
+    ["5", "boldDotted"],
     ["6", undefined],
   ] as const)("imports IntelliJ effect type %s as %s", (code, effect) => {
     const { scheme } = parseIcls(`<scheme name="Effects"><attributes>
@@ -447,6 +502,23 @@ describe(".icls schemes", () => {
     const attrs = parseIcls(xml).scheme.attributes;
     expect(attrs.keyword).toMatchObject({ effect: "underline", effectColor: "#aadd88" });
     expect(attrs.error).toEqual({ effect: "wave", effectColor: "#ff6655" });
+  });
+
+  it("round trips the bold underline and the dotted line through IntelliJ's codes 4 and 5", () => {
+    const { id, customs } = importScheme({}, parseIcls(fixture("forest")).scheme);
+    const xml = exportIcls(id, customs, {
+      keyword: { effect: "boldUnderline", effectColor: "#aa1122" },
+      number: { effect: "boldDotted", effectColor: "#112233" },
+    });
+    const type = (name: string) =>
+      new DOMParser()
+        .parseFromString(xml, "application/xml")
+        .querySelector(`option[name="${name}"] option[name="EFFECT_TYPE"]`)
+        ?.getAttribute("value");
+    expect([type("DEFAULT_KEYWORD"), type("DEFAULT_NUMBER")]).toEqual(["4", "5"]);
+    const attrs = parseIcls(xml).scheme.attributes;
+    expect(attrs.keyword).toMatchObject({ effect: "boldUnderline", effectColor: "#aa1122" });
+    expect(attrs.number).toMatchObject({ effect: "boldDotted", effectColor: "#112233" });
   });
 
   it("exports no effect whose colour was cleared", () => {

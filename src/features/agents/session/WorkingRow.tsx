@@ -4,8 +4,10 @@ import { Spinner, T } from "@/ui";
 import styles from "../Session.module.css";
 import { retryParts } from "../composerModel";
 import { formatDuration } from "../conversation";
-import { subagentWorking, type SubagentEntry } from "../model";
+import { isWaitingForNetwork, subagentWorking, type SubagentEntry } from "../model";
 import { asksInCard } from "../permission";
+import { commandProgram } from "../shellCommand";
+import { toolRun } from "../timeline";
 import { ACTIVITY_STATUS, activityOf } from "../workingStatus";
 import { useNow, type UserEntry } from "./shared";
 
@@ -58,7 +60,11 @@ export function WorkingRow({
   return (
     <div className={styles.working} role="status">
       <Spinner size={12} />
-      {task.retry ? (
+      {isWaitingForNetwork(task) ? (
+        <span className={styles.retrying}>
+          <T>Waiting for network connection…</T>
+        </span>
+      ) : task.retry ? (
         <Retrying retry={task.retry} />
       ) : task.status === "starting" ? (
         <T>Starting the agent…</T>
@@ -73,5 +79,12 @@ export function WorkingRow({
 /** What the agent is doing, from the turn's latest output. */
 function WorkingLabel({ turn }: { turn: AgentEntry[] }) {
   const tx = useTx();
-  return tx(ACTIVITY_STATUS[activityOf(turn) ?? "working"]);
+  const activity = activityOf(turn) ?? "working";
+  const entry = turn.at(-1);
+  if (activity === "running" && entry?.type === "tool") {
+    const command = entry.command || toolRun(entry).command;
+    const program = command && commandProgram(command);
+    if (program) return tx("Running {program}…").replace("{program}", program);
+  }
+  return tx(ACTIVITY_STATUS[activity]);
 }

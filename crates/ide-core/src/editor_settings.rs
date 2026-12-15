@@ -86,6 +86,8 @@ pub struct EditorAppearanceSettings {
     pub indent_guides: bool,
     /// Colour indent guides by depth (`--syn-rainbow-*`), while `indent_guides` is on.
     pub rainbow_indent_guides: bool,
+    /// Also tint each indent level's whitespace in its rainbow colour, while `rainbow_indent_guides` is on.
+    pub rainbow_indent_guides_fill: bool,
     /// Right margin and visual guides from Code Style.
     pub hard_wrap_guides: bool,
     pub intention_bulb: bool,
@@ -114,6 +116,7 @@ impl Default for EditorAppearanceSettings {
             whitespace_trailing: true,
             indent_guides: true,
             rainbow_indent_guides: false,
+            rainbow_indent_guides_fill: false,
             hard_wrap_guides: true,
             intention_bulb: true,
             render_doc_comments: false,
@@ -203,6 +206,7 @@ pub enum ImportsOnPaste {
 #[serde(default, rename_all = "camelCase")]
 pub struct FoldingSettings {
     pub show_outline: bool,
+    pub show_bottom_arrows: bool,
     pub outline_visibility: FoldingOutlineVisibility,
     pub file_header: bool,
     pub imports: bool,
@@ -214,6 +218,7 @@ impl Default for FoldingSettings {
     fn default() -> Self {
         Self {
             show_outline: true,
+            show_bottom_arrows: true,
             outline_visibility: FoldingOutlineVisibility::Hover,
             file_header: true,
             imports: true,
@@ -302,12 +307,42 @@ pub struct SmartKeysSettings {
     pub simultaneous_tag_editing: bool,
     /// Reformat on paste: `none` | `indentBlock` | `indentEachLine`.
     pub reformat_on_paste: String,
+    /// Advanced Settings: Copy/Cut without a selection copies the whole caret lines.
+    pub copy_line_when_no_selection: bool,
+    /// Advanced Settings: Copy selects the lines copied without a selection.
+    pub select_copied_line: bool,
+    /// Advanced Settings: linewise paste `above` the caret | `caret` | `trim` at mid-line.
+    pub line_paste_mode: String,
     pub escape_on_paste: bool,
     pub smart_indent: bool,
     /// Enter › Insert documentation comment stub: Enter after `/**` closes the comment.
     pub insert_doc_stub: bool,
     /// Backspace › Unindent: `autoindent` (proper indent position) | `nearest` indent position | `none`.
     pub backspace_unindent: String,
+    /// The styles Cycle Identifier Case goes through.
+    pub cycle_case: CycleCaseSettings,
+}
+
+/// Editor › General › Smart Keys › Cycle Identifier Case: the styles the action goes through.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CycleCaseSettings {
+    /// `snake_case`
+    pub snake: bool,
+    /// `SCREAMING_SNAKE_CASE`
+    pub screaming: bool,
+    /// `kebab-case`
+    pub kebab: bool,
+    /// `camelCase`
+    pub camel: bool,
+    /// `PascalCase`
+    pub pascal: bool,
+}
+
+impl Default for CycleCaseSettings {
+    fn default() -> Self {
+        Self { snake: true, screaming: true, kebab: true, camel: true, pascal: true }
+    }
 }
 
 impl Default for SmartKeysSettings {
@@ -322,10 +357,14 @@ impl Default for SmartKeysSettings {
             semicolon_at_statement_end: true,
             simultaneous_tag_editing: true,
             reformat_on_paste: "indentEachLine".into(),
+            copy_line_when_no_selection: true,
+            select_copied_line: true,
+            line_paste_mode: "above".into(),
             escape_on_paste: true,
             smart_indent: true,
             insert_doc_stub: true,
             backspace_unindent: "autoindent".into(),
+            cycle_case: CycleCaseSettings::default(),
         }
     }
 }
@@ -343,6 +382,8 @@ pub struct CodeEditingSettings {
     pub quick_doc_delay: u32,
     /// Next / previous error goes to errors only (skips warnings).
     pub next_error_errors_only: bool,
+    /// Show the diagnostic producer and rule code beneath each message in editor hover tooltips.
+    pub show_diagnostic_source_on_hover: bool,
     pub sticky_lines_max: u32,
     pub sticky_lines_disabled_languages: Vec<String>,
 }
@@ -356,6 +397,7 @@ impl Default for CodeEditingSettings {
             quick_doc_on_hover: true,
             quick_doc_delay: 500,
             next_error_errors_only: true,
+            show_diagnostic_source_on_hover: true,
             sticky_lines_max: 5,
             sticky_lines_disabled_languages: Vec::new(),
         }
@@ -367,6 +409,8 @@ impl Default for CodeEditingSettings {
 #[serde(default, rename_all = "camelCase")]
 pub struct InlayHintsSettings {
     pub types: bool,
+    /// Inferred variable and field types from the JavaScript and TypeScript servers (on, as in WebStorm).
+    pub js_ts_types: bool,
     pub parameters: bool,
     /// Hints of other kinds (chaining, closing labels…).
     pub other: bool,
@@ -402,6 +446,7 @@ impl Default for InlayHintsSettings {
     fn default() -> Self {
         Self {
             types: true,
+            js_ts_types: true,
             parameters: true,
             other: true,
             closing_labels: true,
@@ -446,7 +491,7 @@ pub struct TextAttributesOverride {
     pub bold: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
-    /// `underline` | `wave` | `strikeout` | `none`.
+    /// `underline` | `boldUnderline` | `boldDotted` | `wave` | `strikeout` | `none`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,6 +708,7 @@ mod folding_tests {
     fn folding_outline_defaults_to_hover_for_existing_settings() {
         let settings: FoldingSettings = serde_json::from_str(r#"{"showOutline":false}"#).unwrap();
         assert!(!settings.show_outline);
+        assert!(settings.show_bottom_arrows);
         assert_eq!(settings.outline_visibility, FoldingOutlineVisibility::Hover);
     }
 
@@ -673,6 +719,19 @@ mod folding_tests {
             let settings: FoldingSettings = serde_json::from_value(json).unwrap();
             assert_eq!(serde_json::to_value(settings).unwrap()["outlineVisibility"], mode);
         }
+    }
+}
+
+#[cfg(test)]
+mod inlay_hints_tests {
+    use super::InlayHintsSettings;
+
+    #[test]
+    fn existing_settings_enable_js_ts_type_hints_by_default() {
+        let settings: InlayHintsSettings = serde_json::from_str(r#"{"parameters":false}"#).unwrap();
+        assert!(settings.types);
+        assert!(settings.js_ts_types);
+        assert!(!settings.parameters);
     }
 }
 
@@ -690,5 +749,16 @@ mod sticky_lines_tests {
             serde_json::from_value(serde_json::json!({"stickyLinesDisabledLanguages": json})).unwrap();
         assert_eq!(saved.sticky_lines_disabled_languages, ["markdown", "rust"]);
         assert_eq!(serde_json::to_value(saved).unwrap()["stickyLinesDisabledLanguages"], json);
+    }
+
+    #[test]
+    fn diagnostic_source_on_hover_defaults_to_true_and_round_trips() {
+        let legacy: CodeEditingSettings = serde_json::from_value(serde_json::json!({"quickDocOnHover": true})).unwrap();
+        assert!(legacy.show_diagnostic_source_on_hover);
+        let hidden: CodeEditingSettings =
+            serde_json::from_value(serde_json::json!({"showDiagnosticSourceOnHover": false})).unwrap();
+        assert!(!hidden.show_diagnostic_source_on_hover);
+        let serialized = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(serialized["showDiagnosticSourceOnHover"], false);
     }
 }

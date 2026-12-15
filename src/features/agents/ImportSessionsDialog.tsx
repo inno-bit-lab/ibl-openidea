@@ -1,6 +1,18 @@
 /** Pick external sessions and import them as agent tasks. */
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { Button, Dialog, Icon, List, SearchField, Spinner, T, listNavigate, rowSelectionMode, selectRow } from "@/ui";
+import {
+  Button,
+  Dialog,
+  Icon,
+  List,
+  SearchField,
+  Spinner,
+  T,
+  listNavigate,
+  rowSelectionMode,
+  selectRow,
+  tooltipAttrs,
+} from "@/ui";
 import { useRowHeight } from "@/ui/density";
 import { hasPrimaryModifier } from "@/platform/keymap";
 import { relativePath, useProject } from "@/platform/project";
@@ -15,9 +27,8 @@ import {
   useAgents,
 } from "./store";
 import styles from "./Agents.module.css";
+import { sessionTooltip } from "./sessionTooltip";
 
-/** The backend lists at most this many sessions, newest first. */
-const LISTED_MAX = 50;
 const ROW = 24;
 
 interface Row {
@@ -28,6 +39,11 @@ interface Row {
   cwd: string | null;
   folder: string;
   updatedMs: number;
+  createdMs: number | null;
+  /** Open in another app, which would keep writing to it too. */
+  inUse: boolean;
+  /** Has a transcript to copy; a session an ACP agent lists can only be imported. */
+  forkable: boolean;
 }
 
 interface Selection {
@@ -74,7 +90,7 @@ function ImportSessionsDialog() {
   const [frozen, setFrozen] = useState<Row[] | null>(null);
   const abort = useRef<AbortController | null>(null);
 
-  const rows = useMemo<Row[]>(() => {
+  const matched = useMemo<Row[]>(() => {
     const q = query.trim().toLowerCase();
     return external
       .map((s) => ({
@@ -85,11 +101,21 @@ function ImportSessionsDialog() {
         cwd: s.cwd ?? null,
         folder: folderOf(s.cwd ?? null, root),
         updatedMs: s.updatedMs ?? 0,
+        createdMs: s.createdMs ?? null,
+        inUse: s.inUse,
+        forkable: s.forkable,
       }))
       .filter((r) => !importing.has(r.key))
-      .filter((r) => !q || r.title.toLowerCase().includes(q) || r.folder.toLowerCase().includes(q));
+      .filter(
+        (r) =>
+          !q ||
+          r.title.toLowerCase().includes(q) ||
+          r.folder.toLowerCase().includes(q) ||
+          r.sessionId.toLowerCase().includes(q),
+      );
   }, [external, importing, query, root]);
-  const view = frozen ?? rows;
+  // Every match is listed: the list is virtual, so a long history costs only the rows on screen.
+  const view = frozen ?? matched;
 
   // The lead is drawn as selected: keep it on a selected row the list still shows, else on none.
   let lead = view.findIndex((r) => r.key === sel.leadKey);
@@ -99,6 +125,9 @@ function ImportSessionsDialog() {
   const chosen = sel.keys ? view.filter((r) => sel.keys!.has(r.key)) : lead >= 0 ? [view[lead]!] : [];
   const busy = progress !== null;
   const shown = !loading && !externalError;
+  // Importing a session another app has open would let both write to it: a fork is a safe copy.
+  const canFork = chosen.every((r) => r.forkable);
+  const forkByDefault = canFork && chosen.some((r) => r.inUse);
 
   const select = (index: number, e?: KeyboardEvent | MouseEvent) => {
     if (busy) return;
@@ -120,7 +149,7 @@ function ImportSessionsDialog() {
     });
   };
   const runChosen = (fork: boolean) => {
-    if (busy || !shown || !chosen.length) return;
+    if (busy || !shown || !chosen.length || (fork && !canFork)) return;
     setFrozen(chosen);
     setSel({ leadKey: chosen[0]!.key, anchorKey: chosen[0]!.key, keys: new Set(chosen.map((r) => r.key)) });
     const total = chosen.length;
@@ -149,10 +178,11 @@ function ImportSessionsDialog() {
     hideImportSessions();
   };
   const forkChosen = () => runChosen(true);
+  const runDefault = () => runChosen(forkByDefault);
   const onFilterKey = (e: KeyboardEvent) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      importChosen();
+      runDefault();
       return;
     }
     // Home / End move the caret in the filter text.
@@ -165,7 +195,7 @@ function ImportSessionsDialog() {
   const onListKey = (e: KeyboardEvent) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      importChosen();
+      runDefault();
     } else if (e.key.toLowerCase() === "a" && hasPrimaryModifier(e)) {
       e.preventDefault();
       selectAll();
@@ -192,17 +222,27 @@ function ImportSessionsDialog() {
                 ? tx`Forking ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…`
                 : tx`Importing ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…`}
             </span>
-          ) : shown && external.length >= LISTED_MAX ? (
+          ) : shown && forkByDefault ? (
             <span className={styles.chooserHint}>
-              <T>Only the 50 most recent sessions are shown.</T>
+              <T>Another app has this session open. Fork copies it so both can continue.</T>
             </span>
           ) : null}
         </span>
       }
       buttons={[
         { label: "Cancel", role: "cancel" },
-        { label: forkLabel, onClick: forkChosen, disabled: busy || !shown || !chosen.length },
-        { label: importLabel, role: "default", onClick: importChosen, disabled: busy || !shown || !chosen.length },
+        {
+          label: forkLabel,
+          role: forkByDefault ? "default" : undefined,
+          onClick: forkChosen,
+          disabled: busy || !shown || !chosen.length || !canFork,
+        },
+        {
+          label: importLabel,
+          role: forkByDefault ? undefined : "default",
+          onClick: importChosen,
+          disabled: busy || !shown || !chosen.length,
+        },
       ]}
     >
       <div className={styles.chooser}>
@@ -223,7 +263,7 @@ function ImportSessionsDialog() {
           className={styles.chooserList}
           onKeyDown={onListKey}
           onDoubleClick={(e) => {
-            if ((e.target as Element).closest('[role="option"]')) importChosen();
+            if ((e.target as Element).closest('[role="option"]')) runDefault();
           }}
         >
           {loading ? (
@@ -248,10 +288,15 @@ function ImportSessionsDialog() {
                 </div>
               }
               renderItem={(r) => (
-                <span className={styles.chooserRow} title={r.cwd ? `${r.title}\n${r.cwd}` : r.title}>
+                <span className={styles.chooserRow} {...tooltipAttrs(sessionTooltip(r, tx), undefined, true)}>
                   <Icon name={providerIcon(r.provider)} size={16} label={providerName(r.provider)} />
                   <span className={styles.title}>{r.title}</span>
                   {r.folder && <span className={styles.chooserFolder}>{r.folder}</span>}
+                  {r.inUse && (
+                    <span className={styles.inUse} title={tx("Open in another app")}>
+                      <T>In use</T>
+                    </span>
+                  )}
                   <span className={styles.age}>{age(r.updatedMs)}</span>
                 </span>
               )}
