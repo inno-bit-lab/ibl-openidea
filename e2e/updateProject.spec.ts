@@ -84,6 +84,17 @@ test("Update Project wraps long tracking branches and keeps its options reachabl
     h.vcs_project_update_plan = () => [{ root, parent: null, detachedSubmodule: false }];
     h.settings_set = () => null;
     h.vcs_remote = () => new Promise(() => {});
+    // Fork: Settings › Version Control › Confirmation › "Show options before Update" is off by
+    // default (Update Project runs the saved method at once); the dialog needs it on.
+    const projectModule = "/src/platform/project.ts";
+    const { useProject } = await import(/* @vite-ignore */ projectModule);
+    const settings = (useProject.getState().settings ?? {}) as { vcs?: { confirmation?: object } };
+    useProject.setState({
+      settings: {
+        ...settings,
+        vcs: { ...settings.vcs, confirmation: { ...settings.vcs?.confirmation, showUpdateOptions: true } },
+      },
+    });
     const storeModule = "/src/features/vcs/store.ts";
     const { useVcs } = await import(/* @vite-ignore */ storeModule);
     useVcs.setState({ available: true, root, repo: root, roots: [root], branch });

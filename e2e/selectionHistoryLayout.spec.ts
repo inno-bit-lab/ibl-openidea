@@ -1,7 +1,9 @@
 import type { EditorView } from "@codemirror/view";
 import { expect, stubDesktop, test } from "./fixtures";
 
-test("selection history keeps a full-width diff above a keyboard-resizable revision table", async ({
+// Fork: History for Selection is a dialog (diff, revision list, commit message), not upstream's
+// editor tab with a revision grid; it keeps upstream's backend history and Local Changes row.
+test("selection history keeps a full-width diff above a keyboard-resizable revision list", async ({
   workbench: page,
 }) => {
   await page.setViewportSize({ width: 1140, height: 740 });
@@ -70,45 +72,53 @@ test("selection history keeps a full-width diff above a keyboard-resizable revis
     { path, lastMessage },
   );
 
-  const diff = page.locator(".cm-mergeView");
+  const dialog = page.getByRole("dialog", { name: "History for Selection", exact: true });
+  const diff = dialog.locator(".cm-mergeView");
   await expect(diff).toContainText("uncommitted");
-  const revisions = page.getByRole("grid", { name: "Revisions" });
-  const history = revisions.or(page.getByRole("listbox", { name: "Revisions" }));
-  await expect(history).toBeVisible();
+  const revisions = dialog.getByRole("listbox", { name: "Selection revisions", exact: true });
+  await expect(revisions).toBeVisible();
+  await expect(revisions.getByRole("option")).toHaveCount(23);
+  await expect(revisions.getByRole("option", { selected: true })).toContainText("Local Changes");
   const preview = (await diff.boundingBox())!;
-  const list = (await history.boundingBox())!;
+  const list = (await revisions.boundingBox())!;
   expect(list.y).toBeGreaterThanOrEqual(preview.y + preview.height - 1);
   expect(preview.width).toBeGreaterThanOrEqual(list.width - 2);
 
-  await expect(revisions.getByRole("columnheader")).toHaveText(["Revision", "Date", "Author", "Message"]);
-  const divider = page.getByRole("separator", { name: "Revisions", exact: true });
-  await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
+  const columns = ["Version", "Date", "Author", "Commit Message"].map((label) =>
+    dialog.getByText(label, { exact: true }),
+  );
+  for (const column of columns) await expect(column).toBeVisible();
+  await expect(dialog.getByRole("checkbox", { name: "Changes only" })).toBeChecked();
+
+  // The first split handle (between the diff and the list); the diff's own pane divider is vertical.
+  const divider = dialog.locator('[role="separator"][aria-orientation="horizontal"]').first();
+  await expect(divider).toBeVisible();
+  expect((await divider.boundingBox())!.y).toBeLessThan(list.y);
   const initial = (await divider.boundingBox())!.y;
+  await divider.focus();
   await divider.press("ArrowUp");
   await expect.poll(async () => (await divider.boundingBox())!.y).toBeLessThan(initial);
-  await expect(revisions.getByRole("row", { selected: true })).toContainText("Local Changes");
+  expect((await revisions.boundingBox())!.height).toBeGreaterThan(list.height);
+  await expect(revisions.getByRole("option", { selected: true })).toContainText("Local Changes");
 
-  await page.setViewportSize({ width: 490, height: 620 });
-  await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
-  await expect(page.getByTitle(`${filename}:2-2`, { exact: true })).toBeVisible();
-  const body = revisions.getByRole("rowgroup");
-  await body.press("End");
-  const last = revisions.getByRole("row", { selected: true });
-  await expect(last.getByRole("gridcell", { name: lastMessage, exact: true })).toHaveAttribute("title", lastMessage);
-  await expect
-    .poll(async () => {
-      const listBounds = (await body.boundingBox())!;
-      const rowBounds = (await last.boundingBox())!;
-      return Math.max(listBounds.y - rowBounds.y, rowBounds.y + rowBounds.height - listBounds.y - listBounds.height);
-    })
-    .toBeLessThanOrEqual(1);
-  const headers = revisions.getByRole("columnheader");
-  const cells = last.getByRole("gridcell");
-  for (let i = 0; i < 4; i++) {
-    expect(
-      Math.abs((await headers.nth(i).boundingBox())!.x - (await cells.nth(i).boundingBox())!.x),
-    ).toBeLessThanOrEqual(1);
-  }
-  expect(await body.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await revisions.focus();
+  await revisions.press("End");
+  const last = revisions.getByRole("option", { selected: true });
+  await expect(last.getByTitle(lastMessage, { exact: true })).toHaveText(lastMessage);
   await expect(diff).toContainText("estimate1");
+  await expect(dialog.getByText("Commit Message:", { exact: true })).toBeVisible();
+  const subject = (await columns[3]!.boundingBox())!;
+  expect(
+    Math.abs(subject.x - (await last.getByTitle(lastMessage, { exact: true }).boundingBox())!.x),
+  ).toBeLessThanOrEqual(1);
+
+  // A narrow window: the dialog fits, keeps the diff above the list and does not scroll sideways.
+  await page.setViewportSize({ width: 490, height: 620 });
+  await expect(dialog.getByRole("button", { name: "Close", exact: true })).toBeInViewport({ ratio: 1 });
+  await expect.poll(async () => (await dialog.boundingBox())!.width).toBeLessThanOrEqual(490);
+  const narrowDiff = (await diff.boundingBox())!;
+  const narrowList = (await revisions.boundingBox())!;
+  expect(narrowList.y).toBeGreaterThanOrEqual(narrowDiff.y + narrowDiff.height - 1);
+  expect(narrowDiff.width).toBeGreaterThanOrEqual(narrowList.width - 2);
+  expect(await revisions.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
 });
