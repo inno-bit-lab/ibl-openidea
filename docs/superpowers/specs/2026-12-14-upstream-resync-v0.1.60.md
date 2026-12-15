@@ -248,3 +248,13 @@ Follow-up on stage 3, after the merge:
 - **Update sources.** The updater (Stable and Nightly) and the remote-dev server download only from the fork's GitHub releases. The CNB mirror is gone from both. The plugin index and the plugin SDK stay upstream's.
 - **Agent arguments.** Arguments set through Arguments… appear in the launch command Settings shows.
 - **Frontend.** History for Selection loads diffs on demand, like upstream, and keeps the fork's client-side tracking, 150-commit limit, rename following, Local Changes row and "Changes only". Suggest is offered only when the commit includes a Git repository. About, What's New and the boot screen link to the fork. Italian: 53 more names in `SAME_IN_IT`, orphaned entries removed.
+
+The stage 2 e2e fixes were merged in at `e42d5e70`. In the branch comparison spec, the fork's Show Diff Between Branches button now opens upstream's Compare tool window tab. The agent arguments spec reads the executable as a combo box, and the commit message spec reads the message with `fieldText`.
+
+Verification of the stage 3 tree, on Windows:
+
+- `cargo check --workspace --all-targets --locked`, clippy with `-D warnings` on the whole workspace, and `cargo fmt --check` pass. Cargo still warns that `qrcode` in `ide-host` is unused; the manifest is upstream's and `phones.rs` uses the crate.
+- Rust tests: `ide-agent` (802), `ide-workspace`, `ide-tools`, the trust suites, rpc, mobile pairing and `openidea` pass. The remaining failures are machine-specific (a profile in `~/.m2/settings.xml`, autocrlf in `ide-vcs`) or pass with one test thread.
+- Typecheck, knip and oxlint pass. The format check fails only on `CLAUDE.md`, a symlink checked out as text on this machine.
+- Vitest: 24,979 passed, 26 failed. Rerun alone, the fork's agent preset tests and the markdown preview pass. Every other failure is environmental: the it-IT locale, Windows paths and CRLF, bash scripts under Windows, dotnet units, cold-import timeouts, and the unstable main-menu test. Problems' local-inspection test already failed on stage 2.
+- Playwright, on the specs the resync touched (agent arguments, agent version, boot, branch comparison, commit message, selection history): 11 passed with one worker. With several workers the first load hits the 10-second splash timeout on this machine.
