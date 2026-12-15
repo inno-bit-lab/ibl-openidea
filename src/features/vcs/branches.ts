@@ -510,6 +510,41 @@ export function filterBranchTree(nodes: readonly BranchTreeNode[], query: string
   });
 }
 
+/** Fork: Show Only Favorites keeps `HEAD`, current and favorite branches, and their folders. */
+export function filterFavoriteBranchTree(nodes: readonly BranchTreeNode[]): BranchTreeNode[] {
+  return nodes.flatMap((n): BranchTreeNode[] => {
+    if (n.kind === "head") return [n];
+    if (n.kind === "branch") return n.favorite || n.branch?.current ? [n] : [];
+    const children = filterFavoriteBranchTree(n.children ?? []);
+    return children.length ? [{ ...n, children }] : [];
+  });
+}
+
+const isCurrentBranch = (n: BranchTreeNode) => n.kind === "branch" && !n.branch?.remote && !!n.branch?.current;
+
+/** Fork: Select Current. Keys of the current (checked-out) branch rows, in tree order. */
+export function currentBranchKeys(nodes: readonly BranchTreeNode[]): string[] {
+  return nodes.flatMap((n) => [...(isCurrentBranch(n) ? [n.key] : []), ...currentBranchKeys(n.children ?? [])]);
+}
+
+/** Fork: Select Current. Keys of every group and folder holding a current branch, to reveal it. */
+export function currentBranchFolderKeys(nodes: readonly BranchTreeNode[]): string[] {
+  const out: string[] = [];
+  const walk = (list: readonly BranchTreeNode[]): boolean => {
+    let hasCurrent = false;
+    for (const n of list) {
+      if (isCurrentBranch(n)) hasCurrent = true;
+      if (n.children && walk(n.children)) {
+        out.push(n.key);
+        hasCurrent = true;
+      }
+    }
+    return hasCurrent;
+  };
+  walk(nodes);
+  return out;
+}
+
 /** Keys of every expandable node. */
 export function branchGroupKeys(nodes: readonly BranchTreeNode[]): string[] {
   return nodes.flatMap((n) => (n.children ? [n.key, ...branchGroupKeys(n.children)] : []));

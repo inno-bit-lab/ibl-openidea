@@ -535,7 +535,10 @@ export function commonBranchMenu(
         }),
       ),
     },
-    ...(current || roots.length === 1 ? [worktreeDiff] : []),
+    // Fork: a local branch diffs with every repository's working tree even when they are on different branches.
+    ...(current || roots.length === 1 || !b.remote ? [worktreeDiff] : []),
+    // Fork: Show History of the common branch (the Branches pane's merged menu adds its own).
+    historyMenuItem(b.name, run),
     {
       label: tx`Rebase Current onto '${b.name}'`,
       disabled: !!rebaseProblem,
@@ -630,10 +633,12 @@ export function mergedBranchMenu(
   const own = commonBranchMenu(common, roots, current, done, checkedOutInWorktree, selected)
     .filter(
       (item) =>
-        !several ||
-        item.kind === "action" ||
-        !("label" in item) ||
-        (item.label !== "Update" && item.label !== "Delete"),
+        // Fork: commonBranchMenu's own Show History is dropped; this menu adds it after favorites.
+        !("label" in item && item.kind !== "action" && item.label === "Show History") &&
+        (!several ||
+          item.kind === "action" ||
+          !("label" in item) ||
+          (item.label !== "Update" && item.label !== "Delete")),
     )
     .map((item) =>
       "label" in item && item.label === "Push…" && selectionPush

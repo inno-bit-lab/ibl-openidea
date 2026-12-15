@@ -10,7 +10,10 @@ import {
   branchFolderKeys,
   branchGroupKeys,
   buildLineTree,
+  currentBranchFolderKeys,
+  currentBranchKeys,
   filterBranchTree,
+  filterFavoriteBranchTree,
   favoritesInAny,
   isFavoriteBranch,
   isTagLine,
@@ -36,7 +39,7 @@ import { branchRepositoryRoots, commonBranches, repoColorOf } from "../repoBranc
 import { currentRepo, loadBranches, repoName, sameBranches, useVcs, useVcsKind } from "../store";
 import { useBranchWorktrees } from "../worktrees";
 import { RepoSwatch } from "../RepoColor";
-import { useLogRepositories, useReadOnlyLog } from "./logHooks";
+import { useDropdownMenu, useLogRepositories, useReadOnlyLog } from "./logHooks";
 
 // --- branches ---------------------------------------------------------------
 
@@ -201,6 +204,9 @@ export function BranchesPanel() {
   const favoritesOf = useFavoriteBranchesOf();
   const { branches: filterBranches, branchTargets } = filters;
   const [query, setQuery] = useState("");
+  // Fork: Show Only Favorites (IDEA's Branches pane toolbar).
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [settingsMenu, settingsDropdown] = useDropdownMenu();
 
   const kinds = useVcs((s) => s.kinds);
   // Tags are Git's (a working copy's tags/ folder is one of its lines); its lines are read from the
@@ -309,7 +315,11 @@ export function BranchesPanel() {
     () => (lines && !allUnavailable ? buildLineTree(branches, favoritesOf(listedRepo)) : gitTree),
     [lines, allUnavailable, branches, favoritesOf, listedRepo, gitTree],
   );
-  const roots = useMemo(() => filterBranchTree(allRoots, query), [allRoots, query]);
+  const shownRoots = useMemo(
+    () => (onlyFavorites ? filterFavoriteBranchTree(allRoots) : allRoots),
+    [allRoots, onlyFavorites],
+  );
+  const roots = useMemo(() => filterBranchTree(shownRoots, query), [shownRoots, query]);
   // A new search shows every match expanded; within that search the user can still collapse and
   // expand (IDEA), and clearing it brings back the expansion from before the search.
   const allMatches = useMemo(() => (query.trim() ? new Set(branchGroupKeys(roots)) : undefined), [roots, query]);
@@ -485,6 +495,12 @@ export function BranchesPanel() {
     }
     setExpanded(keep);
   };
+  // Fork: Select Current selects the checked-out branch rows (HEAD without one) and opens their groups.
+  const selectCurrent = () => {
+    const rows = currentBranchKeys(roots);
+    setExpanded(new Set([...(searchExpanded ?? expandedKeys), ...currentBranchFolderKeys(roots)]));
+    setManual({ branches: filterBranches, key: filterKey, rows: new Set(rows.length ? rows : ["head"]) });
+  };
   const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
     // Expand All / Collapse All while the branch tree has focus: ⌘+ / ⌘-, and on Windows and
     // Linux also Ctrl+= and the numeric keypad, as IDEA binds them. Not while typing a filter.
@@ -568,8 +584,39 @@ export function BranchesPanel() {
                 actionArg={target?.repo && isGit(target.repo) ? { repo: target.repo } : undefined}
               />
             )}
+            {/* Fork: Branch Settings, with Manage Remotes… and a shortcut to the Git settings page. */}
+            <IconButton
+              icon="settings"
+              title="Branch Settings"
+              size="small"
+              onClick={(e) =>
+                settingsMenu(e, [
+                  ...(lines
+                    ? []
+                    : [
+                        {
+                          kind: "action" as const,
+                          action: "vcs.manageRemotes",
+                          arg: target?.repo && isGit(target.repo) ? { repo: target.repo } : undefined,
+                        },
+                        { kind: "separator" as const },
+                      ]),
+                  { label: "Git Settings…", run: () => void executeAction("file.settings", "vcs.git") },
+                ])
+              }
+            />
+            {settingsDropdown}
           </>
         )}
+        {/* Fork: Show Only Favorites and Select Current. */}
+        <IconButton
+          icon="filter"
+          title="Show Only Favorites"
+          size="small"
+          pressed={onlyFavorites}
+          onClick={() => setOnlyFavorites((v) => !v)}
+        />
+        <IconButton icon="current-branch" title="Select Current" size="small" onClick={selectCurrent} />
         {availableRepositories.length > 1 && (
           <IconButton
             icon="module"

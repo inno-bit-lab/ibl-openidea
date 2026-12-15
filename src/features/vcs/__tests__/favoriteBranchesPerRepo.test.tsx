@@ -301,7 +301,8 @@ describe("Git Log Branches pane", () => {
   const toolbarStar = async (repositories: string[], name = "feature") => {
     act(() => useGitLog.setState({ filters: { ...emptyFilters(), repositories } }));
     fireEvent.mouseDown(await screen.findByText(name));
-    return screen.getByRole("button", { name: /Favorites$/ });
+    // Fork: the toolbar also has Show Only Favorites.
+    return screen.getByRole("button", { name: /^(Add to|Remove from) Favorites$/ });
   };
 
   it("a branch listed once for several repositories is a favorite in any, and its star sets all of them", async () => {

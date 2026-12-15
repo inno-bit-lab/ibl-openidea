@@ -58,6 +58,14 @@ describe("commonBranchMenu", () => {
       "Show Diff with Working Tree",
     );
   });
+
+  it("fork: offers Update, Push…, the working-tree diff and history for a local branch, on any current branches", () => {
+    const items = labels(commonBranchMenu(common("feature", { upstream: true }), ["/a", "/b"], null));
+    expect(items).toEqual(
+      expect.arrayContaining(["Update", "Push…", "Show Diff with Working Tree", "Show History", "Delete"]),
+    );
+    expect(items.filter((l) => l === "Show History")).toHaveLength(1);
+  });
 });
 
 describe("mergedBranchMenu", () => {
@@ -82,6 +90,8 @@ describe("mergedBranchMenu", () => {
       expect.arrayContaining(["Merge 'dev' into Current", "Add to Favorites", "Show History", "Update"]),
     );
     expect(items.filter((l) => l === "Delete")).toHaveLength(1);
+    // Fork: commonBranchMenu's own Show History is not repeated.
+    expect(items.filter((l) => l === "Show History")).toHaveLength(1);
   });
 
   it("updates and deletes the whole selection when several branches are selected", () => {

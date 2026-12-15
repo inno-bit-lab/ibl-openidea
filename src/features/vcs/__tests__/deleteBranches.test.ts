@@ -58,7 +58,7 @@ vi.mock("../CompareBranches", async (original) => ({
 }));
 
 import { canDeleteBranch, deleteBranches, deleteInRepos } from "../branchOps";
-import { branchMenu } from "../branchMenu";
+import { branchMenu, commonBranchMenu } from "../branchMenu";
 import { registerLogPaneActions, useBranchesPane } from "../logPaneActions";
 import { getAction } from "@/platform/actions";
 import { useVcs } from "../store";
@@ -172,6 +172,19 @@ it("confirms once for remote branches across repositories and deletes in the rig
   ]);
   expect(mocks.focus).not.toHaveBeenCalled();
   expect(useVcs.getState().repo).toBe("/p/a");
+});
+
+it("fork: a common remote branch's Delete removes it on the remote of every repository after one question", async () => {
+  const roots = ["/p/a", "/p/b", "/p/c"];
+  const remote = { name: "origin/feature", remote: true, current: false, favorite: false, upstream: false };
+  const del = commonBranchMenu(remote, roots).find((item) => "label" in item && item.label === "Delete");
+  expect(del && "run" in del ? del.run : undefined).toBeTypeOf("function");
+  if (del && "run" in del) del.run?.();
+  await vi.waitFor(() => expect(mocks.remoteRound).toHaveBeenCalledTimes(1));
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(mocks.remoteRound).toHaveBeenCalledWith(
+    roots.map((repo) => ({ repo, op: { op: "deleteBranch", branch: "origin/feature" } })),
+  );
 });
 
 it.each([false, true])(

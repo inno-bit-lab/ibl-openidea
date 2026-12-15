@@ -329,6 +329,39 @@ describe("Git Log branches pane", () => {
     expect(screen.getByText("feature")).toBeInTheDocument();
   });
 
+  it("fork: Show Only Favorites keeps HEAD, the current branch and favorites", () => {
+    useVcs.setState({ branches: [...branches, b("develop", { commit: "3" })] });
+    render(<BranchesPanel />);
+    const toggle = screen.getByRole("button", { name: "Show Only Favorites" });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("HEAD (Current Branch)")).toBeInTheDocument();
+    expect(screen.getByText("main")).toBeInTheDocument();
+    expect(screen.queryByText("feature")).toBeNull();
+    expect(screen.queryByText("develop")).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByText("feature")).toBeInTheDocument();
+  });
+
+  it("fork: Select Current reveals and selects the checked-out branch", () => {
+    useVcs.setState({ branches: [b("feat/x", { current: true, commit: "1" }), b("feature", { commit: "2" })] });
+    render(<BranchesPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse All" }));
+    expect(screen.queryByText("x")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Select Current" }));
+    expect(screen.getByText("x").closest("[data-row]")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("feature").closest("[data-row]")).not.toHaveAttribute("aria-selected", "true");
+    expect(useGitLog.getState().filters.branches).toEqual([]);
+  });
+
+  it("fork: Branch Settings opens the Git settings page", async () => {
+    execute.mockClear();
+    render(<BranchesPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "Branch Settings" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Git Settings…" }));
+    await waitFor(() => expect(execute).toHaveBeenCalledWith("file.settings", "vcs.git"));
+  });
+
   describe("while searching", () => {
     const remotes = ["bugfix", "develop", "smoke"].map((n) => b(`origin/stable/sp4/${n}`, { remote: true }));
     const search = (value: string) =>

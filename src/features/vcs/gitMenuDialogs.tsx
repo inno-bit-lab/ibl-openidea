@@ -1094,7 +1094,11 @@ function RemotesDialog({ initialRepo, onClose }: { initialRepo?: string | null; 
     if (!selected) return;
     const ok = await confirmDialog({
       title: "Remove Remote",
-      message: tx`Remove remote '${selected.name}'? Its remote-tracking branches are deleted.`,
+      // Fork: with several repositories the question names the remote's repository.
+      message:
+        grouped && selected.repo
+          ? tx`Remove remote '${selected.name}' from ${repoName(selected.repo)}? Its remote-tracking branches are deleted.`
+          : tx`Remove remote '${selected.name}'? Its remote-tracking branches are deleted.`,
       okLabel: "Remove",
       danger: true,
     });
