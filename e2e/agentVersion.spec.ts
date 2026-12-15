@@ -50,6 +50,11 @@ test.beforeEach(async ({ workbench: page }) => {
         error: null,
       },
     });
+    // Fork: New Task keeps the saved agent (default `claude`) instead of falling back to the first
+    // installed one, so a preset whose agent is missing stays selected. The user has chosen OMP.
+    const storePath = "/src/features/agents/store.ts";
+    const { useAgents } = await import(/* @vite-ignore */ storePath);
+    useAgents.setState((s: { draft: object }) => ({ draft: { ...s.draft, provider: "omp", presetId: null } }));
   });
   await page.getByRole("button", { name: "Agents", exact: true }).click();
   await page.getByLabel("New Agent Task", { exact: true }).click();

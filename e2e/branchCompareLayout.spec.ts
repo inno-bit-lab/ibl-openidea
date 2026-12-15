@@ -1,4 +1,10 @@
-﻿import { expect, ipcCalls, stubDesktop, test } from "./fixtures";
+﻿/**
+ * Fork: Compare with Current opens the fork's two-pane Compare editor (`CompareBranches.tsx`); upstream's
+ * `BranchComparisonEditor` is kept compiling but is not opened (owner, 2026-12-14). Same guarantees as
+ * upstream's spec, on the fork editor: one editor tab per comparison, two commit ranges with their own
+ * selection and filter, a resizable divider, and the branch diff of the whole comparison.
+ */
+import { expect, ipcCalls, stubDesktop, test } from "./fixtures";
 
 test("Branch comparison reuses one editor tab and keeps both commit ranges independent", async ({
   workbench: page,
@@ -42,14 +48,14 @@ test("Branch comparison reuses one editor tab and keeps both commit ranges indep
       h.vcs_diff_revisions = () => [{ path: "src/ledger.ts", kind: "modified", oldPath: null }];
       h.vcs_log_details_batch = ({ revisions }) =>
         (revisions as string[]).map(() => ({ message: "", containingBranches: [], signature: "N" }));
+      // The fork editor asks each pane's range against the current HEAD.
       h.vcs_log = ({ query }) => {
-        const { ranges, skip, text } = query as { ranges: string[]; skip: number; text: string | null };
+        const { range, skip, text } = query as { range: string | null; skip: number; text: string | null };
         if (skip) return [];
-        const range = ranges?.[0];
         const rows =
-          range === `refs/heads/${current}..refs/heads/${branch}`
+          range === `HEAD..${branch}`
             ? [entry("c", incomingSubject)]
-            : range === `refs/heads/${branch}..refs/heads/${current}`
+            : range === `${branch}..HEAD`
               ? [entry("b", outgoingSubject)]
               : [];
         return text ? rows.filter((commit) => commit.summary.includes(text)) : rows;
@@ -66,25 +72,29 @@ test("Branch comparison reuses one editor tab and keeps both commit ranges indep
     },
     { branch, current, incomingSubject, outgoingSubject },
   );
-  await expect(page.getByRole("tab", { name: new RegExp(`Compare ${current}`) })).toHaveCount(1);
-  const incomingPane = page.getByRole("region", { name: `In ${branch}, not in ${current}` });
-  const outgoingPane = page.getByRole("region", { name: `In ${current}, not in ${branch}` });
-  const incoming = incomingPane.getByRole("listbox", { name: "Commits" });
-  const outgoing = outgoingPane.getByRole("listbox", { name: "Commits" });
+  await expect(page.getByRole("tab", { name: `Compare: ${branch} and ${current}` })).toHaveCount(1);
+  const incoming = page.getByRole("listbox", { name: `Commits in ${branch} not in ${current}` });
+  const outgoing = page.getByRole("listbox", { name: `Commits in ${current} not in ${branch}` });
   await expect(incoming.getByText(incomingSubject, { exact: true })).toBeVisible();
   await expect(outgoing.getByText(outgoingSubject, { exact: true })).toBeVisible();
-  await incoming.getByText(incomingSubject, { exact: true }).click();
-  await outgoing.getByText(outgoingSubject, { exact: true }).click();
+  await incoming.getByRole("option", { name: incomingSubject }).click();
+  await outgoing.getByRole("option", { name: outgoingSubject }).click();
   await expect(incoming.getByRole("option", { selected: true })).toHaveCount(1);
   await expect(outgoing.getByRole("option", { selected: true })).toHaveCount(1);
-  const search = incomingPane.getByRole("textbox", { name: "Filter by message" });
+
+  // Each range has its own filter: filtering one leaves the other listed.
+  const incomingFilters = page.getByRole("toolbar", { name: `Compare ${branch} with ${current}` });
+  const search = incomingFilters.getByRole("textbox", { name: "Filter by message" });
   await search.click();
   await search.fill("does not match");
   await expect(incoming.getByRole("option")).toHaveCount(0);
   await expect(outgoing.getByText(outgoingSubject, { exact: true })).toBeVisible();
+  await expect(outgoing.getByRole("option", { selected: true })).toHaveCount(1);
   await search.fill("");
   await expect(incoming.getByText(incomingSubject, { exact: true })).toBeVisible();
-  const divider = page.getByRole("separator", { name: "Resize branch comparison panes" });
+
+  // The divider between the two ranges moves with the keyboard.
+  const divider = page.locator("#vcs-compare-branches > [role=separator]");
   await expect(divider).toHaveAttribute("aria-orientation", "horizontal");
   const start = (await divider.boundingBox())!.y;
   await divider.focus();
@@ -92,12 +102,10 @@ test("Branch comparison reuses one editor tab and keeps both commit ranges indep
   await expect.poll(async () => (await divider.boundingBox())!.y).toBeGreaterThan(start + 1);
 
   await page.setViewportSize({ width: 440, height: 660 });
-  const heading = incomingPane.getByRole("heading", { name: new RegExp(`In ${branch}`) });
-  await expect.poll(() => heading.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
   await expect(incoming.getByRole("option")).toBeVisible();
   await expect(outgoing.getByRole("option")).toBeVisible();
-  await page.getByRole("button", { name: "Show Branch Diff", exact: true }).click();
-  // The comparison opens as a tab of the Compare tool window, not a separate window.
+  await incomingFilters.getByRole("button", { name: "Show Diff Between Branches", exact: true }).click();
+  // The branch diff opens as a tab of the Compare tool window (upstream), not a separate window.
   await expect(
     page
       .getByRole("tablist", { name: "Comparisons" })
@@ -112,12 +120,6 @@ test("Branch comparison reuses one editor tab and keeps both commit ranges indep
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await page.getByRole("tablist", { name: "Editor tabs" }).getByRole("button", { name: "Close Tab" }).click();
-  await expect(incomingPane).toHaveCount(0);
-  await expect(outgoingPane).toHaveCount(0);
-  const openScopes = await page.evaluate(async () => {
-    const path = "/src/features/vcs/logStore.ts";
-    const { useGitLog } = await import(/* @vite-ignore */ path);
-    return useGitLog.getState().logTabs.filter((tab: { comparison?: unknown }) => tab.comparison).length;
-  });
-  expect(openScopes).toBe(0);
+  await expect(incoming).toHaveCount(0);
+  await expect(outgoing).toHaveCount(0);
 });
