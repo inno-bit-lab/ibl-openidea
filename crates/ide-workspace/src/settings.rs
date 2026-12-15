@@ -1019,6 +1019,11 @@ mod tests {
                 "agentModel": "",
                 "agentEffort": "",
                 "agentButton": true,
+                // Fork: commit-message Suggest settings.
+                "suggestAgent": "",
+                "suggestModel": "",
+                "suggestThinking": "",
+                "suggestRules": "",
             })
         );
     }
