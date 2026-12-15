@@ -221,3 +221,30 @@ Verification (stage 2 code, before the trust fixes for the frontend; after them 
 - Vitest: 17,907 passed. The failures are environment-only on this machine: Windows paths, timers and CRLF, the it-IT locale, tools missing from PATH, and timeouts under load.
 
 Local test recipe on Windows: put `~/.cargo/bin` on a trimmed PATH, because the deep worktree path pushes test PATHs past cmd.exe's 8,191-character limit. Set `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false`. Commit from a short `subst` drive, so lint-staged's argument lists fit, and pass `--max-arg-length` to lint-staged through `SIMPLE_GIT_HOOKS_RC`.
+
+### Stage 3: upstream main (`26a73248`, v0.1.60 and later)
+
+Built in `.claude/worktrees/resync-stage3`, branch `sync/upstream-stage3`. Merge commit `2553d7f9`: 105 conflicting files, of which 41 were mechanical. The rest were split across three resolvers (VCS, other frontend, backend) and a translator. The stage 2 CI fixes were merged in at `51ac50d9`.
+
+Owner decisions on 2026-12-15:
+
+- **CI.** Pull requests run only the light checks: changes, frontend, text catalog, cargo deny, and Rust on Ubuntu. The full matrix, e2e, the server, plugins and the language smoke run on push to `main` or by hand. During long work, intermediate checkpoints are not pushed to an open PR, so PR #36 (stage 2) was closed and the resync comes back as a single PR.
+- **Release targets.** Windows x64 and Linux x86_64 as an AppImage for Omarchy, plus the Linux x86_64 remote-dev server, are built by default. Everything else is opt-in. The mobile app is excluded from the Cargo workspace and never built.
+- **Phone pairing.** It stays on the desktop, but a paired phone cannot change project trust.
+- **Nightly update channel.** It stays visible and points to the fork's releases.
+- **Small fixes approved.** The History for Selection list scrolls to the keyboard selection. Agent arguments appear in the displayed launch command. A late Suggest answer that would overwrite a typed message shows a notice.
+
+Follow-up on stage 3, after the merge:
+
+- **Build.** Merge leftovers fixed in `ide-core` (a duplicate `tracing` key), `ide-agent` (provider options, session open errors, swarm `instructions`) and test literals in `ide-workspace` and `ide-host`. `Cargo.lock` differs from upstream only in the workspace versions, the dropped mobile crates, and `tracing-subscriber` for `ide-tools`. `bindings.ts` and `commands.snap` were regenerated; the snapshot differs from upstream by the three fork commands.
+- **Headless agents.** Agents kept for automations after a window closes, and the managers the scheduler builds, now follow project trust: revocation from Settings, every scheduler tick (a `--scheduler` worker reads decisions made in the app), retention, and reopening the project.
+- **Swarms.** They start only after admission is set, and their tick and member moves run only while the project admits agents. A push or pull in flight at revocation is dropped and its git killed. On Windows the kill does not reach hook processes that git already started. The swarm's git does not go through the restricted runner, because that would also turn off smudge filters such as Git LFS in trusted projects.
+- **MCP server test.** `agent_mcp_test` runs under the project's agent admission, and revocation kills the server.
+- **Gradle model reads.** On a grant they run outside the trust gate, so closing the project does not wait for them. Execution opens only if no close or later decision came in between.
+- **Trust store and workspaces.** A trust reload reads the file under the lock. A container workspace needs every member trusted, and New Workspace refuses an untrusted member with the same message as attaching one.
+- **Environment.** `DEVELOPER_DIR` is cleared before the gate opens. Project plugins unload on every revocation path, phone and server included.
+- **Phones.** A paired phone can no longer change project or remote trust. Creating a project from a scaffold stays allowed: it trusts only the folder it just generated and refuses an existing non-empty one.
+- **Identity.** The CLI and `--scheduler` run the identity migration without a dialog; the scheduler logs the report. The scheduler's login service uses `it.innobitlab.iblopenidea.scheduler` and `iblopenidea-scheduler.*`, so it no longer collides with an installed OpenIDEA.
+- **Update sources.** The updater (Stable and Nightly) and the remote-dev server download only from the fork's GitHub releases. The CNB mirror is gone from both. The plugin index and the plugin SDK stay upstream's.
+- **Agent arguments.** Arguments set through Arguments… appear in the launch command Settings shows.
+- **Frontend.** History for Selection loads diffs on demand, like upstream, and keeps the fork's client-side tracking, 150-commit limit, rename following, Local Changes row and "Changes only". Suggest is offered only when the commit includes a Git repository. About, What's New and the boot screen link to the fork. Italian: 53 more names in `SAME_IN_IT`, orphaned entries removed.
