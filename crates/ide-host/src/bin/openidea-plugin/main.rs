@@ -257,7 +257,9 @@ fn sdk_dependency(explicit: Option<&str>, plugin_dir: &Path) -> Result<String, S
     Ok(format!("{{ path = \"{}\" }}", path.to_string_lossy().replace('\\', "/")))
 }
 
-const REPOSITORY: &str = "https://github.com/l0ng-ai/openidea";
+// Fork: plugins built outside the source tree take the SDK from this fork's release tag (`v{version}`),
+// which upstream does not have.
+const REPOSITORY: &str = "https://github.com/inno-bit-lab/ibl-openidea";
 
 /// `to` relative to `from` when they share a root (keeps packages in a repo movable).
 fn relative(from: &Path, to: &Path) -> Option<PathBuf> {
@@ -863,7 +865,10 @@ mod tests {
         let outside = dunce::canonicalize(std::env::temp_dir()).unwrap().join("my-plugin");
         assert_eq!(
             sdk_dependency(None, &outside).unwrap(),
-            format!("{{ git = \"https://github.com/l0ng-ai/openidea\", tag = \"v{}\" }}", env!("CARGO_PKG_VERSION"))
+            format!(
+                "{{ git = \"https://github.com/inno-bit-lab/ibl-openidea\", tag = \"v{}\" }}",
+                env!("CARGO_PKG_VERSION")
+            )
         );
         let sdk = tree.join("sdk/rust/openidea-plugin");
         assert!(sdk_dependency(Some(sdk.to_str().unwrap()), &outside).unwrap().starts_with("{ path = "));

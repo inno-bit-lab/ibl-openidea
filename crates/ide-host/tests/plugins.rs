@@ -8055,7 +8055,8 @@ impl GroupFixture {
             runtime: runtime.handle().clone(),
             project_environment: false,
         }));
-        for dir in [&root, &alpha, &beta] {
+        // Fork (trust): a container workspace is trusted only with every member, the nested one too.
+        for dir in [&root, &alpha, &inner, &beta] {
             host.trust.decide(dir, true, false).unwrap();
         }
         {
