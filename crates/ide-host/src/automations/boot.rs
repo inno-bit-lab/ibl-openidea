@@ -11,9 +11,11 @@ use parking_lot::{Mutex, RwLock};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const SERVICE_LABEL: &str = "ai.l0ng.openidea.scheduler";
-pub const SYSTEMD_UNIT_NAME: &str = "openidea-scheduler.service";
-const WINDOWS_SCRIPT_NAME: &str = "openidea-scheduler.cmd";
+// Fork identity: upstream's names (`ai.l0ng.openidea.scheduler`, `openidea-scheduler.*`) belong to
+// an installed OpenIDEA; sharing them would let either app overwrite or remove the other's service.
+pub const SERVICE_LABEL: &str = "it.innobitlab.iblopenidea.scheduler";
+pub const SYSTEMD_UNIT_NAME: &str = "iblopenidea-scheduler.service";
+const WINDOWS_SCRIPT_NAME: &str = "iblopenidea-scheduler.cmd";
 const OVERRIDE_ENV: &str = "OPENIDEA_BOOT_SERVICE_DIR";
 const DISABLE_OS_CALLS_ENV: &str = "OPENIDEA_DISABLE_OS_SERVICE_CALLS";
 
@@ -478,7 +480,7 @@ pub fn render_macos_plist(exe: &Path, base_dir: &Path) -> IdeResult<String> {
   <string>{SERVICE_LABEL}</string>
   <key>AssociatedBundleIdentifiers</key>
   <array>
-    <string>ai.l0ng.openidea</string>
+    <string>it.innobitlab.iblopenidea</string>
   </array>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -566,6 +568,19 @@ fn check_linux_linger() -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// Fork: the login service never takes an installed OpenIDEA's names.
+    #[test]
+    fn the_scheduler_service_has_the_forks_own_names() {
+        assert_eq!(SERVICE_LABEL, "it.innobitlab.iblopenidea.scheduler");
+        for name in [SYSTEMD_UNIT_NAME, WINDOWS_SCRIPT_NAME] {
+            assert!(name.starts_with("iblopenidea-"), "{name}");
+        }
+        let home = Path::new("/home/me");
+        let plist = render_macos_plist(Path::new("/Applications/IBLOpenIdea.app/Contents/MacOS/iblopenidea"), home);
+        let plist = plist.unwrap();
+        assert!(!plist.contains("ai.l0ng"), "{plist}");
+    }
 
     fn unescape_systemd_quoted(s: &str, expand_dollars: bool) -> String {
         let after_specifiers = s.replace("%%", "%");

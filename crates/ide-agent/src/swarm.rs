@@ -18,7 +18,7 @@
 
 use crate::{AgentConfigChoice, AgentManager, AgentPrompt, AgentStatus, AgentTask, Isolation, NewAgentTask};
 use ide_core::settings::{AgentSwarmSettings, SWARM_LOCAL_MACHINE};
-use ide_core::{IdeError, IdeResult, IpcPath};
+use ide_core::{CancellationToken, IdeError, IdeResult, IpcPath};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -692,19 +692,29 @@ impl AgentManager {
     /// One pass of the scheduler: report failed and silent turns, wake whoever a post calls on,
     /// and wake the coordinator when the swarm has gone quiet.
     pub(crate) async fn swarm_tick(&self) {
+        // Fork (trust): a swarm acts only while the project admits agents. After a revocation (or
+        // in Restricted Mode) the tick neither starts nor wakes members, and runs none of the git
+        // that copies branches to or from members elsewhere in the (untrusted) repository.
+        let Ok(epoch) = self.shared.admit() else { return };
         let ids: Vec<String> = self.swarms.runs.lock().keys().cloned().collect();
         for id in ids {
+            if epoch.is_cancelled() {
+                return;
+            }
             self.start_queued(&id).await;
             let actions = self.swarm_step(&id);
             // Whoever is woken reads the work of members elsewhere here.
             if actions.iter().any(|a| matches!(a, Action::Wake { .. } | Action::Pull)) {
-                self.pull_members(&id).await;
+                self.pull_members(&id, &epoch).await;
             }
             for action in actions {
                 match action {
                     Action::Pull => {}
                     Action::Wake { task, text } => {
-                        self.push_to_member(&id, &task).await;
+                        if epoch.is_cancelled() {
+                            return;
+                        }
+                        self.push_to_member(&id, &task, &epoch).await;
                         let prompt = AgentPrompt { text, ..Default::default() };
                         if let Err(e) = self.prompt(&task, prompt, false).await {
                             tracing::warn!("waking swarm member {task}: {e}");
@@ -722,7 +732,7 @@ impl AgentManager {
     }
 
     /// Copies the swarm's branches to the machine of member task `task`, if it runs elsewhere.
-    async fn push_to_member(&self, id: &str, task: &str) {
+    async fn push_to_member(&self, id: &str, task: &str, epoch: &CancellationToken) {
         let Some(machines) = self.machines() else { return };
         let Ok(handle) = self.task(task) else { return };
         let (remote, cwd) = {
@@ -734,7 +744,13 @@ impl AgentManager {
         };
         let Some(remote) = remote else { return };
         let branches = self.swarm_branches(id);
-        if let Err(e) = machines.push(&remote.machine, &cwd, branches).await {
+        // A revocation drops the copy (its local git is killed on drop) and starts no more git.
+        let pushed = tokio::select! {
+            biased;
+            () = epoch.cancelled() => return,
+            pushed = machines.push(&remote.machine, &cwd, branches) => pushed,
+        };
+        if let Err(e) = pushed {
             tracing::warn!("swarm: copying the branches to {}: {e}", remote.label);
         }
     }
@@ -1397,6 +1413,7 @@ impl AgentManager {
             ephemeral: false,
             prompt_optimization: false,
             swarm: false,
+            instructions: None,
         };
         // The preface needs the branch, which the worktree gets as the task is created: the
         // member learns it from the first turn's preface, filled in right before it is sent.
@@ -1617,7 +1634,7 @@ impl AgentManager {
     }
 
     /// Brings the commits of swarm `id`'s members elsewhere here.
-    async fn pull_members(&self, id: &str) {
+    async fn pull_members(&self, id: &str, epoch: &CancellationToken) {
         let Some(machines) = self.machines() else { return };
         let tasks: Vec<String> = {
             let runs = self.swarms.runs.lock();
@@ -1625,18 +1642,28 @@ impl AgentManager {
             run.swarm.workers().filter(|m| !m.removed && m.machine.is_some()).filter_map(|m| m.task.clone()).collect()
         };
         for task in tasks {
-            self.pull_member(&machines, &task).await;
+            if epoch.is_cancelled() {
+                return;
+            }
+            self.pull_member(&machines, &task, epoch).await;
         }
     }
 
-    async fn pull_member(&self, machines: &Arc<dyn crate::machines::Machines>, task: &str) {
+    async fn pull_member(&self, machines: &Arc<dyn crate::machines::Machines>, task: &str, epoch: &CancellationToken) {
         let Ok(handle) = self.task(task) else { return };
         let (remote, branch, cwd) = {
             let s = handle.state.lock();
             (s.task.remote.clone(), s.task.branch.clone(), s.task.cwd.0.clone())
         };
         let (Some(remote), Some(branch)) = (remote, branch) else { return };
-        match machines.pull(&remote.machine, &remote.cwd, &branch, &cwd).await {
+        // A revocation drops the pull: its local `git fetch/merge/reset` is killed on drop and
+        // the next one never starts.
+        let pulled = tokio::select! {
+            biased;
+            () = epoch.cancelled() => return,
+            pulled = machines.pull(&remote.machine, &remote.cwd, &branch, &cwd) => pulled,
+        };
+        match pulled {
             Ok(true) => tracing::debug!("swarm: {branch} came from {}", remote.label),
             Ok(false) => {}
             Err(e) => tracing::warn!("swarm: bringing {branch} from {}: {e}", remote.label),
@@ -1763,8 +1790,10 @@ impl AgentManager {
         // Its turn ends first: a commit made after the pull below would stay behind there, or,
         // made on this computer, be dropped when its commits from the new machine come here.
         self.stop_turn_for_move(id, name, &task_id).await?;
+        // Fork (trust): moving copies commits with git in the project's repository.
+        let epoch = self.shared.admit()?;
         if let Some(machines) = self.machines() {
-            self.pull_member(&machines, &task_id).await;
+            self.pull_member(&machines, &task_id, &epoch).await;
         }
         let (cwd, branch, old_remote) = {
             let s = handle.state.lock();

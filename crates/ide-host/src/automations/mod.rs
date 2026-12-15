@@ -119,6 +119,18 @@ impl AutomationTaskScope {
     }
 }
 
+/// Fork (trust): admission of a headless manager follows the trust of its project `root`. A
+/// revocation of an admitted manager is returned for the caller to finish (it kills the agents)
+/// outside its locks. The chat manager is not a project's: it keeps the admission it starts with.
+fn follow_project_trust(host: &Host, root: &Path, mgr: &AgentManager) -> Option<ide_agent::AgentRevocation> {
+    if host.trust.window_trusted(root).unwrap_or(false) {
+        mgr.set_execution_allowed(true);
+        None
+    } else {
+        mgr.admit().is_ok().then(|| mgr.revoke())
+    }
+}
+
 pub struct AutomationService {
     dir: PathBuf,
     /// Lock hierarchy: `state.lock` (file) -> `state` -> `in_flight` (never reversed).
@@ -126,6 +138,9 @@ pub struct AutomationService {
     in_flight: Mutex<InFlightClaims>,
     lease_file: Mutex<Option<std::fs::File>>,
     headless_agents: Mutex<HashMap<PathBuf, Arc<AgentManager>>>,
+    /// Fork (trust): serializes trust decisions applied to `headless_agents`, so the last
+    /// decision read is the one left in force.
+    headless_trust: Mutex<()>,
     chat_agents: Mutex<Option<Arc<AgentManager>>>,
     owner: Arc<OwnerNode>,
     pub boot: BootServiceManager,
@@ -159,6 +174,7 @@ impl AutomationService {
             in_flight: Mutex::new(InFlightClaims::default()),
             lease_file: Mutex::new(None),
             headless_agents: Mutex::new(HashMap::new()),
+            headless_trust: Mutex::new(()),
             chat_agents: Mutex::new(None),
             owner: Arc::new(OwnerNode::new(instance_id)),
             boot: BootServiceManager::with_override_dir(boot_override_dir),
@@ -452,6 +468,12 @@ impl AutomationService {
     ) -> Arc<AgentManager> {
         let canon = canonical(root);
         if let Some(existing) = self.headless_agents.lock().remove(&canon) {
+            // Fork (trust): agents it still runs stop (not only lose admission) when the project
+            // the window opens is not trusted.
+            let _order = self.headless_trust.lock();
+            if let Some(revocation) = follow_project_trust(host, &canon, &existing) {
+                revocation.finish();
+            }
             return existing;
         }
         host.create_agent_manager(root, project_key, settings, sink, None)
@@ -474,8 +496,38 @@ impl AutomationService {
         if !self.has_active_work_for(root) {
             return false;
         }
-        self.headless_agents.lock().insert(canonical(root), agents.clone());
+        self.keep_headless(host, root, agents);
         true
+    }
+
+    /// Fork (trust): keeps `agents` headlessly for `root`, then applies the project's current
+    /// trust to it. The closing window's trust gate is already closed, so a revocation decided
+    /// between that close and this insert reached neither the window's project nor
+    /// [`Self::apply_trust_to_headless_agents`]: reading the trust after the insert catches it.
+    pub(crate) fn keep_headless(&self, host: &Host, root: &Path, agents: &Arc<AgentManager>) {
+        let canon = canonical(root);
+        self.headless_agents.lock().insert(canon.clone(), agents.clone());
+        let _order = self.headless_trust.lock();
+        if let Some(revocation) = follow_project_trust(host, &canon, agents) {
+            revocation.finish();
+        }
+    }
+
+    /// Fork (trust): applies the projects' current trust to the headless managers (automation
+    /// managers and those kept after their window closed). They are in no window, so
+    /// `refresh_project_trust`'s per-project gate never reaches them: a revocation kills their
+    /// agents and closes admission, a grant reopens it. Also run by every scheduler tick after a
+    /// trust reload, so a headless `--scheduler` worker follows decisions taken in the app.
+    pub(crate) fn apply_trust_to_headless_agents(&self, host: &Host) {
+        let headless: Vec<(PathBuf, Arc<AgentManager>)> =
+            self.headless_agents.lock().iter().map(|(root, mgr)| (root.clone(), mgr.clone())).collect();
+        let revocations: Vec<_> = {
+            let _order = self.headless_trust.lock();
+            headless.iter().filter_map(|(root, mgr)| follow_project_trust(host, root, mgr)).collect()
+        };
+        for revocation in revocations {
+            revocation.finish();
+        }
     }
 
     pub fn sync_boot_service(&self, host: &Host) {
@@ -1340,6 +1392,11 @@ impl AutomationService {
     /// Evaluates one scheduler tick immediately, claiming due runs and advancing schedules
     /// atomically inside a single `state.lock` transaction keyed by occurrence ID.
     pub async fn tick_once(self: &Arc<Self>, host: &Arc<Host>) {
+        // Fork (trust): decisions taken since the last tick (in this process or, for a headless
+        // worker, in the app) reach the headless managers first, whatever the tick does next (a
+        // stopping worker or one without the lease still has runs in flight).
+        let _ = host.trust.reload();
+        self.apply_trust_to_headless_agents(host);
         if self.headless_worker_mode.load(Ordering::Acquire)
             && (self.worker_stop_requested() || !host.global_settings.reload().agents.automations.auto_start_service)
         {
@@ -2442,14 +2499,23 @@ impl AutomationService {
         );
     }
 
-    fn resolve_project_agents(&self, host: &Host, root: &Path) -> IdeResult<Arc<AgentManager>> {
+    pub(crate) fn resolve_project_agents(&self, host: &Host, root: &Path) -> IdeResult<Arc<AgentManager>> {
         let canon = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         if let Some((_, project)) = host.window_project(&canon) {
             project.settings.reload();
             self.bridge_manager_events(&project.agents, Some(canon));
             return Ok(project.agents.clone());
         }
+        // Fork (trust): a headless manager admits agents only while its project is trusted (the
+        // trust is read afresh: a `--scheduler` worker shares the decisions with the app).
+        let _ = host.trust.reload();
         if let Some(existing) = self.headless_agents.lock().get(&canon).cloned() {
+            {
+                let _order = self.headless_trust.lock();
+                if let Some(revocation) = follow_project_trust(host, &canon, &existing) {
+                    revocation.finish();
+                }
+            }
             self.bridge_manager_events(&existing, Some(canon));
             return Ok(existing);
         }
@@ -2457,6 +2523,15 @@ impl AutomationService {
         let key = crate::project::project_key(&canon);
         let sink: ide_core::SharedSink = Arc::new(ide_core::NullSink);
         let mgr = host.create_agent_manager(&canon, &key, &settings, &sink, None);
+        // New managers start admitted (`AgentManager::new`): their admission is set before their
+        // swarms start (whose first tick runs at once).
+        {
+            let _order = self.headless_trust.lock();
+            if let Some(revocation) = follow_project_trust(host, &canon, &mgr) {
+                revocation.finish();
+            }
+        }
+        mgr.start_swarms();
         // Re-read settings from disk on headless managers so interactive policy changes in the
         // desktop app take effect immediately even without an open window file watcher.
         {
@@ -2488,6 +2563,8 @@ impl AutomationService {
         let settings = Arc::new(ide_workspace::SettingsStore::load(&host.config_dir, None));
         let sink: ide_core::SharedSink = Arc::new(ide_core::NullSink);
         let mgr = host.create_agent_manager(&chat_dir, "__chat_automations__", &settings, &sink, Some(false));
+        // Not a project: admitted as created.
+        mgr.start_swarms();
         {
             let cfg_dir = host.config_dir.clone();
             mgr.set_new_task_approvals_hook(Arc::new(move || {

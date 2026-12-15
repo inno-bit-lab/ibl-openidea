@@ -121,7 +121,11 @@ pub fn run() {
         &identifier,
     );
     let progress = Arc::new(migrate::Progress::default());
-    let feedback = seed_from.as_ref().map(|_| migration_feedback::start(progress.clone()));
+    // A headless start (the `openidea` command, the `--scheduler` worker) migrates too, so it
+    // reads the fork profile, but shows no migration dialog: nobody may be in front of it.
+    let args: Vec<String> = std::env::args().collect();
+    let feedback =
+        seed_from.as_ref().filter(|_| !headless_launch(&args)).map(|_| migration_feedback::start(progress.clone()));
     let seeded = seed_from.map(|from| {
         let report = migrate::seed_profile_with_progress(&migrate::profile_bases(), &from, &identifier, &progress);
         (from, report)
@@ -129,14 +133,12 @@ pub fn run() {
     if let Some(feedback) = feedback {
         feedback.finish();
     }
-    // SYNC-TODO(stage1): the `openidea` CLI now runs after the fork profile migration (so it reads the
-    // migrated profile) and, as upstream, before logging starts; the migration report is logged
-    // below. Check that a first CLI launch after the identity change shows no migration dialog.
-    // SYNC-TODO(stage3): upstream's headless automation scheduler (`--scheduler`, started by the OS
-    // service it registers) also runs after the migration, so it reads the fork profile; it logs
-    // through its own `logging::init`, so the migration report of such a run is not logged.
-    if std::env::args().skip(1).any(|a| a == "--scheduler") {
-        std::process::exit(run_headless_scheduler(&context.config().identifier));
+    // Fork: the `openidea` command and upstream's headless automation scheduler (`--scheduler`,
+    // started by the OS service it registers) run after the profile migration, so they read the
+    // fork profile, with no migration dialog (above). The scheduler logs the migration report
+    // through its own `logging::init`; the command, as upstream, starts no logging.
+    if is_scheduler_launch(&args) {
+        std::process::exit(run_headless_scheduler(&context.config().identifier, seeded.as_ref()));
     }
     // The `openidea` command: answer and exit, no UI.
     if let Some(code) = cli::run(&context.config().identifier) {
@@ -578,8 +580,21 @@ pub(crate) fn dispatch_menu_action(app: &tauri::AppHandle, id: &str) {
     }
 }
 
-fn run_headless_scheduler(identifier: &str) -> i32 {
+/// Whether this start is upstream's headless automation worker.
+fn is_scheduler_launch(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "--scheduler")
+}
+
+/// Whether this start has no window: the scheduler worker or the `openidea` command.
+fn headless_launch(args: &[String]) -> bool {
+    is_scheduler_launch(args) || cli::is_cli_launch(args)
+}
+
+fn run_headless_scheduler(identifier: &str, seeded: Option<&(String, migrate::SeedReport)>) -> i32 {
     logging::init(identifier);
+    if let Some((from, report)) = seeded {
+        report.log(from, identifier);
+    }
     ide_core::process::raise_open_file_limit();
     let _ = ide_host::shell_env::inherit_login_shell_path(identifier);
     let Ok(config_dir) = ide_host::data_dirs::config_dir(identifier) else { return 1 };
@@ -650,4 +665,26 @@ fn run_headless_scheduler(identifier: &str) -> i32 {
         host.mcp.stop(&host);
         0
     })
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    /// The profile migration runs for every start; only a start with a window shows its dialog.
+    #[test]
+    fn headless_starts_show_no_migration_dialog() {
+        assert!(headless_launch(&args(&["iblopenidea", "--scheduler"])));
+        assert!(is_scheduler_launch(&args(&["iblopenidea", "--scheduler"])));
+        assert!(headless_launch(&args(&["iblopenidea", "--cli", "open", "."])));
+        assert!(!is_scheduler_launch(&args(&["iblopenidea", "--cli", "--help"])));
+        assert!(!headless_launch(&args(&["iblopenidea"])));
+        assert!(!headless_launch(&args(&["iblopenidea", "C:/work/project"])));
+        // The flag counts only first, as `cli::run` reads it.
+        assert!(!headless_launch(&args(&["iblopenidea", "C:/work/project", "--cli"])));
+    }
 }

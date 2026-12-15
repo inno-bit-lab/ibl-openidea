@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustGate {
     pub closed: bool,
+    /// Trust changes applied so far: a grant finishing after the gate (`refresh_project_trust`)
+    /// opens execution only if no later change came in between.
+    pub changes: u64,
 }
 
 type RunConfigsFlight = crate::singleflight::Singleflight<u64, IdeResult<Vec<ide_run::RunConfig>>>;
@@ -1174,7 +1177,7 @@ impl Host {
         tracing::info!("opened {} in window {window} in {} ms {laps:?}", root.display(), started.elapsed().as_millis());
 
         let (db, http_history, agents) = self.project_services(&root, &project_key, &settings, &sink);
-        agents.set_execution_allowed(trusted.load(Ordering::Acquire));
+        admit_project_agents(&agents, trusted.load(Ordering::Acquire));
         let db_sources_watch = db_sources_watch(&db, &sink, &self.runtime);
         let notebooks = crate::notebook::NotebookService::new(
             self.local_data_dir.join("notebook-runtime").join(uuid::Uuid::new_v4().to_string()),
@@ -1350,6 +1353,7 @@ impl Host {
     }
 
     /// Database connections, HTTP Client history and coding agents of the project at `root`.
+    /// The agents' admission is the caller's to set (`admit_project_agents`).
     pub(crate) fn project_services(
         &self,
         root: &Path,
@@ -1408,7 +1412,9 @@ impl Host {
             self.runtime.clone(),
             &live_external,
         ));
-        agents.start_swarms();
+        // Fork (trust): swarms start once the caller has set the manager's admission
+        // (`admit_project_agents`, the automations' `follow_project_trust`): their first tick runs
+        // at once, and a new manager admits by default.
         let settings = settings.clone();
         {
             let settings = settings.clone();
@@ -1679,7 +1685,7 @@ impl Host {
         let project_key = project_key(&dir);
         let (db, http_history, agents) = self.project_services(&dir, &project_key, &settings, &sink);
         // Fork admission gate: LightEdit stays restricted (upstream #857), so its agents admit nothing.
-        agents.set_execution_allowed(false);
+        admit_project_agents(&agents, false);
         let notebooks = crate::notebook::NotebookService::new(
             self.local_data_dir.join("notebook-runtime").join(uuid::Uuid::new_v4().to_string()),
             sink.clone(),
@@ -5204,4 +5210,12 @@ mod repository_scan_tests {
         assert!(!repository_searched(&root, &clone, &settings), "the watcher's rescan looks in excluded folders");
         assert!(repository_searched(&root, &sibling, &settings));
     }
+}
+
+/// Fork (trust): sets the admission of a window's agent manager, then starts its swarms (whose
+/// first tick runs at once, and a new manager admits by default). A manager adopted from
+/// automations already had its project's trust applied (`take_or_build_project_agents`).
+pub(crate) fn admit_project_agents(agents: &Arc<ide_agent::AgentManager>, trusted: bool) {
+    agents.set_execution_allowed(trusted);
+    agents.start_swarms();
 }

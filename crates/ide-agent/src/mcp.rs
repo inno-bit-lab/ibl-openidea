@@ -1112,7 +1112,15 @@ fn read_external_file(path: &Path) -> BTreeMap<String, AgentMcpServer> {
 
 /// Probes a stdio MCP server by launching its command, performing the MCP `initialize` handshake,
 /// and requesting `tools/list`. For HTTP/SSE servers, use `ide-host`'s HTTP probe helper.
-pub async fn probe_stdio_server(server: &AgentMcpServer, cwd: &Path) -> McpProbeResult {
+///
+/// Fork (trust): `cancel` is the project's agent admission epoch. A revocation (or the window's
+/// close) cancels it, which kills the server at once, with what it started (the job object on
+/// Windows), instead of letting the handshake run to its timeout.
+pub async fn probe_stdio_server(
+    server: &AgentMcpServer,
+    cwd: &Path,
+    cancel: &ide_core::CancellationToken,
+) -> McpProbeResult {
     let started = Instant::now();
     let elapsed_ms = || u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
     let Some(raw_cmd) = server.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1148,7 +1156,10 @@ pub async fn probe_stdio_server(server: &AgentMcpServer, cwd: &Path) -> McpProbe
         }
     });
 
-    let peer = match ide_jsonrpc::Peer::spawn_framed(
+    if cancel.is_cancelled() {
+        return probe_stopped(elapsed_ms());
+    }
+    let peer = match ide_jsonrpc::Peer::spawn_contained(
         &program,
         &server.args,
         cwd,
@@ -1171,7 +1182,7 @@ pub async fn probe_stdio_server(server: &AgentMcpServer, cwd: &Path) -> McpProbe
         }
     };
 
-    let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
+    let handshake = tokio::time::timeout(PROBE_TIMEOUT, async {
         let init: Value = peer
             .request(
                 "initialize",
@@ -1187,11 +1198,18 @@ pub async fn probe_stdio_server(server: &AgentMcpServer, cwd: &Path) -> McpProbe
         let _ = peer.notify("notifications/initialized", json!({}));
         let tools_reply: Value = peer.request("tools/list", json!({}), None).await.unwrap_or_else(|_| json!({}));
         Ok::<(Value, Value), String>((init, tools_reply))
-    })
-    .await;
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        outcome = handshake => Some(outcome),
+    };
 
     peer.kill();
 
+    let Some(outcome) = outcome else {
+        return probe_stopped(elapsed_ms());
+    };
     match outcome {
         Ok(Ok((init, tools_reply))) => parse_probe_payloads(&init, &tools_reply, elapsed_ms()),
         Ok(Err(err)) => {
@@ -1224,6 +1242,19 @@ pub async fn probe_stdio_server(server: &AgentMcpServer, cwd: &Path) -> McpProbe
                 error: Some(error),
             }
         }
+    }
+}
+
+/// The result of a test stopped by Restricted Mode (or the project's close).
+pub fn probe_stopped(duration_ms: u32) -> McpProbeResult {
+    McpProbeResult {
+        ok: false,
+        server_name: None,
+        server_version: None,
+        protocol_version: None,
+        tools: Vec::new(),
+        duration_ms,
+        error: Some("Stopped: the project is in Restricted Mode".into()),
     }
 }
 
@@ -1710,5 +1741,73 @@ mod tests {
         .unwrap();
         assert_eq!(imported, vec!["azure".to_string()]);
         assert_eq!(user["azure"].env.get("PLUG_DIR").map(String::as_str), Some(azure_root.to_str().unwrap()));
+    }
+
+    /// Fork (trust): cancelling the admission epoch stops an MCP server test at once and kills the
+    /// server, instead of leaving it running until the 12 s handshake timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_stdio_probe_kills_the_server_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let pid_path = pid_file.to_string_lossy().into_owned();
+        // A server that never answers the handshake.
+        let (command, args) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-Command".to_string(),
+                    format!("Set-Content -LiteralPath '{pid_path}' -Value $PID; Start-Sleep -Seconds 60"),
+                ],
+            )
+        } else {
+            ("sh".to_string(), vec!["-c".to_string(), format!("echo $$ > '{pid_path}'; exec sleep 60")])
+        };
+        let server = AgentMcpServer { command: Some(command), args, ..Default::default() };
+        let cancel = ide_core::CancellationToken::new();
+        let started = Instant::now();
+        let probe = {
+            let (server, cwd, cancel) = (server.clone(), tmp.path().to_path_buf(), cancel.clone());
+            tokio::spawn(async move { probe_stdio_server(&server, &cwd, &cancel).await })
+        };
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "the test server never started");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(ide_core::process::process_alive(pid));
+        cancel.cancel();
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), probe).await.expect("the probe must stop at once").unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some("Stopped: the project is in Restricted Mode"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ide_core::process::process_alive(pid) {
+            assert!(Instant::now() < deadline, "the cancelled test left its MCP server running");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_cancelled_before_it_starts_runs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        let server = AgentMcpServer {
+            command: Some(if cfg!(windows) { "cmd".into() } else { "sh".into() }),
+            args: if cfg!(windows) {
+                vec!["/c".into(), format!("echo x > \"{}\"", marker.display())]
+            } else {
+                vec!["-c".into(), format!("touch '{}'", marker.display())]
+            },
+            ..Default::default()
+        };
+        let cancel = ide_core::CancellationToken::new();
+        cancel.cancel();
+        let result = probe_stdio_server(&server, tmp.path(), &cancel).await;
+        assert_eq!(result.error.as_deref(), Some("Stopped: the project is in Restricted Mode"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!marker.exists());
     }
 }

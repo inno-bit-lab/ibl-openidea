@@ -688,7 +688,11 @@ mod tests {
             let line = stdout.lines().find_map(|line| line.strip_prefix("MIGRATION_DPI ")).expect("DPI record");
             records.push(serde_json::from_str::<serde_json::Value>(line).unwrap());
         }
-        assert_eq!(records[0]["set_succeeded"], true, "control cannot establish process DPI awareness");
+        // Upstream's `windows-app-manifest.xml` (embedded in test binaries too) now declares
+        // PerMonitorV2: the process is aware from the start, and setting it again fails with
+        // ERROR_ACCESS_DENIED. Either way the control must end per-monitor aware.
+        let control_set = records[0]["set_succeeded"] == true || records[0]["last_error"] == 5;
+        assert!(control_set, "control cannot establish process DPI awareness: {}", records[0]);
         assert_eq!(records[0]["awareness"], 2, "control is not per-monitor aware");
         assert_eq!(records[1], records[0], "native feedback changed Tauri's later process-DPI setup");
     }

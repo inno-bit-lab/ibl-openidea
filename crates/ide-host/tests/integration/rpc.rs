@@ -865,6 +865,42 @@ async fn a_scoped_client_only_reaches_its_own_windows() {
     assert!(host.project("main").is_ok(), "the desktop's window is untouched");
 }
 
+/// Fork (owner decision): a paired phone, on the desktop's phone connection or in a phone window
+/// on the server, can't change project trust; a desktop client can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paired_phone_cannot_change_project_trust() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = dunce::canonicalize(tmp.path()).unwrap().join("demo");
+    std::fs::create_dir_all(&project).unwrap();
+    let host = Arc::new(Host::new(common::host_config(&tmp.path().join("host"))));
+    let connect = |scope: Option<String>| {
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server_io);
+        tokio::spawn(rpc::serve_scoped(host.clone(), Dispatcher::standard(), Arc::new(OnceLock::new()), sr, sw, scope));
+        let (cr, cw) = tokio::io::split(client_io);
+        Peer::connect(cr, cw, Arc::new(Client::default()))
+    };
+    let call = |window: &str, cmd: &str, args: Value| Invoke { window: window.into(), cmd: cmd.into(), args };
+    let set = json!({ "path": project, "trusted": true, "folder": false });
+    let calls = [("project_trust_set", set.clone()), ("project_trust_remove_location", json!({ "path": tmp.path() }))];
+    // The desktop's phone connection, and a phone's window on an unscoped (server) connection.
+    for (peer, window) in [(connect(Some("mobile-abc-".into())), "mobile-abc-1"), (connect(None), "mobile-abc-2")] {
+        for (cmd, args) in &calls {
+            let denied = peer.request::<_, Value>("invoke", call(window, cmd, args.clone()), None).await;
+            let denied = rpc::error_from_reply(denied.unwrap_err());
+            assert_eq!(denied.kind, ide_core::error::ErrorKind::PermissionDenied, "{cmd}: {denied:?}");
+        }
+        // Reading the trust stays allowed.
+        let status = call(window, "project_trust_status", json!({ "path": project }));
+        let status: Value = peer.request("invoke", status, None).await.unwrap();
+        assert_eq!(status["trusted"], false);
+    }
+    assert!(!host.trust.trusted(&project).unwrap(), "no phone call may trust the project");
+    let desktop = connect(None);
+    let _: Value = desktop.request("invoke", call("main", "project_trust_set", set), None).await.unwrap();
+    assert!(host.trust.trusted(&project).unwrap(), "a desktop client still can");
+}
+
 /// A paired phone's window on a remote project the desktop is connected to: the desktop forwards
 /// the phone's calls in the phone's own window, which joins the server's project, and the server
 /// tells each window what the other did.

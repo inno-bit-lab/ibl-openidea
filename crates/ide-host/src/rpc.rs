@@ -636,6 +636,9 @@ impl Handler for ServerHandler {
                     }
                     None => call.window,
                 };
+                // Fork (owner decision): a paired phone keeps the user's authority except over
+                // project trust.
+                refuse_trust_change_by_phone(self.scope.as_deref(), &window, &call.cmd).map_err(error_reply)?;
                 let c = Call {
                     host: self.host.clone(),
                     window,
@@ -664,6 +667,31 @@ impl Handler for ServerHandler {
             daemon.shutdown.cancel();
         }
     }
+}
+
+/// Commands that change which projects are trusted (local or remote, folders or locations).
+pub const TRUST_CHANGING_COMMANDS: &[&str] = &[
+    "project_trust_set",
+    "project_trust_add_location",
+    "project_trust_remove_location",
+    "remote_trust_set",
+    "remote_trust_remove_location",
+];
+
+/// Fork (owner decision): a paired phone (the desktop's phone connection, `scope`, or a phone
+/// window on `openidea-server`) may not change project trust, so it can't trust a folder and then
+/// run its code. Everything else a phone may do is upstream's.
+pub fn refuse_trust_change_by_phone(scope: Option<&str>, window: &str, cmd: &str) -> IdeResult<()> {
+    // `ide_pair::WINDOW_PREFIX` / `scope_of` (ide-pair is a Unix-only dependency here).
+    let is_phone = |name: &str| name.strip_prefix("mobile-").is_some_and(|rest| rest.contains('-'));
+    let phone = scope.is_some_and(is_phone) || is_phone(window);
+    if phone && TRUST_CHANGING_COMMANDS.contains(&cmd) {
+        return Err(IdeError::new(
+            ide_core::error::ErrorKind::PermissionDenied,
+            "a paired phone cannot change project trust",
+        ));
+    }
+    Ok(())
 }
 
 /// An `IdeError` as a JSON-RPC error: the JSON of the error is the message.
@@ -841,5 +869,15 @@ mod tests {
             assert!(client_accepts(&event, false), "{event:?}");
             assert!(client_accepts(&event, true), "{event:?}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod phone_scope_tests {
+    #[test]
+    fn phone_windows_are_ide_pair_s() {
+        assert_eq!(ide_pair::WINDOW_PREFIX, "mobile-");
+        let window = format!("{}1", ide_pair::scope_for("0123456789abcdef0123"));
+        assert!(super::refuse_trust_change_by_phone(None, &window, "project_trust_set").is_err());
     }
 }

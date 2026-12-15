@@ -75,6 +75,11 @@ export const commands = {
 	 *  before a task exists (skills and custom commands on disk included).
 	 */
 	agentCommands: (provider: string, task: string | null) => typedError<AgentCommand[], IdeError>(__TAURI_INVOKE("agent_commands", { provider, task })),
+	/**
+	 *  Answers one question in a read-only throwaway agent session; no task is created
+	 *  (fork: commit message Suggest).
+	 */
+	agentComplete: (provider: string, prompt: string, config: AgentConfigChoice[]) => typedError<string, IdeError>(__TAURI_INVOKE("agent_complete", { provider, prompt, config })),
 	/**  Reads the running session's context categories without sending a prompt. */
 	agentContextUsage: (task: string) => typedError<AgentContextUsage, IdeError>(__TAURI_INVOKE("agent_context_usage", { task })),
 	/**  Default Copilot CLI sign-in status alongside authenticated `github.com` accounts in `gh`. */
@@ -229,6 +234,10 @@ export const commands = {
 	/**
 	 *  Reads the ACP registry's install state for every provider from disk, so it runs on the
 	 *  blocking pool.
+	 * 
+	 *  Fork (Restricted Mode classification, 2026-10-31-sync-v0.3.1-mt6-trust.md section 3.2): it
+	 *  reads the user's agent profile only, so it answers in Restricted Mode too and, with no
+	 *  project (the Welcome screen), from the profile directories directly.
 	 */
 	agentProviders: () => typedError<AgentProvider_Serialize[], IdeError>(__TAURI_INVOKE("agent_providers")),
 	/**
@@ -308,6 +317,12 @@ export const commands = {
 	agentSessionScheduleSetPaused: (id: string, paused: boolean) => typedError<SessionSchedule_Serialize, IdeError>(__TAURI_INVOKE("agent_session_schedule_set_paused", { id, paused })),
 	/**  Sets additional launch arguments for a built-in ACP agent; an empty list resets them. */
 	agentSetAdditionalArgs: (id: string, args: string[]) => typedError<null, IdeError>(__TAURI_INVOKE("agent_set_additional_args", { id, args })),
+	/**
+	 *  Stores additional CLI arguments for `provider` independently of native or registry agent
+	 *  definitions (fork: agent presets and custom args); works from the Welcome screen too. Writes
+	 *  the profile and reads the agent registries: off the main thread.
+	 */
+	agentSetArgs: (provider: string, args: string[]) => typedError<AgentProvider_Serialize[], IdeError>(__TAURI_INVOKE("agent_set_args", { provider, args })),
 	/**  Arms or clears the one-shot auto-resume flag on active/interrupted tasks before window close. */
 	agentSetAutoResumeOnce: (tasks: string[], enabled: boolean) => typedError<null, IdeError>(__TAURI_INVOKE("agent_set_auto_resume_once", { tasks, enabled })),
 	/**
@@ -5248,6 +5263,8 @@ export type AgentProviderMemoryPolicy_Serialize = {
 };
 
 export type AgentProvider_Deserialize = {
+	/**  Additional user arguments, independent of the provider definition. */
+	extraArgs?: string[],
 	id: string,
 	name: string,
 	/**  The command line that starts its ACP server. */
@@ -5287,6 +5304,8 @@ export type AgentProvider_Deserialize = {
 };
 
 export type AgentProvider_Serialize = {
+	/**  Additional user arguments, independent of the provider definition. */
+	extraArgs: string[],
 	id: string,
 	name: string,
 	/**  The command line that starts its ACP server. */
@@ -7942,6 +7961,10 @@ export type CommitSelection_Serialize = {
 
 /**  Version Control › Commit: commit checks and commit-message inspections. */
 export type CommitSettings = {
+	suggestAgent?: string,
+	suggestModel?: string,
+	suggestThinking?: string,
+	suggestRules?: string,
 	/**
 	 *  Commit from the Commit tool window; off = Local Changes in the Git tool
 	 *  window and a Commit dialog.
@@ -15865,6 +15888,8 @@ export type NewAgentBatch_Serialize = {
 export type NewAgentTask = NewAgentTask_Serialize | NewAgentTask_Deserialize;
 
 export type NewAgentTask_Deserialize = {
+	/**  Instructions prepended to the first wire prompt, outside the displayed conversation. */
+	instructions?: string | null,
 	/**  Validated by the host; defaults to the window project root. */
 	projectRoot?: IpcPath | null,
 	prompt: AgentPrompt_Deserialize,
@@ -15899,6 +15924,8 @@ export type NewAgentTask_Deserialize = {
 };
 
 export type NewAgentTask_Serialize = {
+	/**  Instructions prepended to the first wire prompt, outside the displayed conversation. */
+	instructions: string | null,
 	/**  Validated by the host; defaults to the window project root. */
 	projectRoot: IpcPath | null,
 	prompt: AgentPrompt_Serialize,

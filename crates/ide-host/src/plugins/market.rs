@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The default marketplace: the index the release workflow publishes with the app.
+// Fork: kept on upstream's index on purpose, as the fork publishes no plugin registry of its own.
 pub const OFFICIAL_INDEX: &str = "https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json";
 
 /// The publisher of the official plugins.

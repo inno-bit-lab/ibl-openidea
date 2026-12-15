@@ -9134,6 +9134,7 @@ fn restrictive_mode_prefers_read_only_variants_before_default() {
                 })
                 .collect(),
             via: AgentConfigVia::Mode,
+            boolean: None,
         }]
     };
     assert_eq!(restrictive_mode(&make_opts(&["default", "read_only", "read-only"])), Ok("read-only".to_owned()));
@@ -9663,6 +9664,7 @@ async fn real_complete_is_read_only(provider: &str) {
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: None,
             home_dir: None,
             env_secrets: None,
@@ -9767,6 +9769,7 @@ async fn real_suggest_contract(provider: &str) {
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: None,
             home_dir: None,
             env_secrets: None,
@@ -9847,6 +9850,7 @@ async fn complete_removes_its_temporary_directory_when_launch_fails() {
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: None,
             home_dir: None,
             env_secrets: None,
@@ -9894,6 +9898,7 @@ KEEP_ENV = "kept"
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: Some(custom),
             home_dir: None,
             env_secrets: None,
@@ -10019,10 +10024,11 @@ async fn real_registry_install_and_probe(id: &str) {
     });
     let install_paths = paths.clone();
     let agent = id.to_owned();
-    let installed =
-        tokio::task::spawn_blocking(move || registry::install(&install_paths, &agent, false, &cancel, &|_| {}))
-            .await
-            .unwrap();
+    let installed = tokio::task::spawn_blocking(move || {
+        registry::install(&install_paths, &agent, &Default::default(), false, &cancel, &|_| {})
+    })
+    .await
+    .unwrap();
     deadline.abort();
     installed.unwrap();
     let file = paths.agents_dir.join(format!("{id}.toml"));
@@ -10043,6 +10049,7 @@ async fn real_registry_install_and_probe(id: &str) {
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("data/agents/models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: Some(paths.agents_dir),
             home_dir: None,
             env_secrets: None,
@@ -10365,6 +10372,7 @@ args = []
             store_dir: tmp.path().join("store"),
             worktrees_dir: tmp.path().join("worktrees"),
             models_file: tmp.path().join("models.json"),
+            cli_dir: tmp.path().join("agent-cli"),
             custom_agents_dir: Some(custom_dir),
             home_dir: None,
             env_secrets: None,
@@ -11050,7 +11058,7 @@ async fn deleting_a_task_before_its_agent_starts_stops_that_agent() {
     let agent = Arc::new(FakeAgent::default());
     let mgr = manager(tmp.path(), agent.clone());
     let (task, arm) = task_held_at(&mgr, &tmp.path().join("store"), "session:before-connect").await;
-    mgr.delete(&task.id, false).await.unwrap();
+    mgr.delete(&task.id, false, false).await.unwrap();
     arm.release();
     started_then_stopped(&agent).await;
     assert!(mgr.task(&task.id).is_err());
@@ -11062,7 +11070,7 @@ async fn deleting_a_task_while_its_agent_registers_stops_that_agent() {
     let agent = Arc::new(FakeAgent::default());
     let mgr = manager(tmp.path(), agent.clone());
     let (task, arm) = task_held_at(&mgr, &tmp.path().join("store"), "session:before-register").await;
-    mgr.delete(&task.id, false).await.unwrap();
+    mgr.delete(&task.id, false, false).await.unwrap();
     arm.release();
     started_then_stopped(&agent).await;
 }
@@ -12846,6 +12854,55 @@ async fn swarm_members_run_where_there_is_room_and_wait_for_a_place_when_full() 
     assert!(!board.swarm.members.iter().any(|m| m.name == "audit"));
 }
 
+/// Fork (trust): after a revocation the swarm scheduler neither wakes members nor copies
+/// branches to or from members elsewhere (that git runs in the now untrusted repository).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_swarm_wakes_nobody_and_runs_no_member_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "start"]);
+    let (mgr, machines) = swarm_with_machine(root);
+    let coordinator = mgr
+        .create(NewAgentTask { prompt: text("again"), provider: "claude".into(), swarm: true, ..Default::default() })
+        .await
+        .unwrap();
+    wait_for(&mgr, &coordinator.id, AgentStatus::Ready).await;
+    // A first checkout fails (the fixture); the second one starts api on Build 01.
+    let add = json!({ "action": "add", "members": [{ "name": "api", "brief": "again", "agent": "gemini", "machine": "build-01" }] });
+    let _ = mgr.swarm_tool(&coordinator.id, "swarm", add.clone()).await;
+    mgr.swarm_tool(&coordinator.id, "swarm", add).await.unwrap();
+    let swarm = coordinator.swarm.clone().unwrap().swarm_id;
+    let api = mgr.swarm(&swarm).unwrap().swarm.members[1].task.clone().unwrap();
+    wait_for(&mgr, &api, AgentStatus::Ready).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while machines.pulls.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the trusted swarm fetches the member's commits");
+
+    mgr.revoke().finish();
+    machines.pulls.lock().clear();
+    machines.pushes.lock().clear();
+    let prompts = machines.agent.prompt_blocks.lock().len();
+    // The coordinator calls on api: a trusted swarm would copy branches there and wake it.
+    let post = json!({ "text": "@api again" });
+    mgr.swarm_tool(&coordinator.id, "post_message", post).await.unwrap();
+    for _ in 0..3 {
+        mgr.swarm_tick().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(machines.pulls.lock().is_empty(), "no pull after the revocation");
+    assert!(machines.pushes.lock().is_empty(), "no push after the revocation");
+    assert_eq!(machines.agent.prompt_blocks.lock().len(), prompts, "nobody is woken");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scratch_swarm_uses_the_requested_machine_without_a_git_project() {
     let tmp = tempfile::tempdir().unwrap();
@@ -13268,4 +13325,24 @@ async fn restoring_tasks_does_not_read_provider_secrets() {
     assert!(restored.has_provider("claude"));
     assert_eq!(reads.0.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(restored.shared.spec("claude").unwrap().env.contains(&("EXAMPLE".into(), "resolved".into())));
+}
+
+/// Fork: the arguments set through Arguments… show in every launch preview the UI uses (the
+/// command line, and `defaultProgram` + `defaultArgs` for a built-in that takes no additional
+/// arguments), and launch once.
+#[test]
+fn the_launch_preview_shows_the_arguments_set_through_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let models = tmp.path().join("models.json");
+    let providers = set_custom_args_in(&dir, &models, "claude", &["--verbose".to_owned()]).unwrap();
+    let claude = providers.iter().find(|p| p.id == "claude").unwrap();
+    assert_eq!(claude.extra_args, ["--verbose"]);
+    assert!(claude.additional_args.is_none(), "the UI previews defaultProgram + defaultArgs then");
+    assert_eq!(claude.default_args.last().map(String::as_str), Some("--verbose"), "{:?}", claude.default_args);
+    assert!(claude.command.ends_with(" --verbose"), "{}", claude.command);
+    assert_eq!(claude.args.iter().filter(|a| *a == "--verbose").count(), 1, "launched once: {:?}", claude.args);
+    let builtin = provider::builtin_spec("claude").unwrap();
+    assert_eq!(claude.default_args.len(), builtin.args.len() + 1);
 }

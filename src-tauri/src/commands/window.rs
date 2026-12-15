@@ -656,8 +656,6 @@ pub fn updates_configured<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     !config_endpoints(app).is_empty() || update_endpoint_env().is_some()
 }
 
-const CNB_ENDPOINT: &str = "https://cnb.cool/l0ng-ai/openidea/-/releases/latest/download/latest.json";
-
 fn config_endpoints<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<String> {
     app.config()
         .plugins
@@ -669,15 +667,15 @@ fn config_endpoints<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The Stable channel's GitHub manifest, `plugins.updater.endpoints` of a stable build.
-const STABLE_ENDPOINT: &str = "https://github.com/l0ng-ai/openidea/releases/latest/download/latest.json";
+/// The Stable channel's GitHub manifest, `plugins.updater.endpoints` of a stable build (fork's).
+const STABLE_ENDPOINT: &str = "https://github.com/inno-bit-lab/ibl-openidea/releases/latest/download/latest.json";
 /// The Nightly channel's manifest, which `scripts/nightly-prepare.ts` writes into a nightly build.
-const NIGHTLY_ENDPOINT: &str = "https://github.com/l0ng-ai/openidea/releases/download/nightly/latest.json";
+const NIGHTLY_ENDPOINT: &str = "https://github.com/inno-bit-lab/ibl-openidea/releases/download/nightly/latest.json";
 
 /// The endpoints tried in order. The build's configured endpoint serves its own channel and
-/// the other channel's manifest is the official one. Stable tries `source` first and the other
-/// source when it fails or has no manifest; Nightly is on GitHub only, as the CNB mirror carries
-/// stable releases. Bundles of both channels are signed with one key, so any of them verifies.
+/// the other channel's manifest is the official one. Upstream's Stable also tries its CNB mirror
+/// (in `source` order); the fork has none, so `source` is ignored. Bundles of both channels are
+/// signed with one key, so any of them verifies.
 /// No configured endpoint (a build without updates) means no endpoint at all.
 fn source_endpoints(official: Vec<String>, channel: UpdateChannel, source: UpdateSource, version: &str) -> Vec<String> {
     if official.is_empty() {
@@ -694,12 +692,10 @@ fn source_endpoints(official: Vec<String>, channel: UpdateChannel, source: Updat
             .to_string(),
         ]
     };
-    let mirror = vec![CNB_ENDPOINT.to_string()];
-    match (channel, source) {
-        (UpdateChannel::Nightly, _) => github,
-        (UpdateChannel::Stable, UpdateSource::Github) => [github, mirror].concat(),
-        (UpdateChannel::Stable, UpdateSource::Cnb) => [mirror, github].concat(),
-    }
+    // Fork: no CNB mirror (upstream's `cnb.cool/l0ng-ai` carries upstream's releases, not the
+    // fork's), so the update source changes nothing: every channel is on the fork's GitHub.
+    let _ = source;
+    github
 }
 
 /// `OPENIDEA_UPDATE_ENDPOINT` when set, which overrides both channels; else the endpoints of
@@ -1097,7 +1093,7 @@ mod tests {
     }
 
     /// Channel × source × build: a build's configured endpoint serves its own channel, the
-    /// other channel uses the official manifest, and only Stable has the CNB mirror.
+    /// other channel uses the official manifest; the fork has no CNB mirror.
     #[test]
     fn endpoints_follow_the_channel_and_source() {
         use UpdateChannel::{Nightly, Stable};
@@ -1106,16 +1102,16 @@ mod tests {
         let nightly_build = "0.1.58-nightly.20261203";
         let stable = || vec![STABLE_ENDPOINT.to_string()];
         let nightly = || vec![NIGHTLY_ENDPOINT.to_string()];
-        let cnb = CNB_ENDPOINT.to_string();
+        // Fork: no CNB mirror, whatever the source.
         for (official, version, channel, source, expected) in [
-            (stable(), stable_build, Stable, Github, vec![STABLE_ENDPOINT.into(), cnb.clone()]),
-            (stable(), stable_build, Stable, Cnb, vec![cnb.clone(), STABLE_ENDPOINT.into()]),
+            (stable(), stable_build, Stable, Github, stable()),
+            (stable(), stable_build, Stable, Cnb, stable()),
             (stable(), stable_build, Nightly, Github, nightly()),
             (stable(), stable_build, Nightly, Cnb, nightly()),
             (nightly(), nightly_build, Nightly, Github, nightly()),
             (nightly(), nightly_build, Nightly, Cnb, nightly()),
-            (nightly(), nightly_build, Stable, Github, vec![STABLE_ENDPOINT.into(), cnb.clone()]),
-            (nightly(), nightly_build, Stable, Cnb, vec![cnb.clone(), STABLE_ENDPOINT.into()]),
+            (nightly(), nightly_build, Stable, Github, stable()),
+            (nightly(), nightly_build, Stable, Cnb, stable()),
         ] {
             assert_eq!(
                 source_endpoints(official, channel, source, version),

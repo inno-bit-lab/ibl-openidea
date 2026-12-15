@@ -1729,10 +1729,24 @@ pub async fn agent_mcp_test(host: &Host, window: &str, id: String) -> IdeResult<
         }
     }
     let cwd = project.as_ref().map(|p| p.root.clone()).or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
+    // Fork (trust): the test runs like other agent work, under the project's agent admission, and
+    // a revocation or the project's close (which cancel its epoch) stops it and kills the server.
+    let epoch = match &project {
+        Some(p) => p.agents.admit()?,
+        None => ide_core::CancellationToken::new(),
+    };
     match server.transport {
-        McpTransport::Stdio => Ok(ide_agent::mcp::probe_stdio_server(&server, &cwd).await),
+        McpTransport::Stdio => Ok(ide_agent::mcp::probe_stdio_server(&server, &cwd, &epoch).await),
         McpTransport::Http | McpTransport::Sse => {
-            Ok(probe_http_mcp_server(&server, &ide_core::proxy_settings::proxy()).await)
+            let started = std::time::Instant::now();
+            let proxy = ide_core::proxy_settings::proxy();
+            tokio::select! {
+                biased;
+                () = epoch.cancelled() => Ok(ide_agent::mcp::probe_stopped(
+                    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+                )),
+                result = probe_http_mcp_server(&server, &proxy) => Ok(result),
+            }
         }
     }
 }

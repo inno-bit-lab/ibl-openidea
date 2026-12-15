@@ -683,9 +683,10 @@ impl Host {
             && self.automations.retain_on_window_close(self, &project.root, &project.agents, agent_reason)
         {
             // Keep internal automation watchers/peer bridges subscribed while dropping UI sinks.
-            // SYNC-TODO(stage3): the retained manager leaves `projects` with its trust gate closed
-            // and its admission as the last decision left it, so a later revocation in Settings no
-            // longer reaches it (only the automations' own `window_trusted` checks before a run).
+            // Fork (trust): the retained manager leaves `projects` (its trust gate is closed), so
+            // trust decisions reach it among the headless managers
+            // (`AutomationService::apply_trust_to_headless_agents`, run by `refresh_project_trust`
+            // and every scheduler tick); `keep_headless` applied the current trust on retention.
             project.agents.detach_ui_sinks();
             Vec::new()
         } else {

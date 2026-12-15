@@ -9,16 +9,16 @@ use ide_core::{IdeError, IdeResult};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// Fork: the only host of the server builds. Upstream also tries its CNB mirror (l0ng-ai on
+/// CNB), which carries upstream's releases, not the fork's: the remote-dev server is never
+/// downloaded from there.
 const RELEASES: &str = "https://github.com/inno-bit-lab/ibl-openidea/releases/download";
-/// The CNB copy of every published release (`cnb-mirror.yml`), the updater's other source.
-// SYNC-TODO(stage3): upstream's CNB mirror (l0ng-ai); the fork publishes no release there, so a
-// fork version is never found on it and the fork's GitHub release stays the real source.
-const CNB_RELEASES: &str = "https://cnb.cool/l0ng-ai/openidea/-/releases/download";
 
 /// Where [`fetch`] downloads a server from.
 #[derive(Clone, Debug, Default)]
 pub struct ReleaseSource {
-    /// Try the CNB mirror before GitHub (the app's update source is CNB).
+    /// Upstream: try the CNB mirror before GitHub (the app's update source is CNB). The fork has
+    /// no mirror, so this changes nothing: every source is the fork's GitHub release.
     pub prefer_mirror: bool,
     /// The updater's minisign public key (tauri.conf.json `plugins.updater.pubkey`). Releases
     /// sign each server archive with the updater key, so a signed archive verifies whichever
@@ -27,8 +27,8 @@ pub struct ReleaseSource {
 }
 
 impl ReleaseSource {
-    fn bases(&self) -> [&'static str; 2] {
-        if self.prefer_mirror { [CNB_RELEASES, RELEASES] } else { [RELEASES, CNB_RELEASES] }
+    fn bases(&self) -> &'static [&'static str] {
+        &[RELEASES]
     }
 }
 
@@ -47,9 +47,8 @@ pub fn cached_path(app_data: &Path, version: &str, os: &str, arch: &str) -> Path
 }
 
 /// The server of `version` for `os`-`arch`: the cached download, or the release
-/// asset downloaded now. A signed archive (`.sig`, the updater key) is taken from `source`'s
-/// preferred host first, then the other; a release without signatures falls back to GitHub
-/// and its `.sha256`.
+/// asset downloaded now. A signed archive (`.sig`, the updater key) is taken from the fork's
+/// GitHub release; a release without signatures falls back to its `.sha256`.
 pub fn fetch(
     app_data: &Path,
     version: &str,
@@ -105,7 +104,7 @@ pub fn fetch(
 #[allow(clippy::too_many_arguments)]
 fn fetch_signed(
     http: &Http,
-    bases: [&str; 2],
+    bases: &[&str],
     version: &str,
     name: &str,
     pubkey: &str,
@@ -227,12 +226,16 @@ mod tests {
         assert!(verify_signature(PUBKEY, PAYLOAD, "not base64!").is_err());
     }
 
+    /// Fork: whatever the update source, servers come from the fork's GitHub release only, never
+    /// from upstream's CNB mirror.
     #[test]
-    fn the_preferred_source_comes_first() {
-        let github = ReleaseSource::default();
-        assert_eq!(github.bases(), [RELEASES, CNB_RELEASES]);
-        let cnb = ReleaseSource { prefer_mirror: true, updater_pubkey: None };
-        assert_eq!(cnb.bases(), [CNB_RELEASES, RELEASES]);
+    fn servers_come_from_the_fork_release_only() {
+        for prefer_mirror in [false, true] {
+            let source = ReleaseSource { prefer_mirror, updater_pubkey: None };
+            assert_eq!(source.bases(), [RELEASES]);
+            assert!(source.bases().iter().all(|base| base.starts_with("https://github.com/inno-bit-lab/")));
+        }
+        assert!(!include_str!("server.rs").contains(concat!("cnb", ".cool")));
     }
 
     #[test]

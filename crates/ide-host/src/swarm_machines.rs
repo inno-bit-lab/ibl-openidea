@@ -646,6 +646,9 @@ async fn git_with_input(dir: &Path, args: &[&str], input: Option<&[u8]>) -> IdeR
     let mut cmd = tokio::process::Command::new("git");
     ide_core::process::prepare(cmd.as_std_mut());
     cmd.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
+    // Fork (trust): the swarm drops a copy when its project's trust is revoked; the git it runs in
+    // the member's repository ends with it.
+    cmd.kill_on_drop(true);
     let out = if let Some(bytes) = input {
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

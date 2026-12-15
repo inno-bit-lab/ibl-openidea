@@ -754,6 +754,10 @@ pub async fn workspace_create(
     name: String,
     projects: Vec<PathBuf>,
 ) -> IdeResult<ide_core::IpcPath> {
+    // Fork (trust): as `workspace_attach`, only trusted projects become members.
+    for project in &projects {
+        require_attachment_trust(host, project)?;
+    }
     host.blocking(move || {
         ide_workspace::workspace::Workspace::save(&path, &name, projects, true)?;
         Ok(dunce::canonicalize(path)?.into())

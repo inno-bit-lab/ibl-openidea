@@ -474,10 +474,10 @@ struct Known {
     catalogs: HashMap<String, catalogs::SavedCatalog>,
 }
 
-fn provider_options(provider: &str, mut config: Vec<AgentConfigOption>) -> Vec<AgentConfigOption> {
+fn provider_options(spec: &provider::ProviderSpec, mut config: Vec<AgentConfigOption>) -> Vec<AgentConfigOption> {
     // As upstream's `config_for_new_task`: model-specific options are never provider-wide defaults.
     config.retain(|o| !config::is_per_model_option(o));
-    config::add_client_options(provider, &mut config);
+    config::add_client_options(spec, &mut config);
     // Welcome has no project settings: the default new-task approvals (upstream bypasses).
     config::apply_bypass_approvals(&mut config);
     config
@@ -1422,6 +1422,18 @@ struct SavedFile {
     saved: u64,
 }
 
+/// Fork: the extra-args store's arguments of `info` (Arguments…). The launch already has them
+/// (`provider::load` appends them to the spec's `args`, so `command`, `program` and `args` show
+/// them); Settings › Agents › Launch shows a built-in that takes no additional arguments as
+/// `defaultProgram` + `defaultArgs`, so they are added there too. Display only: what runs is
+/// the spec.
+fn show_extra_args(info: &mut AgentProvider, extra: Vec<String>) {
+    if info.default_program.is_some() {
+        info.default_args.extend(extra.iter().cloned());
+    }
+    info.extra_args = extra;
+}
+
 fn migrate_agents(custom_dir: &Path, models_file: &Path) {
     let tools = models_file.parent().unwrap_or(custom_dir).join("tools");
     if let Err(error) = provider::migrate_legacy(custom_dir, &tools) {
@@ -1439,9 +1451,10 @@ pub fn providers_from(custom_dir: &Path, models_file: &Path) -> Vec<AgentProvide
         .into_iter()
         .filter(|spec| !provider::is_unlisted(spec))
         .map(|spec| {
-            let mut info = provider::describe(&spec);
-            info.extra_args = extra.get(&spec.id).cloned().unwrap_or_default();
-            info.config = provider_options(&spec.id, profile_config(&models, &spec.id));
+            // No project: sign-in is resolved from the profile's agents folder.
+            let mut info = provider::describe_with_login(&spec, custom_dir, None);
+            show_extra_args(&mut info, extra.get(&spec.id).cloned().unwrap_or_default());
+            info.config = provider_options(&spec, profile_config(&models, &spec.id));
             info
         })
         .collect()
@@ -1892,7 +1905,7 @@ impl AgentManager {
                 // Fork: the extra-args store's arguments. `can_sign_in` (in `describe_with_login`)
                 // starts no process (no `--version` probe), so this listing stays safe in
                 // Restricted Mode, where `agent_providers` answers too.
-                info.extra_args = extra_args.get(&p.id).cloned().unwrap_or_default();
+                show_extra_args(&mut info, extra_args.get(&p.id).cloned().unwrap_or_default());
                 if !info.installed
                     && !info.command_overridden
                     && info.can_check_cli_update
@@ -8785,10 +8798,7 @@ impl Task {
                     }
                     Err(e) => {
                         let desc = self.describe(e);
-                        return Err(SessionOpenError {
-                            message: format!("dropping forked turns failed: {desc}"),
-                            allow_acp_fallback: false,
-                        });
+                        return Err(SessionOpenError::no_fallback(format!("dropping forked turns failed: {desc}")));
                     }
                 }
             } else {
@@ -10122,6 +10132,7 @@ async fn ask(
                 default_value: None,
                 values: Vec::new(),
                 via: AgentConfigVia::Option,
+                boolean: None,
             });
         if has_reported && target.current.as_deref() == Some(value) {
             continue;

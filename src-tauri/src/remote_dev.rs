@@ -736,8 +736,8 @@ fn mentions_version(path: &std::path::Path, version: &str) -> bool {
     std::fs::read(path).is_ok_and(|bytes| bytes.windows(version.len()).any(|w| w == version.as_bytes()))
 }
 
-/// Where release servers download from: the app's update source first (CNB or GitHub), and
-/// the updater key that signs them.
+/// Where release servers download from (fork: always its GitHub release, see
+/// `ide_tools::server::ReleaseSource`), and the updater key that signs them.
 fn server_release_source(state: &AppState) -> ide_tools::server::ReleaseSource {
     ide_tools::server::ReleaseSource {
         prefer_mirror: crate::updates::configured_source(state) == ide_core::updates::UpdateSource::Cnb,

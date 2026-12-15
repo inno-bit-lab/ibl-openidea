@@ -15,6 +15,11 @@ const CLI_FLAG: &str = "--cli";
 /// How long a starting app has to open its socket.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Whether `args` (the process arguments, program first) start the `openidea` command.
+pub fn is_cli_launch(args: &[String]) -> bool {
+    args.get(1).map(String::as_str) == Some(CLI_FLAG)
+}
+
 /// Runs as the `openidea` command when started with [`CLI_FLAG`]; returns the exit code.
 pub fn run(identifier: &str) -> Option<i32> {
     let mut args = std::env::args().skip(1);

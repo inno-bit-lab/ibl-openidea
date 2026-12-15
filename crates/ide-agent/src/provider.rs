@@ -3186,9 +3186,7 @@ github.com
         assert!(!serialized.contains("/home/me/.claude 4"));
     }
 
-    fn write_agent(dir: &Path, id: &str, text: &str) {
-        std::fs::write(dir.join(format!("{id}.toml")), text).unwrap();
-    }
+    // Upstream's `write_agent` (same body without `create_dir_all`) is the fork's one above.
 
     fn spec_of(dir: &Path, id: &str) -> Option<ProviderSpec> {
         load(Some(dir), None).into_iter().find(|s| s.id == id)

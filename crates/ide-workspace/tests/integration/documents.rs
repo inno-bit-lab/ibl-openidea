@@ -1619,7 +1619,7 @@ fn properties_syntax_escapes_survive_an_unrelated_edit() {
     let path = f.root.join("messages.properties");
     let original = "key\\u003Dpart=keep\n\\u0023key=retained\ngreeting=\\u4f60\\u597d\nother=old\n";
     fs::write(&path, original).unwrap();
-    let mut defaults = f.docs.file_defaults();
+    let mut defaults = (*f.docs.file_defaults()).clone();
     defaults.native_to_ascii = true;
     f.docs.set_file_defaults(defaults);
     let doc = f.docs.open(&path).unwrap();
