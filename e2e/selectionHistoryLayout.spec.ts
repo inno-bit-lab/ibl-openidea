@@ -104,6 +104,8 @@ test("selection history keeps a full-width diff above a keyboard-resizable revis
   await revisions.focus();
   await revisions.press("End");
   const last = revisions.getByRole("option", { selected: true });
+  // The row chosen with the keyboard is scrolled into the list's view.
+  await expect(last).toBeInViewport();
   await expect(last.getByTitle(lastMessage, { exact: true })).toHaveText(lastMessage);
   await expect(diff).toContainText("estimate1");
   await expect(dialog.getByText("Commit Message:", { exact: true })).toBeVisible();

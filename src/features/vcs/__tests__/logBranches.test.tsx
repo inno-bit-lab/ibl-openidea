@@ -1636,7 +1636,9 @@ describe("Git Log branches pane with several repositories: fork features", () =>
   it("Manage Remotes… in the toolbar opens the selected branch's repository", async () => {
     renderPane();
     const back = await selectBothFeatures();
+    // Upstream's Tree keeps a multi-selection on press (for a drag) and narrows it on release.
     fireEvent.mouseDown(back);
+    fireEvent.mouseUp(window);
     fireEvent.click(screen.getByRole("button", { name: "Manage Remotes…" }));
     await waitFor(() => expect(execute).toHaveBeenCalledWith("vcs.manageRemotes", { repo: BACK }));
   });

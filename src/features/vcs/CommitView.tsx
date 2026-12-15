@@ -83,6 +83,7 @@ import {
   gitMenuItems,
   maybeEditorService,
   menuGroupItems,
+  notifications,
   vcsMenuLabel,
   type EditorInput,
   useMenuSlotItems,
@@ -1854,7 +1855,7 @@ export function CommitMessageField({
 
   /** Asks the agent chosen in Settings › Version Control › Commit for a message for the included changes. */
   const suggest = async () => {
-    if (suggesting || restricted) return;
+    if (suggesting || restricted || !git) return;
     if (!cfg.suggestAgent) {
       setSuggestError(tx("Choose an agent to suggest commit messages in the Commit settings."));
       return;
@@ -1876,8 +1877,17 @@ export function CommitMessageField({
         checks,
       });
       // The message lives in the shared store: write only for a live request, and never over
-      // a draft the user edited while the agent was answering.
-      if (pendingSuggest.current !== request || useCommit.getState().message !== draft) return;
+      // a draft the user edited while the agent was answering (said with upstream's notice).
+      if (pendingSuggest.current !== request) return;
+      if (useCommit.getState().message !== draft) {
+        notifications().notify({
+          group: "vcs",
+          level: "info",
+          title: "Commit message not replaced",
+          body: "The message or the included changes were edited meanwhile.",
+        });
+        return;
+      }
       useCommit.setState({ message: text });
       runner.clearEmptyError();
     } catch (e) {
@@ -1933,19 +1943,22 @@ export function CommitMessageField({
             }))}
           />
         </Popup>
-        <IconButton
-          icon="toolwindow-agents"
-          title={
-            restricted
-              ? "Trust the project to suggest commit messages."
-              : suggesting
-                ? "Suggesting a commit message…"
-                : "Suggest Commit Message"
-          }
-          size="small"
-          disabled={restricted || !includedFiles.length || suggesting}
-          onClick={() => void suggest()}
-        />
+        {/* Git-only, like Amend: the suggestion reads Git diffs and log (hidden for a Subversion-only commit). */}
+        {git && (
+          <IconButton
+            icon="toolwindow-agents"
+            title={
+              restricted
+                ? "Trust the project to suggest commit messages."
+                : suggesting
+                  ? "Suggesting a commit message…"
+                  : "Suggest Commit Message"
+            }
+            size="small"
+            disabled={restricted || !includedFiles.length || suggesting}
+            onClick={() => void suggest()}
+          />
+        )}
         {/* Plugin contributions to the slot; upstream's agent button is not registered (Suggest above does that job). */}
         <CommitMessageActions />
         <span className={styles.grow} />

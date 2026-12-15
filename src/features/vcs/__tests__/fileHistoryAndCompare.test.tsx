@@ -5,12 +5,11 @@ import type { Commit } from "@/bindings";
 const vcsLog = vi.fn();
 const vcsFileAt = vi.fn();
 const vcsCommitFiles = vi.fn();
-const vcsBlockHistory = vi.fn();
+const vcsBlockHistorySummary = vi.fn();
 const vcsCommitsChanges = vi.fn();
 const vcsConfigGet = vi.fn();
 const vcsDiffWithWorktree = vi.fn();
 const vcsDiffRevisions = vi.fn();
-const windowOpenComparison = vi.fn();
 const fsReadText = vi.fn();
 const editor = vi.hoisted(() => ({ current: undefined as { openInput: (...args: unknown[]) => unknown } | undefined }));
 
@@ -24,13 +23,12 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsLog: (repo: string | null, opts: unknown) => vcsLog(repo, opts),
       vcsFileAt: (path: string, rev: string) => vcsFileAt(path, rev),
       vcsCommitFiles: (repo: string | null, id: string) => vcsCommitFiles(repo, id),
-      vcsBlockHistory: (...args: unknown[]) => vcsBlockHistory(...args),
+      vcsBlockHistorySummary: (...args: unknown[]) => vcsBlockHistorySummary(...args),
       cancelRequest: () => Promise.resolve(null),
       vcsCommitsChanges: (repo: string | null, ids: string[]) => vcsCommitsChanges(repo, ids),
       vcsConfigGet: (repo: string | null, key: string) => vcsConfigGet(repo, key),
       vcsDiffWithWorktree: (repo: string | null, rev: string) => vcsDiffWithWorktree(repo, rev),
       vcsDiffRevisions: (repo: string | null, from: string, to: string) => vcsDiffRevisions(repo, from, to),
-      windowOpenComparison: (comparison: unknown, background: unknown) => windowOpenComparison(comparison, background),
       fsReadText: (path: string) => fsReadText(path),
     },
   };
@@ -128,7 +126,7 @@ beforeEach(() => {
   vcsFileAt.mockReset().mockResolvedValue({ status: "ok", data: "" });
   vcsCommitFiles.mockReset().mockResolvedValue({ status: "ok", data: [] });
   // No `git log -L` history: the Selection History dialog tests below cover its client-side fallback.
-  vcsBlockHistory
+  vcsBlockHistorySummary
     .mockReset()
     .mockResolvedValue({ status: "error", error: { kind: "internal", message: "no backend" } });
   fsReadText.mockReset().mockRejectedValue(new Error("not open"));
@@ -380,12 +378,9 @@ describe("CompareBranchesEditor", () => {
     expect(item).toBeDefined();
     (item as { run: () => void }).run();
   };
-  /** Comparison windows asked for: repository, from and to revision. */
+  /** Compare tool window tabs (upstream opens every comparison there now): repository, from and to revision. */
   const comparisons = () =>
-    windowOpenComparison.mock.calls.map(([c]) => {
-      const { repo, from, to } = c as { repo: string; from: { rev: string }; to: { rev: string } | null };
-      return [repo, from.rev, to?.rev ?? null];
-    });
+    useCompareTool.getState().tabs.map(({ repo, from, to }) => [repo ?? null, from.rev, to?.rev ?? null]);
   const closeDialogs = (name: string) => {
     for (const d of screen.queryAllByRole("dialog", { name }))
       fireEvent.click(within(d).getAllByRole("button", { name: "Close" })[0]!);
@@ -398,7 +393,7 @@ describe("CompareBranchesEditor", () => {
     vcsConfigGet.mockReset().mockResolvedValue({ status: "ok", data: "alice@example.com" });
     vcsDiffWithWorktree.mockReset().mockResolvedValue({ status: "ok", data: [] });
     vcsDiffRevisions.mockReset().mockResolvedValue({ status: "ok", data: [] });
-    windowOpenComparison.mockReset().mockResolvedValue({ status: "ok", data: null });
+    useCompareTool.getState().close();
     vi.mocked(computeGraph).mockClear();
     useVcs.setState({
       branches: [
@@ -579,7 +574,7 @@ describe("CompareBranchesEditor", () => {
       </>,
     );
     fireEvent.click(await screen.findByRole("button", { name: "Show Diff Between Branches" }));
-    // Upstream's comparison window (taken in the resync), one per compared repository.
+    // A Compare tool window tab per compared repository (upstream).
     await waitFor(() =>
       expect(comparisons()).toEqual([
         ["/p/a", "develop", "HEAD"],
@@ -689,16 +684,23 @@ describe("CompareBranchesEditor", () => {
       expect(count(items, "Show Diff with Working Tree")).toBe(1);
       expect(actsOnSelection(item(items, "Show Diff with Working Tree"))).toBe(true);
       run(items, "Show Diff with Working Tree");
-      await waitFor(() => expect(comparisons()).toEqual([[a, "refs/heads/feature", null]]));
-      expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "refs/heads/develop" }, to: null });
+      await waitFor(() =>
+        expect(comparisons()).toEqual([
+          [a, "refs/heads/develop", null],
+          [a, "refs/heads/feature", null],
+        ]),
+      );
       useCompareTool.getState().close();
 
       // Each one against the working tree of its own repository.
-      windowOpenComparison.mockClear();
       const twoRepos = [target(a), target(b, "feature")];
       run(branchMenu(twoRepos[0]!.branch, "main", undefined, { selected: twoRepos }), "Show Diff with Working Tree");
-      await waitFor(() => expect(comparisons()).toEqual([[b, "refs/heads/feature", null]]));
-      expect(useCompareTool.getState().target).toMatchObject({ from: { rev: "refs/heads/develop" }, to: null });
+      await waitFor(() =>
+        expect(comparisons()).toEqual([
+          [a, "refs/heads/develop", null],
+          [b, "refs/heads/feature", null],
+        ]),
+      );
       useCompareTool.getState().close();
 
       // One branch selected in two repositories: upstream's comparison of both repositories.

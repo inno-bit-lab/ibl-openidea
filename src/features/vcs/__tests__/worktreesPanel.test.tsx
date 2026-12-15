@@ -332,7 +332,11 @@ describe("repository picker", () => {
     expect(await screen.findByText("fix")).toBeInTheDocument();
     expect(screen.getByLabelText("Repository")).toHaveTextContent("lib");
     expect(screen.queryByText("feature")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("treeitem")).toHaveLength(3);
+    // One repository shown: upstream lists its worktrees without a repository row.
+    expect(screen.getAllByRole("treeitem").map((row) => row.textContent)).toEqual([
+      expect.stringContaining("trunk"),
+      expect.stringContaining("fix"),
+    ]);
   });
 
   it("switches the selected repository, and All shows every repository", async () => {

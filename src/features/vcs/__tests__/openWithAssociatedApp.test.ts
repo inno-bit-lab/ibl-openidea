@@ -102,7 +102,34 @@ describe("Open in Associated Application in Local Changes menu", () => {
     expect(menu.some((i) => i.kind === "action" && i.action === "project.openWithAssociatedApp")).toBe(false);
   });
 
+  // Upstream offers the item for a mixed selection of ignored files and changes. Fork rule: a mixed
+  // selection acts on the changes only, so the ignored-file menu is checked with ignored rows alone.
   it("also offers the item below Jump to Source for ignored files on disk", () => {
+    const run = vi.fn();
+    dispose = registerActions([
+      {
+        id: "project.openWithAssociatedApp",
+        title: "Open in Associated Application",
+        icon: "external-link",
+        run,
+      },
+    ]);
+    const ignoredFile = { ...file("build/report.html", "ignored"), group: "ignored" as const };
+    const ignoredFolder = { ...file("build/assets/", "ignored"), group: "ignored" as const };
+    const items = resolveMenuItems(nodeMenu([ignoredFile, ignoredFolder], ["/p"]));
+    const jumpIdx = items.findIndex((i) => i.kind === "item" && i.label === "Jump to Source");
+    expect(jumpIdx).toBeGreaterThanOrEqual(0);
+    expect(items[jumpIdx + 1]).toMatchObject({
+      kind: "item",
+      label: "Open in Associated Application",
+      disabled: false,
+    });
+    const open = items[jumpIdx + 1];
+    if (open?.kind === "item") open.run?.();
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ arg: ["/p/build/report.html"] }));
+  });
+
+  it("acts on the changes only when ignored files are selected with changes (fork rule)", () => {
     const run = vi.fn();
     dispose = registerActions([
       {
@@ -115,17 +142,10 @@ describe("Open in Associated Application in Local Changes menu", () => {
     const ignoredFile = { ...file("build/report.html", "ignored"), group: "ignored" as const };
     const other = file("notes.md", "modified");
     const deleted = file("gone.txt", "deleted");
-    const ignoredFolder = { ...file("build/assets/", "ignored"), group: "ignored" as const };
-    const items = resolveMenuItems(nodeMenu([ignoredFile, other, deleted, ignoredFolder], ["/p"]));
-    const jumpIdx = items.findIndex((i) => i.kind === "item" && i.label === "Jump to Source");
-    expect(jumpIdx).toBeGreaterThanOrEqual(0);
-    expect(items[jumpIdx + 1]).toMatchObject({
-      kind: "item",
-      label: "Open in Associated Application",
-      disabled: false,
-    });
-    const open = items[jumpIdx + 1];
+    const items = resolveMenuItems(nodeMenu([ignoredFile, other, deleted], ["/p"]));
+    const open = items.find((i) => i.kind === "item" && i.label === "Open in Associated Application");
+    expect(open).toMatchObject({ disabled: false });
     if (open?.kind === "item") open.run?.();
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ arg: ["/p/build/report.html", "/p/notes.md"] }));
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ arg: ["/p/notes.md"] }));
   });
 });

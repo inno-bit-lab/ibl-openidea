@@ -566,8 +566,10 @@ describe("main menu presentation", () => {
   });
 
   // From rev-codex's PR #21 review witness: focus must not fall to the body when the presentation switches.
-  it.each(["title", "submenu", "fallback"])("keeps focus across a presentation switch from %s", async (from) => {
-    available = from === "fallback" ? 100 : 500;
+  // Fork witnesses (47da4e376), on upstream's overflow menu (#10062): the merged titles no longer collapse
+  // to the hamburger, so the switch is between all titles and leading titles with the overflow chevron.
+  it.each(["title", "submenu", "overflow"])("keeps focus across a presentation switch from %s", async (from) => {
+    available = from === "overflow" ? 100 : 500;
     setStyle("merged");
     render(
       <>
@@ -583,25 +585,25 @@ describe("main menu presentation", () => {
       fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
       await screen.findByRole("menu", { name: "File" });
       expect(screen.getByRole("menuitem", { name: "Open" })).toHaveFocus();
-    } else if (from === "fallback") {
+    } else if (from === "overflow") {
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
       await screen.findByRole("menu", { name: "Main Menu" });
       expect(document.activeElement).not.toBe(document.body);
     } else {
       expect(titles().getByRole("menuitem", { name: "File" })).toHaveFocus();
     }
     act(() => {
-      available = from === "fallback" ? 500 : 100;
+      available = from === "overflow" ? 500 : 100;
       resize();
     });
     expect(screen.queryByRole("menu")).toBeNull();
-    const targets =
-      from === "fallback"
-        ? [editor, ...titles().getAllByRole("menuitem")]
-        : [editor, screen.getByRole("button", { name: "Main Menu" })];
-    expect(targets).toContain(document.activeElement);
+    expect([editor, ...titles().getAllByRole("menuitem")]).toContain(document.activeElement);
   });
 
-  it("moves focus from a collapsing title to the hamburger when no earlier focus is known", async () => {
+  // Fork intent (2fe703378), on upstream's overflow menu (#10062): focus is never stranded on a title that
+  // moves behind the chevron, and a focused control outside the menu keeps its focus.
+  it("moves focus from a title that moves into the overflow to a visible title", async () => {
     setStyle("merged");
     render(<MainMenu />);
     await screen.findByRole("menubar");
@@ -610,10 +612,15 @@ describe("main menu presentation", () => {
       available = 100;
       resize();
     });
-    expect(screen.getByRole("button", { name: "Main Menu" })).toHaveFocus();
+    expect(titles().queryByRole("menuitem", { name: "Edit" })).toBeNull();
+    const visible = [
+      titles().getByRole("menuitem", { name: "File" }),
+      titles().getByRole("menuitem", { name: "Main Menu" }),
+    ];
+    expect(visible).toContain(document.activeElement);
   });
 
-  it("leaves focus on an outside control when the titles collapse", async () => {
+  it("leaves focus on an outside control when the titles move into the overflow", async () => {
     setStyle("merged");
     render(
       <>
@@ -628,8 +635,8 @@ describe("main menu presentation", () => {
       available = 100;
       resize();
     });
+    expect(titles().getByRole("menuitem", { name: "Main Menu" })).toBeInTheDocument();
     expect(editor).toHaveFocus();
-    expect(screen.getByRole("button", { name: "Main Menu" })).not.toHaveFocus();
   });
 });
 
@@ -661,6 +668,41 @@ describe("main menu names in Italian", () => {
     fireEvent.click(titles().getByRole("menuitem", { name: "Build" }));
     expect(await screen.findByRole("menu", { name: "Build" })).toBeInTheDocument();
     expect(screen.queryByRole("menu", { name: "Compila" })).toBeNull();
+  });
+
+  it("names a menu opened by its mnemonic from the overflow without translating it twice", async () => {
+    vi.spyOn(commands, "menuModel").mockResolvedValue([
+      {
+        kind: "submenu",
+        id: "file",
+        label: "File",
+        children: [{ kind: "action", id: "test.open", label: "Open", hint: null, arg: null, checked: null }],
+      },
+      {
+        kind: "submenu",
+        id: "build",
+        label: "Build",
+        children: [{ kind: "action", id: "test.make", label: "Make", hint: null, arg: null, checked: null }],
+      },
+    ]);
+    const platform = usePlatform.getState();
+    usePlatform.setState({ os: "linux" });
+    const stopDispatch = installKeyboardDispatcher();
+    try {
+      available = 100;
+      setStyle("merged");
+      render(<MainMenu />);
+      await act(() => new Promise((resolve) => setTimeout(resolve)));
+      // Build sits behind the chevron, so it has no title button of its own.
+      expect(titles().queryByRole("menuitem", { name: "Build" })).toBeNull();
+      fireEvent.keyDown(document.body, { key: "b", code: "KeyB", altKey: true });
+      expect(await screen.findByRole("menu", { name: "Build" })).toBeInTheDocument();
+      expect(screen.queryByRole("menu", { name: "Compila" })).toBeNull();
+    } finally {
+      stopDispatch();
+      usePlatform.setState(platform);
+      clearContext("popupOpen");
+    }
   });
 });
 

@@ -1,15 +1,27 @@
 /**
  * Git `Show History for Selection…` dialog. The block is tracked by the backend's
  * `git log -L` history when it answers (it follows renames), and by comparing the file
- * at each commit of its log otherwise; see `loadSelectionHistory`.
+ * at each commit of its log otherwise; see `loadSelectionHistory`. Like upstream's tab
+ * (#6754), the backend sends the first diffs only; the others are read from their
+ * commits when their row is shown, with a prefetch in the direction of travel.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { Text, type EditorState } from "@codemirror/state";
 import { Chunk } from "@codemirror/merge";
-import type { BlockHistory, BlockRevision, Commit, RequestId } from "@/bindings";
+import type {
+  BlockHistory,
+  BlockHistoryAnchor,
+  BlockHistorySummary,
+  BlockRevision,
+  BlockRevisionSpot,
+  BlockRevisionSummary,
+  Commit,
+  RequestId,
+} from "@/bindings";
 import { activeEditor, editorsFor, focusedCellEditor } from "@/editor/api";
 import { tx } from "@/platform/i18n";
+import { hostSupports } from "@/platform/hostCommands";
 import { call, commands, isCancelled, nextRequestId } from "@/platform/ipc";
 import { Checkbox, Dialog, Icon, IconButton, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
 import { maybeEditorService, notifications } from "@/workbench/contributions";
@@ -24,6 +36,10 @@ import { currentRepo, repoOf } from "./store";
 import styles from "./GitLog.module.css";
 
 const SELECTION_HISTORY_LIMIT = 150;
+/** Upstream #6754: diffs read per request, rows prefetched around the shown one, diffs kept. */
+const DIFF_BATCH = 4;
+const PREFETCH_AHEAD = 2;
+const DIFF_CACHE_SIZE = 64;
 
 // ---------------------------------------------------------------------------
 // Line-range tracking
@@ -143,6 +159,13 @@ export interface SelectionRevision {
   parentPath?: string;
   /** The Local Changes row: the working block (unsaved edits included) against HEAD's; `commit` is a placeholder. */
   local?: boolean;
+  /** The row's place in the backend's `git log -L` list (rows from the backend only). */
+  blockIndex?: number;
+  /**
+   * A backend row whose diff is not loaded yet (upstream #6754): texts, lines and path are
+   * unknown until `resolvePending`; `commit` is the log's commit when it was there.
+   */
+  pending?: { summary: BlockRevisionSummary; logCommit: Commit | undefined };
 }
 
 /**
@@ -291,13 +314,76 @@ export function revisionFromBlock(
 }
 
 /**
+ * The backend's history in one shape: upstream's summary (#6754: the first revisions with
+ * their diffs, then the headers of the rest) or, from servers that predate it, the full
+ * history (every diff, no anchor to read the rest from).
+ */
+export interface BlockHistoryRows {
+  /** The selected lines in HEAD (0-based, inclusive); none when no selected line is committed. */
+  headLines: [number, number] | null;
+  head?: string | null;
+  /** What the rest's diffs are read from; none with the full history. */
+  anchor: BlockHistoryAnchor | null;
+  diffs: BlockRevision[];
+  rest: BlockRevisionSummary[];
+}
+
+export function blockHistoryRows(history: BlockHistory | BlockHistorySummary): BlockHistoryRows {
+  if ("revisions" in history)
+    return { headLines: history.headLines, head: history.head, anchor: null, diffs: history.revisions, rest: [] };
+  return { headLines: history.anchor?.lines ?? null, ...history };
+}
+
+/** A row whose diff is still to be read (`git log -L` printed only its header). */
+function pendingRevision(summary: BlockRevisionSummary, logCommit: Commit | undefined): SelectionRevision {
+  const commit: Commit = logCommit ?? {
+    id: summary.id,
+    shortId: summary.shortId,
+    parents: [`${summary.id}^`],
+    author: summary.author,
+    email: summary.email,
+    committer: summary.author,
+    committerEmail: summary.email,
+    timeMs: summary.timeMs,
+    commitTimeMs: summary.timeMs,
+    summary: summary.summary,
+    message: summary.summary,
+    messageTruncated: false,
+    refs: [],
+  };
+  return {
+    commit,
+    parentId: commit.parents[0] ?? null,
+    startLine: 1,
+    endLine: 1,
+    parentStartLine: 1,
+    parentEndLine: 1,
+    beforeText: "",
+    afterText: "",
+    changed: true,
+    pending: { summary, logCommit },
+  };
+}
+
+/** A pending row once its diff is read. */
+export function resolvePending(row: SelectionRevision, block: BlockRevision, repo: string | null): SelectionRevision {
+  const resolved = revisionFromBlock(block, row.pending?.logCommit, repo);
+  return {
+    ...resolved,
+    blockIndex: row.blockIndex,
+    ...(row.parentPath ? { parentPath: row.parentPath } : {}),
+  };
+}
+
+/**
  * The rows when the backend answered: its revisions (the commits that changed the
  * block, across renames) in its order, with the client-tracked rows of the commits it
  * left out between them as unchanged (shown with "Changes only" off). Tracked rows
- * older than the commit that added the block are dropped.
+ * older than the commit that added the block are dropped. Revisions sent without their
+ * diff are pending rows.
  */
 export function mergeBlockHistory(
-  history: BlockHistory,
+  history: BlockHistoryRows,
   tracked: readonly SelectionRevision[],
   commits: readonly Commit[],
   repo: string | null,
@@ -307,18 +393,23 @@ export function mergeBlockHistory(
   const commitOf = new Map(commits.map((c) => [c.id, c]));
   const out: SelectionRevision[] = [];
   let next = 0;
-  for (const block of history.revisions) {
-    const at = trackedAt.get(block.id);
+  const entries = [
+    ...history.diffs.map((block) => ({ id: block.id, block, summary: undefined })),
+    ...history.rest.map((summary) => ({ id: summary.id, block: undefined, summary })),
+  ];
+  entries.forEach(({ id, block, summary }, blockIndex) => {
+    const at = trackedAt.get(id);
     if (at !== undefined && at >= next) {
       for (; next < at; next++) out.push({ ...tracked[next]!, changed: false });
       next = at + 1;
     }
     const known = at === undefined ? undefined : tracked[at];
-    const row = revisionFromBlock(block, commitOf.get(block.id) ?? known?.commit, repo);
-    const dup = out.findIndex((r) => r.commit.id === block.id);
+    const logCommit = commitOf.get(id) ?? known?.commit;
+    const row = block ? revisionFromBlock(block, logCommit, repo) : pendingRevision(summary!, logCommit);
+    const dup = out.findIndex((r) => r.commit.id === id);
     if (dup >= 0) out.splice(dup, 1);
-    out.push(known?.parentPath ? { ...row, parentPath: known.parentPath } : row);
-  }
+    out.push({ ...row, blockIndex, ...(known?.parentPath ? { parentPath: known.parentPath } : {}) });
+  });
   return out;
 }
 
@@ -350,13 +441,13 @@ function localRevision(
 
 /** Local Changes from the backend's history: its newest revision holds HEAD's block. */
 export function localFromBlockHistory(
-  history: BlockHistory,
+  history: BlockHistoryRows,
   workingText: string | null,
   range: { startLine: number; endLine: number },
 ): SelectionRevision | null {
   // Upstream #6034: the block at HEAD (`head`); servers that predate it only give the newest
   // row's block, which a merge leaves empty.
-  const head = history.head ?? history.revisions[0]?.after;
+  const head = history.head ?? history.diffs[0]?.after;
   if (!history.headLines || head === undefined || workingText == null) return null;
   const [from, to] = history.headLines;
   return localRevision(
@@ -478,6 +569,8 @@ type EmptyReason = "notCommitted" | "noCommits" | "none";
 interface SelectionHistory {
   revisions: SelectionRevision[];
   empty: EmptyReason;
+  /** The backend's history, which the pending rows' diffs are read from; none without it. */
+  history: BlockHistoryRows | null;
 }
 
 /** The fork's client-side tracking: the file at each commit of its log, compared in turn. */
@@ -552,10 +645,11 @@ async function trackSelection(
 
 /**
  * History for Selection of `range` (1-based) in `path`. Both sources run together:
- * - the backend's `git log -L` history (`vcsBlockHistory`, allowed in Restricted Mode)
- *   gives the commits that changed the block, following renames, with the block and its
- *   real first line before and after each; the client-tracked commits it leaves out
- *   become the unchanged rows (`mergeBlockHistory`);
+ * - the backend's `git log -L` history (`vcsBlockHistorySummary`, allowed in Restricted
+ *   Mode; `vcsBlockHistory` on servers that predate it) gives the commits that changed the
+ *   block, following renames, with the block and its real first line before and after each
+ *   (the first ones only: the others are pending rows, read on demand); the client-tracked
+ *   commits it leaves out become the unchanged rows (`mergeBlockHistory`);
  * - when the backend fails (not when it is cancelled), the client-side tracking alone
  *   gives the rows, as before the backend existed; when both fail, the backend's error.
  * A Local Changes row comes first when the working block differs from HEAD's.
@@ -572,8 +666,12 @@ async function loadSelectionHistory(
   const workingText = await readWorkingText(path);
   if (!alive()) return null;
   onBackendStart();
-  const block = call(
-    commands.vcsBlockHistory(request, path, workingText, [range.startLine - 1, range.endLine - 1]),
+  const lines: [number, number] = [range.startLine - 1, range.endLine - 1];
+  // Released servers only provide the original command with all diffs (upstream #6754).
+  const block = (
+    hostSupports("vcs_block_history_summary")
+      ? call(commands.vcsBlockHistorySummary(request, path, workingText, lines)).then(blockHistoryRows)
+      : call(commands.vcsBlockHistory(request, path, workingText, lines)).then(blockHistoryRows)
   ).finally(onBackendEnd);
   const [history, tracked] = await Promise.allSettled([block, trackSelection(repo, path, range, workingText)]);
   if (history.status === "fulfilled") {
@@ -583,12 +681,247 @@ async function loadSelectionHistory(
     return {
       revisions: local ? [local, ...rows] : rows,
       empty: history.value.headLines ? "noCommits" : "notCommitted",
+      history: history.value,
     };
   }
   if (isCancelled(history.reason)) return null;
   if (tracked.status === "rejected") throw history.reason;
   const local = localFromHeadText(tracked.value.headText, workingText, range);
-  return { revisions: local ? [local, ...tracked.value.revisions] : tracked.value.revisions, empty: "none" };
+  return {
+    revisions: local ? [local, ...tracked.value.revisions] : tracked.value.revisions,
+    empty: "none",
+    history: null,
+  };
+}
+
+/**
+ * Runs `run` from a microtask; the returned function drops its answer and cancels it when
+ * it started and is still running (upstream #6754's `historyRequest`).
+ */
+function historyRequest<T>(
+  run: (request: RequestId) => Promise<T>,
+  onResult: (result: T) => void,
+  onError: (error: string) => void,
+) {
+  const request = nextRequestId();
+  let started = false;
+  let done = false;
+  let live = true;
+  void Promise.resolve().then(async () => {
+    if (!live) return;
+    started = true;
+    try {
+      const result = await run(request);
+      if (live) onResult(result);
+    } catch (error) {
+      if (live && !isCancelled(error)) onError(errorMessage(error));
+    } finally {
+      done = true;
+    }
+  });
+  return () => {
+    live = false;
+    if (started && !done) void commands.cancelRequest(request);
+  };
+}
+
+const NO_DIFFS: ReadonlyMap<string, BlockRevision> = new Map();
+
+/** A row with its diff: a pending row once its diff is read, none while it is still being read. */
+function withLoadedDiff(
+  row: SelectionRevision | null,
+  loaded: ReadonlyMap<string, BlockRevision>,
+  repo: string | null,
+): SelectionRevision | null {
+  if (!row?.pending) return row;
+  const block = loaded.get(row.commit.id);
+  return block ? resolvePending(row, block, repo) : null;
+}
+
+/**
+ * Upstream #6754's lazy diffs, on the fork's rows: the diffs of the pending rows shown
+ * (the selected one, then the one it is compared with) are read first, then up to
+ * `PREFETCH_AHEAD` rows around the selected one, in the direction of travel. A request reads
+ * up to `DIFF_BATCH` neighbouring rows of the backend's list; the last `DIFF_CACHE_SIZE`
+ * diffs are kept (the rows around the selected one and the compared one stay).
+ */
+function useBlockDiffs(
+  path: string,
+  history: BlockHistoryRows | null,
+  active: SelectionRevision | null,
+  second: SelectionRevision | null,
+) {
+  const [cache, setCache] = useState<{
+    history: BlockHistoryRows;
+    revisions: Map<string, BlockRevision>;
+  } | null>(null);
+  const [failure, setFailure] = useState<{ history: BlockHistoryRows; id: string; message: string } | null>(null);
+  const loaded: ReadonlyMap<string, BlockRevision> = cache && cache.history === history ? cache.revisions : NO_DIFFS;
+  const inFlight = useRef<{
+    history: BlockHistoryRows;
+    start: number;
+    end: number;
+    urgent: string | null;
+    cancel: () => void;
+  } | null>(null);
+  const nav = useRef<{ history: BlockHistoryRows; index: number; direction: 1 | -1 } | null>(null);
+  const shown = useRef<{ history: BlockHistoryRows | null; center: number | undefined; second: string | null }>({
+    history: null,
+    center: undefined,
+    second: null,
+  });
+  const activeIndex = active?.blockIndex;
+  const secondIndex = second?.blockIndex;
+  const center = activeIndex ?? secondIndex;
+
+  useLayoutEffect(() => {
+    shown.current = { history, center, second: second?.pending ? second.commit.id : null };
+  }, [history, center, second]);
+
+  useEffect(
+    () => () => {
+      inFlight.current?.cancel();
+      inFlight.current = null;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const cancelInFlight = () => {
+      inFlight.current?.cancel();
+      inFlight.current = null;
+    };
+    if (!history?.anchor || history.rest.length === 0 || center === undefined) {
+      cancelInFlight();
+      return;
+    }
+    const { anchor, diffs, rest } = history;
+    const total = diffs.length + rest.length;
+    const prev = nav.current;
+    const direction: 1 | -1 =
+      prev && prev.history === history ? (center < prev.index ? -1 : center > prev.index ? 1 : prev.direction) : 1;
+    nav.current = { history, index: center, direction };
+
+    const hasDiff = (index: number) => {
+      if (index < diffs.length) return true;
+      const row = rest[index - diffs.length];
+      return row != null && loaded.has(row.id);
+    };
+    const scan = (step: 1 | -1): number | null => {
+      for (let d = 1; d <= PREFETCH_AHEAD; d++) {
+        const i = center + step * d;
+        if (i < 0 || i >= total) break;
+        if (!hasDiff(i)) return i;
+      }
+      return null;
+    };
+
+    let target: number | null = null;
+    let urgent: string | null = null;
+    let backward = false;
+    for (const index of [activeIndex, secondIndex]) {
+      if (index === undefined || hasDiff(index)) continue;
+      target = index;
+      urgent = rest[index - diffs.length]!.id;
+      backward = target > diffs.length && !hasDiff(target - 1);
+      break;
+    }
+    if (target === null) {
+      const primary = scan(direction);
+      if (primary !== null) {
+        target = primary;
+        backward = direction < 0;
+      } else {
+        const secondary = scan(direction === 1 ? -1 : 1);
+        if (secondary !== null) {
+          target = secondary;
+          backward = direction > 0;
+        }
+      }
+    }
+
+    const running = inFlight.current;
+    if (running && running.history === history && target !== null && target >= running.start && target < running.end) {
+      running.urgent = urgent;
+      return;
+    }
+    cancelInFlight();
+    if (target === null) return;
+
+    let start: number;
+    let end: number;
+    if (backward) {
+      end = target + 1;
+      start = target;
+      const minStart = Math.max(diffs.length, target - DIFF_BATCH + 1);
+      while (start > minStart && !hasDiff(start - 1)) start--;
+    } else {
+      start = target;
+      end = target + 1;
+      const maxEnd = Math.min(total, target + DIFF_BATCH);
+      while (end < maxEnd && !hasDiff(end)) end++;
+    }
+    const slice = rest.slice(start - diffs.length, end - diffs.length);
+    if (slice.length === 0) return;
+    const spots: BlockRevisionSpot[] | null =
+      hostSupports("vcs_block_history_revisions_at") && slice.every((row) => row.ranges !== null)
+        ? slice.map((row) => ({ id: row.id, ranges: row.ranges }))
+        : null;
+    const commits = slice.map((row) => row.id);
+    const entry = { history, start, end, urgent, cancel: () => {} };
+    entry.cancel = historyRequest(
+      (request) =>
+        call(
+          spots
+            ? commands.vcsBlockHistoryRevisionsAt(request, path, spots)
+            : commands.vcsBlockHistoryRevisions(request, path, anchor, start, commits),
+        ),
+      (batch) => {
+        if (inFlight.current === entry) inFlight.current = null;
+        setFailure(null);
+        setCache((previous) => {
+          const revisions = new Map(previous?.history === history ? previous.revisions : []);
+          const pinned = new Set<string>();
+          const now = shown.current;
+          if (now.history === history) {
+            if (now.second) pinned.add(now.second);
+            if (now.center !== undefined) {
+              const lo = Math.max(diffs.length, now.center - PREFETCH_AHEAD);
+              const hi = Math.min(total - 1, now.center + PREFETCH_AHEAD);
+              for (let i = lo; i <= hi; i++) {
+                const row = rest[i - diffs.length];
+                if (row) pinned.add(row.id);
+              }
+            }
+          }
+          for (const id of pinned) {
+            const existing = revisions.get(id);
+            if (existing) {
+              revisions.delete(id);
+              revisions.set(id, existing);
+            }
+          }
+          for (const diff of batch) {
+            revisions.delete(diff.id);
+            revisions.set(diff.id, diff);
+          }
+          for (const key of revisions.keys()) {
+            if (revisions.size <= DIFF_CACHE_SIZE) break;
+            if (pinned.has(key)) continue;
+            revisions.delete(key);
+          }
+          return { history, revisions };
+        });
+      },
+      (message) => {
+        if (inFlight.current === entry) inFlight.current = null;
+        if (entry.urgent) setFailure({ history, id: entry.urgent, message });
+      },
+    );
+    inFlight.current = entry;
+  }, [history, center, activeIndex, secondIndex, loaded, path]);
+
+  return { loaded, failure: failure?.history === history ? failure : null };
 }
 
 /** `abcdef12` of a commit id (and of `<id>^`); other revisions (`HEAD`) as they are. */
@@ -606,11 +939,15 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
   const { path, startLine, endLine } = target;
   const repo = repoOf(path) ?? currentRepo();
   const [revisions, setRevisions] = useState<SelectionRevision[] | null>(null);
+  const [history, setHistory] = useState<BlockHistoryRows | null>(null);
   const [empty, setEmpty] = useState<EmptyReason>("none");
   const [error, setError] = useState<string | null>(null);
   const [changesOnly, setChangesOnly] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [compareId, setCompareId] = useState<string | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  /** Set by keyboard navigation: the newly selected row is scrolled into view. */
+  const revealSelected = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -628,6 +965,7 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
       (loaded) => {
         if (!alive || !loaded) return;
         setRevisions(loaded.revisions);
+        setHistory(loaded.history);
         setEmpty(loaded.empty);
         // Local Changes when there are some, else the newest commit that changed the block.
         const firstChanged = loaded.revisions.find((r) => r.changed) ?? loaded.revisions[0];
@@ -659,14 +997,29 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
     () => (compareId ? (visible.find((r) => r.commit.id === compareId) ?? null) : null),
     [visible, compareId],
   );
+  const { loaded, failure } = useBlockDiffs(path, history, activeRev, secondRev);
+
+  useLayoutEffect(() => {
+    if (!revealSelected.current) return;
+    revealSelected.current = false;
+    list.current?.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')?.scrollIntoView({
+      block: "nearest",
+    });
+  }, [activeRev]);
+  const activeDiff = useMemo(() => withLoadedDiff(activeRev, loaded, repo), [activeRev, loaded, repo]);
+  const secondDiff = useMemo(() => withLoadedDiff(secondRev, loaded, repo), [secondRev, loaded, repo]);
+  /** The error reading a shown pending row's diff (the list stays). */
+  const diffError =
+    failure && (failure.id === activeRev?.commit.id || failure.id === secondRev?.commit.id) ? failure.message : null;
 
   const diffSides = useMemo(() => {
-    if (!activeRev) return null;
+    if (!activeRev || !activeDiff) return null;
     const revOf = (r: SelectionRevision) => (r.local ? null : r.commit.id);
     if (secondRev && secondRev.commit.id !== activeRev.commit.id) {
+      if (!secondDiff) return null;
       const idxA = visible.indexOf(activeRev);
       const idxB = visible.indexOf(secondRev);
-      const [newer, older] = idxA <= idxB ? [activeRev, secondRev] : [secondRev, activeRev];
+      const [newer, older] = idxA <= idxB ? [activeDiff, secondDiff] : [secondDiff, activeDiff];
       return {
         left: sideTitles(revOf(older)),
         right: sideTitles(revOf(newer)),
@@ -677,14 +1030,14 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
       };
     }
     return {
-      left: sideTitles(activeRev.parentId ?? tx("(initial)")),
-      right: sideTitles(revOf(activeRev)),
-      leftText: activeRev.beforeText,
-      rightText: activeRev.afterText,
-      leftFirstLine: activeRev.parentStartLine,
-      rightFirstLine: activeRev.startLine,
+      left: sideTitles(activeDiff.parentId ?? tx("(initial)")),
+      right: sideTitles(revOf(activeDiff)),
+      leftText: activeDiff.beforeText,
+      rightText: activeDiff.afterText,
+      leftFirstLine: activeDiff.parentStartLine,
+      rightFirstLine: activeDiff.startLine,
     };
-  }, [activeRev, secondRev, visible]);
+  }, [activeRev, secondRev, activeDiff, secondDiff, visible]);
 
   return (
     <Dialog
@@ -733,7 +1086,9 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                 </div>
               ) : error ? (
                 <div className={styles.message}>{error}</div>
-              ) : !revisions ? (
+              ) : diffError ? (
+                <div className={styles.message}>{diffError}</div>
+              ) : !revisions || activeRev ? (
                 <div className={styles.message}>
                   <Spinner size={14} />
                 </div>
@@ -762,8 +1117,10 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                   icon="diff"
                   title="Show Diff"
                   size="small"
-                  disabled={!activeRev}
+                  disabled={!activeDiff}
                   onClick={() => {
+                    // A pending row's file name is known once its diff is read.
+                    const activeRev = activeDiff;
                     if (!activeRev) return;
                     if (activeRev.local) {
                       void openDiff({
@@ -810,6 +1167,7 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                 </span>
               </div>
               <div
+                ref={list}
                 className={styles.selectionTableList}
                 role="listbox"
                 aria-label={tx("Selection revisions")}
@@ -826,6 +1184,7 @@ export function SelectionHistoryDialog({ target, onClose }: { target: SelectionH
                   e.preventDefault();
                   const targetRev = visible[next];
                   if (targetRev) {
+                    revealSelected.current = true;
                     setSelectedId(targetRev.commit.id);
                     setCompareId(null);
                   }

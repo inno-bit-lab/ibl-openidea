@@ -53,8 +53,9 @@ describe("Update Project", () => {
       { repo: "/p/wc", op: { op: "updateProjectBranch", rebase: false } },
     ]);
 
-    // With the options dialog on, a mixed project asks Git's question first.
+    // With the options dialog on, a mixed project asks Git's question first (the fork's default is off).
     mocks.round.mockClear();
+    useProject.setState({ project, settings: { vcs: { confirmation: { showUpdateOptions: true } } } as never });
     showUpdateDialog({});
     expect(mocks.dialog).toHaveBeenCalledTimes(1);
     expect(mocks.round).not.toHaveBeenCalled();

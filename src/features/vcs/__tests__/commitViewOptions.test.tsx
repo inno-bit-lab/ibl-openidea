@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AgentConfigChoice, Commit, FileStatus } from "@/bindings";
+import { EditorView } from "@codemirror/view";
 
 type Ok<T> = Promise<{ status: "ok"; data: T }>;
 const vcsIgnoredFiles = vi.fn<() => Ok<FileStatus[]>>();
@@ -34,6 +35,7 @@ import { showCommitDialog } from "../CommitDialog";
 import { showsIgnoredFiles, useCommit } from "../commitStore";
 import { registerVcsActions } from "../actions";
 import { setContext } from "@/platform/context";
+import { provideNotificationService } from "@/workbench/contributions";
 import { VcsDialogHost } from "../dialogs";
 import { useVcs } from "../store";
 
@@ -157,6 +159,7 @@ function setUpRepositories() {
     roots: ["/ws/chb", "/ws/ecs"],
     repo: "/ws/chb",
     operations: {},
+    kinds: {},
     status,
     statusLoaded: true,
   });
@@ -311,6 +314,17 @@ describe("Suggest Commit Message", () => {
     expectSuggestRequest();
   });
 
+  it("is offered only when the commit includes a Git repository, like Amend", async () => {
+    suggestSettings("codex");
+    // Subversion working copies only: the suggestion reads Git diffs and log, so it is hidden.
+    act(() => useVcs.setState({ kinds: { "/ws/chb": "subversion", "/ws/ecs": "subversion" } }));
+    renderView();
+    expect(screen.queryByRole("button", { name: "Suggest Commit Message" })).toBeNull();
+    // A Git repository among the included changes brings it back.
+    act(() => useVcs.setState({ kinds: { "/ws/chb": "subversion", "/ws/ecs": "git" } }));
+    expect(await screen.findByRole("button", { name: "Suggest Commit Message" })).toBeEnabled();
+  });
+
   it("fills the message from the agent in the modal Commit dialog", async () => {
     suggestSettings("codex");
     render(<VcsDialogHost />);
@@ -353,7 +367,11 @@ describe("Suggest Commit Message", () => {
   }
 
   // Regressions from the PR #9 review (rev-codex, DD7F19): a late answer must not reach the shared store.
-  it("a pending suggestion does not overwrite a newer draft", async () => {
+  it("a pending suggestion does not overwrite a newer draft, and says so", async () => {
+    const { notify, useNotifications } = await import("@/workbench/notificationStore");
+    useNotifications.setState({ items: [] });
+    provideNotificationService({ notify });
+    onTestFinished(() => provideNotificationService({ notify: () => {} }));
     suggestSettings("codex");
     let finish!: (value: { status: "ok"; data: string }) => void;
     agentComplete.mockImplementation(
@@ -365,11 +383,19 @@ describe("Suggest Commit Message", () => {
     renderView();
     fireEvent.click(screen.getByRole("button", { name: "Suggest Commit Message" }));
     await waitFor(() => expect(agentComplete).toHaveBeenCalledTimes(1));
-    fireEvent.change(screen.getByRole("textbox", { name: "Commit message" }), {
-      target: { value: "fix: my newer draft" },
-    });
+    // The message field is a CodeMirror editor now (upstream): type into its view.
+    const view = EditorView.findFromDOM(screen.getByRole("textbox", { name: "Commit message" }))!;
+    act(() =>
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "fix: my newer draft" },
+        userEvent: "input.type",
+      }),
+    );
     await act(async () => finish({ status: "ok", data: suggestion("feat: old suggestion") }));
     expect(useCommit.getState().message).toBe("fix: my newer draft");
+    expect(useNotifications.getState().items).toEqual([
+      expect.objectContaining({ level: "info", title: "Commit message not replaced" }),
+    ]);
   });
 
   it("a suggestion from a cancelled dialog cannot replace the next draft", async () => {

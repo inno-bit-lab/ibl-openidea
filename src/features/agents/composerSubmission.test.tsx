@@ -165,12 +165,14 @@ const paths = [
 ];
 
 describe("new task agent", () => {
-  it("starts with the agent the composer shows when the draft names a removed agent", async () => {
+  // Upstream falls back to another agent here. Fork rule (kept: fork features stay): a draft naming an
+  // agent that is no longer listed is shown as not installed and starts nothing, keeping the text.
+  it("starts nothing when the draft names a removed agent (fork rule)", async () => {
     updateDraft({ provider: "removed-agent" });
     updateComposer(HOME, { ...emptyDraft(), text: "hello" });
-    backend.create.mockResolvedValueOnce(ok(task("created")));
     await startTask();
-    expect(backend.create).toHaveBeenCalledWith(expect.objectContaining({ provider: "codex" }));
+    expect(backend.create).not.toHaveBeenCalled();
+    expect(composerDraft(HOME).text).toBe("hello");
   });
 });
 

@@ -1,20 +1,26 @@
 /**
  * History for Selection: the fork's dialog fed by the backend's `git log -L` history
- * (renames, Local Changes) and its client-side tracking when the backend fails.
+ * (renames, Local Changes, diffs read on demand as in upstream #6754) and its client-side
+ * tracking when the backend fails.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { EditorSelection, EditorState } from "@codemirror/state";
-import type { BlockHistory, BlockRevision, Commit } from "@/bindings";
+import type { BlockHistory, BlockHistorySummary, BlockRevision, Commit } from "@/bindings";
 
 const vcsLog = vi.fn();
 const vcsFileAt = vi.fn();
 const vcsCommitFiles = vi.fn();
 const vcsBlockHistory = vi.fn();
+const vcsBlockHistorySummary = vi.fn();
+const vcsBlockHistoryRevisions = vi.fn();
+const vcsBlockHistoryRevisionsAt = vi.fn();
 const cancelRequest = vi.fn();
 const fsReadText = vi.fn();
 const openDiff = vi.fn();
 const editors = vi.hoisted(() => new Map<string, { ctx: { path: string }; view: { state: unknown } }>());
+/** Commands the connected host lacks (an older remote server). */
+const unsupported = vi.hoisted(() => new Set<string>());
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/platform/ipc")>();
@@ -27,10 +33,18 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsFileAt: (...args: unknown[]) => vcsFileAt(...args),
       vcsCommitFiles: (...args: unknown[]) => vcsCommitFiles(...args),
       vcsBlockHistory: (...args: unknown[]) => vcsBlockHistory(...args),
+      vcsBlockHistorySummary: (...args: unknown[]) => vcsBlockHistorySummary(...args),
+      vcsBlockHistoryRevisions: (...args: unknown[]) => vcsBlockHistoryRevisions(...args),
+      vcsBlockHistoryRevisionsAt: (...args: unknown[]) => vcsBlockHistoryRevisionsAt(...args),
       cancelRequest: (id: number) => cancelRequest(id),
       fsReadText: (path: string) => fsReadText(path),
     },
   };
+});
+
+vi.mock("@/platform/hostCommands", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/platform/hostCommands")>();
+  return { ...real, hostSupports: (command: string) => !unsupported.has(command) };
 });
 
 vi.mock("@/editor/api", async (importOriginal) => {
@@ -65,6 +79,7 @@ vi.mock("../DiffEditor", async (importOriginal) => {
 
 import {
   SelectionHistoryDialog,
+  blockHistoryRows,
   localFromBlockHistory,
   mergeBlockHistory,
   resolveSelectionTarget,
@@ -134,6 +149,30 @@ const HISTORY: BlockHistory = {
   ],
 };
 
+/**
+ * `history` as upstream's summary: the first `eager` revisions with their diffs, the
+ * others as headers (with the ranges Git followed, or none) whose diffs load on demand.
+ */
+function summaryOf(history: BlockHistory, eager = history.revisions.length, withRanges = true): BlockHistorySummary {
+  return {
+    anchor: history.headLines ? { commit: "e".repeat(40), lines: history.headLines } : null,
+    head: history.head ?? null,
+    diffs: history.revisions.slice(0, eager),
+    rest: history.revisions.slice(eager).map((r) => ({
+      id: r.id,
+      shortId: r.shortId,
+      author: r.author,
+      email: r.email,
+      timeMs: r.timeMs,
+      summary: r.summary,
+      ranges: withRanges ? [{ path: r.path, start: r.afterLine + 1, end: r.afterLine + 2 }] : null,
+    })),
+  };
+}
+
+/** The revisions of HISTORY with these ids, as the revisions commands answer. */
+const revisionsOf = (ids: readonly string[]) => ok(HISTORY.revisions.filter((r) => ids.includes(r.id)));
+
 function editWith(text: string, from = 0, to = from) {
   const state = EditorState.create({ doc: text, selection: EditorSelection.single(from, to) });
   editors.set("/p/b.txt", { ctx: { path: "/p/b.txt" }, view: { state } });
@@ -159,6 +198,14 @@ beforeEach(() => {
       ok(id[0] === "d" ? [{ path: "b.txt", oldPath: "a.txt", kind: "renamed" }] : []),
     );
   vcsBlockHistory.mockReset().mockImplementation(() => ok(HISTORY));
+  vcsBlockHistorySummary.mockReset().mockImplementation(() => ok(summaryOf(HISTORY)));
+  vcsBlockHistoryRevisions
+    .mockReset()
+    .mockImplementation((_r: number, _p: string, _a: unknown, _i: number, ids: string[]) => revisionsOf(ids));
+  vcsBlockHistoryRevisionsAt
+    .mockReset()
+    .mockImplementation((_r: number, _p: string, spots: { id: string }[]) => revisionsOf(spots.map((s) => s.id)));
+  unsupported.clear();
   cancelRequest.mockReset().mockReturnValue(Promise.resolve(null));
   fsReadText.mockReset().mockImplementation(() => ok(HEAD_TEXT));
   openDiff.mockReset();
@@ -183,7 +230,7 @@ describe("History for Selection with the backend's history", () => {
   it("asks for the editor's text and the selected lines, and follows the block through a rename", async () => {
     open();
     const options = await rows(3);
-    const [request, path, text, lines] = vcsBlockHistory.mock.calls[0]!;
+    const [request, path, text, lines] = vcsBlockHistorySummary.mock.calls[0]!;
     expect([typeof request, path, text, lines]).toEqual(["number", "/p/b.txt", HEAD_TEXT, [1, 2]]);
     expect(vcsLog).toHaveBeenCalledWith("/p", expect.objectContaining({ path: "/p/b.txt", follow: true }));
     // Edits outside the block and the pure rename are left out while "Changes only" is on.
@@ -238,11 +285,11 @@ describe("History for Selection with the backend's history", () => {
   });
 
   it("says why there is nothing to show", async () => {
-    vcsBlockHistory.mockImplementation(() => ok({ headLines: null, revisions: [] }));
+    vcsBlockHistorySummary.mockImplementation(() => ok(summaryOf({ headLines: null, revisions: [] })));
     const { unmount } = open();
     await screen.findByText("These lines are not committed yet");
     unmount();
-    vcsBlockHistory.mockImplementation(() => ok({ headLines: [1, 2], revisions: [] }));
+    vcsBlockHistorySummary.mockImplementation(() => ok(summaryOf({ headLines: [1, 2], revisions: [] })));
     open();
     await screen.findByText("No commits changed these lines");
   });
@@ -252,11 +299,142 @@ describe("History for Selection with the backend's history", () => {
     await rows(3);
     unmount();
     expect(cancelRequest).not.toHaveBeenCalled();
-    vcsBlockHistory.mockImplementation(() => new Promise(() => {}));
+    vcsBlockHistorySummary.mockImplementation(() => new Promise(() => {}));
     const pending = open();
-    await waitFor(() => expect(vcsBlockHistory).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(vcsBlockHistorySummary).toHaveBeenCalledTimes(2));
     pending.unmount();
-    expect(cancelRequest).toHaveBeenCalledWith(vcsBlockHistory.mock.calls.at(-1)![0]);
+    expect(cancelRequest).toHaveBeenCalledWith(vcsBlockHistorySummary.mock.calls.at(-1)![0]);
+  });
+
+  it("scrolls the row chosen with the keyboard into view", async () => {
+    const scrolled: Element[] = [];
+    const scrollIntoView = vi.fn(function (this: Element) {
+      scrolled.push(this);
+    });
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoView;
+    try {
+      open();
+      const options = await rows(3);
+      expect(scrollIntoView).not.toHaveBeenCalled();
+      const listbox = screen.getByRole("listbox", { name: "Selection revisions" });
+      fireEvent.keyDown(listbox, { key: "End" });
+      expect(options[2]).toHaveAttribute("aria-selected", "true");
+      expect(scrolled).toEqual([options[2]]);
+      expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "nearest" });
+      fireEvent.keyDown(listbox, { key: "ArrowUp" });
+      expect(scrolled).toEqual([options[2], options[1]]);
+    } finally {
+      Element.prototype.scrollIntoView = original;
+    }
+  });
+
+  it("asks a server that predates the summary for the whole history", async () => {
+    unsupported.add("vcs_block_history_summary");
+    open();
+    const options = await rows(3);
+    expect(vcsBlockHistorySummary).not.toHaveBeenCalled();
+    expect(vcsBlockHistory).toHaveBeenCalledTimes(1);
+    fireEvent.click(options[1]!);
+    expect(screen.getByTestId("excerpt").textContent).toBe(
+      "Revision aaaaaaaa@2: two\nthree| Revision bbbbbbbb@2: TWO\nthree",
+    );
+    expect(vcsBlockHistoryRevisionsAt).not.toHaveBeenCalled();
+  });
+});
+
+describe("History for Selection with diffs read on demand (upstream #6754)", () => {
+  it("reads the next rows' diffs from their commits, and shows them with their real lines and file", async () => {
+    vcsBlockHistorySummary.mockImplementation(() => ok(summaryOf(HISTORY, 1)));
+    open();
+    const options = await rows(3);
+    expect(screen.getByTestId("excerpt").textContent).toBe(
+      "Revision dddddddd@2: TWO\nthree| Revision eeeeeeee@2: TWO\nTHREE",
+    );
+    // Prefetched in the direction of travel: both rows below, from where Git followed the block.
+    await waitFor(() => expect(vcsBlockHistoryRevisionsAt).toHaveBeenCalledTimes(1));
+    const [, path, spots] = vcsBlockHistoryRevisionsAt.mock.calls[0]!;
+    expect([path, spots]).toEqual([
+      "/p/b.txt",
+      [
+        { id: "b".repeat(40), ranges: [{ path: "a.txt", start: 2, end: 3 }] },
+        { id: "a".repeat(40), ranges: [{ path: "a.txt", start: 2, end: 3 }] },
+      ],
+    ]);
+    fireEvent.click(options[1]!);
+    await waitFor(() =>
+      expect(screen.getByTestId("excerpt").textContent).toBe(
+        "Revision aaaaaaaa@2: two\nthree| Revision bbbbbbbb@2: TWO\nthree",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Show Diff" }));
+    expect(openDiff.mock.calls[0]![0]).toMatchObject({
+      left: { rev: "a".repeat(40), path: "/p/a.txt" },
+      right: { rev: "b".repeat(40), path: "/p/a.txt" },
+    });
+    expect(vcsBlockHistoryRevisions).not.toHaveBeenCalled();
+  });
+
+  it("reads from the anchor by the row's place in the backend's list when Git's ranges are unknown", async () => {
+    // Local Changes first and the unchanged rows shown: the backend index stays the row's own.
+    editWith("one\nTWO\nTHREE!\nfour\nFIVE\n");
+    vcsBlockHistorySummary.mockImplementation(() => ok(summaryOf({ ...HISTORY, head: "TWO\nTHREE\n" }, 1, false)));
+    open();
+    await rows(4);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Changes only" }));
+    const options = await rows(6);
+    fireEvent.click(options[4]!);
+    expect(options[4]!.textContent).toContain("Shout two");
+    await waitFor(() =>
+      expect(screen.getByTestId("excerpt").textContent).toBe(
+        "Revision aaaaaaaa@2: two\nthree| Revision bbbbbbbb@2: TWO\nthree",
+      ),
+    );
+    const [, path, anchor, index, commits] = vcsBlockHistoryRevisions.mock.calls[0]!;
+    expect([path, anchor, index, commits]).toEqual([
+      "/p/b.txt",
+      { commit: "e".repeat(40), lines: [1, 2] },
+      1,
+      ["b".repeat(40), "a".repeat(40)],
+    ]);
+    expect(vcsBlockHistoryRevisionsAt).not.toHaveBeenCalled();
+  });
+
+  it("reads the row a pending row is compared with, and keeps the list when a read fails", async () => {
+    editWith("one\nTWO\nTHREE!\nfour\nFIVE\n");
+    vcsBlockHistorySummary.mockImplementation(() => ok(summaryOf({ ...HISTORY, head: "TWO\nTHREE\n" }, 1)));
+    const first = open();
+    const options = await rows(4);
+    // Local Changes is selected: nothing to read yet.
+    expect(screen.getByTestId("excerpt").textContent).toBe("Revision HEAD@2: TWO\nTHREE| Local Changes@2: TWO\nTHREE!");
+    expect(vcsBlockHistoryRevisionsAt).not.toHaveBeenCalled();
+    fireEvent.click(options[2]!, { ctrlKey: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("excerpt").textContent).toBe(
+        "Revision bbbbbbbb@2: TWO\nthree| Local Changes@2: TWO\nTHREE!",
+      ),
+    );
+    expect(vcsBlockHistoryRevisionsAt.mock.calls[0]![2]).toEqual([
+      expect.objectContaining({ id: "b".repeat(40) }),
+      expect.objectContaining({ id: "a".repeat(40) }),
+    ]);
+
+    first.unmount();
+    vcsBlockHistoryRevisionsAt.mockImplementation(() => fail("fatal: bad object"));
+    open();
+    fireEvent.click((await rows(4))[3]!);
+    expect(await screen.findByText("fatal: bad object")).toBeTruthy();
+    expect(await rows(4)).toHaveLength(4);
+  });
+
+  it("cancels a diff still being read when closed", async () => {
+    vcsBlockHistorySummary.mockImplementation(() => ok(summaryOf(HISTORY, 1)));
+    vcsBlockHistoryRevisionsAt.mockImplementation(() => new Promise(() => {}));
+    const { unmount } = open();
+    await rows(3);
+    await waitFor(() => expect(vcsBlockHistoryRevisionsAt).toHaveBeenCalledTimes(1));
+    unmount();
+    expect(cancelRequest).toHaveBeenCalledWith(vcsBlockHistoryRevisionsAt.mock.calls[0]![0]);
   });
 });
 
@@ -265,7 +443,7 @@ describe("Local Changes", () => {
     editWith("one\nTWO\nTHREE!\nfour\nFIVE\n");
     open();
     const options = await rows(4);
-    expect(vcsBlockHistory.mock.calls[0]![2]).toBe("one\nTWO\nTHREE!\nfour\nFIVE\n");
+    expect(vcsBlockHistorySummary.mock.calls[0]![2]).toBe("one\nTWO\nTHREE!\nfour\nFIVE\n");
     expect(options[0]!.textContent).toBe("Local ChangesNot Committed Yet");
     expect(options[0]).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("excerpt").textContent).toBe("Revision HEAD@2: TWO\nTHREE| Local Changes@2: TWO\nTHREE!");
@@ -292,16 +470,15 @@ describe("Local Changes", () => {
   it("maps the selection to HEAD's lines when lines were inserted above it", async () => {
     // Two unsaved lines at the top: lines 4..5 are HEAD's 2..3, unchanged.
     editWith(`new\nnew\n${HEAD_TEXT}`);
-    vcsBlockHistory.mockImplementation(() => ok(HISTORY));
     open(4, 5);
     expect((await rows(3))[0]!.textContent).toContain("Shout three");
-    expect(vcsBlockHistory.mock.calls[0]![3]).toEqual([3, 4]);
+    expect(vcsBlockHistorySummary.mock.calls[0]![3]).toEqual([3, 4]);
   });
 });
 
 describe("History for Selection without the backend", () => {
   it("falls back to the client-side tracking, through the rename, with Local Changes", async () => {
-    vcsBlockHistory.mockImplementation(() => fail("fatal: bad range"));
+    vcsBlockHistorySummary.mockImplementation(() => fail("fatal: bad range"));
     editWith("one\nTWO\nTHREE!\nfour\nFIVE\n");
     open();
     const options = await rows(4);
@@ -317,7 +494,7 @@ describe("History for Selection without the backend", () => {
   });
 
   it("shows the backend's error when the client-side tracking fails too", async () => {
-    vcsBlockHistory.mockImplementation(() => fail("fatal: bad range"));
+    vcsBlockHistorySummary.mockImplementation(() => fail("fatal: bad range"));
     vcsLog.mockImplementation(() => fail("log failed"));
     open();
     await screen.findByText(/fatal: bad range/);
@@ -326,7 +503,7 @@ describe("History for Selection without the backend", () => {
 
 describe("mergeBlockHistory", () => {
   it("lists nothing when no selected line is committed", () => {
-    expect(mergeBlockHistory({ headLines: null, revisions: [] }, [], [], "/p")).toEqual([]);
+    expect(mergeBlockHistory(blockHistoryRows({ headLines: null, revisions: [] }), [], [], "/p")).toEqual([]);
   });
 });
 
@@ -336,8 +513,8 @@ describe("localFromBlockHistory", () => {
     const merge = revision("m", "Merge branch 'side'", "b.txt", "", "", [2, 2]);
     const history: BlockHistory = { headLines: [1, 2], head: "TWO\nTHREE\n", revisions: [merge] };
     const range = { startLine: 2, endLine: 3 };
-    expect(localFromBlockHistory(history, "one\nTWO\nTHREE\n", range)).toBeNull();
-    expect(localFromBlockHistory(history, "one\nTWO\nTHREE!\n", range)).toMatchObject({
+    expect(localFromBlockHistory(blockHistoryRows(history), "one\nTWO\nTHREE\n", range)).toBeNull();
+    expect(localFromBlockHistory(blockHistoryRows(history), "one\nTWO\nTHREE!\n", range)).toMatchObject({
       local: true,
       beforeText: "TWO\nTHREE",
       afterText: "TWO\nTHREE!",

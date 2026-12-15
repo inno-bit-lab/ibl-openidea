@@ -463,14 +463,18 @@ function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged
         >
           {/* Fork: named by its title button (aria-labelledby), so MenuList's tx() never
               translates the already translated title twice (Italian "Build" is not "Compila").
-              SYNC-TODO(stage3): a menu hidden in the overflow but opened by its mnemonic has no
-              title button and falls back to upstream's aria-label, which tx() translates again. */}
+              A menu hidden in the overflow but opened by its mnemonic has no title button: it is
+              named by a hidden element holding its translated title instead. */}
+          {!titledMenu && (
+            <span id={`${titleId}-name`} hidden>
+              {openMenu ? label(openMenu.id, openMenu.label) : more}
+            </span>
+          )}
           <MenuList
             key={openMenu?.id ?? "overflow"}
             items={menuItems(openMenu?.children ?? menus.slice(count))}
             onDone={closeForAction}
-            aria-labelledby={titledMenu ? `${titleId}-${openTitle}` : undefined}
-            aria-label={titledMenu ? undefined : openMenu ? label(openMenu.id, openMenu.label) : more}
+            aria-labelledby={titledMenu ? `${titleId}-${openTitle}` : `${titleId}-name`}
           />
         </Popup>
       )}

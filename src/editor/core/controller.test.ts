@@ -1317,12 +1317,15 @@ describe("EditorController", () => {
           label: "Compare with Branch…",
         });
         // Fork: the row carries the file (and, in the editor menu, the selected lines).
-        expect(gitItems()).toContainEqual({
-          kind: "action",
-          action: "vcs.showHistoryForSelection",
-          arg: menu === "editor" ? { path: "/p/a.ts", startLine: 1, endLine: 1 } : { path: "/p/a.ts" },
-          label: "Show History for Selection…",
-        });
+        // Upstream's menu items now also carry `context` (and `before`).
+        expect(gitItems()).toContainEqual(
+          expect.objectContaining({
+            kind: "action",
+            action: "vcs.showHistoryForSelection",
+            arg: menu === "editor" ? { path: "/p/a.ts", startLine: 1, endLine: 1 } : { path: "/p/a.ts" },
+            label: "Show History for Selection…",
+          }),
+        );
 
         setContext("vcsAvailable", false);
         expect(

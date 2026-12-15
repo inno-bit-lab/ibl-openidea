@@ -4466,7 +4466,6 @@
   "Agent Observability (Workspace)": "Agent Observability (Workspace)",
   "Agent Observability tracks MCP servers, built-in tools, skills, memory/rules, and plugin usage per task, turn, and subagent locally with zero mandatory cloud dependency.": "Agent Observability tracks MCP servers, built-in tools, skills, memory/rules, and plugin usage per task, turn, and subagent locally with zero mandatory cloud dependency.",
   "Agent Plugins": "Agent Plugins",
-  "Agent Settings": "Agent Settings",
   "Agent plugin views": "Agent plugin views",
   "Agents": "Agents",
   "Agents › MCP › IDE Server": "Agents › MCP › IDE Server",

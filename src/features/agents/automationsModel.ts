@@ -342,7 +342,7 @@ function buildFallbackSnapshot(remote: boolean): AutomationSnapshot_Serialize {
       nextRunMs,
       bootServiceKind: remote ? "systemdUser" : "LaunchAgent",
       bootServiceRegistered: bootRegistered,
-      bootServicePath: bootRegistered ? "~/Library/LaunchAgents/ai.l0ng.openidea.scheduler.plist" : null,
+      bootServicePath: bootRegistered ? "~/Library/LaunchAgents/it.innobitlab.iblopenidea.scheduler.plist" : null,
       bootServiceError: null,
       linuxLingerEnabled: remote ? true : null,
     },

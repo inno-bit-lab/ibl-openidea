@@ -759,12 +759,17 @@ describe("Update Project and Push scoped to repositories", () => {
   it("Push for a subset lists and pushes only those repositories", async () => {
     render(createElement(VcsDialogHost));
     void showPushDialog({ repositories: ["/p/a", "/p/c"] });
-    const dialog = await screen.findByRole("dialog", { name: "Push Commits" });
-    await within(dialog).findByText("a");
-    expect(within(dialog).getByText("c")).toBeInTheDocument();
-    expect(within(dialog).queryByText("b")).not.toBeInTheDocument();
+    // Upstream refreshes first (a placeholder dialog), then shows the push dialog. Its repository rows
+    // hold the name with the branch and target (`a main→origin/…`).
+    const dialog = () => screen.getByRole("dialog", { name: "Push Commits" });
+    const repositoryRows = () =>
+      within(dialog())
+        .queryAllByRole("treeitem")
+        .map((row) => row.textContent ?? "")
+        .filter((text) => text.includes("→"));
+    await waitFor(() => expect(repositoryRows()).toEqual([expect.stringMatching(/^a/), expect.stringMatching(/^c/)]));
     expect(vcsLog.mock.calls.map(([repo]) => repo).sort()).toEqual(["/p/a", "/p/c"]);
-    fireEvent.click(within(dialog).getByRole("button", { name: "Push" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Push" }));
     await waitFor(() =>
       expect(vcsRemote.mock.calls.map(([repo, op]) => [repo, (op as { op: string }).op])).toEqual([
         ["/p/a", "pushSelected"],
