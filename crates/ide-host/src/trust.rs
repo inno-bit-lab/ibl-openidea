@@ -173,10 +173,16 @@ impl TrustStore {
             return Ok(false);
         }
         // Fork (trust): a container workspace too is trusted only with all its existing members
-        // (upstream skipped them), so revoking a member restricts the container's window.
+        // (upstream skipped them), so revoking a member restricts the container's window. A member
+        // inside the container's own folder is part of the tree the user trusted, unless it was
+        // restricted on its own; a member elsewhere needs its own trust.
         if let Some(workspace) = ide_workspace::workspace::Workspace::load(root)? {
+            let container = dunce::canonicalize(root)?;
+            let restricted = self.decisions()?.restricted;
             for member in workspace.projects.iter().filter(|p| *p != root && p.exists()) {
-                if !self.trusted(member)? {
+                let inside =
+                    dunce::canonicalize(member).is_ok_and(|m| m.starts_with(&container) && !restricted.contains(&m));
+                if !inside && !self.trusted(member)? {
                     return Ok(false);
                 }
             }
@@ -879,6 +885,17 @@ mod races {
         host.set_project_trust(&b, true, false).await.unwrap();
         assert!(host.trust.window_trusted(&ws).unwrap());
         crate::ops::project::workspace_create(&host, base.join("new"), "New".into(), vec![a, b]).await.unwrap();
+
+        // Members inside the container's folder come with the container's trust, unless one was
+        // restricted on its own.
+        let (outer, inner) = (base.join("outer"), base.join("outer/inner"));
+        std::fs::create_dir_all(&inner).unwrap();
+        ide_workspace::workspace::Workspace::save(&outer, "Outer", vec![inner.clone()], true).unwrap();
+        assert!(!host.trust.window_trusted(&outer).unwrap(), "an untrusted container stays restricted");
+        host.set_project_trust(&outer, true, false).await.unwrap();
+        assert!(host.trust.window_trusted(&outer).unwrap(), "a member inside the trusted container is covered");
+        host.set_project_trust(&inner, false, false).await.unwrap();
+        assert!(!host.trust.window_trusted(&outer).unwrap(), "a member restricted on its own restricts the window");
         host.shutdown().await;
     }
 
