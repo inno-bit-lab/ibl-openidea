@@ -50,7 +50,8 @@ test("the Tag form aligns its fields and follows the chosen repository", async (
   await name.fill("v1.0");
   await expect(create).toBeEnabled();
   await dialog.getByRole("button", { name: "Repository", exact: true }).click();
-  await page.getByRole("option", { name: "service", exact: true }).click();
+  // Fork: the repository options carry the repository path as their detail.
+  await page.getByRole("option", { name: "service /dev/acme-api/service", exact: true }).click();
   await expect(dialog.getByText("release", { exact: true })).toBeVisible();
   await expect(dialog.getByText("main", { exact: true })).toHaveCount(0);
   await expect(name).toHaveAccessibleDescription(/already exists/);

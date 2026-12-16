@@ -57,7 +57,8 @@ test("the Git Merge form shows the command and selected options", async ({ workb
   await expect(branch).toHaveText("feature/api");
 
   await repo.click();
-  await page.getByRole("option", { name: "service", exact: true }).click();
+  // Fork: the repository options carry the repository path as their detail.
+  await page.getByRole("option", { name: "service /dev/acme-api/service", exact: true }).click();
   await expect(dialog).toHaveAccessibleName("Merge into release");
   await branch.click();
   await page.getByRole("option", { name: "feature/service", exact: true }).click();

@@ -78,7 +78,8 @@ test("Rebase shows its command and the two bases for --onto", async ({ workbench
 
   await pick(upstream, "main");
   await expect(submit).toBeEnabled();
-  await pick(repo, "service");
+  // Fork: the repository options carry the repository path as their detail.
+  await pick(repo, "service /dev/acme-api/service");
   await expect(dialog).toHaveAccessibleName("Rebase feature/service");
   await expect(upstream).toHaveText("Select branch");
   await expect(submit).toBeDisabled();
