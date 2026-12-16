@@ -481,7 +481,8 @@ test("creates, validates cron, runs, inspects provenance, exports/imports .autom
   });
   const header = page.locator('[data-toolwindow="agents"] header');
   await expect(header.getByRole("button", { name: "Agent Automations", exact: true })).toHaveCount(0);
-  await expect(header.getByRole("button", { name: "Agent Settings", exact: true })).toBeVisible();
+  // Fork: the header gear is Manage Agents (catalog, presets, arguments), not upstream's Agent Settings.
+  await expect(header.getByRole("button", { name: "Manage Agents…", exact: true })).toBeVisible();
   await header.getByRole("button", { name: "Options", exact: true }).click();
   await page.getByRole("menuitem", { name: "Automations…", exact: true }).click();
 
@@ -682,7 +683,10 @@ test("running composer keeps Stop dedicated alongside Queue and keeps the Agents
     }));
     store.openTask(task.id);
   });
-  await expect(page.getByRole("button", { name: "Agent Settings", exact: true })).toBeVisible();
+  // Fork: the header gear is Manage Agents, not upstream's Agent Settings.
+  await expect(
+    page.locator('[data-toolwindow="agents"] header').getByRole("button", { name: "Manage Agents…", exact: true }),
+  ).toBeVisible();
   await expect(page.getByRole("button", { name: "Agent Automations", exact: true })).toHaveCount(0);
   const stop = page.getByRole("button", { name: "Stop", exact: true });
   await expect(stop).toBeEnabled();

@@ -61,7 +61,8 @@ test("Unstash aligns its controls and restores the selected repository's stash",
 
   await branch.fill("api-copy");
   await dialog.getByRole("button", { name: "Repository", exact: true }).click();
-  await page.getByRole("option", { name: "service", exact: true }).click();
+  // Fork: the repository options carry the repository path as their detail.
+  await page.getByRole("option", { name: "service /dev/acme-api/service", exact: true }).click();
   await expect(dialog.getByText("release", { exact: true })).toBeVisible();
   await expect(branch).toHaveValue("");
   await expect(stashes.getByRole("radio", { name: /Update API totals/ })).toHaveCount(0);

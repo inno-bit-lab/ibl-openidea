@@ -58,6 +58,9 @@ test("Worktrees places actions beside the tree and shows the folder, branch, and
   }
   await expect(name).toHaveCSS("font-size", await branch.evaluate((el) => getComputedStyle(el).fontSize));
   await expect(row.getByRole("img", { name: "locked", exact: true })).toBeVisible();
+  // Fork: the Repository picker shows the selected repository's worktrees; All lists every repository.
+  await panel.getByRole("button", { name: "Repository", exact: true }).click();
+  await page.getByRole("option", { name: "All", exact: true }).click();
   const submodule = tree.getByRole("treeitem", { name: /service-snapshot.*a1234567/ });
   await expect(submodule.getByText("Submodule", { exact: true })).toBeVisible();
   await expect(row.getByText("Submodule", { exact: true })).toHaveCount(0);
