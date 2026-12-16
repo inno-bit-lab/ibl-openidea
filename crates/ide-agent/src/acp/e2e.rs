@@ -105,8 +105,11 @@ fn manager(dir: &Path, agent: Arc<FakeV2Agent>) -> AgentManager {
             store_dir: dir.join("store"),
             worktrees_dir: dir.join("worktrees"),
             models_file: dir.join("models.json"),
+            cli_dir: dir.join("agent-cli"),
             custom_agents_dir: None,
             home_dir: None,
+            env_secrets: None,
+            catalogs: Arc::default(),
         },
         tokio::runtime::Handle::current(),
         connector,
@@ -154,6 +157,7 @@ async fn a_task_runs_on_a_v2_agent_and_resumes_its_session() {
             config: vec![AgentConfigChoice { id: "model".into(), value: "haiku".into() }],
             isolation: Isolation::Local,
             base: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -201,7 +205,11 @@ async fn a_task_runs_on_a_v2_agent_and_resumes_its_session() {
     let agent2 = Arc::new(FakeV2Agent::default());
     let mgr2 = manager(tmp.path(), agent2.clone());
     mgr2.prompt(&task.id, text("again"), false).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The task is Ready until the resumed turn starts: wait for the turn's entries first.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while mgr2.entries(&task.id, None).unwrap().len() < 8 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     wait_for(&mgr2, &task.id, AgentStatus::Ready).await;
     let entries = mgr2.entries(&task.id, None).unwrap();
     assert_eq!(summary(&entries[6..]), ["user: again", "agent: second turn"]);
@@ -213,4 +221,56 @@ async fn a_task_runs_on_a_v2_agent_and_resumes_its_session() {
     let resume = agent2.calls.lock().iter().find(|(m, _)| m == "session/resume").unwrap().1.clone();
     assert_eq!(resume["sessionId"], SESSION);
     assert!(resume.get("replayFrom").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_autonomous_v2_turn_is_running_and_stoppable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeV2Agent::default());
+    let mgr = manager(tmp.path(), agent.clone());
+    let task = mgr
+        .create(NewAgentTask { prompt: text("again"), provider: "claude-acp".into(), ..Default::default() })
+        .await
+        .unwrap();
+    wait_for(&mgr, &task.id, AgentStatus::Ready).await;
+    agent.update(json!({"sessionUpdate": "state_update", "state": "running"}));
+    wait_for(&mgr, &task.id, AgentStatus::Running).await;
+    // An unrelated session going idle must not end the main turn.
+    agent
+        .peer
+        .get()
+        .unwrap()
+        .notify(
+            "session/update",
+            json!({
+                "sessionId": "child", "update": {"sessionUpdate": "state_update", "state": "idle"}
+            }),
+        )
+        .unwrap();
+    agent.update(json!({"sessionUpdate": "agent_message_chunk", "messageId": "wake",
+        "content": {"type": "text", "text": "awake"}}));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !mgr
+            .entries(&task.id, None)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, AgentEntry::Agent { text } if text.contains("awake")))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(mgr.task(&task.id).unwrap().state.lock().task.status, AgentStatus::Running);
+    mgr.cancel(&task.id, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !agent.calls.lock().iter().any(|(m, p)| m == "session/cancel" && p["sessionId"] == SESSION) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    agent.update(json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled"}));
+    wait_for(&mgr, &task.id, AgentStatus::Ready).await;
+    mgr.shutdown();
 }

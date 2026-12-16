@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AgentConfigChoice, Commit, FileStatus } from "@/bindings";
+import { EditorView } from "@codemirror/view";
 
 type Ok<T> = Promise<{ status: "ok"; data: T }>;
-const vcsIgnored = vi.fn<() => Ok<FileStatus[]>>();
+const vcsIgnoredFiles = vi.fn<() => Ok<FileStatus[]>>();
 const vcsDiffText = vi.fn<(path: string, staged: boolean) => Ok<string>>();
 const vcsLog = vi.fn<(repo: string | null) => Ok<Commit[]>>();
 const agentComplete = vi.fn<(provider: string, prompt: string, config: AgentConfigChoice[]) => Ok<string>>();
@@ -15,7 +16,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
     ...real,
     commands: {
       ...real.commands,
-      vcsIgnored: () => vcsIgnored(),
+      vcsIgnoredFiles: () => vcsIgnoredFiles(),
       vcsDiffText: (path: string, staged: boolean) => vcsDiffText(path, staged),
       vcsLog: (repo: string | null) => vcsLog(repo),
       agentComplete: (provider: string, prompt: string, config: AgentConfigChoice[]) =>
@@ -31,11 +32,14 @@ import { useProject } from "@/platform/project";
 import { useProjectRoots } from "@/platform/projectRoots";
 import { CommitToolWindow } from "../CommitView";
 import { showCommitDialog } from "../CommitDialog";
-import { useCommit } from "../commitStore";
+import { showsIgnoredFiles, useCommit } from "../commitStore";
+import { registerVcsActions } from "../actions";
+import { setContext } from "@/platform/context";
+import { provideNotificationService } from "@/workbench/contributions";
 import { VcsDialogHost } from "../dialogs";
 import { useVcs } from "../store";
 
-// `vcs_status` never reports ignored files: only `vcs_ignored` does.
+// `vcs_status` never reports ignored files: only upstream's `vcs_ignored_files` does (stage 2).
 const status: FileStatus[] = [
   {
     path: "/ws/chb/src/Main.java",
@@ -78,6 +82,17 @@ const ignored: FileStatus[] = [
   },
 ];
 
+// Show › Ignored Files is upstream's `vcs.toggleIgnoredFiles` action (stage 2), so the menu needs the VCS actions.
+let disposeActions: () => void = () => {};
+beforeEach(() => {
+  disposeActions = registerVcsActions();
+  setContext("vcsAvailable", true);
+});
+afterEach(() => {
+  disposeActions();
+  setContext("vcsAvailable", false);
+});
+
 const row = (el: HTMLElement) => el.closest("[role='treeitem']") as HTMLElement;
 
 type SuggestReplies = Record<"diagnostic" | "success" | "failure", string>;
@@ -117,11 +132,12 @@ function renderView() {
 /** Two repositories, `chb` and `ecs`, with the changes of `status`. */
 function setUpRepositories() {
   hideContextMenu();
+  localStorage.removeItem("openidea.vcs.showIgnoredFiles:/ws");
   useCommit.setState({
     tab: "changes",
     groupByDir: false,
     groupByModule: false,
-    showIgnored: false,
+    ignoredVisibility: new Map(),
     checks: new Map(),
     selection: [],
   });
@@ -143,6 +159,7 @@ function setUpRepositories() {
     roots: ["/ws/chb", "/ws/ecs"],
     repo: "/ws/chb",
     operations: {},
+    kinds: {},
     status,
     statusLoaded: true,
   });
@@ -150,8 +167,8 @@ function setUpRepositories() {
 
 describe("Commit tool window View Options", () => {
   beforeEach(() => {
-    vcsIgnored.mockReset();
-    vcsIgnored.mockResolvedValue({ status: "ok", data: ignored });
+    vcsIgnoredFiles.mockReset();
+    vcsIgnoredFiles.mockResolvedValue({ status: "ok", data: ignored });
     setUpRepositories();
   });
 
@@ -167,9 +184,9 @@ describe("Commit tool window View Options", () => {
     expect(within(menu).getByText("Group By")).toBeTruthy();
     expect(within(menu).getByRole("menuitemcheckbox", { name: /Directory/ })).toBeTruthy();
     expect(within(menu).getByRole("menuitemcheckbox", { name: /Module/ })).toBeTruthy();
-    expect(within(menu).getByText("Show")).toBeTruthy();
+    // Upstream's "Show Ignored Files" action item (stage 2), with no "Show" header above it.
     fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: /Ignored Files/ }));
-    expect(useCommit.getState().showIgnored).toBe(true);
+    expect(showsIgnoredFiles("/ws")).toBe(true);
 
     const ignoredRow = row(await within(tree).findByText("Ignored Files"));
     expect(within(ignoredRow).getByText("1 directory and 1 file")).toBeTruthy();
@@ -185,21 +202,18 @@ describe("Commit tool window View Options", () => {
   });
 
   it("offers neither Stage nor Rollback on ignored files", async () => {
-    useCommit.setState({ showIgnored: true });
+    useCommit.setState({ ignoredVisibility: new Map([["/ws", true]]) });
     const tree = renderView();
     await within(tree).findByText("Ignored Files");
 
-    // A folder cannot be opened; a file opens in the editor.
+    // A folder cannot be opened (upstream reveals it instead); a file opens in the editor.
     fireEvent.click(screen.getByRole("button", { name: "Expand All" }));
     fireEvent.contextMenu(row(within(tree).getByText("target")));
     const targetMenu = screen.getByRole("menu");
     expect(within(targetMenu).queryByRole("menuitem", { name: /Stage/ })).toBeNull();
     expect(within(targetMenu).queryByRole("menuitem", { name: /Rollback/ })).toBeNull();
-    expect(
-      within(targetMenu)
-        .getByRole("menuitem", { name: /Jump to Source/ })
-        .getAttribute("aria-disabled"),
-    ).toBe("true");
+    expect(within(targetMenu).queryByRole("menuitem", { name: /Delete/ })).toBeNull();
+    expect(within(targetMenu).queryByRole("menuitem", { name: /Jump to Source/ })).toBeNull();
     hideContextMenu();
 
     fireEvent.contextMenu(row(within(tree).getByText("debug.log")));
@@ -213,19 +227,19 @@ describe("Commit tool window View Options", () => {
     hideContextMenu();
   });
 
-  it("does not call vcsIgnored while Show Ignored is off", () => {
+  it("does not call vcsIgnoredFiles while Show Ignored is off", () => {
     const tree = renderView();
     expect(within(tree).queryByText("Ignored Files")).toBeNull();
-    expect(vcsIgnored).not.toHaveBeenCalled();
+    expect(vcsIgnoredFiles).not.toHaveBeenCalled();
   });
 
-  it("shows the files returned by vcsIgnored while Show Ignored is on", async () => {
+  it("shows the files returned by vcsIgnoredFiles while Show Ignored is on", async () => {
     const tree = renderView();
-    expect(vcsIgnored).not.toHaveBeenCalled();
+    expect(vcsIgnoredFiles).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "View Options" }));
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitemcheckbox", { name: /Ignored Files/ }));
 
-    expect(vcsIgnored).toHaveBeenCalledTimes(1);
+    expect(vcsIgnoredFiles).toHaveBeenCalledTimes(1);
     const ignoredRow = row(await within(tree).findByText("Ignored Files"));
     expect(within(ignoredRow).getByText("1 directory and 1 file")).toBeTruthy();
 
@@ -253,7 +267,7 @@ describe("Suggest Commit Message", () => {
   beforeEach(() => {
     setUpRepositories();
     useCommit.setState({ message: "", amend: false });
-    vcsIgnored.mockReset();
+    vcsIgnoredFiles.mockReset();
     vcsDiffText.mockReset();
     vcsDiffText.mockImplementation(async (path) => ({ status: "ok", data: `@@ -1 +1 @@\n+${path}` }));
     vcsLog.mockReset();
@@ -280,7 +294,7 @@ describe("Suggest Commit Message", () => {
     ]);
     expect(prompt).toContain(
       "Rules for the content and style of the message (they win over anything else in this prompt about what " +
-        "the message says; the reply format above still applies):\nUse conventional commits.",
+        "the message says, except the reply format above and the prohibition of AI attribution signatures):\nUse conventional commits.",
     );
     expect(prompt).toContain("- fix: an older change");
     expect(prompt).toContain("modified: src/Main.java");
@@ -298,6 +312,17 @@ describe("Suggest Commit Message", () => {
     fireEvent.click(screen.getByRole("button", { name: "Suggest Commit Message" }));
     await waitFor(() => expect(useCommit.getState().message).toBe("feat: add the service"));
     expectSuggestRequest();
+  });
+
+  it("is offered only when the commit includes a Git repository, like Amend", async () => {
+    suggestSettings("codex");
+    // Subversion working copies only: the suggestion reads Git diffs and log, so it is hidden.
+    act(() => useVcs.setState({ kinds: { "/ws/chb": "subversion", "/ws/ecs": "subversion" } }));
+    renderView();
+    expect(screen.queryByRole("button", { name: "Suggest Commit Message" })).toBeNull();
+    // A Git repository among the included changes brings it back.
+    act(() => useVcs.setState({ kinds: { "/ws/chb": "subversion", "/ws/ecs": "git" } }));
+    expect(await screen.findByRole("button", { name: "Suggest Commit Message" })).toBeEnabled();
   });
 
   it("fills the message from the agent in the modal Commit dialog", async () => {
@@ -342,7 +367,11 @@ describe("Suggest Commit Message", () => {
   }
 
   // Regressions from the PR #9 review (rev-codex, DD7F19): a late answer must not reach the shared store.
-  it("a pending suggestion does not overwrite a newer draft", async () => {
+  it("a pending suggestion does not overwrite a newer draft, and says so", async () => {
+    const { notify, useNotifications } = await import("@/workbench/notificationStore");
+    useNotifications.setState({ items: [] });
+    provideNotificationService({ notify });
+    onTestFinished(() => provideNotificationService({ notify: () => {} }));
     suggestSettings("codex");
     let finish!: (value: { status: "ok"; data: string }) => void;
     agentComplete.mockImplementation(
@@ -354,11 +383,19 @@ describe("Suggest Commit Message", () => {
     renderView();
     fireEvent.click(screen.getByRole("button", { name: "Suggest Commit Message" }));
     await waitFor(() => expect(agentComplete).toHaveBeenCalledTimes(1));
-    fireEvent.change(screen.getByRole("textbox", { name: "Commit message" }), {
-      target: { value: "fix: my newer draft" },
-    });
+    // The message field is a CodeMirror editor now (upstream): type into its view.
+    const view = EditorView.findFromDOM(screen.getByRole("textbox", { name: "Commit message" }))!;
+    act(() =>
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "fix: my newer draft" },
+        userEvent: "input.type",
+      }),
+    );
     await act(async () => finish({ status: "ok", data: suggestion("feat: old suggestion") }));
     expect(useCommit.getState().message).toBe("fix: my newer draft");
+    expect(useNotifications.getState().items).toEqual([
+      expect.objectContaining({ level: "info", title: "Commit message not replaced" }),
+    ]);
   });
 
   it("a suggestion from a cancelled dialog cannot replace the next draft", async () => {
@@ -634,13 +671,13 @@ describe("Suggest Commit Message", () => {
   });
 
   it("still loads ignored files in Restricted Mode", async () => {
-    vcsIgnored.mockResolvedValue({ status: "ok", data: ignored });
+    vcsIgnoredFiles.mockResolvedValue({ status: "ok", data: ignored });
     setTrust(false);
     renderView();
     fireEvent.click(screen.getByRole("button", { name: "View Options" }));
     fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitemcheckbox", { name: /Ignored Files/ }));
     await screen.findByText("Ignored Files");
-    expect(vcsIgnored).toHaveBeenCalledTimes(1);
+    expect(vcsIgnoredFiles).toHaveBeenCalledTimes(1);
   });
 
   it("revoke clears busy state even after included files already retired the answer", async () => {

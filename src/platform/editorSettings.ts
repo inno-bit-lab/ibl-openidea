@@ -4,6 +4,7 @@
  * value is coerced to the type of its default, so a malformed TOML entry
  * falls back to the default instead of reaching the editor.
  */
+import { BUNDLED_MONO_FAMILY, monoFontFamily } from "./fonts";
 import { useProject } from "./project";
 
 export interface TextAttributesOverride {
@@ -11,8 +12,10 @@ export interface TextAttributesOverride {
   background?: string;
   bold?: boolean;
   italic?: boolean;
-  effect?: "underline" | "wave" | "strikeout" | "none";
+  effect?: "underline" | "boldUnderline" | "boldDotted" | "wave" | "strikeout" | "none";
   effectColor?: string;
+  /** IDEA's ERROR_STRIPE_COLOR: the diff overview-lane marker of a change type. */
+  errorStripeColor?: string;
 }
 
 export interface CustomColorScheme {
@@ -23,7 +26,14 @@ export interface CustomColorScheme {
 
 export type CustomColorSchemes = Record<string, CustomColorScheme>;
 
+/** Python docstring markup formats (PyCharm's Python Integrated Tools › Docstring format). */
+export const DOCSTRING_FORMATS = ["plain", "rest", "epytext", "google", "numpy"] as const;
+export type DocstringFormat = (typeof DOCSTRING_FORMATS)[number];
+
 export interface LanguageCodeStyle {
+  /** Java formatter; relative XML paths start at the project root. */
+  formatter?: "default" | "intellij" | "custom";
+  formatterPath?: string;
   useTab?: boolean;
   tabSize?: number;
   indent?: number;
@@ -31,6 +41,48 @@ export interface LanguageCodeStyle {
   /** Code Generation › Comment Code (unset: the language's default, see `lineCommentDefaults`). */
   lineCommentAtFirstColumn?: boolean;
   lineCommentAddSpace?: boolean;
+  /** PHP: align `=>` in multi-line arrays after formatting (PhpStorm's option; off by default). */
+  alignKeyValuePairs?: boolean;
+  /** PHP: align `=` of consecutive assignment statements after formatting. */
+  alignConsecutiveAssignments?: boolean;
+  /** SQL › Case: Reformat Code's case for keywords and unquoted identifiers. */
+  keywordCase?: SqlWordCase;
+  identifierCase?: SqlWordCase;
+  /** Java: organize imports switches to a wildcard import once this many classes of one package are used (jdtls passthrough). */
+  classCountToUseImportWithStar?: number;
+  /** Java: organize imports switches to a wildcard static import once this many names are used (jdtls passthrough). */
+  namesCountToUseStaticImportWithStar?: number;
+  /** JavaScript / TypeScript › Punctuation (unset: tsserver's default, `ignore` / `auto`). */
+  semicolons?: "ignore" | "insert" | "remove";
+  quotes?: "auto" | "single" | "double";
+  /** JavaScript / TypeScript › Spaces, by tsserver format option (`insertSpaceAfterCommaDelimiter`). */
+  spaces?: Record<string, boolean>;
+  /** JavaScript / TypeScript › Imports (unset: tsserver's default, `shortest` / `auto`). */
+  importModuleSpecifier?: "shortest" | "relative" | "non-relative" | "project-relative";
+  importModuleSpecifierEnding?: "auto" | "minimal" | "index" | "js";
+  /** Do not auto-import from these globs / specifiers matching these regular expressions. */
+  autoImportFileExcludePatterns?: string[];
+  autoImportSpecifierExcludeRegexes?: string[];
+}
+
+/** IDEA's SQL word case: To upper / To lower / Do not change. */
+export type SqlWordCase = "upper" | "lower" | "keep";
+
+export interface SqlCaseStyle {
+  keywords: SqlWordCase;
+  identifiers: SqlWordCase;
+}
+
+/** SQL › Case of Code Style; unset, keywords become upper case and identifiers stay as written (IDEA's defaults). */
+export function sqlCaseStyle(prefs: EditorExtras): SqlCaseStyle {
+  return sqlCaseOf(prefs.codeStyle.languages.sql);
+}
+
+/** The SQL › Case of the SQL code style `own`, defaults filled in. */
+export function sqlCaseOf(own: LanguageCodeStyle | undefined): SqlCaseStyle {
+  const pick = (v: unknown, def: SqlWordCase): SqlWordCase =>
+    v === "upper" || v === "lower" || v === "keep" ? v : def;
+  return { keywords: pick(own?.keywordCase, "upper"), identifiers: pick(own?.identifierCase, "keep") };
 }
 
 /**
@@ -62,20 +114,34 @@ export function lineCommentStyleFor(
   };
 }
 
+export const MAX_CODE_INSIGHT_FILE_SIZE_MB = 50;
+
 export const EDITOR_EXTRA_DEFAULTS = {
+  maxCodeInsightFileSizeMb: 5,
   customSchemes: {} as CustomColorSchemes,
   colorOverrides: {} as Record<string, Record<string, TextAttributesOverride>>,
   /** Color Scheme › Language Defaults › Semantic highlighting (rainbow locals / parameters). */
   semanticHighlighting: false,
+  /** Color Scheme › Language Defaults › Dim inactive preprocessor code (clangd's #if branches). */
+  dimInactiveCode: true,
+  /** Docstring markup format the Python editor highlights (`plain` disables tag parsing). */
+  docstringFormat: "rest" as DocstringFormat,
   /** Color Scheme › Language Defaults › Rainbow brackets. */
   rainbowBrackets: false,
+  /** The bracket kinds rainbow brackets colour; angle: generics and markup tags. */
+  rainbowBracketKinds: { round: true, square: true, curly: true, angle: false },
+  /** Colours the rainbow bracket depth cycles through (2–5). */
+  rainbowBracketColors: 3,
   ligatures: false,
+  /** Editor › Font / Tools › Terminal › Font: the font pickers list only monospaced fonts. */
+  onlyMonospacedFonts: true,
   fallbackFont: "",
   /** Typography Settings › Main / Bold font weight (CSS weights, IDEA's Regular / Bold). */
   fontWeight: 400,
   boldFontWeight: 700,
   general: {
     wheelZoom: false,
+    wheelZoomScope: "active" as "active" | "all",
     markdownImageFolder: "assets",
     markdownImageNamePattern: "image-{timestamp}",
     dragAndDrop: true,
@@ -87,6 +153,9 @@ export const EDITOR_EXTRA_DEFAULTS = {
     keepTrailingOnCaretLine: true,
     removeTrailingBlankLines: false,
     richTextCopy: true,
+    /** Gutter › Highlight modified lines in the gutter / in error stripe on the scrollbar. */
+    highlightModifiedLines: true,
+    highlightModifiedLinesInScrollbar: true,
   },
   appearance: {
     caretBlinking: true,
@@ -96,13 +165,18 @@ export const EDITOR_EXTRA_DEFAULTS = {
     smoothCaretMovement: false,
     caretMovementStyle: "snappy",
     lineNumbers: true,
+    lineNumberMode: "absolute",
     methodSeparators: false,
     whitespaceLeading: true,
     whitespaceInner: true,
     whitespaceTrailing: true,
     indentGuides: true,
+    rainbowIndentGuides: false,
+    /** Rainbow indent guides › Fill indent levels: draw each guide as a faint filled step. */
+    rainbowIndentGuidesFill: false,
     hardWrapGuides: true,
     intentionBulb: true,
+    renderDocComments: false,
     distractionFreeWidth: 80,
   },
   breadcrumbs: { show: true, placement: "bottom", disabledLanguages: [] as string[] },
@@ -119,8 +193,16 @@ export const EDITOR_EXTRA_DEFAULTS = {
     parameterInfo: true,
     parameterInfoDelay: 1000,
   },
-  autoImport: { addUnambiguous: false, optimizeOnTheFly: false },
-  folding: { showOutline: true, fileHeader: true, imports: true, docComments: false },
+  autoImport: { addUnambiguous: false, optimizeOnTheFly: false, importsOnPaste: "ask" as "ask" | "always" | "never" },
+  folding: {
+    showOutline: true,
+    showBottomArrows: true,
+    outlineVisibility: "hover" as "hover" | "always",
+    fileHeader: true,
+    imports: true,
+    docComments: false,
+    goShortBlocks: true,
+  },
   tabs: {
     placement: "top",
     multipleRows: false,
@@ -147,9 +229,21 @@ export const EDITOR_EXTRA_DEFAULTS = {
     pairQuotes: true,
     surroundSelection: true,
     tabOutOfPair: true,
+    semicolonAtStatementEnd: true,
+    simultaneousTagEditing: true,
     reformatOnPaste: "indentEachLine",
+    /** Advanced Settings: Copy/Cut with no selection copies the caret lines. */
+    copyLineWhenNoSelection: true,
+    /** Advanced Settings: Copy selects the lines it copied. */
+    selectCopiedLine: true,
+    /** Advanced Settings: linewise paste above the caret, at the caret, or trimmed at mid-line. */
+    linePasteMode: "above" as LinePasteMode,
+    escapeOnPaste: true,
     smartIndent: true,
+    insertDocStub: true,
     backspaceUnindent: "autoindent",
+    /** The styles Cycle Identifier Case goes through. */
+    cycleCase: { snake: true, screaming: true, kebab: true, camel: true, pascal: true },
   },
   codeEditing: {
     highlightUsages: true,
@@ -158,18 +252,29 @@ export const EDITOR_EXTRA_DEFAULTS = {
     quickDocOnHover: true,
     quickDocDelay: 500,
     nextErrorErrorsOnly: true,
+    showDiagnosticSourceOnHover: true,
     stickyLinesMax: 5,
+    stickyLinesDisabledLanguages: [] as string[],
   },
   inlay: {
     types: true,
+    jsTsTypes: true,
     parameters: true,
     other: true,
+    closingLabels: true,
     disabledLanguages: [] as string[],
+    codeVision: true,
     codeVisionUsages: true,
     codeVisionAuthor: true,
+    codeVisionInheritors: true,
+    codeVisionNoUsages: true,
+    codeVisionUsagesPosition: "top" as "top" | "right",
+    codeVisionAuthorPosition: "top" as "top" | "right",
   },
   inlineCompletion: { enabled: true, onlyOnPause: false, pauseMs: 500, disabledLanguages: [] as string[] },
   gutterIconsDisabled: [] as string[],
+  /** Opt-in gutter icon groups (off by default) that were turned on. */
+  gutterIconsEnabled: [] as string[],
   showGutterIcons: true,
   codeStyle: {
     lineSeparator: "system",
@@ -186,10 +291,38 @@ export const EDITOR_EXTRA_DEFAULTS = {
     formatterOnTag: "@formatter:on",
     formatterTagsRegexp: false,
   },
-  encodings: { global: "utf-8", project: "utf-8", properties: "iso-8859-1", nativeToAscii: false, utf8Bom: "never" },
+  encodings: {
+    global: "utf-8",
+    project: "utf-8",
+    properties: "iso-8859-1",
+    nativeToAscii: false,
+    utf8Bom: "never",
+    /** Project-relative path of a file or folder (`/` separators) to its encoding label. */
+    mappings: {} as Record<string, string>,
+  },
 };
 
 export type EditorExtras = typeof EDITOR_EXTRA_DEFAULTS;
+
+/** Gutter icon groups that stay off until turned on, as IDEA's Lambda option. */
+export const OPT_IN_GUTTER_ICON_GROUPS: readonly string[] = ["lambda"];
+
+/** Whether a group is on in Settings › Gutter Icons, the master switch aside: an opt-in group is off unless enabled. */
+export function gutterIconGroupOn(
+  prefs: Pick<EditorExtras, "gutterIconsDisabled"> & Partial<Pick<EditorExtras, "gutterIconsEnabled">>,
+  group: string,
+): boolean {
+  return OPT_IN_GUTTER_ICON_GROUPS.includes(group)
+    ? (prefs.gutterIconsEnabled ?? []).includes(group)
+    : !prefs.gutterIconsDisabled.includes(group);
+}
+
+/** JetBrains Advanced Settings: behavior when pasting text copied linewise. */
+export type LinePasteMode = "above" | "caret" | "trim";
+export type LineClipboardOptions = Pick<
+  EditorExtras["smartKeys"],
+  "copyLineWhenNoSelection" | "selectCopiedLine" | "linePasteMode"
+>;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
@@ -244,8 +377,44 @@ export function fontWeightVars(main: unknown, bold: unknown): Record<"--fw-code"
   };
 }
 
+/**
+ * Editor › Font's family (with its fallback), size and line height, which file text draws with
+ * wherever it is shown. An empty value leaves the theme's `--font-mono`, `--fs-code`, `--lh-code`.
+ */
+export function editorFontVars(
+  settings: unknown,
+): Record<"--openidea-editor-font" | "--openidea-editor-font-size" | "--openidea-editor-line-height", string> {
+  const editor = isObj(settings) && isObj(settings.editor) ? settings.editor : {};
+  const family = typeof editor.fontFamily === "string" ? editor.fontFamily : undefined;
+  const fallback = editorPrefs(settings).fallbackFont.trim();
+  const px = (v: unknown) => (typeof v === "number" && v > 0 ? `${v}px` : "");
+  return {
+    "--openidea-editor-font":
+      (family && family !== BUNDLED_MONO_FAMILY) || fallback
+        ? monoFontFamily(family, fallback, "var(--font-mono)")
+        : "",
+    "--openidea-editor-font-size": px(editor.fontSize),
+    "--openidea-editor-line-height": px(editor.lineHeight),
+  };
+}
+
 export function validateEditorExtras(raw: unknown): EditorExtras {
   const out = coerceLike(raw, EDITOR_EXTRA_DEFAULTS);
+  const limit = out.maxCodeInsightFileSizeMb;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CODE_INSIGHT_FILE_SIZE_MB) {
+    out.maxCodeInsightFileSizeMb = EDITOR_EXTRA_DEFAULTS.maxCodeInsightFileSizeMb;
+  }
+  if (!["active", "all"].includes(out.general.wheelZoomScope)) out.general.wheelZoomScope = "active";
+  if (!["ask", "always", "never"].includes(out.autoImport.importsOnPaste)) out.autoImport.importsOnPaste = "ask";
+  if (!["above", "caret", "trim"].includes(out.smartKeys.linePasteMode)) out.smartKeys.linePasteMode = "above";
+  if (!["hover", "always"].includes(out.folding.outlineVisibility)) out.folding.outlineVisibility = "hover";
+  if (!DOCSTRING_FORMATS.includes(out.docstringFormat)) out.docstringFormat = "rest";
+  for (const k of ["codeVisionUsagesPosition", "codeVisionAuthorPosition"] as const)
+    if (!["top", "right"].includes(out.inlay[k])) out.inlay[k] = "top";
+  out.encodings.mappings = Object.fromEntries(
+    Object.entries(out.encodings.mappings).filter(([, label]) => typeof label === "string"),
+  );
+  out.rainbowBracketColors = Math.min(5, Math.max(2, Math.round(out.rainbowBracketColors)));
   out.fontWeight = fontWeightOf(out.fontWeight, EDITOR_EXTRA_DEFAULTS.fontWeight);
   out.boldFontWeight = fontWeightOf(out.boldFontWeight, EDITOR_EXTRA_DEFAULTS.boldFontWeight);
   return out;
@@ -265,7 +434,7 @@ export function powerSaveExtras(p: EditorExtras): EditorExtras {
     ...p,
     completion: { ...p.completion, autoPopup: false, parameterInfo: false, showDocumentation: false },
     codeEditing: { ...p.codeEditing, quickDocOnHover: false, highlightUsages: false },
-    inlay: { ...p.inlay, codeVisionUsages: false },
+    inlay: { ...p.inlay, codeVisionUsages: false, codeVisionInheritors: false },
     inlineCompletion: { ...p.inlineCompletion, enabled: false },
   };
 }
@@ -298,5 +467,6 @@ export const ENCODING_CHOICES: ReadonlyArray<readonly [string, string]> = [
   ["euc-kr", "EUC-KR"],
   ["windows-1252", "windows-1252"],
   ["iso-8859-1", "ISO-8859-1"],
+  ["iso-8859-15", "ISO-8859-15"],
   ["koi8-r", "KOI8-R"],
 ];

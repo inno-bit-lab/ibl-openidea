@@ -1,8 +1,22 @@
 use super::*;
-use crate::{JvmPresentation, JvmTypeKind::*};
+use crate::{JvmPresentation, JvmTypeKind::*, jvm_type_header};
 
 fn presentation(language: &str, text: &str) -> JvmPresentation {
     service().jvm_presentation(&Snapshot::text(&lang(language), text), "Foo", &none()).unwrap()
+}
+
+#[test]
+fn superclass_names_come_from_the_selected_type_and_its_imports() {
+    for (language, source, expected) in [
+        ("java", "package a; class Other {} class Foo extends @Mark Base {}", "a.Base"),
+        ("java", "package a; import b.Base; class Foo extends Base {}", "b.Base"),
+        ("kotlin", "package a\nimport b.Base as Parent\nclass Foo : Parent()", "b.Base"),
+        ("kotlin", "class Foo : Runnable, a.b.Base()", "a.b.Base"),
+        ("kotlin", "class Foo : a.b.Base()", "a.b.Base"),
+    ] {
+        let (_, names) = service().jvm_declaration(&Snapshot::text(&lang(language), source), "Foo", &none()).unwrap();
+        assert_eq!(names.qualified_base().as_deref(), Some(expected), "{source}");
+    }
 }
 
 #[test]
@@ -15,12 +29,17 @@ fn jvm_declaration_kinds() {
         ("java", "record Foo(int x) {}", Record),
         ("java", "@interface Foo {}", Annotation),
         ("java", "class Foo extends java.lang.RuntimeException {}", Exception),
+        ("java", "class Foo extends vendor.UnknownException {}", Class),
+        ("java", "class Foo extends MissingError {}", Class),
+        ("java", "import java.io.IOException; class Foo extends IOException {}", Exception),
+        ("java", "class Foo extends Box<RuntimeException> {}", Class),
         ("kotlin", "class Foo", Class),
         ("kotlin", "abstract class Foo", AbstractClass),
         ("kotlin", "interface Foo", Interface),
         ("kotlin", "enum class Foo { A }", Enum),
         ("kotlin", "annotation class Foo", Annotation),
         ("kotlin", "class Foo : RuntimeException()", Exception),
+        ("kotlin", "abstract class Foo : RuntimeException()", AbstractClass),
         ("kotlin", "object Foo {}", Object),
         ("kotlin", "data class Foo(val x: Int)", Class),
     ] {
@@ -75,4 +94,73 @@ fn runnable_methods() {
         )
         .runnable
     );
+}
+
+#[test]
+fn a_cut_off_file_is_classified_by_its_type_header() {
+    for (source, header) in [
+        (
+            "package a.record;\n/* class { */\n@Ann({\"}\"}) // interface {\npublic class Foo implements IFoo {\n  void m() {",
+            "package a.record;\n/* class { */\n@Ann({\"}\"}) // interface {\npublic class Foo implements IFoo {",
+        ),
+        ("@interface Foo { String value() default \"{\";", "@interface Foo {"),
+        (
+            "class Foo(val a: Map<String, () -> Unit> = mapOf()) : Base() {\n  fun f() {",
+            "class Foo(val a: Map<String, () -> Unit> = mapOf()) : Base() {",
+        ),
+        (
+            "record Foo(int x) implements Comparable<Foo> {\n  static String S = \"\"\"\n {",
+            "record Foo(int x) implements Comparable<Foo> {",
+        ),
+    ] {
+        assert_eq!(jvm_type_header(source), Some(header), "{source}");
+    }
+    assert_eq!(jvm_type_header("package a;\nimport b.C;\n/* unterminated class {"), None);
+
+    let cut = "@Service\npublic abstract class Foo extends Base {\n  void m() {\n    /*\n     * doc";
+    assert_eq!(presentation("java", cut).kind, None, "the cut-off text itself doesn't parse");
+    let closed = format!("{}}}", jvm_type_header(cut).unwrap());
+    assert_eq!(presentation("java", &closed).kind, Some(AbstractClass));
+}
+
+#[test]
+fn deprecated_primary_types() {
+    for (language, source) in [
+        ("java", "@Deprecated public class Foo {}"),
+        ("java", "@java.lang.Deprecated(since = \"2\") interface Foo {}"),
+        ("java", "/**\n * Old.\n * @deprecated use Bar\n */\npublic class Foo {}"),
+        ("java", "/** @deprecated */ class Foo {}"),
+        ("kotlin", "@Deprecated(\"use Bar\") class Foo"),
+        ("kotlin", "@kotlin.Deprecated(\"x\", level = DeprecationLevel.ERROR) object Foo {}"),
+    ] {
+        assert!(presentation(language, source).deprecated, "{language}: {source}");
+    }
+    for (language, source) in [
+        ("java", "public class Foo {}"),
+        ("java", "/* @deprecated */ class Foo {}"),
+        ("java", "// @Deprecated\nclass Foo {}"),
+        ("java", "/** See {@link Old}; @deprecatedSince is not a tag. */ class Foo {}"),
+        ("java", "class Foo { @Deprecated void old() {} }"),
+        ("java", "@Deprecated class Other {} class Foo {}"),
+        ("kotlin", "class Foo { @Deprecated(\"x\") fun old() {} }"),
+        ("kotlin", "/** @deprecated */ class Foo"),
+    ] {
+        assert!(!presentation(language, source).deprecated, "{language}: {source}");
+    }
+}
+
+#[test]
+fn a_compact_source_file_is_a_runnable_class() {
+    for source in [
+        "// Run: java Foo.java\nenum Day { MONDAY }\n\nvoid main() {\n  IO.println(Day.MONDAY);\n}\n",
+        "sealed interface Shape permits Circle {}\nrecord Circle(double r) implements Shape {}\n\
+         double area(Shape s) { return 0; }\nvoid main() {}\n",
+        "import java.util.List;\n\nstatic void main(String[] args) {}\n",
+    ] {
+        let p = presentation("java", source);
+        assert_eq!((p.kind, p.runnable, p.spring_boot), (Some(Class), true, false), "{source}");
+    }
+    assert_eq!(presentation("java", "interface Other {}\nvoid helper() {}\n").kind, Some(Class));
+    assert!(!presentation("java", "interface Other {}\nvoid helper() {}\n").runnable);
+    assert!(!presentation("java", "int main() { return 0; }\n").runnable);
 }

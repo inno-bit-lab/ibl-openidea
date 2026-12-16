@@ -1,215 +1,320 @@
 /** Git menu dialogs: Pull…, Merge…, Rebase…, Manage Remotes… and Worktrees. */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
-import type { Branch, BranchInfo, MergeOptions, Remote, Worktree } from "@/bindings";
+import type { Branch, BranchInfo, MergeOptions, Remote } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
+import { useProject } from "@/platform/project";
+import { workflowSettings } from "@/platform/workflowSettings";
 import { notifications } from "@/workbench/contributions";
-import { Checkbox, Dialog, IconButton, Input, Select, T, type SelectOption } from "@/ui";
+import {
+  Button,
+  Dialog,
+  Icon,
+  IconButton,
+  Input,
+  Menu,
+  Select,
+  T,
+  listNavigate,
+  type SelectOption,
+  type SelectProps,
+  type MenuItem,
+} from "@/ui";
 import { sortLocal, sortRemote } from "./branches";
-import { conflictActions, openConflictsInstead, validateBranchName } from "./branchOps";
+import { branchRef, conflictActions, openConflictsInstead, openMergeConflicts } from "./branchOps";
 import { confirmDialog, openDialog } from "./dialogs";
-import { errorMessage, runOp, runRemote, saveAll } from "./ops";
-import { currentRepo, loadBranches, refreshNow, repoName, selectRepo, useVcs } from "./store";
+import { rebaseFeedback } from "./operations";
+import { errorMessage, notifyUpdated, runOp, runRemote, saveAll } from "./ops";
+import { splitTracked } from "./pushTarget";
+import { runRebaseWithEditor } from "./rebaseEditor";
+import { RepoPicker } from "./RepoPicker";
+import { currentRepo, loadBranches, refreshNow, repoName, rootOfKind, selectRepo, useVcs, vcsKindOf } from "./store";
 import styles from "./common.module.css";
+import remoteStyles from "./GitRemotes.module.css";
+import commandStyles from "./GitCommandDialog.module.css";
 import { tx } from "@/platform/i18n";
 
 // --- shared -----------------------------------------------------------------
 
-export type MergeFlag = "noFf" | "ffOnly" | "squash" | "noCommit";
-
-/** Flags git refuses together with `flag`. */
-const EXCLUSIVE: Record<MergeFlag, MergeFlag[]> = {
+type IntegrationFlag = "noFf" | "ffOnly" | "squash" | "noCommit";
+const EXCLUSIVE: Record<IntegrationFlag, IntegrationFlag[]> = {
   noFf: ["ffOnly", "squash"],
-  ffOnly: ["noFf", "squash", "noCommit"],
+  ffOnly: ["noFf", "squash"],
   squash: ["noFf", "ffOnly"],
-  noCommit: ["ffOnly"],
+  noCommit: [],
 };
 
-/** Merge flags that cannot be turned on next to the `on` ones (and with `--rebase`). */
-export function disabledMergeFlags(on: ReadonlySet<MergeFlag>, rebase = false): Set<MergeFlag> {
-  if (rebase) return new Set<MergeFlag>(["noFf", "ffOnly", "squash", "noCommit"]);
-  const out = new Set<MergeFlag>();
-  for (const f of on) for (const x of EXCLUSIVE[f]) out.add(x);
-  return out;
-}
-
-export function mergeOptionsOf(on: ReadonlySet<MergeFlag>, message: string | null = null): MergeOptions {
+function mergeOptionsOf(on: Pick<ReadonlySet<IntegrationFlag>, "has">): MergeOptions {
   return {
     noFf: on.has("noFf"),
     ffOnly: on.has("ffOnly"),
     squash: on.has("squash"),
     noCommit: on.has("noCommit"),
-    message: message?.trim() || null,
   };
 }
 
-const FLAG_LABELS: Array<[MergeFlag, string]> = [
+const FLAG_LABELS: Array<[IntegrationFlag, string]> = [
   ["noFf", "--no-ff"],
   ["ffOnly", "--ff-only"],
   ["squash", "--squash"],
   ["noCommit", "--no-commit"],
 ];
 
-function MergeFlags({
-  on,
-  setOn,
-  rebase = false,
-}: {
-  on: Set<MergeFlag>;
-  setOn: (next: Set<MergeFlag>) => void;
-  rebase?: boolean;
-}) {
-  const disabled = disabledMergeFlags(on, rebase);
-  return (
-    <div className={styles.optionGrid} role="group" aria-label={tx("Merge options")}>
-      {FLAG_LABELS.map(([flag, label]) => (
-        <Checkbox
-          key={flag}
-          label={label}
-          checked={on.has(flag)}
-          disabled={disabled.has(flag) && !on.has(flag)}
-          onChange={(v) => {
-            const next = new Set(on);
-            if (v) next.add(flag);
-            else next.delete(flag);
-            setOn(next);
-          }}
-        />
-      ))}
-    </div>
-  );
-}
-
-/** The repository a Git dialog acts on: `initial` when it is one of the project's, else the selected one. */
-export function useDialogRepo(initial?: string | null) {
-  const roots = useVcs((s) => s.roots);
-  const [repo, setRepo] = useState<string | null>(() =>
-    initial && useVcs.getState().roots.includes(initial) ? initial : currentRepo(),
-  );
-  return { repo, roots, setRepo };
-}
-
-/** A Git dialog's repository picker; nothing in a single-repository project. */
-export function RepoSelect({
-  roots,
-  value,
-  onChange,
-}: {
-  roots: readonly string[];
-  value: string | null;
-  onChange: (repo: string) => void;
-}) {
-  if (roots.length < 2) return null;
+function GitOptionMenu({ items }: { items: MenuItem[] }) {
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLButtonElement>(null);
   return (
     <>
-      <div className={styles.fieldLabel}>
-        <T>Repository:</T>
-      </div>
-      <Select
-        aria-label="Repository"
-        value={value ?? roots[0] ?? null}
-        options={roots.map((r) => ({ value: r, label: repoName(r), detail: r, icon: "folder" }))}
-        onChange={onChange}
+      <Button ref={anchor} variant="ghost" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <T>Modify options</T>
+        <Icon name="chevron-down" size={12} />
+      </Button>
+      <Menu
+        open={open}
+        onClose={() => setOpen(false)}
+        anchor={anchor}
+        placement="top-start"
+        aria-label="Modify options"
+        items={items}
       />
     </>
   );
 }
 
-/** `load(repo)` once per repository the dialog shows; `undefined` until it settles. */
-function useRepoValue<T>(repo: string | null, load: (repo: string | null) => Promise<T>): T | undefined {
-  const [value, setValue] = useState<{ repo: string | null; value: T }>();
+function GitOptionChips({ labels, name = tx("Options:") }: { labels: string[]; name?: string }) {
+  if (!labels.length) return null;
+  return (
+    <div className={styles.optionChips} role="group" aria-label={name}>
+      {labels.map((label) => (
+        <code key={label}>{label}</code>
+      ))}
+    </div>
+  );
+}
+
+type GitVersion = readonly [number, number];
+
+function gitVersionAtLeast(version: GitVersion | null, major: number, minor: number): boolean {
+  return !!version && (version[0] > major || (version[0] === major && version[1] >= minor));
+}
+
+function useGitVersion(): GitVersion | null {
+  const [gitVersion, setVersion] = useState<GitVersion | null>(null);
+  const executable = workflowSettings().vcs.git.executable;
   useEffect(() => {
-    let live = true;
-    void load(repo)
-      .then((v) => live && setValue({ repo, value: v }))
-      .catch(() => undefined);
+    let active = true;
+    void call(commands.vcsGitVersion(executable))
+      .then(({ version }) => {
+        const [, major, minor] = /^git version (\d+)\.(\d+)/.exec(version) ?? [];
+        if (active) setVersion(major && minor ? [Number(major), Number(minor)] : null);
+      })
+      .catch(() => {
+        if (active) setVersion(null);
+      });
     return () => {
-      live = false;
+      active = false;
     };
-  }, [repo]);
-  return value && value.repo === repo ? value.value : undefined;
+  }, [executable]);
+  return gitVersion;
+}
+
+function useGitSupportsNoVerify(): boolean {
+  return gitVersionAtLeast(useGitVersion(), 2, 24);
+}
+
+function restoreFlags<F extends string>(
+  saved: unknown,
+  options: ReadonlyArray<readonly [F, string]>,
+  exclusive: Record<F, readonly F[]>,
+): Set<F> {
+  const flags = new Set<F>();
+  if (Array.isArray(saved)) {
+    for (const [flag] of options) {
+      if (saved.includes(flag) && !exclusive[flag].some((other) => flags.has(other))) flags.add(flag);
+    }
+  }
+  return flags;
 }
 
 const NO_BRANCHES: Branch[] = [];
 
-function useBranches(repo: string | null): Branch[] {
-  return useRepoValue(repo, (r) => call(commands.vcsBranches(r))) ?? NO_BRANCHES;
-}
-
-/** `repo`'s current branch and upstream (the selected repository's at once, the others' once read). */
-function useBranchInfo(repo: string | null): BranchInfo | null {
-  const [selected] = useState(() => ({ repo: currentRepo(), info: useVcs.getState().branch }));
-  const read = useRepoValue(repo, (r) => call(commands.vcsBranchInfo(r)));
-  return read ?? (repo === selected.repo ? selected.info : null);
+export function useBranches(repo: string | null, enabled = true, refresh = 0): Branch[] {
+  const [loaded, setLoaded] = useState<{ repo: string | null; branches: Branch[] } | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    void call(commands.vcsBranches(repo))
+      .then((branches) => live && setLoaded({ repo, branches }))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [enabled, repo, refresh]);
+  return loaded?.repo === repo ? loaded.branches : NO_BRANCHES;
 }
 
 const branchOptions = (list: readonly Branch[]): SelectOption[] =>
-  list.filter((b) => !b.name.endsWith("/HEAD")).map((b) => ({ value: b.name, label: b.name, icon: "branch" }));
+  list
+    .filter((b) => !b.name.endsWith("/HEAD"))
+    .map((b) => ({ value: b.name, label: b.name, icon: "branch", verbatim: true }));
+
+/** Every branch choice in these dialogs: repositories hold hundreds of branches, so type to filter, Enter picks. */
+function BranchSelect(props: Omit<SelectProps, "searchable">) {
+  return <Select {...props} searchable />;
+}
 
 /** Remote branches of `remote` without the remote prefix (`origin/main` → `main`). */
-export function remoteBranchesOf(branches: readonly Branch[], remote: string): string[] {
+export function remoteBranchesOf(branches: readonly Branch[], remote: string, remotes = [remote]): string[] {
   const prefix = `${remote}/`;
-  return sortRemote(branches)
-    .filter((b) => b.name.startsWith(prefix) && b.name !== `${prefix}HEAD`)
-    .map((b) => b.name.slice(prefix.length));
+  return sortRemote(branches).flatMap(({ name }) => {
+    if (!name.startsWith(prefix)) return [];
+    const ref = splitTracked(name, remotes);
+    return ref.remote === remote && ref.branch !== "HEAD" ? [ref.branch] : [];
+  });
 }
 
 // --- Pull -------------------------------------------------------------------
 
+/** `repo`: the repository it starts on (the context's), else the selected one. */
 export function showPullDialog(repo?: string | null) {
   openDialog((close) => <PullDialog initialRepo={repo} onClose={close} />);
 }
 
+/** The repository's branch info: the store's for the selected repository, else read from git. */
+export function useBranchInfo(repo: string | null) {
+  // The store's branch is the selected repository's, whatever its system (a working copy's `trunk`).
+  const [initial] = useState(() => ({ repo: currentRepo(), info: useVcs.getState().branch }));
+  const [loaded, setLoaded] = useState<{ repo: string | null; info: BranchInfo | null } | null>(null);
+  useEffect(() => {
+    if (repo === initial.repo) return;
+    let live = true;
+    void call(commands.vcsBranchInfo(repo))
+      .then((info) => live && setLoaded({ repo, info }))
+      .catch(() => live && setLoaded({ repo, info: null }));
+    return () => {
+      live = false;
+    };
+  }, [repo, initial.repo]);
+  if (repo === initial.repo) return initial.info;
+  return loaded?.repo === repo ? loaded.info : null;
+}
+
+type PullFlag = IntegrationFlag | "rebase" | "noVerify";
+
+const PULL_FLAGS: Array<[PullFlag, string]> = [["rebase", "--rebase"], ...FLAG_LABELS, ["noVerify", "--no-verify"]];
+const PULL_EXCLUSIVE: Record<PullFlag, readonly PullFlag[]> = {
+  rebase: ["noFf", "ffOnly", "squash", "noCommit"],
+  noFf: [...EXCLUSIVE.noFf, "rebase"],
+  ffOnly: ["noFf", "squash", "rebase"],
+  squash: [...EXCLUSIVE.squash, "rebase"],
+  noCommit: ["rebase"],
+  noVerify: [],
+};
+
+function savedPullFlags(key: string): Set<PullFlag> {
+  try {
+    return restoreFlags(JSON.parse(localStorage.getItem(key) ?? "null"), PULL_FLAGS, PULL_EXCLUSIVE);
+  } catch {
+    return new Set();
+  }
+}
+
 function PullDialog({ initialRepo, onClose }: { initialRepo?: string | null; onClose: () => void }) {
-  const { repo, roots, setRepo } = useDialogRepo(initialRepo);
-  const info = useBranchInfo(repo);
-  const branches = useBranches(repo);
-  const [remotes, setRemotes] = useState<Remote[] | null>(null);
-  const [remote, setRemote] = useState<string | null>(null);
+  const [repo, setRepo] = useState(() => (initialRepo === undefined ? rootOfKind(currentRepo()) : initialRepo));
+  const [source, setSource] = useState<{ repo: string | null; info: BranchInfo | null; remotes: Remote[] } | null>(
+    null,
+  );
+  const [selectedRemote, setRemote] = useState<string | null>(null);
   const [chosenBranch, setBranch] = useState<string | null>(null);
-  const [rebase, setRebase] = useState(false);
-  const [flags, setFlags] = useState<Set<MergeFlag>>(() => new Set());
+  const [refresh, setRefresh] = useState(0);
+  const remoteBusy = useVcs((s) => s.remoteBusy);
+  const branches = useBranches(repo, true, refresh);
+  const [optionsKey] = useState(() => `openidea.vcs.pullOptions:${useVcs.getState().root ?? ""}`);
+  const [flags, setFlags] = useState(() => savedPullFlags(optionsKey));
+  const supportsNoVerify = useGitSupportsNoVerify();
+
+  const chooseRepo = (root: string) => {
+    if (root === repo) return;
+    setRepo(root);
+    setRemote(null);
+    setBranch(null);
+  };
 
   useEffect(() => {
     let alive = true;
-    call(commands.vcsRemotes(repo))
-      .then((list) => {
-        if (!alive) return;
-        setRemotes(list);
-        const upstreamRemote = info?.upstream?.split("/")[0];
-        setRemote(list.find((r) => r.name === upstreamRemote)?.name ?? list[0]?.name ?? null);
-      })
-      .catch(() => alive && setRemotes([]));
+    void Promise.all([
+      call(commands.vcsBranchInfo(repo)).catch(() => null),
+      call(commands.vcsRemotes(repo)).catch(() => []),
+    ]).then(([info, remotes]) => {
+      if (alive) setSource({ repo, info, remotes });
+    });
     return () => {
       alive = false;
     };
-  }, [repo, info?.upstream]);
+  }, [repo]);
 
-  const remoteBranches = useMemo(() => (remote ? remoteBranchesOf(branches, remote) : []), [branches, remote]);
-  // Default: the upstream's branch, else the same name as the current branch.
-  const upstream = remote && info?.upstream?.startsWith(`${remote}/`) ? info.upstream.slice(remote.length + 1) : null;
-  const preferred = upstream ?? info?.head ?? null;
+  const current = source?.repo === repo ? source : null;
+  const info = current?.info;
+  const remotes = current?.remotes;
+  const remoteNames = useMemo(() => remotes?.map((r) => r.name) ?? [], [remotes]);
+  const upstream = info?.upstreamTracking ?? (info?.upstream ? splitTracked(info.upstream, remoteNames) : null);
+  const remote =
+    [selectedRemote, upstream?.remote, "origin"].find((name) => name && remoteNames.includes(name)) ??
+    remoteNames[0] ??
+    null;
+  const availableBranches = useMemo(
+    () => (remote ? remoteBranchesOf(branches, remote, remoteNames) : []),
+    [branches, remote, remoteNames],
+  );
+  const remoteBranches =
+    upstream &&
+    remote === upstream.remote &&
+    !availableBranches.includes(upstream.branch) &&
+    branches.some((b) => b.remote && b.name === info?.upstream)
+      ? [upstream.branch, ...availableBranches]
+      : availableBranches;
   const branch =
-    chosenBranch && remoteBranches.includes(chosenBranch)
-      ? chosenBranch
-      : preferred && remoteBranches.includes(preferred)
-        ? preferred
-        : (remoteBranches[0] ?? null);
+    [chosenBranch, upstream?.branch, info?.head].find((name) => name && remoteBranches.includes(name)) ?? null;
+  const availableFlags = PULL_FLAGS.filter(([flag]) => flag !== "noVerify" || supportsNoVerify);
+  const selectedFlags = availableFlags.filter(([flag]) => flags.has(flag)).map(([, label]) => label);
+  const options: MenuItem[] = availableFlags.map(([flag, label]) => ({
+    label,
+    verbatim: true,
+    checked: flags.has(flag),
+    disabled: !flags.has(flag) && PULL_EXCLUSIVE[flag].some((other) => flags.has(other)),
+    run: () => {
+      const next = new Set(flags);
+      if (next.has(flag)) next.delete(flag);
+      else next.add(flag);
+      setFlags(next);
+    },
+  }));
+
+  const fetchBranches = async () => {
+    if (remote && !remoteBusy && (await executeAction("vcs.fetch", { repo, remote }))) {
+      setRefresh((value) => value + 1);
+    }
+  };
 
   const run = async () => {
-    if (!remote) return;
+    if (!remote || !branch || remoteBusy) return;
+    try {
+      localStorage.setItem(optionsKey, JSON.stringify([...flags]));
+    } catch {
+      // Workspace preferences may be unavailable.
+    }
     onClose();
     await saveAll();
     await runRemote(
       {
         op: "pullFrom",
         remote,
-        branches: branch ? [branch] : [],
-        rebase,
-        options: mergeOptionsOf(rebase ? new Set() : flags),
+        branches: [branch],
+        rebase: flags.has("rebase") ? true : null,
+        options: { ...mergeOptionsOf(flags), noVerify: supportsNoVerify && flags.has("noVerify") },
       },
-      `${info?.head ?? "HEAD"} ← ${remote}${branch ? `/${branch}` : ""}`,
+      `${info?.head ?? "HEAD"} ← ${remote}/${branch}`,
       [repo],
     );
   };
@@ -219,41 +324,53 @@ function PullDialog({ initialRepo, onClose }: { initialRepo?: string | null; onC
       open
       title={tx`Pull to ${info?.head ?? "HEAD"}`}
       onClose={onClose}
-      width={460}
+      width={640}
+      footerStart={<GitOptionMenu items={options} />}
       buttons={[
-        { label: "Pull", role: "default", disabled: !remote, onClick: () => void run() },
+        { label: "Pull", role: "default", disabled: !branch || !!remoteBusy, onClick: () => void run() },
         { label: "Cancel", role: "cancel" },
       ]}
     >
-      <div className={styles.form}>
-        <RepoSelect roots={roots} value={repo} onChange={setRepo} />
-        {remotes && !remotes.length ? (
-          <div className={styles.hint}>
-            <T>No remotes are configured. Add one with Git › Manage Remotes….</T>
-          </div>
-        ) : (
-          <div className={styles.fieldRow}>
-            <Select
-              aria-label="Remote"
-              value={remote}
-              options={(remotes ?? []).map((r) => ({ value: r.name, label: r.name, detail: r.url }))}
-              onChange={setRemote}
-            />
-            <Select
-              aria-label="Remote branch"
-              className={styles.grow}
-              value={branch}
-              placeholder="Branch"
-              options={remoteBranches.map((b) => ({ value: b, label: b, icon: "branch" }))}
-              onChange={setBranch}
-            />
-          </div>
-        )}
-        <div className={styles.fieldLabel}>
-          <T>Options:</T>
+      <div className={commandStyles.form}>
+        <div className={commandStyles.source}>
+          <RepoPicker repo={repo} onChange={chooseRepo} className={commandStyles.repository} />
+          {remotes && !remotes.length ? (
+            <div className={clsx(styles.hint, commandStyles.noRemotes)}>
+              <T>No remotes are configured. Add one with Git › Manage Remotes….</T>
+            </div>
+          ) : (
+            <div className={commandStyles.command}>
+              <code className={commandStyles.verb}>git pull</code>
+              <Select
+                aria-label="Remote"
+                className={commandStyles.remote}
+                value={remote}
+                options={(remotes ?? []).map((r) => ({ value: r.name, label: r.name, verbatim: true, detail: r.url }))}
+                onChange={(name) => {
+                  setRemote(name);
+                  setBranch(branch);
+                }}
+              />
+              <BranchSelect
+                aria-label="Remote branch"
+                className={commandStyles.branch}
+                value={branch}
+                disabled={!remote}
+                renderValue={(option) => (option ? <span title={option.label}>{option.label}</span> : <T>Branch</T>)}
+                options={remoteBranches.map((b) => ({ value: b, label: b, icon: "branch", verbatim: true }))}
+                onChange={setBranch}
+              />
+              <IconButton
+                icon="refresh"
+                aria-label={tx("Fetch remote branches")}
+                title={tx("Fetch remote branches")}
+                disabled={!remote || !!remoteBusy}
+                onClick={() => void fetchBranches()}
+              />
+            </div>
+          )}
         </div>
-        <Checkbox label="--rebase" checked={rebase} onChange={setRebase} />
-        <MergeFlags on={flags} setOn={setFlags} rebase={rebase} />
+        <GitOptionChips labels={selectedFlags} />
         <div className={styles.hint}>
           <T>Uncommitted changes are stashed before the pull and restored afterwards.</T>
         </div>
@@ -264,78 +381,268 @@ function PullDialog({ initialRepo, onClose }: { initialRepo?: string | null; onC
 
 // --- Merge ------------------------------------------------------------------
 
+/** `repo`: the repository it starts on (the context's), else the selected one. */
 export function showMergeDialog(repo?: string | null) {
   openDialog((close) => <MergeDialog initialRepo={repo} onClose={close} />);
 }
 
+type MergeFlag = IntegrationFlag | "message" | "noVerify" | "allowUnrelatedHistories";
+const MERGE_FLAGS: Array<[MergeFlag, string]> = [
+  ...FLAG_LABELS,
+  ["message", "-m"],
+  ["noVerify", "--no-verify"],
+  ["allowUnrelatedHistories", "--allow-unrelated-histories"],
+];
+const MERGE_EXCLUSIVE: Record<MergeFlag, readonly MergeFlag[]> = {
+  ...EXCLUSIVE,
+  ffOnly: [...EXCLUSIVE.ffOnly, "message"],
+  squash: [...EXCLUSIVE.squash, "message"],
+  noCommit: ["message"],
+  message: ["ffOnly", "squash", "noCommit"],
+  noVerify: [],
+  allowUnrelatedHistories: [],
+};
+
+function savedMerge(key: string) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? "null") as { ref?: unknown; flags?: unknown } | null;
+    return {
+      ref: typeof saved?.ref === "string" ? saved.ref : null,
+      flags: restoreFlags(saved?.flags, MERGE_FLAGS, MERGE_EXCLUSIVE),
+    };
+  } catch {
+    return { ref: null, flags: new Set<MergeFlag>() };
+  }
+}
+
 function MergeDialog({ initialRepo, onClose }: { initialRepo?: string | null; onClose: () => void }) {
-  const { repo, roots, setRepo } = useDialogRepo(initialRepo);
-  const head = useBranchInfo(repo)?.head ?? null;
-  const branches = useBranches(repo);
-  const [branch, setBranch] = useState<string | null>(null);
-  const [flags, setFlags] = useState<Set<MergeFlag>>(() => new Set());
-  const [withMessage, setWithMessage] = useState(false);
+  const messageId = useId();
+  const [repo, setRepo] = useState(() => (initialRepo === undefined ? rootOfKind(currentRepo()) : initialRepo));
+  const info = useBranchInfo(repo);
+  const liveHead = useVcs((state) => state.heads[repo ?? state.roots[0] ?? ""]);
+  const head = liveHead ? liveHead.head : info?.head;
+  const version = useVcs((state) => state.version);
+  const branches = useBranches(repo, true, version);
+  const [settingsKey] = useState(() => `openidea.vcs.mergeOptions:${useVcs.getState().root ?? ""}`);
+  const [saved] = useState(() => savedMerge(settingsKey));
+  const [chosenRef, setRef] = useState(saved.ref);
+  const [flags, setFlags] = useState(saved.flags);
   const [message, setMessage] = useState("");
-  const options = useMemo(
-    () => [...branchOptions(sortLocal(branches).filter((b) => !b.current)), ...branchOptions(sortRemote(branches))],
-    [branches],
-  );
+  const supportsNoVerify = useGitSupportsNoVerify();
+  const options = useMemo(() => {
+    const choices = [...sortLocal(branches).filter((b) => !b.current), ...sortRemote(branches)];
+    const local = new Set(choices.filter((b) => !b.remote).map((b) => b.name));
+    const remote = new Set(choices.filter((b) => b.remote).map((b) => b.name));
+    return choices.map((branch) => ({
+      branch,
+      value: branchRef(branch.name, branch.remote),
+      label: branch.name,
+      verbatim: true,
+      icon: "branch",
+      detail: local.has(branch.name) && remote.has(branch.name) ? (branch.remote ? "Remote" : "Local") : undefined,
+    }));
+  }, [branches]);
+  const selected =
+    options.find(({ value }) => value === chosenRef) ??
+    options.find(({ branch }) => branch.remote && branch.name === info?.upstream) ??
+    (info ? options[0] : undefined);
+  const tip = selected?.branch.commit || null;
+  const [validation, setValidation] = useState<{
+    repo: string | null;
+    version: number;
+    tip: string;
+    merged: boolean;
+  } | null>(null);
+  useEffect(() => {
+    if (!tip) return;
+    let active = true;
+    void call(commands.vcsMergeBase(repo, "HEAD", tip))
+      .catch(() => null)
+      .then((base) => {
+        if (active) setValidation({ repo, version, tip, merged: base === tip });
+      });
+    return () => {
+      active = false;
+    };
+  }, [repo, version, tip]);
+  const checked = validation?.repo === repo && validation.version === version && validation.tip === tip;
+  const alreadyMerged = checked && validation.merged;
+  const canMerge = !!selected && (!tip || (checked && !alreadyMerged));
+
+  const availableFlags = MERGE_FLAGS.filter(([flag]) => flag !== "noVerify" || supportsNoVerify);
+  const selectedFlags = availableFlags.filter(([flag]) => flags.has(flag)).map(([, label]) => label);
+  const menu: MenuItem[] = availableFlags.map(([flag, label]) => ({
+    label: flag === "message" ? tx("-m (commit message)") : label,
+    verbatim: true,
+    checked: flags.has(flag),
+    disabled: !flags.has(flag) && MERGE_EXCLUSIVE[flag].some((other) => flags.has(other)),
+    run: () => {
+      const next = new Set(flags);
+      if (next.delete(flag)) {
+        if (flag === "message") setMessage("");
+      } else {
+        next.add(flag);
+      }
+      setFlags(next);
+    },
+  }));
+
+  const chooseRepo = (root: string) => {
+    if (root === repo) return;
+    setRepo(root);
+  };
 
   const run = async () => {
-    if (!branch) return;
+    if (!selected || !canMerge) return;
+    const project = useProject.getState().project;
+    const { value: ref, label: branch } = selected;
+    try {
+      localStorage.setItem(settingsKey, JSON.stringify({ ref, flags: [...flags] }));
+    } catch {
+      // Workspace preferences may be unavailable.
+    }
     onClose();
     await saveAll();
     const target = head ?? "HEAD";
-    await runOp(
-      `Merge ${branch} into ${target}`,
-      () => call(commands.vcsMergeWith(repo, [branch], mergeOptionsOf(flags, withMessage ? message : null))),
-      { success: `Merged ${branch} into ${target}`, errorActions: conflictActions, onError: openConflictsInstead },
+    const root = repo ?? useVcs.getState().roots[0] ?? useVcs.getState().root;
+    const key = `vcs.mergeResult:${root}`;
+    const isCurrentProject = () => useProject.getState().project === project;
+    const publishedTip = () => call(commands.vcsMergeBase(repo, "HEAD", ref)).catch(() => null);
+    const before = flags.has("squash") ? null : await publishedTip();
+    if (!isCurrentProject()) return;
+    const reportCompleted = async () => {
+      if (!isCurrentProject()) return;
+      const after = before ? await publishedTip() : null;
+      if (!isCurrentProject()) return;
+      if (before && after && before !== after) await notifyUpdated([{ repo: root, from: before, to: after }], key);
+      else {
+        notifications().notify({
+          group: "vcs",
+          userInitiated: true,
+          level: "info",
+          key,
+          title: tx`Merged ${branch} into ${target}`,
+        });
+      }
+    };
+    const outcome = await runOp(
+      tx`Merge ${branch} into ${target}`,
+      () =>
+        call(
+          commands.vcsMergeWith(repo, [ref], {
+            ...mergeOptionsOf(flags),
+            noVerify: supportsNoVerify && flags.has("noVerify"),
+            allowUnrelatedHistories: flags.has("allowUnrelatedHistories"),
+            message: flags.has("message") ? message.trim() || null : null,
+          }),
+        ),
+      {
+        errorActions: conflictActions,
+        onError: openConflictsInstead,
+      },
     );
-    await refreshNow();
+    if (!isCurrentProject()) return;
+    if (outcome?.kind === "done") {
+      await reportCompleted();
+    } else if (outcome?.kind === "alreadyUpToDate") {
+      notifications().notify({
+        group: "vcs",
+        userInitiated: true,
+        level: "info",
+        key,
+        title: "All files are up to date",
+      });
+    } else if (outcome?.kind === "readyToCommit" || outcome?.kind === "squashed") {
+      notifications().notify({
+        group: "vcs",
+        userInitiated: true,
+        level: "info",
+        key,
+        title:
+          outcome.kind === "readyToCommit" ? tx("Merge is ready to commit") : tx("Squash merge is ready to commit"),
+        actions: [
+          {
+            label: "Commit…",
+            run: async () => {
+              if (!isCurrentProject()) return;
+              if (root) await selectRepo(root);
+              if (isCurrentProject()) await executeAction("vcs.commit");
+            },
+          },
+        ],
+      });
+    } else if (outcome?.kind === "conflicts") {
+      if (flags.has("noCommit") || flags.has("squash")) await openConflictsInstead();
+      else {
+        await openMergeConflicts(root, project, () => void reportCompleted());
+      }
+    } else if (outcome?.kind === "localChanges") {
+      notifications().notify({
+        group: "vcs",
+        userInitiated: true,
+        level: "error",
+        title: "Merge failed",
+        body: "Merge would overwrite the local changes in these files.",
+        actions: [
+          {
+            label: "View Files…",
+            run: () =>
+              void import("./LocalChangesReviewDialog").then(({ reviewLocalChanges }) =>
+                reviewLocalChanges("blockedMerge", [[root, outcome.files]], false),
+              ),
+          },
+        ],
+      });
+    }
   };
 
   return (
     <Dialog
       open
-      title={tx`Merge into ${head ?? "HEAD"}`}
+      title={head ? tx`Merge into ${head}` : "Merge"}
       onClose={onClose}
-      width={460}
+      width={640}
+      footerStart={<GitOptionMenu items={menu} />}
       buttons={[
-        { label: "Merge", role: "default", disabled: !branch, onClick: () => void run() },
+        { label: "Merge", role: "default", disabled: !canMerge, onClick: () => void run() },
         { label: "Cancel", role: "cancel" },
       ]}
     >
-      <div className={styles.form}>
-        <RepoSelect
-          roots={roots}
-          value={repo}
-          onChange={(r) => {
-            setRepo(r);
-            setBranch(null);
-          }}
-        />
-        <div className={styles.fieldLabel}>
-          <T>Branch to merge:</T>
+      <div className={commandStyles.form}>
+        <div className={commandStyles.source}>
+          <RepoPicker repo={repo} onChange={chooseRepo} className={commandStyles.repository} />
+          <div className={commandStyles.command}>
+            <code className={commandStyles.verb}>git merge</code>
+            <BranchSelect
+              aria-label="Branch to merge"
+              className={commandStyles.branch}
+              value={selected?.value ?? null}
+              placeholder="Select branch"
+              options={options}
+              onChange={setRef}
+            />
+          </div>
         </div>
-        <Select
-          aria-label="Branch to merge"
-          value={branch}
-          placeholder="Select branch"
-          options={options}
-          onChange={setBranch}
-        />
-        <div className={styles.fieldLabel}>
-          <T>Options:</T>
-        </div>
-        <MergeFlags on={flags} setOn={setFlags} />
-        <Checkbox label="-m (commit message)" checked={withMessage} onChange={setWithMessage} />
-        {withMessage && (
-          <Input
-            aria-label="Commit message"
-            value={message}
-            placeholder={branch ? tx`Merge branch '${branch}' into ${head ?? "HEAD"}` : ""}
-            onChange={(e) => setMessage(e.target.value)}
-          />
+        {alreadyMerged && selected && (
+          <div className={styles.error} role="status">
+            {tx`Branch '${selected.label}' is already merged.`}
+          </div>
+        )}
+        <GitOptionChips labels={selectedFlags} name={tx("Merge options")} />
+        {flags.has("message") && (
+          <div className={commandStyles.message}>
+            <label htmlFor={messageId}>
+              <T>Commit message</T>
+            </label>
+            <textarea
+              id={messageId}
+              className={styles.textarea}
+              rows={4}
+              value={message}
+              placeholder={selected ? tx`Merge branch '${selected.label}' into ${head ?? "HEAD"}` : ""}
+              onChange={(e) => setMessage(e.target.value)}
+            />
+          </div>
         )}
       </div>
     </Dialog>
@@ -344,83 +651,307 @@ function MergeDialog({ initialRepo, onClose }: { initialRepo?: string | null; on
 
 // --- Rebase -----------------------------------------------------------------
 
+/** `repo`: the repository it starts on (the context's), else the selected one. */
 export function showRebaseDialog(repo?: string | null) {
   openDialog((close) => <RebaseDialog initialRepo={repo} onClose={close} />);
 }
 
+type RebaseFlag =
+  | "switchBranch"
+  | "onto"
+  | "interactive"
+  | "rebaseMerges"
+  | "keepEmpty"
+  | "root"
+  | "updateRefs"
+  | "autosquash"
+  | "noAutosquash";
+const REBASE_FLAGS: Array<[RebaseFlag, string]> = [
+  ["switchBranch", "Switch to branch"],
+  ["onto", "--onto"],
+  ["interactive", "--interactive"],
+  ["rebaseMerges", "--rebase-merges"],
+  ["keepEmpty", "--keep-empty"],
+  ["root", "--root"],
+  ["updateRefs", "--update-refs"],
+  ["autosquash", "--autosquash"],
+  ["noAutosquash", "--no-autosquash"],
+];
+const REBASE_EXCLUSIVE: Record<RebaseFlag, readonly RebaseFlag[]> = {
+  switchBranch: [],
+  onto: [],
+  interactive: [],
+  rebaseMerges: [],
+  keepEmpty: [],
+  root: [],
+  updateRefs: [],
+  autosquash: ["noAutosquash"],
+  noAutosquash: ["autosquash"],
+};
+
+function savedRebase(key: string) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? "null") as { base?: unknown; flags?: unknown } | null;
+    return {
+      base: typeof saved?.base === "string" ? saved.base : null,
+      flags: restoreFlags(saved?.flags, REBASE_FLAGS, REBASE_EXCLUSIVE),
+    };
+  } catch {
+    return { base: null, flags: new Set<RebaseFlag>() };
+  }
+}
+
+function useRebaseRevision(repo: string | null, value: string | null) {
+  const [checked, setChecked] = useState<{ repo: string | null; value: string; valid: boolean } | null>(null);
+  useEffect(() => {
+    if (!value) return;
+    let active = true;
+    void call(commands.vcsHasCommit(repo, value))
+      .catch(() => false)
+      .then((valid) => {
+        if (active) setChecked({ repo, value, valid });
+      });
+    return () => {
+      active = false;
+    };
+  }, [repo, value]);
+  return checked?.repo === repo && checked.value === value ? checked.valid : null;
+}
+
+function RebaseRevisionSelect({ options, value, placeholder, ...props }: SelectProps) {
+  return (
+    <BranchSelect
+      {...props}
+      options={options}
+      value={value}
+      placeholder={placeholder}
+      renderValue={(option) => option?.label ?? value ?? tx(placeholder ?? "Select branch")}
+      customOption={(query) => ({ value: query, label: query, verbatim: true })}
+    />
+  );
+}
+
 function RebaseDialog({ initialRepo, onClose }: { initialRepo?: string | null; onClose: () => void }) {
-  const { repo, roots, setRepo } = useDialogRepo(initialRepo);
+  const upstreamId = useId();
+  const branchId = useId();
+  const [repo, setRepo] = useState(() => (initialRepo === undefined ? rootOfKind(currentRepo()) : initialRepo));
   const head = useBranchInfo(repo)?.head ?? null;
   const branches = useBranches(repo);
-  const [upstream, setUpstream] = useState<string | null>(null);
-  const [useOnto, setUseOnto] = useState(false);
+  const operation = useVcs((s) => s.operations[repo ?? s.roots[0] ?? ""]);
+  const [tagList, setTagList] = useState<{ repo: string | null; tags: string[] } | null>(null);
+  const [settingsKey] = useState(() => `openidea.vcs.rebaseOptions:${useVcs.getState().root ?? ""}`);
+  const [saved] = useState(() => savedRebase(settingsKey));
+  const [flags, setFlags] = useState(saved.flags);
+  const [upstream, setUpstream] = useState(saved.base);
   const [onto, setOnto] = useState<string | null>(null);
-  const [rebaseMerges, setRebaseMerges] = useState(false);
-  const [keepEmpty, setKeepEmpty] = useState(false);
+  const [branch, setBranch] = useState<string | null>(null);
+  const supportsUpdateRefs = gitVersionAtLeast(useGitVersion(), 2, 38);
+  const useOnto = flags.has("onto");
+  const root = flags.has("root");
+  const switchBranch = flags.has("switchBranch");
+  const local = useMemo(() => sortLocal(branches), [branches]);
+  const selectedBranch = switchBranch ? local.find((b) => b.name === (branch ?? head))?.name : undefined;
+  const current = selectedBranch ?? head ?? "HEAD";
+
+  useEffect(() => {
+    let active = true;
+    void call(commands.vcsTags(repo))
+      .catch(() => [])
+      .then((tags) => {
+        if (active) setTagList({ repo, tags });
+      });
+    return () => {
+      active = false;
+    };
+  }, [repo]);
+
   const options = useMemo(
-    () => [...branchOptions(sortLocal(branches).filter((b) => !b.current)), ...branchOptions(sortRemote(branches))],
-    [branches],
+    () => [
+      ...[...local.filter((b) => b.name !== current), ...sortRemote(branches)].map((b) => {
+        const value = branchRef(b.name, b.remote);
+        return { value, label: b.name, keywords: value, icon: "branch", verbatim: true };
+      }),
+      ...(tagList?.repo === repo ? tagList.tags : []).map((tag) => ({
+        value: `refs/tags/${tag}`,
+        label: tag,
+        keywords: `refs/tags/${tag}`,
+        icon: "tag",
+        verbatim: true,
+      })),
+    ],
+    [branches, current, local, repo, tagList],
   );
-  const ready = !!upstream && (!useOnto || !!onto);
+  const upstreamValid = useRebaseRevision(repo, root ? null : upstream);
+  const ontoValid = useRebaseRevision(repo, useOnto ? onto : null);
+  const ready =
+    !operation &&
+    (root || upstreamValid === true) &&
+    (!useOnto || ontoValid === true || (root && !onto)) &&
+    (!switchBranch || !!selectedBranch);
+
+  const available = REBASE_FLAGS.filter(([flag]) => flag !== "updateRefs" || supportsUpdateRefs);
+  const menu: MenuItem[] = available.map(([flag, label]) => ({
+    label: flag === "switchBranch" ? tx(label) : label,
+    verbatim: true,
+    checked: flags.has(flag),
+    disabled: !flags.has(flag) && REBASE_EXCLUSIVE[flag].some((other) => flags.has(other)),
+    run: () => {
+      const next = new Set(flags);
+      if (!next.delete(flag)) next.add(flag);
+      if (flag === "onto") {
+        setUpstream(useOnto ? onto : null);
+        setOnto(useOnto ? null : upstream);
+      }
+      setFlags(next);
+    },
+  }));
+
+  const chooseRepo = (next: string) => {
+    if (next === repo) return;
+    setRepo(next);
+    setUpstream(null);
+    setOnto(null);
+    setBranch(null);
+  };
 
   const run = async () => {
-    if (!upstream) return;
+    if (!ready) return;
+    const base = useOnto ? onto : upstream;
+    try {
+      localStorage.setItem(
+        settingsKey,
+        JSON.stringify({
+          base,
+          flags: [...flags].filter((flag) => flag !== "switchBranch" && flag !== "onto"),
+        }),
+      );
+    } catch {
+      // Workspace preferences may be unavailable.
+    }
     onClose();
+    const target = root && !(useOnto && onto) ? null : (options.find((item) => item.value === base)?.label ?? base);
+    const rebaseOptions = {
+      onto: useOnto ? onto : null,
+      branch: selectedBranch ?? null,
+      rebaseMerges: flags.has("rebaseMerges"),
+      keepEmpty: flags.has("keepEmpty"),
+      updateRefs: supportsUpdateRefs && flags.has("updateRefs"),
+      autosquash: flags.has("autosquash") ? true : flags.has("noAutosquash") ? false : null,
+    };
+    const feedback = {
+      success: target ? tx`Rebased ${current} onto ${target}` : tx`Rebased ${current} from the root`,
+      errorActions: conflictActions,
+      onError: openConflictsInstead,
+    };
+    if (flags.has("interactive")) {
+      await runRebaseWithEditor(
+        repo,
+        root ? null : upstream,
+        rebaseOptions,
+        rebaseFeedback(repo, {
+          success: feedback.success,
+          errorActions: feedback.errorActions,
+          progress: tx("Rebasing"),
+          failure: tx("Rebase failed"),
+        }),
+      );
+      return;
+    }
     await saveAll();
-    const target = useOnto && onto ? onto : upstream;
-    const current = head ?? "HEAD";
     await runOp(
-      `Rebase ${current} onto ${target}`,
-      () =>
-        call(
-          commands.vcsRebaseWith(repo, upstream, {
-            onto: useOnto ? onto : null,
-            rebaseMerges,
-            keepEmpty,
-          }),
-        ),
-      { success: `Rebased ${current} onto ${target}`, errorActions: conflictActions, onError: openConflictsInstead },
+      target ? tx`Rebase ${current} onto ${target}` : tx`Rebase ${current} from the root`,
+      () => call(commands.vcsRebaseWith(repo, root ? null : upstream, rebaseOptions)),
+      feedback,
     );
     await refreshNow();
   };
 
+  const upstreamPicker = (
+    <RebaseRevisionSelect
+      id={upstreamId}
+      aria-label={useOnto ? "Old base" : "Upstream"}
+      autoFocus
+      className={commandStyles.branch}
+      value={upstream}
+      placeholder="Select branch"
+      options={options}
+      onChange={setUpstream}
+    />
+  );
+
   return (
     <Dialog
       open
-      title="Rebase"
+      title={head ? tx`Rebase ${head}` : "Rebase"}
       onClose={onClose}
-      width={460}
+      width={640}
+      footerStart={<GitOptionMenu items={menu} />}
       buttons={[
         { label: "Rebase", role: "default", disabled: !ready, onClick: () => void run() },
         { label: "Cancel", role: "cancel" },
       ]}
     >
-      <div className={styles.form}>
-        <RepoSelect
-          roots={roots}
-          value={repo}
-          onChange={(r) => {
-            setRepo(r);
-            setUpstream(null);
-            setOnto(null);
-          }}
-        />
-        <div className={styles.fieldLabel}>
-          {useOnto ? tx`Rebase commits of ${head ?? "HEAD"} not on:` : `Rebase ${head ?? "HEAD"} onto:`}
+      <div className={commandStyles.form}>
+        <div className={commandStyles.source}>
+          <RepoPicker repo={repo} onChange={chooseRepo} className={commandStyles.repository} />
+          <div className={commandStyles.command}>
+            <code className={commandStyles.verb}>git rebase</code>
+            {useOnto ? (
+              <>
+                <code className={commandStyles.verb}>--onto</code>
+                <RebaseRevisionSelect
+                  aria-label="New base"
+                  className={commandStyles.branch}
+                  autoFocus={root}
+                  value={onto}
+                  placeholder="New base"
+                  options={options}
+                  onChange={setOnto}
+                />
+              </>
+            ) : (
+              !root && upstreamPicker
+            )}
+          </div>
         </div>
-        <Select
-          aria-label="Upstream"
-          value={upstream}
-          placeholder="Select branch"
-          options={options}
-          onChange={setUpstream}
-        />
-        <Checkbox label="--onto" checked={useOnto} onChange={setUseOnto} />
-        {useOnto && (
-          <Select aria-label="New base" value={onto} placeholder="New base" options={options} onChange={setOnto} />
+        {switchBranch && (
+          <div className={commandStyles.rebaseBase}>
+            <label htmlFor={branchId}>
+              <T>Branch to rebase</T>
+            </label>
+            <BranchSelect
+              id={branchId}
+              aria-label="Branch to rebase"
+              className={commandStyles.branch}
+              value={selectedBranch ?? null}
+              options={branchOptions(local)}
+              onChange={setBranch}
+            />
+          </div>
         )}
-        <Checkbox label="--rebase-merges" checked={rebaseMerges} onChange={setRebaseMerges} />
-        <Checkbox label="--keep-empty" checked={keepEmpty} onChange={setKeepEmpty} />
+        {useOnto && !root && (
+          <div className={commandStyles.rebaseBase}>
+            <label htmlFor={upstreamId} title={tx`Rebase commits of ${current} not on:`}>
+              <T>Old base</T>
+            </label>
+            {upstreamPicker}
+          </div>
+        )}
+        {upstreamValid === false && (
+          <div className={styles.error} role="status">{tx`Commit '${upstream}' was not found.`}</div>
+        )}
+        {ontoValid === false && <div className={styles.error} role="status">{tx`Commit '${onto}' was not found.`}</div>}
+        <GitOptionChips
+          name={tx("Rebase options")}
+          labels={available
+            .filter(([flag]) => flag !== "switchBranch" && flag !== "onto" && flags.has(flag))
+            .map(([, label]) => label)}
+        />
+        {operation && (
+          <div className={styles.error} role="status">
+            {operation === "rebase" ? tx("Rebase in progress") : tx("Another Git operation is in progress.")}
+          </div>
+        )}
         <div className={styles.hint}>
           <T>Uncommitted changes are stashed before the rebase and restored afterwards.</T>
         </div>
@@ -440,8 +971,38 @@ export function validateRemoteName(name: string, existing: readonly string[]): s
   return null;
 }
 
+/** `repo`: the repository Add Remote… starts on (fork: Manage Remotes… of a repository), else the selected one. */
 export function showManageRemotes(repo?: string | null) {
   openDialog((close) => <RemotesDialog initialRepo={repo} onClose={close} />);
+}
+
+export interface DefineRemoteTarget {
+  repo?: string | null;
+  onAdded?: () => void;
+}
+
+export async function showDefineRemote(target: DefineRemoteTarget = {}) {
+  const repo = target.repo ?? currentRepo();
+  const project = useProject.getState().project;
+  const remotes = await runOp("Define Remote", () => call(commands.vcsRemotes(repo)), { refresh: false });
+  if (!remotes || useProject.getState().project !== project) return;
+  openDialog((close) => (
+    <RemoteEditDialog
+      existing={remotes.map(({ name }) => name)}
+      onDone={async (remote) => {
+        if (!remote || useProject.getState().project !== project) {
+          close();
+          return;
+        }
+        await call(commands.vcsEditRemote(repo, { op: "add", name: remote.name, url: remote.url }));
+        close();
+        if (useProject.getState().project === project) {
+          target.onAdded?.();
+          void loadBranches().catch(() => undefined);
+        }
+      }}
+    />
+  ));
 }
 
 /** A remote of one of the dialog's repositories. */
@@ -450,10 +1011,17 @@ interface RemoteRef {
   name: string;
 }
 
+/**
+ * Git Remotes. Fork: with several repositories every repository's remotes are listed at once,
+ * grouped under the repository's name (upstream: a repository picker showing one at a time).
+ */
 function RemotesDialog({ initialRepo, onClose }: { initialRepo?: string | null; onClose: () => void }) {
-  const { repo: initial, roots } = useDialogRepo(initialRepo);
-  // Several repositories: each one's remotes under its name.
-  const [repos] = useState<Array<string | null>>(() => (roots.length > 1 ? [...roots] : [initial]));
+  // Git's repositories only: a working copy of another system has no remotes (upstream's picker rule).
+  const [gitRoots] = useState(() => useVcs.getState().roots.filter((root) => vcsKindOf(root) === "git"));
+  const [initial] = useState<string | null>(() =>
+    initialRepo && gitRoots.includes(initialRepo) ? initialRepo : rootOfKind(currentRepo()),
+  );
+  const [repos] = useState<Array<string | null>>(() => (gitRoots.length > 1 ? [...gitRoots] : [initial]));
   const grouped = repos.length > 1;
   const [byRepo, setByRepo] = useState<ReadonlyMap<string | null, Remote[]>>(() => new Map());
   const [selected, setSelected] = useState<RemoteRef | null>(null);
@@ -526,391 +1094,257 @@ function RemotesDialog({ initialRepo, onClose }: { initialRepo?: string | null; 
     if (!selected) return;
     const ok = await confirmDialog({
       title: "Remove Remote",
-      message: tx`Remove remote '${selected.name}'? Its remote-tracking branches are deleted.`,
+      // Fork: with several repositories the question names the remote's repository.
+      message:
+        grouped && selected.repo
+          ? tx`Remove remote '${selected.name}' from ${repoName(selected.repo)}? Its remote-tracking branches are deleted.`
+          : tx`Remove remote '${selected.name}'? Its remote-tracking branches are deleted.`,
       okLabel: "Remove",
       danger: true,
     });
     if (ok) await apply(selected.repo, { op: "remove", name: selected.name });
   };
   const current = selected && remotesOf(selected.repo).find((r) => r.name === selected.name);
+  // Keyboard order: every repository's remotes, as listed.
+  const flat = repos.flatMap((repo) => remotesOf(repo).map((remote) => ({ repo, remote })));
+
+  const onRowKey = (event: KeyboardEvent<HTMLTableRowElement>, repo: string | null, remote: Remote) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      edit({ repo, name: remote.name, remote });
+      return;
+    }
+    const active = flat.findIndex((x) => x.repo === repo && x.remote.name === remote.name);
+    const index = listNavigate(event.key, { items: flat, active });
+    if (index === null) return;
+    event.preventDefault();
+    const target = event.currentTarget.closest("table")?.querySelectorAll<HTMLTableRowElement>("tr[aria-selected]")[
+      index
+    ];
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
   const remoteRow = (repo: string | null, r: Remote) => {
     const isSelected = selected?.repo === repo && selected.name === r.name;
     return (
-      <button
+      <tr
         key={r.name}
-        type="button"
-        role="option"
         aria-selected={isSelected}
-        className={clsx(styles.manageRow, isSelected && styles.manageRowSelected)}
-        onClick={() => {
+        tabIndex={isSelected ? 0 : -1}
+        onFocus={() => {
           setActive(repo);
           setSelected({ repo, name: r.name });
         }}
+        onClick={(e) => e.currentTarget.focus({ preventScroll: true })}
         onDoubleClick={() => edit({ repo, name: r.name, remote: r })}
+        onKeyDown={(e) => onRowKey(e, repo, r)}
       >
-        <span className={clsx(styles.fileName, grouped && styles.remoteNested)}>{r.name}</span>
-        <span className={clsx(styles.fileDir, styles.mono)}>{r.url}</span>
-      </button>
+        <td title={r.name} className={clsx(grouped && styles.remoteNested)}>
+          {r.name}
+        </td>
+        <td title={r.url}>{r.url}</td>
+      </tr>
     );
   };
+  const noRemotes = (
+    <tr>
+      <td colSpan={2} className={styles.empty}>
+        <T>No remotes</T>
+      </td>
+    </tr>
+  );
 
   return (
     <Dialog
       open
       title="Git Remotes"
       onClose={onClose}
-      width={560}
+      width={600}
+      minWidth={360}
+      minHeight={280}
+      resizable="both"
+      className={remoteStyles.dialog}
       buttons={[{ label: "OK", role: "default", autoFocus: true, onClick: onClose }]}
     >
-      <div className={styles.form}>
-        <div className={styles.manageBar} role="toolbar" aria-label={tx("Remotes")}>
-          <IconButton icon="plus" title="Add Remote…" size="small" onClick={() => edit()} />
-          <IconButton
-            icon="minus"
-            title="Remove Remote"
-            size="small"
-            disabled={!current}
-            onClick={() => void remove()}
-          />
-          <IconButton
-            icon="edit"
-            title="Edit Remote…"
-            size="small"
-            disabled={!current}
-            onClick={() => selected && current && edit({ ...selected, remote: current })}
-          />
+      <div className={remoteStyles.content}>
+        <div className={remoteStyles.panel}>
+          <div className={remoteStyles.toolbar} role="toolbar" aria-label={tx("Remotes")}>
+            <IconButton icon="plus" title="Add Remote…" size="small" onClick={() => edit()} />
+            <IconButton
+              icon="minus"
+              title="Remove Remote"
+              size="small"
+              disabled={!current}
+              onClick={() => void remove()}
+            />
+            <IconButton
+              icon="edit"
+              title="Edit Remote…"
+              size="small"
+              disabled={!current}
+              onClick={() => selected && current && edit({ ...selected, remote: current })}
+            />
+          </div>
+          <div className={remoteStyles.scroller}>
+            <table className={remoteStyles.table} role="grid" aria-label={tx("Remotes")}>
+              <colgroup>
+                <col className={remoteStyles.nameColumn} />
+                <col />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col">
+                    <T>Name</T>
+                  </th>
+                  <th scope="col">
+                    <T>URL</T>
+                  </th>
+                </tr>
+              </thead>
+              {grouped ? (
+                repos.map((repo) => (
+                  <tbody key={repo ?? ""} role="group" aria-label={repo ? repoName(repo) : undefined}>
+                    <tr>
+                      <th colSpan={2} scope="rowgroup" className={styles.remoteRepoCell}>
+                        <button
+                          type="button"
+                          className={clsx(
+                            styles.remoteRepoHeader,
+                            repo === active && !selected && styles.remoteRepoHeaderActive,
+                          )}
+                          onClick={() => {
+                            setActive(repo);
+                            setSelected(null);
+                          }}
+                        >
+                          {repo ? repoName(repo) : ""}
+                        </button>
+                      </th>
+                    </tr>
+                    {remotesOf(repo).map((r) => remoteRow(repo, r))}
+                  </tbody>
+                ))
+              ) : (
+                <tbody>
+                  {!remotesOf(repos[0] ?? null).length && noRemotes}
+                  {remotesOf(repos[0] ?? null).map((r) => remoteRow(repos[0] ?? null, r))}
+                </tbody>
+              )}
+            </table>
+          </div>
         </div>
-        <div className={styles.choiceList} role="listbox" aria-label={tx("Remotes")}>
-          {grouped
-            ? repos.map((repo) => (
-                <div key={repo ?? ""} role="group" aria-label={repo ? repoName(repo) : undefined}>
-                  <button
-                    type="button"
-                    className={clsx(
-                      styles.remoteRepoHeader,
-                      repo === active && !selected && styles.remoteRepoHeaderActive,
-                    )}
-                    onClick={() => {
-                      setActive(repo);
-                      setSelected(null);
-                    }}
-                  >
-                    {repo ? repoName(repo) : ""}
-                  </button>
-                  {remotesOf(repo).map((r) => remoteRow(repo, r))}
-                </div>
-              ))
-            : remotesOf(repos[0] ?? null).map((r) => remoteRow(repos[0] ?? null, r))}
-          {!grouped && !remotesOf(repos[0] ?? null).length && (
-            <div className={styles.empty}>
-              <T>No remotes</T>
-            </div>
-          )}
-        </div>
-        {error && <div className={styles.error}>{error}</div>}
+        {error && (
+          <div className={clsx(styles.error, remoteStyles.error)} role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </Dialog>
   );
 }
 
+const NO_ROOTS: readonly string[] = [];
+
 function RemoteEditDialog({
   remote,
-  roots,
-  initialRepo,
+  roots = NO_ROOTS,
+  initialRepo = null,
   existing: existingIn,
   onDone,
 }: {
   remote?: Remote;
-  /** Repositories a new remote can go to (a picker for several). */
-  roots: readonly string[];
-  initialRepo: string | null;
-  /** The other remotes' names in a repository. */
-  existing: (repo: string | null) => readonly string[];
-  onDone: (r: { repo: string | null; name: string; url: string } | null) => void;
+  /** Fork: repositories a new remote can go to (a picker for several). */
+  roots?: readonly string[];
+  initialRepo?: string | null;
+  /** The other remotes' names (fork: of the repository picked in the dialog). */
+  existing: readonly string[] | ((repo: string | null) => readonly string[]);
+  onDone: (r: { repo: string | null; name: string; url: string } | null) => void | Promise<void>;
 }) {
   const [repo, setRepo] = useState(initialRepo);
-  const existing = existingIn(repo);
+  const existing = typeof existingIn === "function" ? existingIn(repo) : existingIn;
   const [name, setName] = useState(remote?.name ?? (existing.includes("origin") ? "" : "origin"));
   const [url, setUrl] = useState(remote?.url ?? "");
+  const repoId = useId();
+  const nameId = useId();
+  const urlId = useId();
+  const [saving, setSaving] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
   const error = validateRemoteName(name, existing) ?? (url.trim() ? null : "Enter the remote URL");
-  const submit = () => {
-    if (!error) onDone({ repo, name: name.trim(), url: url.trim() });
+  const visibleError = error ?? serverError;
+  const submit = async () => {
+    if (error || saving) return;
+    setSaving(true);
+    setServerError(null);
+    try {
+      await onDone({ repo, name: name.trim(), url: url.trim() });
+    } catch (e) {
+      setServerError(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
   };
   return (
     <Dialog
       open
       title={remote ? "Edit Remote" : "Define Remote"}
-      onClose={() => onDone(null)}
+      onClose={() => {
+        if (!saving) void onDone(null);
+      }}
       width={460}
       buttons={[
-        { label: "OK", role: "default", disabled: !!error, onClick: submit },
-        { label: "Cancel", role: "cancel" },
+        { label: "OK", role: "default", disabled: !!error || saving, onClick: () => void submit() },
+        { label: "Cancel", role: "cancel", disabled: saving },
       ]}
     >
       <form
-        className={styles.form}
+        className={remoteStyles.editor}
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          void submit();
         }}
       >
-        <RepoSelect roots={roots} value={repo} onChange={setRepo} />
-        <label className={styles.fieldLabel}>
+        {roots.length > 1 && (
+          <>
+            <label htmlFor={repoId}>
+              <T>Repository:</T>
+            </label>
+            <RepoPicker id={repoId} repo={repo} onChange={setRepo} />
+          </>
+        )}
+        <label htmlFor={nameId}>
           <T>Name:</T>
         </label>
-        <Input data-autofocus aria-label="Name" value={name} onChange={(e) => setName(e.target.value)} />
-        <label className={styles.fieldLabel}>
-          <T>URL:</T>
-        </label>
-        <Input aria-label="URL" mono value={url} onChange={(e) => setUrl(e.target.value)} />
-        {error && (name || url) && <div className={styles.error}>{error}</div>}
-      </form>
-    </Dialog>
-  );
-}
-
-// --- Worktrees --------------------------------------------------------------
-
-/** Default folder of a new worktree: next to the repository, `<repo>-<branch>`. */
-export function defaultWorktreePath(repoRoot: string, branch: string): string {
-  const sep = repoRoot.includes("\\") && !repoRoot.includes("/") ? "\\" : "/";
-  const trimmed = repoRoot.replace(/[\\/]+$/, "");
-  const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  const parent = cut > 0 ? trimmed.slice(0, cut) : trimmed;
-  const name = trimmed.slice(cut + 1);
-  const suffix = branch.replace(/[\\/]/g, "-");
-  return `${parent}${sep}${name}-${suffix || "worktree"}`;
-}
-
-/** Worktrees…; `repo` (a project repository) is selected first, the panel's picker switches it. */
-export function showWorktrees(repo?: string | null) {
-  if (repo && useVcs.getState().roots.includes(repo)) void selectRepo(repo);
-  openDialog((close) => <WorktreesDialog onClose={close} />);
-}
-
-export function showNewWorktree(onCreated?: () => void, repo?: string | null) {
-  openDialog((close) => (
-    <NewWorktreeDialog
-      initialRepo={repo}
-      onClose={(created) => {
-        close();
-        if (created) onCreated?.();
-      }}
-    />
-  ));
-}
-
-function WorktreesDialog({ onClose }: { onClose: () => void }) {
-  return (
-    <Dialog
-      open
-      title="Worktrees"
-      onClose={onClose}
-      width={620}
-      buttons={[{ label: "Close", role: "default", autoFocus: true, onClick: onClose }]}
-    >
-      <WorktreesPanel className={styles.form} />
-    </Dialog>
-  );
-}
-
-/**
- * The worktrees of the current repository with New / Remove / Open: the Worktrees
- * dialog's content and the Git tool window's Worktrees tab. `listClassName` replaces
- * the dialog's bordered list box.
- */
-export function WorktreesPanel({ className, listClassName }: { className?: string; listClassName?: string }) {
-  const repo = useVcs((s) => s.repo);
-  const repos = useVcs((s) => s.roots);
-  const [list, setList] = useState<Worktree[]>([]);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const reload = () =>
-    call(commands.vcsWorktrees(repo))
-      .then((l) => {
-        setList(l);
-        setError(null);
-      })
-      .catch((e) => setError(errorMessage(e)));
-  useEffect(() => {
-    void reload();
-  }, [repo]);
-  const current = list.find((w) => w.path === selected);
-
-  const remove = async () => {
-    if (!current || current.main) return;
-    const ok = await confirmDialog({
-      title: "Remove Worktree",
-      message: tx`Remove the worktree at ${current.path}? Its folder is deleted.`,
-      okLabel: "Remove",
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await call(commands.vcsRemoveWorktree(repo, current.path, false));
-    } catch (e) {
-      const force = await confirmDialog({
-        title: "Remove Worktree",
-        message: tx`${errorMessage(e)}\n\nRemove it anyway, discarding its changes?`,
-        okLabel: "Force Remove",
-        danger: true,
-      });
-      if (force)
-        await call(commands.vcsRemoveWorktree(repo, current.path, true)).catch((x) => setError(errorMessage(x)));
-    }
-    setSelected(null);
-    await reload();
-  };
-
-  return (
-    <div className={className}>
-      <div className={styles.manageBar} role="toolbar" aria-label={tx("Worktrees")}>
-        {repos.length > 1 && (
-          <Select
-            aria-label="Repository"
-            value={repo}
-            options={repos.map((r) => ({ value: r, label: repoName(r) }))}
-            onChange={(r) => void selectRepo(r)}
-          />
-        )}
-        <IconButton icon="refresh" title="Refresh" size="small" onClick={() => void reload()} />
-        <IconButton
-          icon="plus"
-          title="New Worktree…"
-          size="small"
-          onClick={() => showNewWorktree(() => void reload(), repo)}
-        />
-        <IconButton
-          icon="minus"
-          title="Remove Worktree"
-          size="small"
-          disabled={!current || current.main}
-          onClick={() => void remove()}
-        />
-        <IconButton
-          icon="folder"
-          title="Open in New Window"
-          size="small"
-          disabled={!current}
-          onClick={() => current && void executeAction("file.openProjectPath", current.path)}
-        />
-      </div>
-      <div className={listClassName ?? styles.choiceList} role="listbox" aria-label={tx("Worktrees")}>
-        {list.map((w) => (
-          <button
-            key={w.path}
-            type="button"
-            role="option"
-            aria-selected={w.path === selected}
-            className={clsx(styles.manageRow, w.path === selected && styles.manageRowSelected)}
-            onClick={() => setSelected(w.path)}
-            onDoubleClick={() => void executeAction("file.openProjectPath", w.path)}
-          >
-            <span className={styles.fileName}>{w.branch ?? (w.head ? w.head.slice(0, 8) : <T>(bare)</T>)}</span>
-            <span className={clsx(styles.fileDir, styles.mono)}>{w.path}</span>
-            {(w.main || w.locked || w.prunable) && (
-              <span className={styles.fileDir}>{w.main ? "main" : w.locked ? tx("locked") : tx("prunable")}</span>
-            )}
-          </button>
-        ))}
-      </div>
-      {error && <div className={styles.error}>{error}</div>}
-    </div>
-  );
-}
-
-function NewWorktreeDialog({
-  initialRepo,
-  onClose,
-}: {
-  initialRepo?: string | null;
-  onClose: (created: boolean) => void;
-}) {
-  const { repo, roots, setRepo } = useDialogRepo(initialRepo);
-  const [projectRoot] = useState(() => useVcs.getState().root ?? "");
-  const root = repo ?? projectRoot;
-  const branches = useBranches(repo);
-  const [source, setSource] = useState<string | null>(null);
-  const [createBranch, setCreateBranch] = useState(true);
-  const [newBranch, setNewBranch] = useState("");
-  const [path, setPath] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const options = useMemo(
-    () => [...branchOptions(sortLocal(branches)), ...branchOptions(sortRemote(branches))],
-    [branches],
-  );
-  const sourceRemote = branches.find((b) => b.name === source)?.remote ?? false;
-  // A remote branch `origin/x` suggests the local name `x`.
-  const shortSource = source && sourceRemote ? source.slice(source.indexOf("/") + 1) : (source ?? "");
-  const suggestedBranch = source ? (sourceRemote ? shortSource : `${shortSource}-wt`) : "";
-  const branchName = newBranch.trim() || suggestedBranch;
-  const target = path ?? (source ? defaultWorktreePath(root, createBranch ? branchName : shortSource) : "");
-  const invalid = !source
-    ? "Choose what to check out"
-    : createBranch
-      ? validateBranchName(branchName)
-      : !target.trim()
-        ? "Enter a folder"
-        : null;
-
-  const create = async () => {
-    if (invalid || !source) return;
-    try {
-      await call(commands.vcsAddWorktree(repo, target.trim(), source, createBranch ? branchName : null));
-      notifications().notify({ group: "vcs", level: "info", title: `Created worktree at ${target.trim()}` });
-      void loadBranches().catch(() => undefined);
-      onClose(true);
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
-
-  return (
-    <Dialog
-      open
-      title="New Worktree"
-      onClose={() => onClose(false)}
-      width={520}
-      buttons={[
-        { label: "Create", role: "default", disabled: !!invalid, onClick: () => void create() },
-        { label: "Cancel", role: "cancel" },
-      ]}
-    >
-      <div className={styles.form}>
-        <RepoSelect
-          roots={roots}
-          value={repo}
-          onChange={(r) => {
-            setRepo(r);
-            setSource(null);
+        <Input
+          id={nameId}
+          data-autofocus
+          aria-label="Name"
+          value={name}
+          disabled={saving}
+          onChange={(e) => {
+            setName(e.target.value);
+            setServerError(null);
           }}
         />
-        <div className={styles.fieldLabel}>
-          <T>Check out:</T>
-        </div>
-        <Select
-          aria-label="Check out"
-          value={source}
-          placeholder="Select branch"
-          options={options}
-          onChange={setSource}
+        <label htmlFor={urlId}>
+          <T>URL:</T>
+        </label>
+        <Input
+          id={urlId}
+          aria-label="URL"
+          mono
+          value={url}
+          disabled={saving}
+          onChange={(e) => {
+            setUrl(e.target.value);
+            setServerError(null);
+          }}
         />
-        <Checkbox label="Create a new branch" checked={createBranch} onChange={setCreateBranch} />
-        {createBranch && (
-          <Input
-            aria-label="New branch name"
-            mono
-            value={newBranch}
-            placeholder={suggestedBranch}
-            onChange={(e) => setNewBranch(e.target.value)}
-          />
+        {visibleError && (name || url) && (
+          <div className={clsx(styles.error, remoteStyles.error)} role="alert">
+            {tx(visibleError)}
+          </div>
         )}
-        <div className={styles.fieldLabel}>
-          <T>Folder:</T>
-        </div>
-        <Input aria-label="Folder" mono value={target} onChange={(e) => setPath(e.target.value)} />
-        {(error ?? (source && invalid)) && <div className={styles.error}>{error ?? invalid}</div>}
-      </div>
+      </form>
     </Dialog>
   );
 }

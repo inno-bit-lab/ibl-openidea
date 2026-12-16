@@ -1,35 +1,83 @@
-/** Markdown editor layout per file: Editor only / Editor and Preview / Preview only (IDEA's split editor). */
-import { create } from "zustand";
+/** Markdown editor layout per editor tab: Editor only / Editor and Preview / Live Preview / Preview only. */
+import type { MarkdownDefaultViewMode } from "@/bindings";
+import { currentMarkdownDefaultViewMode, useMarkdownDefaultViewMode } from "@/platform/languageSettings";
+import { isMdxPath } from "../fileKinds";
+import { createLayoutModes, type LayoutMode, type LayoutModesState } from "../layoutModes";
 
-export type MarkdownMode = "editor" | "split" | "preview";
+export type MarkdownLayoutMode = LayoutMode | "live";
 
-const DEFAULT_KEY = "openidea.markdown.defaultMode";
-const MODES: readonly MarkdownMode[] = ["editor", "split", "preview"];
+const MARKDOWN_MODES: readonly MarkdownLayoutMode[] = ["editor", "split", "live", "preview"];
 
-function storedDefault(): MarkdownMode {
-  try {
-    const v = localStorage.getItem(DEFAULT_KEY);
-    return MODES.includes(v as MarkdownMode) ? (v as MarkdownMode) : "split";
-  } catch {
-    return "split";
-  }
+const markdown = createLayoutModes<MarkdownLayoutMode>("openidea.markdown.defaultMode", MARKDOWN_MODES, "split");
+
+/** Tabs auto-pinned on mount rather than explicitly switched by the user. */
+const autoPinnedTabs = new Set<string>();
+
+/** MDX files use `MdxPreviewPane` rather than TipTap Live Preview; clamp `"live"` to `"split"`. */
+export function effectiveMarkdownMode(mode: MarkdownLayoutMode, path: string): MarkdownLayoutMode {
+  return mode === "live" && isMdxPath(path) ? "split" : mode;
 }
 
-interface ModesState {
-  byPath: Record<string, MarkdownMode>;
-  /** Mode of files not switched yet: the last one chosen. */
-  fallback: MarkdownMode;
+/**
+ * Resolves a Markdown tab's layout mode. When `defaultViewMode` is a fixed mode (e.g. `"preview"`),
+ * newly opened or restored tabs always use that mode regardless of `localStorage`/last-used fallback,
+ * while still allowing the user to switch modes on an already-open tab.
+ */
+export function resolveMarkdownMode(
+  s: LayoutModesState<MarkdownLayoutMode>,
+  tabId: string,
+  defaultViewMode: MarkdownDefaultViewMode,
+  path?: string,
+): MarkdownLayoutMode {
+  const explicit = tabId in s.byTab && (defaultViewMode === "remember" || !autoPinnedTabs.has(tabId));
+  const raw = explicit ? s.byTab[tabId]! : defaultViewMode === "remember" ? s.fallback : defaultViewMode;
+  return path ? effectiveMarkdownMode(raw, path) : raw;
 }
 
-export const useMarkdownModes = create<ModesState>(() => ({ byPath: {}, fallback: storedDefault() }));
+export const useMarkdownModes = markdown.useModes;
 
-export const modeOf = (s: ModesState, path: string): MarkdownMode => s.byPath[path] ?? s.fallback;
+export function useMarkdownMode(tabId: string, path: string): MarkdownLayoutMode {
+  const defaultViewMode = useMarkdownDefaultViewMode();
+  return useMarkdownModes((s) => resolveMarkdownMode(s, tabId, defaultViewMode, path));
+}
 
-export function setMarkdownMode(path: string, mode: MarkdownMode) {
-  useMarkdownModes.setState((s) => ({ byPath: { ...s.byPath, [path]: mode }, fallback: mode }));
-  try {
-    localStorage.setItem(DEFAULT_KEY, mode);
-  } catch {
-    // Per-viewer convenience only.
+export function useMarkdownSourceHidden(tabId: string): boolean {
+  const defaultViewMode = useMarkdownDefaultViewMode();
+  return useMarkdownModes((s) => resolveMarkdownMode(s, tabId, defaultViewMode) === "preview");
+}
+
+export function pinMarkdownMode(tabId: string, path?: string): void {
+  const defaultViewMode = currentMarkdownDefaultViewMode();
+  const cur = useMarkdownModes.getState().byTab[tabId];
+  if (cur) {
+    if (path) {
+      const clamped = effectiveMarkdownMode(cur, path);
+      if (clamped !== cur) {
+        useMarkdownModes.setState((s) => ({ byTab: { ...s.byTab, [tabId]: clamped } }));
+      }
+    }
+    return;
   }
+  if (defaultViewMode !== "remember") return;
+  autoPinnedTabs.add(tabId);
+  useMarkdownModes.setState((s) => ({
+    byTab: { ...s.byTab, [tabId]: path ? effectiveMarkdownMode(s.fallback, path) : s.fallback },
+  }));
+}
+
+export function setMarkdownMode(tabId: string, mode: MarkdownLayoutMode): void {
+  autoPinnedTabs.delete(tabId);
+  markdown.set(tabId, mode);
+}
+
+/** Drops per-tab overrides when a Markdown tab closes so reopening honors a fixed `defaultViewMode`. */
+export function releaseMarkdownMode(tabId: string): void {
+  autoPinnedTabs.delete(tabId);
+  if (currentMarkdownDefaultViewMode() === "remember") return;
+  if (!(tabId in useMarkdownModes.getState().byTab)) return;
+  useMarkdownModes.setState((s) => {
+    const next = { ...s.byTab };
+    delete next[tabId];
+    return { byTab: next };
+  });
 }

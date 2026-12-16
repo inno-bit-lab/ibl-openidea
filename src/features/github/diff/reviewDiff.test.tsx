@@ -14,7 +14,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       ...real.commands,
       fsProbe: () => Promise.resolve({ status: "error", error: "none" }),
       vcsFileAt: (_path: string, rev: string) => Promise.resolve({ status: "ok", data: texts[rev] ?? "" }),
-      ghApi: (req: unknown) => ghApi(req),
+      ghApi: (_repo: unknown, req: unknown) => ghApi(req),
     },
   };
 });
@@ -36,6 +36,7 @@ import { activateReviewDiff } from ".";
 import { clearNewComments, requestNewComment, useNewComments } from "./newComments";
 import { newCommentLocation } from "./model";
 import { setReviewDiffSettings, useReviewDiffSettings } from "./settings";
+import { setFieldText } from "@/test/editorField";
 
 const N = 7;
 const PATH = "src/a.ts";
@@ -158,6 +159,8 @@ beforeEach(() => {
       coordinates: { owner: "o", name: "r" },
       repository: { id: "R1", viewerPermission: "READ" } as GHRepository,
       currentUser: me,
+      root: null,
+      remotes: [],
     },
   });
   setPullRequestData(
@@ -217,7 +220,7 @@ describe("review threads in a pull request diff", () => {
     expect(right.contains(t1)).toBe(true);
     expect(t1.closest(".cm-lineInlay")!.previousElementSibling?.textContent).toBe("line three");
     expect(right.querySelectorAll(".cm-reviewControl-toggle")).toHaveLength(2);
-    // Each inlay renders in its own React root, so T2 can commit a tick after T1.
+    // Each thread's inlay mounts in its own effect, so T2 may land a tick after T1.
     await waitFor(() => expect(inlay("T2")).not.toBeNull());
 
     act(() => setReviewDiffSettings({ threadsView: "unresolved" }));
@@ -241,7 +244,7 @@ describe("review threads in a pull request diff", () => {
     await waitFor(() => expect(inlay("T1")).not.toBeNull());
     const t1 = within(inlay("T1")!);
     fireEvent.click(t1.getByRole("button", { name: "Reply" }));
-    fireEvent.change(t1.getByRole("textbox"), { target: { value: "thanks" } });
+    setFieldText(t1.getByRole("textbox"), "thanks");
     const replies = t1.getAllByRole("button", { name: "Reply" });
     fireEvent.click(replies[replies.length - 1]!);
     await waitFor(() =>
@@ -268,7 +271,7 @@ describe("new comments", () => {
     expect(document.querySelector<HTMLElement>(".cm-reviewHandle")?.title).toBe(
       "Drag to select several lines for commenting",
     );
-    fireEvent.change(within(box).getByRole("textbox"), { target: { value: "Looks odd" } });
+    setFieldText(within(box).getByRole("textbox"), "Looks odd");
     fireEvent.click(within(box).getByRole("button", { name: "Start Review" }));
     await waitFor(() => expect(useNewComments.getState().comments).toHaveLength(0));
     expect(calls(/addPullRequestReview\s*\(/)).toEqual([
@@ -288,7 +291,7 @@ describe("new comments", () => {
     const box = await newCommentBox();
     // A left-side comment goes into the left pane.
     expect(document.querySelector(".cm-merge-a")!.contains(box)).toBe(true);
-    fireEvent.change(within(box).getByRole("textbox"), { target: { value: "hm" } });
+    setFieldText(within(box).getByRole("textbox"), "hm");
     fireEvent.click(within(box).getByRole("button", { name: "Add Single Comment" }));
     await waitFor(() => expect(calls(/addPullRequestReview\s*\(/)).toHaveLength(1));
     expect(calls(/addPullRequestReview\s*\(/)[0]).toMatchObject({
@@ -309,7 +312,7 @@ describe("new comments", () => {
         .getAllByRole("button")
         .map((b) => b.textContent),
     ).toEqual(["Add Review Comment"]);
-    fireEvent.change(within(box).getByRole("textbox"), { target: { value: "nit" } });
+    setFieldText(within(box).getByRole("textbox"), "nit");
     fireEvent.click(within(box).getByRole("button", { name: "Add Review Comment" }));
     await waitFor(() =>
       expect(calls(/addPullRequestReviewThread/)).toEqual([
@@ -335,7 +338,7 @@ describe("new comments", () => {
     expect(document.querySelector<HTMLElement>(".cm-reviewHandle")?.title).toBe(
       "Comment range cannot be adjusted while reviewing a single commit",
     );
-    fireEvent.change(within(box).getByRole("textbox"), { target: { value: "here" } });
+    setFieldText(within(box).getByRole("textbox"), "here");
     fireEvent.click(within(box).getByRole("button", { name: "Add Review Comment" }));
     await waitFor(() =>
       expect(calls(/addPullRequestReviewComment/)).toEqual([

@@ -13,9 +13,13 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type CSSProperties,
 } from "react";
 import clsx from "clsx";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { tx } from "@/platform/i18n";
+import { useRowHeight } from "./density";
+import { rowSelectionMode } from "./rowSelection";
 import styles from "./List.module.css";
 
 export interface ListRowState {
@@ -24,14 +28,20 @@ export interface ListRowState {
 }
 
 export interface ListProps<T> {
+  /** Stable listbox/option ids for an external combobox. */
+  id?: string;
   items: readonly T[];
   getKey: (item: T, index: number) => string;
   renderItem: (item: T, state: ListRowState) => ReactNode;
+  /** File Colors: the colour a row is tinted with (hover and selection show over it). */
+  rowTint?: (item: T) => string | undefined;
   isSection?: (item: T) => boolean;
   renderSection?: (item: T) => ReactNode;
   activeIndex?: number;
   defaultActiveIndex?: number;
   onActiveChange?: (index: number) => void;
+  /** Opt into modifier selection; modified clicks select without activating. */
+  onSelect?: (index: number, e: KeyboardEvent | MouseEvent) => void;
   /** Rows selected besides the active one (multi-selection); drawn like the active row. */
   isSelected?: (item: T, index: number) => boolean;
   onActivate?: (item: T, index: number, e: KeyboardEvent | MouseEvent) => void;
@@ -44,7 +54,15 @@ export interface ListProps<T> {
   focusable?: boolean;
   /** Move the active row with the pointer (popup choosers). */
   hoverSelects?: boolean;
+  /** The list takes the focus when its popup opens, before any button in the popup's header. */
+  autoFocus?: boolean;
   empty?: ReactNode;
+  /**
+   * Body of a `role="grid"`: a `rowgroup` of `row`s numbered after the grid's `headerRows`,
+   * instead of a listbox of options. `renderItem` then renders the row's `gridcell`s. Rows carry
+   * `aria-selected`, which only a grid's rows may, and the rowgroup names the active one.
+   */
+  tableBody?: { headerRows: number };
   className?: string;
   "aria-label"?: string;
   "aria-labelledby"?: string;
@@ -110,20 +128,25 @@ export function List<T>({
   items,
   getKey,
   renderItem,
+  rowTint,
   isSection,
   renderSection,
   activeIndex,
   defaultActiveIndex,
+  id,
   onActiveChange,
+  onSelect,
   isSelected,
   onActivate,
   onContextMenu,
-  rowHeight = 24,
-  sectionHeight = 24,
+  rowHeight: fixedRowHeight,
+  sectionHeight: fixedSectionHeight,
   sectionHeightOf,
   focusable = true,
   hoverSelects = false,
+  autoFocus = false,
   empty,
+  tableBody,
   className,
   overscan = 8,
   ...aria
@@ -135,7 +158,11 @@ export function List<T>({
     onActiveChange?.(i);
   };
   const scrollRef = useRef<HTMLDivElement>(null);
-  const baseId = useId();
+  const generatedId = useId();
+  const baseId = id ?? generatedId;
+  const defaultRowHeight = useRowHeight();
+  const rowHeight = fixedRowHeight ?? defaultRowHeight;
+  const sectionHeight = fixedSectionHeight ?? defaultRowHeight;
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
@@ -143,12 +170,40 @@ export function List<T>({
     overscan,
     getItemKey: (i) => getKey(items[i]!, i),
   });
+  useEffect(() => virtualizer.measure(), [virtualizer, rowHeight, sectionHeight]);
 
+  const viewportHeight = virtualizer.scrollRect?.height;
+  // Another active row is scrolled into view. The same one is kept in view while rows stream
+  // in or the list resizes, unless the user scrolled away from it (#9124).
+  const revealed = useRef<unknown>(undefined);
+  const followsActive = useRef(true);
+  const activeKey = active >= 0 && active < items.length ? getKey(items[active]!, active) : undefined;
+  const activeInView = () => {
+    const viewport = scrollRef.current;
+    const row = virtualizer.getVirtualItems().find((item) => item.index === active);
+    return (
+      !!viewport && !!row && row.end > viewport.scrollTop && row.start < viewport.scrollTop + viewport.clientHeight
+    );
+  };
   useEffect(() => {
-    if (active >= 0 && active < items.length) virtualizer.scrollToIndex(active, { align: "auto" });
-  }, [active, items.length, virtualizer]);
+    if (active < 0 || active >= items.length) return;
+    const viewport = scrollRef.current;
+    const same = revealed.current !== undefined && revealed.current === activeKey;
+    if (same && !followsActive.current) return;
+    // Only a laid out viewport can show the row; until then the next layout tries again.
+    if (viewport && viewport.clientHeight > 0) {
+      revealed.current = activeKey;
+      followsActive.current = true;
+    }
+    const row = virtualizer.getVirtualItems().find((item) => item.index === active);
+    // The browser can scroll before the virtualizer receives the new offset.
+    if (viewport && row && row.start >= viewport.scrollTop && row.end <= viewport.scrollTop + viewport.clientHeight)
+      return;
+    virtualizer.scrollToIndex(active, { align: "auto" });
+  }, [active, activeKey, items.length, viewportHeight, virtualizer]);
 
-  // Options are virtualised: expose position / count of selectable rows to assistive tech.
+  // Options are virtualised: expose position / count of selectable rows (or the table row index)
+  // to assistive tech.
   const optionIndex = useMemo(() => {
     const idx: number[] = [];
     let n = 0;
@@ -169,16 +224,20 @@ export function List<T>({
     const next = listNavigate(e.key, { items, active, isSection, pageSize });
     if (next === null) return;
     e.preventDefault();
-    if (next !== active) setActive(next);
+    if (onSelect) onSelect(next, e);
+    else if (next !== active) setActive(next);
   };
 
-  if (!items.length && empty) return <div className={clsx(styles.list, styles.emptyWrap, className)}>{empty}</div>;
+  // The empty state stays in the focusable list, so a speed search that matches nothing keeps the keyboard.
+  const showEmpty = !items.length && !!empty;
 
   return (
     <div
       ref={scrollRef}
-      role="listbox"
-      aria-label={aria["aria-label"]}
+      id={id}
+      role={tableBody ? "rowgroup" : "listbox"}
+      aria-multiselectable={onSelect && !tableBody ? true : undefined}
+      aria-label={tx(aria["aria-label"])}
       aria-labelledby={aria["aria-labelledby"]}
       aria-activedescendant={
         focusable && active >= 0 && virtualizer.getVirtualItems().some((v) => v.index === active)
@@ -186,47 +245,61 @@ export function List<T>({
           : undefined
       }
       tabIndex={focusable ? 0 : -1}
-      className={clsx(styles.list, className)}
+      data-autofocus={autoFocus ? "" : undefined}
+      className={clsx(styles.list, showEmpty && styles.emptyWrap, className)}
       onKeyDown={focusable ? onKeyDown : undefined}
+      onScroll={() => {
+        if (active >= 0) followsActive.current = activeInView();
+      }}
     >
-      <div className={styles.sizer} style={{ height: virtualizer.getTotalSize() }}>
-        {virtualizer.getVirtualItems().map((v) => {
-          const item = items[v.index]!;
-          const section = isSection?.(item) ?? false;
-          const style = { transform: `translateY(${v.start}px)`, height: v.size };
-          if (section) {
+      {showEmpty ? (
+        empty
+      ) : (
+        <div className={styles.sizer} style={{ height: virtualizer.getTotalSize() }}>
+          {virtualizer.getVirtualItems().map((v) => {
+            const item = items[v.index]!;
+            const section = isSection?.(item) ?? false;
+            const style = { transform: `translateY(${v.start}px)`, height: v.size };
+            if (section) {
+              return (
+                <div key={v.key} role="presentation" className={styles.section} style={style}>
+                  {renderSection ? renderSection(item) : String(item)}
+                </div>
+              );
+            }
+            const isActive = v.index === active;
+            const selected = isActive || (isSelected?.(item, v.index) ?? false);
+            const tint = rowTint?.(item);
             return (
-              <div key={v.key} role="presentation" className={styles.section} style={style}>
-                {renderSection ? renderSection(item) : String(item)}
+              <div
+                key={v.key}
+                id={`${baseId}-${v.index}`}
+                role={tableBody ? "row" : "option"}
+                aria-selected={selected}
+                data-lead={isActive || undefined}
+                aria-posinset={tableBody ? undefined : optionIndex.idx[v.index]}
+                aria-setsize={tableBody ? undefined : optionIndex.count}
+                aria-rowindex={tableBody ? tableBody.headerRows + optionIndex.idx[v.index]! : undefined}
+                className={clsx(styles.row, tint && styles.tinted, selected && styles.active)}
+                style={tint ? ({ ...style, "--row-tint": tint } as CSSProperties) : style}
+                onPointerMove={hoverSelects && !isActive ? () => setActive(v.index) : undefined}
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  if (!focusable) e.preventDefault();
+                  if (!onSelect) setActive(v.index);
+                }}
+                onClick={(e) => {
+                  onSelect?.(v.index, e);
+                  if (!onSelect || rowSelectionMode(e) === "single") onActivate?.(item, v.index, e);
+                }}
+                onContextMenu={onContextMenu ? (e) => onContextMenu(item, v.index, e) : undefined}
+              >
+                {renderItem(item, { active: isActive, index: v.index })}
               </div>
             );
-          }
-          const isActive = v.index === active;
-          const selected = isActive || (isSelected?.(item, v.index) ?? false);
-          return (
-            <div
-              key={v.key}
-              id={`${baseId}-${v.index}`}
-              role="option"
-              aria-selected={selected}
-              aria-posinset={optionIndex.idx[v.index]}
-              aria-setsize={optionIndex.count}
-              className={clsx(styles.row, selected && styles.active)}
-              style={style}
-              onPointerMove={hoverSelects && !isActive ? () => setActive(v.index) : undefined}
-              onMouseDown={(e) => {
-                if (e.button !== 0) return;
-                if (!focusable) e.preventDefault();
-                setActive(v.index);
-              }}
-              onClick={(e) => onActivate?.(item, v.index, e)}
-              onContextMenu={onContextMenu ? (e) => onContextMenu(item, v.index, e) : undefined}
-            >
-              {renderItem(item, { active: isActive, index: v.index })}
-            </div>
-          );
-        })}
-      </div>
+          })}
+        </div>
+      )}
     </div>
   );
 }

@@ -1,9 +1,10 @@
 /** Settings › Editor › Live Templates. */
-import { useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import { Button, Checkbox, IconButton, Input, T } from "@/ui";
+import { Button, Checkbox, Icon, IconButton, Input, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
 import { bodyVariables, type LiveTemplate, type TemplateVariable } from "../live/model";
 import {
+  duplicateTemplate,
   isModifiedBuiltin,
   newTemplateId,
   removeTemplate,
@@ -16,6 +17,7 @@ import {
 import { BUILTIN_IDS } from "../live/builtins";
 import styles from "./Settings.module.css";
 import { tx } from "@/platform/i18n";
+import { useSettingsPageFocus } from "@/workbench/contributions";
 
 export function groupTemplates(templates: readonly LiveTemplate[], filter: string): Array<[string, LiveTemplate[]]> {
   const q = filter.trim().toLowerCase();
@@ -35,8 +37,59 @@ export function LiveTemplatesPage() {
   const options = useLiveTemplateOptions();
   const [filter, setFilter] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // IDEA's Live Templates tree folds whole language groups; keep the folded ones here.
+  const [folded, setFolded] = useState<ReadonlySet<string>>(() => new Set());
   const groups = useMemo(() => groupTemplates(templates, filter), [templates, filter]);
   const selected = templates.find((t) => t.id === selectedId) ?? null;
+  // While filtering, matching groups always show their contents (as IDEA's search does).
+  const isFiltering = filter.trim().length > 0;
+  const isExpanded = (group: string) => isFiltering || !folded.has(group);
+  const toggleGroup = (group: string) => {
+    // Filtering forces matching groups open; toggling then would only change state that
+    // surfaces after the filter is cleared, so ignore it while a filter is active.
+    if (isFiltering) return;
+    setFolded((prev) => {
+      const next = new Set(prev);
+      if (next.has(group)) next.delete(group);
+      else next.add(group);
+      return next;
+    });
+  };
+  const unfold = (group: string) =>
+    setFolded((prev) => {
+      if (!prev.has(group)) return prev;
+      const next = new Set(prev);
+      next.delete(group);
+      return next;
+    });
+
+  // Opened as `editor.liveTemplates#<id>` (Save as Live Template): select that template
+  // and reveal its group even if it was folded before.
+  const { focus, consume } = useSettingsPageFocus();
+  useEffect(() => {
+    if (!focus) return;
+    const frame = requestAnimationFrame(() => {
+      const target = templates.find((t) => t.id === focus);
+      setFilter("");
+      setSelectedId(focus);
+      if (target)
+        setFolded((prev) => {
+          if (!prev.has(target.group)) return prev;
+          const next = new Set(prev);
+          next.delete(target.group);
+          return next;
+        });
+      consume();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focus, consume, templates]);
+  const listRef = useRef<HTMLDivElement>(null);
+  const shownId =
+    selected && groups.some(([group, list]) => isExpanded(group) && list.includes(selected)) ? selected.id : undefined;
+  const shownGroup = shownId ? selected?.group : undefined;
+  useEffect(() => {
+    if (shownId) listRef.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }, [shownGroup, shownId]);
 
   const add = () => {
     const t: LiveTemplate = {
@@ -48,7 +101,19 @@ export function LiveTemplatesPage() {
       contexts: selected?.contexts ?? ["any"],
     };
     saveTemplate(t);
+    // The new row must be rendered for the selection scroll to reach it.
+    setFilter("");
+    unfold(t.group);
     setSelectedId(t.id);
+  };
+
+  const duplicate = () => {
+    if (!selected) return;
+    const copy = duplicateTemplate(selected);
+    saveTemplate(copy);
+    setFilter("");
+    unfold(copy.group);
+    setSelectedId(copy.id);
   };
 
   return (
@@ -65,75 +130,133 @@ export function LiveTemplatesPage() {
           label="Show live templates in code completion"
         />
       </div>
-      <div className={styles.split}>
-        <div className={styles.side}>
-          <div className={styles.toolbar}>
-            <IconButton icon="plus" size="small" title="Add Template" onClick={add} />
-            <IconButton
-              icon="minus"
-              size="small"
-              title="Remove Template"
-              disabled={!selected}
-              onClick={() => {
-                if (!selected) return;
-                removeTemplate(selected.id);
-                setSelectedId(null);
-              }}
-            />
-            <Input
-              variant="bare"
-              placeholder="Filter"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              aria-label="Filter templates"
-            />
-          </div>
-          <div className={styles.items} role="listbox" aria-label={tx("Live templates")}>
-            {groups.map(([group, list]) => (
-              <div key={group} role="group" aria-label={group}>
-                <div className={styles.groupHeader}>{group}</div>
-                {list.map((t) => (
-                  <div
-                    key={t.id}
-                    role="option"
-                    aria-selected={t.id === selectedId}
-                    className={clsx(
-                      styles.item,
-                      t.id === selectedId && styles.itemSelected,
-                      t.enabled === false && styles.disabledItem,
-                    )}
-                    onClick={() => setSelectedId(t.id)}
-                  >
-                    <Checkbox
-                      checked={t.enabled !== false}
-                      onChange={(v) => saveTemplate({ ...t, enabled: v })}
-                      aria-label={tx`Enable ${t.abbrev}`}
-                    />
-                    <span className={clsx(styles.itemLabel, isModifiedBuiltin(t.id) && styles.modified)}>
-                      {t.abbrev}
-                    </span>
-                    <span className={styles.itemDetail}>{t.description}</span>
-                  </div>
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className={styles.editor}>
-          {selected ? (
-            <TemplateEditor key={selected.id} template={selected} />
-          ) : (
-            <div className={styles.empty}>
-              <T>Select a template to edit it</T>
+      <SplitGroup
+        className={styles.liveSplit}
+        orientation="vertical"
+        storageKey="openidea.settings.liveTemplates.panes.v1"
+      >
+        <SplitPanel id="templates" defaultSize="40%" minSize="88px">
+          <div className={styles.liveList}>
+            <div className={styles.toolbar}>
+              <IconButton icon="plus" size="small" title="Add Template" onClick={add} />
+              <IconButton
+                icon="copy"
+                size="small"
+                title="Duplicate Template"
+                disabled={!selected}
+                onClick={duplicate}
+              />
+              <IconButton
+                icon="minus"
+                size="small"
+                title="Remove Template"
+                disabled={!selected || !!selected.pluginOrigin}
+                onClick={() => {
+                  if (!selected) return;
+                  removeTemplate(selected.id);
+                  setSelectedId(null);
+                }}
+              />
+              <Input
+                variant="bare"
+                placeholder="Filter"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                aria-label="Filter templates"
+              />
             </div>
-          )}
-        </div>
-      </div>
+            <div ref={listRef} className={styles.items} role="group" aria-label={tx("Live templates")}>
+              {groups.map(([group, list]) => {
+                const expanded = isExpanded(group);
+                return (
+                  <div key={group} role="group" aria-label={group}>
+                    <button
+                      type="button"
+                      className={styles.groupHeader}
+                      aria-expanded={expanded}
+                      aria-label={expanded ? tx`Collapse ${group}` : tx`Expand ${group}`}
+                      disabled={isFiltering}
+                      onClick={() => toggleGroup(group)}
+                    >
+                      <Icon
+                        name={expanded ? "chevron-down" : "chevron-right"}
+                        size={14}
+                        className={styles.groupChevron}
+                      />
+                      <Icon name={expanded ? "folder-open" : "folder"} size={14} className={styles.groupIcon} />
+                      <span className={styles.groupName}>{group}</span>
+                      <span className={styles.groupCount}>{list.length}</span>
+                    </button>
+                    {expanded &&
+                      list.map((t) => (
+                        <div
+                          key={t.id}
+                          className={clsx(
+                            styles.item,
+                            t.id === selectedId && styles.itemSelected,
+                            t.enabled === false && styles.disabledItem,
+                          )}
+                        >
+                          <Checkbox
+                            disabled={!!t.pluginOrigin}
+                            checked={t.enabled !== false}
+                            onChange={(v) => {
+                              saveTemplate({ ...t, enabled: v });
+                              setSelectedId(t.id);
+                            }}
+                            aria-label={tx`Enable ${t.abbrev}`}
+                          />
+                          <button
+                            type="button"
+                            className={styles.templateButton}
+                            aria-pressed={t.id === selectedId}
+                            onClick={() => setSelectedId(t.id)}
+                          >
+                            <span
+                              className={clsx(styles.itemLabel, isModifiedBuiltin(t.id) && styles.modified)}
+                              title={t.abbrev}
+                            >
+                              {t.abbrev}
+                            </span>
+                            <span className={styles.itemDetail} title={t.description}>
+                              {t.description}
+                            </span>
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </SplitPanel>
+        <SplitHandle aria-label={tx("Resize template panes")} />
+        <SplitPanel id="template-details" minSize="144px">
+          <div className={clsx(styles.editor, styles.liveEditor)}>
+            {selected ? (
+              <fieldset disabled={!!selected.pluginOrigin} className={styles.readonly}>
+                <TemplateEditor key={selected.id} template={selected} onGroupChange={unfold} />
+              </fieldset>
+            ) : (
+              <div className={styles.empty}>
+                <T>Select a template to edit it</T>
+              </div>
+            )}
+          </div>
+        </SplitPanel>
+      </SplitGroup>
     </div>
   );
 }
 
-function TemplateEditor({ template: t }: { template: LiveTemplate }) {
+function TemplateEditor({
+  template: t,
+  onGroupChange,
+}: {
+  template: LiveTemplate;
+  onGroupChange: (group: string) => void;
+}) {
+  const bodyId = useId();
   const update = (patch: Partial<LiveTemplate>) => saveTemplate({ ...t, ...patch });
   const names = bodyVariables(t.body);
   const vars = names.map((n) => t.variables?.find((v) => v.name === n) ?? { name: n });
@@ -142,28 +265,28 @@ function TemplateEditor({ template: t }: { template: LiveTemplate }) {
 
   return (
     <>
-      <div className={styles.row}>
-        <span className={styles.label}>
-          <T>Abbreviation</T>
-        </span>
-        <Input
-          className={styles.grow}
-          mono
-          value={t.abbrev}
-          onChange={(e) => update({ abbrev: e.target.value.trim() })}
-          aria-label="Abbreviation"
-        />
-      </div>
-      <div className={styles.row}>
-        <span className={styles.label}>
-          <T>Description</T>
-        </span>
-        <Input
-          className={styles.grow}
-          value={t.description}
-          onChange={(e) => update({ description: e.target.value })}
-          aria-label="Description"
-        />
+      <div className={styles.liveMetadata}>
+        <label className={styles.row}>
+          <span className={styles.label}>
+            <T>Abbreviation</T>
+          </span>
+          <Input
+            className={styles.grow}
+            mono
+            value={t.abbrev}
+            onChange={(e) => update({ abbrev: e.target.value.trim() })}
+          />
+        </label>
+        <label className={styles.row}>
+          <span className={styles.label}>
+            <T>Description</T>
+          </span>
+          <Input
+            className={styles.grow}
+            value={t.description}
+            onChange={(e) => update({ description: e.target.value })}
+          />
+        </label>
       </div>
       <div className={styles.row}>
         <span className={styles.label}>
@@ -172,15 +295,22 @@ function TemplateEditor({ template: t }: { template: LiveTemplate }) {
         <Input
           className={styles.grow}
           value={t.group}
-          onChange={(e) => update({ group: e.target.value || "User" })}
+          onChange={(e) => {
+            const group = e.target.value || "User";
+            onGroupChange(group);
+            update({ group });
+          }}
           aria-label="Group"
         />
       </div>
+      <label htmlFor={bodyId}>
+        <T>Template text</T>
+      </label>
       <textarea
+        id={bodyId}
         className={styles.body}
         value={t.body}
         spellCheck={false}
-        aria-label={tx("Template text")}
         onChange={(e) => update({ body: e.target.value })}
         onKeyDown={(e) => {
           if (e.key !== "Tab") return;
@@ -218,7 +348,7 @@ function TemplateEditor({ template: t }: { template: LiveTemplate }) {
         />
       </div>
       {vars.length > 0 && (
-        <table className={styles.table}>
+        <table className={clsx(styles.table, styles.liveVariables)}>
           <thead>
             <tr>
               <th>

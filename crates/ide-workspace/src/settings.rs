@@ -3,8 +3,45 @@ use ide_core::{IdeError, IdeResult, project_dir};
 use parking_lot::RwLock;
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
+
+/// The UI languages the frontend ships (`LOCALES` in `src/platform/i18n.ts`).
+// Fork: Italian (`it`) is a UI locale too.
+pub const UI_LOCALES: &[&str] = &["en", "zh", "zh-TW", "ko", "fr", "pl", "pt", "es", "tr", "ru", "it"];
+
+/// Maps an OS language tag (`tr-TR`, `fr_CA.UTF-8`, `zh-Hant-HK`) to one of [`UI_LOCALES`], English otherwise.
+pub fn ui_locale_for(language: &str) -> &'static str {
+    let normalized = language.trim().to_ascii_lowercase();
+    let mut parts = normalized.split(['-', '_', '.', '@']);
+    let base = parts.next().unwrap_or_default();
+    if base == "zh" {
+        return if matches!(parts.next(), Some("tw" | "hk" | "mo" | "hant")) { "zh-TW" } else { "zh" };
+    }
+    UI_LOCALES.iter().copied().find(|locale| *locale == base).unwrap_or("en")
+}
+
+/// Seeds `appearance.locale` from the OS language when the profile has no global settings yet.
+pub fn initialize_global_locale(config_dir: &Path, system_language: impl FnOnce() -> Option<String>) -> io::Result<()> {
+    let file = config_dir.join(PROJECT_FILE);
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut settings = tempfile::NamedTempFile::new_in(config_dir)?;
+    let mut appearance = Table::new();
+    appearance["locale"] = toml_edit::value(ui_locale_for(&system_language().unwrap_or_default()));
+    let mut document = DocumentMut::new();
+    document["appearance"] = Item::Table(appearance);
+    settings.write_all(document.to_string().as_bytes())?;
+    match settings.persist_noclobber(file) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
 
 /// Layered settings: defaults → `<app-config>/settings.toml` → `<project>/.openidea/settings.toml`.
 /// Writes go through `toml_edit` so user comments survive.
@@ -27,9 +64,124 @@ pub enum SettingsScope {
     Project,
 }
 
-fn remove_custom_schemes(layer: &mut Json) {
-    if let Some(editor) = layer.get_mut("editor").and_then(Json::as_object_mut) {
-        editor.remove("customSchemes");
+/// Settings a project's own file can't hold: the IDE's MCP server, imported color schemes, and
+/// what agents may do without asking (commands run without asking, the modes new tasks start in,
+/// whether new tasks ask for approvals).
+const USER_ONLY: &[&[&str]] = &[
+    &["mcpServer"],
+    &["remoteDevelopment"],
+    &["settingsSync"],
+    &["editor", "customSchemes"],
+    &["agentSecurity", "allowedCommands"],
+    &["agents", "defaults"],
+    &["agents", "newTaskApprovals"],
+    &["agents", "observability"],
+    &["agents", "resumeInterrupted"],
+    &["agents", "confirmTerminateOnClose"],
+    // OS notification centre: machine-local; projects must not enable/disable.
+    &["notifications", "systemNotifications"],
+    &["database", "globalSqlDialect"],
+    // MDX JSX execution policy: projects must never opt themselves into automatic execution.
+    &["languages", "markdown", "mdxExecution"],
+];
+
+const PROJECT_ONLY: &[&[&str]] = &[&["languages", "java", "maven", "autoDiscover"]];
+
+fn forbidden_settings(scope: SettingsScope) -> &'static [&'static [&'static str]] {
+    match scope {
+        SettingsScope::Global => PROJECT_ONLY,
+        SettingsScope::Project => USER_ONLY,
+    }
+}
+
+/// Rejects attempts to write secret-bearing OTLP header names (`Authorization`, `Cookie`,
+/// `*token*`, `*secret*`, `*api-key*`, etc.) into plaintext `settings.toml`, whether via a
+/// single map entry (`agents.observability.otlpHeaders.<Name>`) or a parent/whole-map update.
+fn reject_sensitive_otlp_header_write(segments: &[&str], value: &Json) -> IdeResult<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let reject = |name: &str| {
+        if ide_core::settings::is_sensitive_otlp_header(name) {
+            return Err(IdeError::invalid(format!(
+                "refusing to store sensitive OTLP header `{name}` in plaintext settings"
+            )));
+        }
+        Ok(())
+    };
+    let check_map = |v: &Json| -> IdeResult<()> {
+        if let Some(map) = v.as_object() {
+            for (k, val) in map {
+                if !val.is_null() {
+                    reject(k)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    match segments {
+        ["agents", "observability", "otlpHeaders", header_name] => reject(header_name),
+        ["agents", "observability", "otlpHeaders"] => check_map(value),
+        ["agents", "observability"] => value.get("otlpHeaders").map_or(Ok(()), check_map),
+        ["agents"] => value.get("observability").and_then(|v| v.get("otlpHeaders")).map_or(Ok(()), check_map),
+        _ => Ok(()),
+    }
+}
+
+fn check_scope(scope: SettingsScope, key: &str, value: &Json) -> IdeResult<()> {
+    let segments: Vec<&str> = key.split('.').collect();
+    if let Some(path) = forbidden_settings(scope).iter().find(|path| match path.split_at_checked(segments.len()) {
+        Some((head, rest)) => head == segments && rest.iter().try_fold(value, |v, seg| v.get(seg)).is_some(),
+        None => segments.starts_with(path),
+    }) {
+        let owner = if scope == SettingsScope::Project { "user" } else { "project" };
+        return Err(IdeError::invalid(format!("{} belongs to {owner} settings", path.join("."))));
+    }
+    Ok(())
+}
+
+/// Drop settings belonging to the other scope. A project's blocked agent commands
+/// add to the ones below instead of replacing them.
+fn restrict_layer(scope: SettingsScope, below: &Json, layer: &mut Json) {
+    for &path in forbidden_settings(scope) {
+        let (last, parents) = path.split_last().expect("non-empty path");
+        if let Some(table) = parents.iter().try_fold(&mut *layer, |v, seg| v.get_mut(seg)).and_then(Json::as_object_mut)
+        {
+            table.remove(*last);
+        }
+    }
+    if scope == SettingsScope::Global {
+        return;
+    }
+    if let (Some(inherited), Some(blocked)) = (
+        below.pointer("/agentSecurity/blockedCommands").and_then(Json::as_array),
+        layer.pointer_mut("/agentSecurity/blockedCommands").and_then(Json::as_array_mut),
+    ) {
+        let mut all = inherited.clone();
+        for pattern in blocked.drain(..) {
+            if !all.contains(&pattern) {
+                all.push(pattern);
+            }
+        }
+        *blocked = all;
+    }
+    // Get from VCS › Subversion's repository locations are the user's, as IntelliJ's.
+    if let Some(svn) = layer.get_mut("vcs").and_then(|v| v.get_mut("svn")).and_then(Json::as_object_mut) {
+        svn.remove("checkoutUrls");
+        svn.remove("typedUrls");
+    }
+    // The IDE-wide interpreter list, its view options and the project interpreters of
+    // other projects belong to the user's settings, not to one project.
+    if let Some(python) = layer.get_mut("languages").and_then(|l| l.get_mut("python")).and_then(Json::as_object_mut) {
+        for key in [
+            "interpreters",
+            "hiddenInterpreters",
+            "hideOtherProjectInterpreters",
+            "showInterpreterPaths",
+            "interpreterPaths",
+        ] {
+            python.remove(key);
+        }
     }
 }
 
@@ -58,17 +210,48 @@ fn parse_layer(text: &str) -> Result<Json, String> {
     serde_json::to_value(table).map_err(|e| e.to_string())
 }
 
+/// Older settings stored the navigation bar choice as a boolean (`showNavigationBar`,
+/// `true` = enabled). Remap it into the three-state `navigationBar` before
+/// deserialization, so a plain `navigationBar` field is all specta has to export.
+fn normalize_navigation_bar(mut layer: Json) -> Json {
+    let Some(appearance) = layer.get_mut("appearance").and_then(Json::as_object_mut) else {
+        return layer;
+    };
+    if appearance.contains_key("navigationBar") {
+        // Already migrated; leave invalid values alone so the layer is rejected as a whole.
+        return layer;
+    }
+    let Some(legacy) = appearance.remove("showNavigationBar") else {
+        return layer;
+    };
+    if let Some(on) = legacy.as_bool() {
+        appearance.insert("navigationBar".into(), Json::String(if on { "statusBar" } else { "hidden" }.into()));
+    }
+    // Not a boolean: leave it out and let the default apply, rather than silently
+    // turning the navigation bar back on.
+    layer
+}
+
 /// Reads one layer; `None` when missing or invalid (logged).
 fn read_layer(file: &Path) -> Option<Json> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+    parse_layer_text(file, &read_layer_text(file)?)
+}
+
+/// The text of one layer; `None` when missing or unreadable (logged).
+fn read_layer_text(file: &Path) -> Option<String> {
+    match std::fs::read_to_string(file) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             tracing::warn!("cannot read {}: {e}", file.display());
-            return None;
+            None
         }
-    };
-    match parse_layer(&text) {
+    }
+}
+
+/// Parses the `text` of the layer `file`; `None` when invalid (logged).
+fn parse_layer_text(file: &Path, text: &str) -> Option<Json> {
+    match parse_layer(text) {
         Ok(v) => Some(v),
         Err(e) => {
             tracing::warn!("{} is not valid TOML, ignoring it: {e}", file.display());
@@ -77,13 +260,130 @@ fn read_layer(file: &Path) -> Option<Json> {
     }
 }
 
-/// Merges `layer` onto `merged` if the result still deserializes.
-fn try_merge(merged: &mut Json, layer: Json) -> Result<(), String> {
-    let mut candidate = merged.clone();
-    deep_merge(&mut candidate, layer);
-    serde_json::from_value::<Settings>(candidate.clone()).map_err(|e| e.to_string())?;
+/// The first appearance theme key of `file` naming a removed theme, if any. Plugin themes
+/// (`plugin:<id>/<theme>`) carry their plugin's id, so a plain id can only be a built-in's.
+fn removed_theme_in(file: &Path) -> Option<String> {
+    const KEYS: [&str; 3] = ["theme", "preferredLightTheme", "preferredDarkTheme"];
+    let layer = read_layer(file)?;
+    KEYS.iter()
+        .filter_map(|key| match layer.pointer(&format!("/appearance/{key}"))? {
+            Json::String(id) => Some(id.clone()),
+            _ => None,
+        })
+        .find(|id| ide_core::settings::REMOVED_THEMES.iter().any(|(removed, _)| id.as_str() == *removed))
+}
+
+/// Merges `layer` onto `merged` if the result still deserializes, into the returned settings.
+fn try_merge(merged: &mut Json, layer: Json) -> Result<Settings, String> {
+    let (candidate, settings) = merged_onto(merged, layer)?;
     *merged = candidate;
-    Ok(())
+    Ok(settings)
+}
+
+/// `layer` merged onto a copy of `below`, and its settings; an error when they don't deserialize.
+fn merged_onto(below: &Json, layer: Json) -> Result<(Json, Settings), String> {
+    // Migrate the legacy boolean every layer carries it, before it can clobber
+    // the three-state key coming from a lower-priority layer.
+    let layer = normalize_navigation_bar(layer);
+    let mut candidate = below.clone();
+    // Each named MCP server in a higher layer replaces a server of the same name in a lower layer as a whole.
+    if let (Some(base_servers), Some(layer_servers)) = (
+        candidate.pointer_mut("/agents/mcpServers").and_then(Json::as_object_mut),
+        layer.pointer("/agents/mcpServers").and_then(Json::as_object),
+    ) {
+        for name in layer_servers.keys() {
+            base_servers.remove(name);
+        }
+    }
+    deep_merge(&mut candidate, layer);
+    let settings = serde_json::from_value::<Settings>(candidate.clone()).map_err(|e| e.to_string())?;
+    Ok((candidate, settings))
+}
+
+/// The defaults with the user settings file merged: the JSON the project layer merges onto, and
+/// its settings when the merge happened (none for defaults alone).
+type UserLayer = (Json, Option<Settings>);
+
+fn user_layer(file: &Path, text: Option<&str>) -> UserLayer {
+    let mut merged = defaults_json();
+    let mut settings = None;
+    if let Some(mut layer) = text.and_then(|text| parse_layer_text(file, text)) {
+        restrict_layer(SettingsScope::Global, &merged, &mut layer);
+        match try_merge(&mut merged, layer) {
+            Ok(s) => settings = Some(s),
+            Err(e) => tracing::warn!("{} has invalid settings, ignoring it: {e}", file.display()),
+        }
+    }
+    (merged, settings)
+}
+
+/// The effective settings of the project whose settings file is `project_file` (none: the user's
+/// alone), merged onto `user`.
+fn project_settings(user: std::borrow::Cow<'_, UserLayer>, project_file: Option<&Path>) -> Settings {
+    let below = &user.0;
+    let layer = project_file.and_then(|file| Some((file, read_layer(file)?)));
+    let merged = layer.and_then(|(file, mut layer)| {
+        restrict_layer(SettingsScope::Project, below, &mut layer);
+        merged_onto(below, layer)
+            .inspect_err(|e| tracing::warn!("{} has invalid settings, ignoring it: {e}", file.display()))
+            .ok()
+    });
+    let mut settings = match (merged, user) {
+        (Some((_, settings)), _) => settings,
+        (None, std::borrow::Cow::Owned((_, Some(settings)))) => settings,
+        (None, std::borrow::Cow::Borrowed((_, Some(settings)))) => settings.clone(),
+        (None, std::borrow::Cow::Owned((below, None))) => serde_json::from_value(below).unwrap_or_default(),
+        (None, std::borrow::Cow::Borrowed((below, None))) => serde::Deserialize::deserialize(below).unwrap_or_default(),
+    };
+    if let Some(root) = project_file.and_then(Path::parent).and_then(Path::parent)
+        && let Ok(Some(workspace)) = crate::workspace::Workspace::load(root)
+        && workspace.is_container(root)
+    {
+        settings.general.project_name = workspace.name.clone();
+        settings.project_structure.content_roots =
+            workspace.projects.iter().map(|p| ide_core::ipc_path::to_ipc(p)).collect();
+    }
+    settings
+}
+
+/// Reads the effective settings of several projects under the same user settings, as
+/// [`SettingsStore::load`] each would: every read still reads the user file, but merges and
+/// validates it again only when its text changed since the previous read.
+pub struct ProjectSettingsReader {
+    global_file: PathBuf,
+    user: Option<(Option<String>, UserLayer)>,
+    #[cfg(test)]
+    user_merges: usize,
+}
+
+impl ProjectSettingsReader {
+    pub fn new(config_dir: &Path) -> Self {
+        Self {
+            global_file: config_dir.join(PROJECT_FILE),
+            user: None,
+            #[cfg(test)]
+            user_merges: 0,
+        }
+    }
+
+    /// The effective settings of the project at `root`.
+    pub fn effective(&mut self, root: &Path) -> Settings {
+        let text = read_layer_text(&self.global_file);
+        let user = match self.user.take() {
+            Some((previous, user)) if previous == text => user,
+            _ => {
+                #[cfg(test)]
+                {
+                    self.user_merges += 1;
+                }
+                user_layer(&self.global_file, text.as_deref())
+            }
+        };
+        let settings =
+            project_settings(std::borrow::Cow::Borrowed(&user), Some(&project_dir::path(root, PROJECT_FILE)));
+        self.user = Some((text, user));
+        settings
+    }
 }
 
 fn json_to_toml(value: &Json) -> IdeResult<toml_edit::Value> {
@@ -160,12 +460,17 @@ fn set_in_document(doc: &mut DocumentMut, segments: &[&str], value: Option<toml_
 impl SettingsStore {
     pub fn load(config_dir: &Path, project_root: Option<&Path>) -> Self {
         let store = Self {
-            global_file: config_dir.join("settings.toml"),
+            global_file: config_dir.join(PROJECT_FILE),
             project_file: project_root.map(|r| project_dir::path(r, PROJECT_FILE)),
             effective: RwLock::new(Settings::default()),
         };
         store.reload();
         store
+    }
+
+    /// The settings of the project at `root` under the same user settings.
+    pub fn for_project(&self, root: &Path) -> Self {
+        Self::load(self.global_file.parent().unwrap_or(Path::new("")), Some(root))
     }
 
     pub fn file(&self, scope: SettingsScope) -> Option<&Path> {
@@ -182,26 +487,21 @@ impl SettingsStore {
             .collect()
     }
 
+    /// The removed built-in theme id (`REMOVED_THEMES`) a settings file still names, if any.
+    /// `Settings` reports its stand-in, so this reads the files again: it is what a settings
+    /// file named, not what the theme rows show now.
+    pub fn named_removed_theme(&self) -> Option<String> {
+        self.layers().into_iter().rev().find_map(|(_, file)| removed_theme_in(&file))
+    }
+
     fn compute(&self) -> Settings {
-        let mut merged = defaults_json();
-        for (scope, file) in self.layers() {
-            let Some(mut layer) = read_layer(&file) else { continue };
-            if scope == SettingsScope::Project {
-                remove_custom_schemes(&mut layer);
-            }
-            if let Err(e) = try_merge(&mut merged, layer) {
-                tracing::warn!("{} has invalid settings, ignoring it: {e}", file.display());
-            }
-        }
-        let mut settings: Settings = serde_json::from_value(merged).unwrap_or_default();
-        if let Some(root) = self.project_file.as_deref().and_then(Path::parent).and_then(Path::parent)
-            && let Ok(Some(workspace)) = crate::workspace::Workspace::load(root)
-        {
-            settings.general.project_name = workspace.name;
-            settings.project_structure.content_roots =
-                workspace.projects.iter().map(|p| ide_core::ipc_path::to_ipc(p)).collect();
-        }
-        settings
+        let user = user_layer(&self.global_file, read_layer_text(&self.global_file).as_deref());
+        project_settings(std::borrow::Cow::Owned(user), self.project_file.as_deref())
+    }
+
+    /// Reads the settings of other projects under the same user settings ([`Self::for_project`]).
+    pub fn reader(&self) -> ProjectSettingsReader {
+        ProjectSettingsReader::new(self.global_file.parent().unwrap_or(Path::new("")))
     }
 
     /// Effective (merged) settings.
@@ -209,22 +509,59 @@ impl SettingsStore {
         self.effective.read().clone()
     }
 
+    /// Reads part of the effective settings without copying all of them.
+    pub fn read_effective<T>(&self, read: impl FnOnce(&Settings) -> T) -> T {
+        read(&self.effective.read())
+    }
+
+    /// Settings defined in `scope`'s file alone (without merging the other layer).
+    pub fn layer(&self, scope: SettingsScope) -> Settings {
+        let mut merged = defaults_json();
+        if let Some(file) = self.file(scope)
+            && let Some(mut layer) = read_layer(file)
+        {
+            restrict_layer(scope, &merged, &mut layer);
+            if let Err(e) = try_merge(&mut merged, layer) {
+                tracing::warn!("{} has invalid settings, ignoring it: {e}", file.display());
+            }
+        }
+        serde_json::from_value(merged).unwrap_or_default()
+    }
+
     /// Sets one dotted key, e.g. `editor.fontSize`, to a JSON value in `scope`.
     /// `null` removes the key from that layer. Unknown keys and values of the
     /// wrong type are rejected with `InvalidInput`; the file is left untouched.
     pub fn set(&self, scope: SettingsScope, key: &str, value: serde_json::Value) -> IdeResult<Settings> {
-        if scope == SettingsScope::Project
-            && (key == "editor.customSchemes"
-                || key.starts_with("editor.customSchemes.")
-                || (key == "editor" && value.get("customSchemes").is_some()))
-        {
-            return Err(IdeError::invalid("custom color schemes belong to user settings"));
-        }
+        check_scope(scope, key, &value)?;
+        self.set_segments(scope, key, &key.split('.').collect::<Vec<_>>(), value)
+    }
+
+    /// Sets (`null`: removes) the `entry` of the map setting `map`, e.g. `editor.encodings.mappings`.
+    /// Unlike a dotted key of [`set`](Self::set), `entry` may hold dots: a file path.
+    pub fn set_map_entry(
+        &self,
+        scope: SettingsScope,
+        map: &str,
+        entry: &str,
+        value: serde_json::Value,
+    ) -> IdeResult<Settings> {
+        check_scope(scope, map, &serde_json::json!({ entry: value }))?;
+        let segments: Vec<&str> = map.split('.').chain([entry]).collect();
+        self.set_segments(scope, &format!("{map}.{entry}"), &segments, value)
+    }
+
+    fn set_segments(
+        &self,
+        scope: SettingsScope,
+        key: &str,
+        segments: &[&str],
+        value: serde_json::Value,
+    ) -> IdeResult<Settings> {
         let file = self.file(scope).ok_or_else(|| IdeError::invalid("no project is open"))?.to_path_buf();
-        let segments: Vec<&str> = key.split('.').collect();
         if segments.iter().any(|s| s.is_empty()) {
             return Err(IdeError::invalid(format!("invalid settings key {key:?}")));
         }
+        reject_sensitive_otlp_header_write(segments, &value)?;
         let defaults = defaults_json();
         let mut cursor = &defaults;
         let mut map_entry = false;
@@ -249,7 +586,7 @@ impl SettingsStore {
             .parse()
             .map_err(|e| IdeError::invalid(format!("{} is not valid TOML; fix it first: {e}", file.display())))?;
         let new_value = if value.is_null() { None } else { Some(json_to_toml(&value)?) };
-        set_in_document(&mut doc, &segments, new_value, map_entry);
+        set_in_document(&mut doc, segments, new_value, map_entry);
         let new_text = doc.to_string();
 
         // Validate the resulting stack before touching the disk.
@@ -258,9 +595,7 @@ impl SettingsStore {
             let is_target = layer_scope == scope;
             let layer = if is_target { parse_layer(&new_text).ok() } else { read_layer(&layer_file) };
             let Some(mut layer) = layer else { continue };
-            if layer_scope == SettingsScope::Project {
-                remove_custom_schemes(&mut layer);
-            }
+            restrict_layer(layer_scope, &merged, &mut layer);
             if let Err(e) = try_merge(&mut merged, layer)
                 && is_target
             {
@@ -273,6 +608,54 @@ impl SettingsStore {
         }
         ide_vfs::write_atomic(&file, new_text.as_bytes())?;
         Ok(self.reload())
+    }
+
+    /// The global settings file as JSON, as written (no defaults); empty when there is none.
+    pub fn global_layer(&self) -> IdeResult<Json> {
+        match std::fs::read_to_string(&self.global_file) {
+            Ok(text) => parse_layer(&text).map_err(|e| {
+                IdeError::invalid(format!("{} is not valid TOML; fix it first: {e}", self.global_file.display()))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Json::Object(Default::default())),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Sets (`Some`) or removes (`None`) several global settings, by key segments, in one write
+    /// that keeps the file's comments; rejected as a whole if the result does not deserialize.
+    /// `write: false` only checks that.
+    pub fn apply_global_changes(&self, changes: &[(Vec<String>, Option<Json>)], write: bool) -> IdeResult<()> {
+        let text = match std::fs::read_to_string(&self.global_file) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut doc: DocumentMut = text.parse().map_err(|e| {
+            IdeError::invalid(format!("{} is not valid TOML; fix it first: {e}", self.global_file.display()))
+        })?;
+        for (segments, value) in changes {
+            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            if segments.is_empty() {
+                continue;
+            }
+            if let Some(v) = value {
+                reject_sensitive_otlp_header_write(&segments, v)?;
+            }
+            let value = value.as_ref().filter(|v| !v.is_null()).map(json_to_toml).transpose()?;
+            set_in_document(&mut doc, &segments, value, true);
+        }
+        let text = doc.to_string();
+        let mut merged = defaults_json();
+        let layer = parse_layer(&text).map_err(|e| IdeError::invalid(format!("invalid settings: {e}")))?;
+        try_merge(&mut merged, layer).map_err(|e| IdeError::invalid(format!("invalid settings: {e}")))?;
+        if write {
+            if let Some(dir) = self.global_file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            ide_vfs::write_atomic(&self.global_file, text.as_bytes())?;
+            self.reload();
+        }
+        Ok(())
     }
 
     /// Re-reads all layers from disk.
@@ -307,6 +690,7 @@ impl SettingsStore {
             return Err(IdeError::invalid("not an OpenIDEA settings file, or one from a newer version"));
         }
         let layer = parse_layer(&bundle.settings).map_err(|e| IdeError::invalid(format!("invalid settings: {e}")))?;
+        reject_sensitive_otlp_header_write(&["agents"], layer.get("agents").unwrap_or(&Json::Null))?;
         try_merge(&mut defaults_json(), layer).map_err(|e| IdeError::invalid(format!("invalid settings: {e}")))?;
         if let Some(dir) = self.global_file.parent() {
             std::fs::create_dir_all(dir)?;
@@ -314,6 +698,257 @@ impl SettingsStore {
         ide_vfs::write_atomic(&self.global_file, bundle.settings.as_bytes())?;
         Ok((self.reload(), bundle.storage))
     }
+}
+
+/// A JetBrains IDE's settings folder or exported archive: every
+/// entry name, and the text of the entries OpenIDEA maps (the frontend does the mapping).
+#[derive(serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct JetBrainsSettings {
+    pub entries: Vec<String>,
+    /// Entry name → text, for the files OpenIDEA reads: `colors/*.icls`, `keymaps/*.xml`,
+    /// `codestyles/*.xml`, `templates/*.xml`, `inspection/*.xml`, some of `options/`, and the plugin lists
+    /// `installed.txt` and `disabled_plugins.txt` (plugin ids, one per line).
+    pub files: BTreeMap<String, String>,
+}
+
+const JETBRAINS_MARKER: &str = "IntelliJ IDEA Global Settings";
+const JETBRAINS_OPTIONS: [&str; 15] = [
+    "options/editor-font.xml",
+    "options/terminal-font.xml",
+    "options/colors.scheme.xml",
+    "options/code.style.schemes.xml",
+    "options/editor.xml",
+    "options/ide.general.xml",
+    // The active keymap is stored per operating system.
+    "options/mac/keymap.xml",
+    "options/windows/keymap.xml",
+    "options/linux/keymap.xml",
+    // JDKs, and the build tool settings for new projects.
+    "options/jdk.table.xml",
+    "options/project.default.xml",
+    "options/gradle.default.xml",
+    "options/gradle.settings.xml",
+    // DataGrip (and every IDE with the Database tool): the data sources the
+    // import maps onto OpenIDEA's own.
+    "options/dataSources.xml",
+    "options/dataSources.local.xml",
+];
+/// Options files whose paths use `$USER_HOME$`, replaced by this machine's home folder when read.
+const JETBRAINS_HOME_PATHS: [&str; 4] = [
+    "options/jdk.table.xml",
+    "options/project.default.xml",
+    "options/gradle.default.xml",
+    "options/gradle.settings.xml",
+];
+/// Folders whose files are all read: (folder, extension).
+const JETBRAINS_READ_DIRS: [(&str, &str); 5] = [
+    ("colors/", ".icls"),
+    ("keymaps/", ".xml"),
+    ("codestyles/", ".xml"),
+    ("templates/", ".xml"),
+    ("inspection/", ".xml"),
+];
+const JETBRAINS_MAX_TEXT: u64 = 4 << 20;
+
+/// The settings of a JetBrains IDE: an exported `settings.zip`, or the IDE's own settings folder
+/// (`options/`, `colors/`, … as an installed IDE keeps them).
+pub fn read_jetbrains_settings(path: &Path) -> IdeResult<JetBrainsSettings> {
+    let mut settings = if path.is_dir() { read_jetbrains_folder(path) } else { read_jetbrains_archive(path) }?;
+    if let Some(home) = std::env::home_dir() {
+        expand_user_home(&mut settings.files, &home.to_string_lossy());
+    }
+    Ok(settings)
+}
+
+fn expand_user_home(files: &mut BTreeMap<String, String>, home: &str) {
+    let home = home.trim_end_matches(['/', '\\']);
+    for name in JETBRAINS_HOME_PATHS {
+        if let Some(text) = files.get_mut(name) {
+            *text = text.replace("$USER_HOME$", home);
+        }
+    }
+}
+
+/// Plugin ids, one per line: installed from the marketplace (an export writes it), and disabled.
+const JETBRAINS_PLUGIN_LISTS: [&str; 2] = ["installed.txt", "disabled_plugins.txt"];
+/// Plugin folders scanned for ids in a settings folder.
+const JETBRAINS_MAX_PLUGINS: usize = 500;
+
+fn is_mapped_jetbrains_file(name: &str) -> bool {
+    JETBRAINS_OPTIONS.contains(&name)
+        || JETBRAINS_PLUGIN_LISTS.contains(&name)
+        || JETBRAINS_READ_DIRS
+            .iter()
+            .any(|(dir, ext)| name.strip_prefix(dir).is_some_and(|n| !n.contains('/') && n.ends_with(ext)))
+}
+
+/// Folders of the settings folder whose files are listed (their names say what the user customised).
+const JETBRAINS_LISTED_DIRS: [&str; 9] = [
+    "options",
+    "options/mac",
+    "options/windows",
+    "options/linux",
+    "colors",
+    "keymaps",
+    "codestyles",
+    "templates",
+    "inspection",
+];
+
+fn read_jetbrains_folder(dir: &Path) -> IdeResult<JetBrainsSettings> {
+    use std::io::Read;
+    let real_dir = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if !real_dir(dir) || !real_dir(&dir.join("options")) {
+        return Err(IdeError::invalid("not a JetBrains settings folder"));
+    }
+    let mut entries = Vec::new();
+    let mut files = BTreeMap::new();
+    for sub in JETBRAINS_LISTED_DIRS {
+        if !real_dir(&dir.join(sub)) {
+            continue;
+        }
+        let mut names: Vec<String> = std::fs::read_dir(dir.join(sub))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for file in names {
+            let name = format!("{sub}/{file}");
+            if is_mapped_jetbrains_file(&name) {
+                let mut text = String::new();
+                std::fs::File::open(dir.join(sub).join(&file))?
+                    .take(JETBRAINS_MAX_TEXT)
+                    .read_to_string(&mut text)
+                    .map_err(|e| IdeError::invalid(format!("{name}: {e}")))?;
+                files.insert(name.clone(), text);
+            }
+            entries.push(name);
+        }
+    }
+    let disabled = dir.join("disabled_plugins.txt");
+    if disabled.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        let mut text = String::new();
+        std::fs::File::open(&disabled)?.take(JETBRAINS_MAX_TEXT).read_to_string(&mut text).ok();
+        files.insert("disabled_plugins.txt".into(), text);
+        entries.push("disabled_plugins.txt".into());
+    }
+    // An exported archive lists the plugins in `installed.txt`; here they sit in a folder.
+    let plugins = jetbrains_plugins_dir(dir, cfg!(not(any(target_os = "macos", windows))), |key| std::env::var_os(key));
+    if real_dir(&plugins) {
+        let ids = installed_plugin_ids(&plugins);
+        if !ids.is_empty() {
+            files.insert("installed.txt".into(), ids.join("\n"));
+            entries.push("installed.txt".into());
+        }
+    }
+    Ok(JetBrainsSettings { entries, files })
+}
+
+/// Where the IDE of settings folder `config` keeps its plugins: its `plugins/`, except under the XDG
+/// layout (Linux), where `$XDG_CONFIG_HOME/<vendor>/<IDE>` keeps them in `$XDG_DATA_HOME/<vendor>/<IDE>`.
+fn jetbrains_plugins_dir(config: &Path, xdg: bool, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let own = config.join("plugins");
+    if !xdg || own.is_dir() {
+        return own;
+    }
+    let var = |key: &str| env(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = var("HOME");
+    let config_root = var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let data_root = var("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local").join("share")));
+    let (Some(vendor), Some(name), Some(config_root), Some(data_root)) =
+        (config.parent(), config.file_name(), config_root, data_root)
+    else {
+        return own;
+    };
+    match vendor.file_name() {
+        Some(vendor_name) if vendor.parent() == Some(config_root.as_path()) => data_root.join(vendor_name).join(name),
+        _ => own,
+    }
+}
+
+/// Ids of the plugins in a plugins folder: each is a jar there, or a folder whose `lib/*.jar`
+/// holds `META-INF/plugin.xml`. Links are not followed.
+fn installed_plugin_ids(plugins: &Path) -> Vec<String> {
+    let files = |dir: &Path| -> Vec<std::path::PathBuf> {
+        let mut jars: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jar"))
+            .collect();
+        jars.sort();
+        jars
+    };
+    let mut ids: Vec<String> = std::fs::read_dir(plugins)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .take(JETBRAINS_MAX_PLUGINS)
+        .filter_map(|entry| {
+            let kind = entry.file_type().ok()?;
+            let lib = entry.path().join("lib");
+            let jars = if kind.is_dir() && lib.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                files(&lib)
+            } else if kind.is_file() && entry.path().extension().is_some_and(|x| x == "jar") {
+                vec![entry.path()]
+            } else {
+                return None;
+            };
+            jars.iter().find_map(|jar| plugin_id(jar))
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// `<id>` of the jar's `META-INF/plugin.xml` (`<name>` when it has none, as IDEA does).
+fn plugin_id(jar: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(jar).ok()?).ok()?;
+    let mut text = String::new();
+    archive.by_name("META-INF/plugin.xml").ok()?.take(JETBRAINS_MAX_TEXT).read_to_string(&mut text).ok()?;
+    while let Some(start) = text.find("<!--") {
+        let end = text[start..].find("-->").map_or(text.len(), |e| start + e + 3);
+        text.replace_range(start..end, "");
+    }
+    let tag = |name: &str| {
+        let start = text.find(&format!("<{name}>"))? + name.len() + 2;
+        let end = text[start..].find(&format!("</{name}>"))? + start;
+        Some(text[start..end].trim().to_owned()).filter(|s| !s.is_empty() && !s.contains('\n'))
+    };
+    tag("id").or_else(|| tag("name"))
+}
+
+fn read_jetbrains_archive(path: &Path) -> IdeResult<JetBrainsSettings> {
+    use std::io::Read;
+    let not_jetbrains = || IdeError::invalid("not a JetBrains settings archive");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(|_| not_jetbrains())?;
+    let mut entries = Vec::with_capacity(archive.len());
+    let mut files = BTreeMap::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|_| not_jetbrains())?;
+        let name = entry.name().map_err(|_| not_jetbrains())?.into_owned();
+        if is_mapped_jetbrains_file(&name) {
+            let mut text = String::new();
+            entry
+                .take(JETBRAINS_MAX_TEXT)
+                .read_to_string(&mut text)
+                .map_err(|e| IdeError::invalid(format!("{name}: {e}")))?;
+            files.insert(name.clone(), text);
+        }
+        entries.push(name);
+    }
+    if !entries.iter().any(|e| e == JETBRAINS_MARKER) {
+        return Err(not_jetbrains());
+    }
+    Ok(JetBrainsSettings { entries, files })
 }
 
 const BUNDLE_FORMAT: &str = "openidea-settings";
@@ -333,6 +968,238 @@ struct SettingsBundle {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_reader_reads_each_project_as_its_own_store_would() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let workspace = tmp.path().join("workspace");
+        let members: Vec<_> = ["a", "b", "c"].iter().map(|n| tmp.path().join(n)).collect();
+        for dir in members.iter().chain([&config]) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        crate::workspace::Workspace::save(&workspace, "Shop", members.clone(), true).unwrap();
+        let project_file = |root: &Path, text: &str| {
+            let file = project_dir::path(root, PROJECT_FILE);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        project_file(&members[0], "[editor]\ntabSize = 8\n");
+        // A project can't loosen the user's agent limits, nor hold user-only settings.
+        project_file(&members[1], "[agentSecurity]\nblockedCommands = [\"curl\"]\nallowedCommands = [\"rm\"]\n");
+        project_file(&members[2], "[editor]\ntabSize = \"wide\"\n");
+        let global = config.join(PROJECT_FILE);
+        let mut reader = ProjectSettingsReader::new(&config);
+        let roots: Vec<_> = members.iter().chain([&workspace]).collect();
+        let expect_same = |reader: &mut ProjectSettingsReader, state: &str| {
+            for root in &roots {
+                let read = serde_json::to_value(reader.effective(root)).unwrap();
+                let loaded = serde_json::to_value(SettingsStore::load(&config, Some(root)).effective()).unwrap();
+                assert_eq!(read, loaded, "{state}: {}", root.display());
+            }
+        };
+        expect_same(&mut reader, "no user settings");
+        std::fs::write(&global, "[editor]\nfontSize = 15\n[agentSecurity]\nblockedCommands = [\"sudo\"]\n").unwrap();
+        expect_same(&mut reader, "user settings written");
+        assert_eq!(reader.effective(&members[0]).editor.font_size, 15.0);
+        let limited = reader.effective(&members[1]).agent_security;
+        assert_eq!(limited.blocked_commands, ["sudo", "curl"]);
+        assert!(limited.allowed_commands.is_empty(), "{:?}", limited.allowed_commands);
+        let invalid = reader.effective(&members[2]);
+        assert_eq!((invalid.editor.font_size, invalid.editor.tab_size), (15.0, Settings::default().editor.tab_size));
+        std::fs::write(&global, "[editor]\nfontSize = 11\n").unwrap();
+        expect_same(&mut reader, "user settings changed");
+        std::fs::write(&global, "[editor\nfontSize = 11\n").unwrap();
+        expect_same(&mut reader, "user settings not TOML");
+        std::fs::write(&global, "[editor]\nfontSize = \"big\"\n").unwrap();
+        expect_same(&mut reader, "user settings of the wrong type");
+        std::fs::remove_file(&global).unwrap();
+        expect_same(&mut reader, "user settings removed");
+
+        // The user settings are merged again only when their text changes.
+        let mut reader = ProjectSettingsReader::new(&config);
+        let merges = |reader: &mut ProjectSettingsReader, text: &str| {
+            std::fs::write(&global, text).unwrap();
+            for root in &roots {
+                reader.effective(root);
+            }
+            reader.user_merges
+        };
+        assert_eq!(merges(&mut reader, "[editor]\nfontSize = 11\n"), 1);
+        assert_eq!(merges(&mut reader, "[editor]\nfontSize = 11\n"), 1);
+        assert_eq!(merges(&mut reader, "[editor]\nfontSize = 12\n"), 2);
+        assert_eq!(merges(&mut reader, "[editor]\nfontSize = 11\n"), 3);
+        assert_eq!(reader.effective(&workspace).general.project_name, "Shop");
+    }
+
+    #[test]
+    fn initializes_global_locale_once() {
+        let config = tempfile::tempdir().unwrap();
+        initialize_global_locale(config.path(), || Some("tr-TR".into())).unwrap();
+        let written = std::fs::read_to_string(config.path().join("settings.toml")).unwrap();
+        assert_eq!(written, "[appearance]\nlocale = \"tr\"\n");
+        let store = SettingsStore::load(config.path(), None);
+        assert_eq!(store.effective().appearance.locale, "tr");
+        store.set(SettingsScope::Global, "appearance.locale", Json::from("en")).unwrap();
+        initialize_global_locale(config.path(), || panic!("existing profiles must skip detection")).unwrap();
+        assert_eq!(store.reload().appearance.locale, "en");
+    }
+
+    #[test]
+    fn applies_several_global_changes_keeping_comments() {
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("settings.toml");
+        std::fs::write(&file, "# mine\n[editor]\nfontSize = 13 # big\ntabSize = 2\n").unwrap();
+        let store = SettingsStore::load(config.path(), None);
+        let seg = |key: &str| key.split('.').map(String::from).collect::<Vec<_>>();
+        let changes = vec![
+            (seg("editor.fontSize"), Some(json!(15))),
+            (seg("editor.tabSize"), None),
+            (seg("keymapOverrides"), Some(json!({ "editor.action.x": ["Meta+K"] }))),
+        ];
+        store.apply_global_changes(&changes, false).unwrap();
+        assert_eq!(store.reload().editor.font_size, 13.0, "a check writes nothing");
+        store.apply_global_changes(&changes, true).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# mine\n[editor]\nfontSize = 15 # big\n"), "{text}");
+        let settings = store.effective();
+        assert_eq!((settings.editor.font_size, settings.editor.tab_size), (15.0, 4));
+        assert_eq!(settings.keymap_overrides["editor.action.x"], ["Meta+K"]);
+        let invalid = vec![(seg("editor.fontSize"), Some(json!("big")))];
+        assert!(store.apply_global_changes(&invalid, true).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn maps_os_languages_to_ui_locales() {
+        for (language, expected) in [
+            ("tr-TR", "tr"),
+            ("fr_CA.UTF-8", "fr"),
+            ("pt-BR", "pt"),
+            ("it_IT.UTF-8", "it"),
+            ("zh-Hant-HK", "zh-TW"),
+            ("zh_TW.UTF-8", "zh-TW"),
+            ("zh-Hans-HK", "zh"),
+            ("zh-Hans-CN", "zh"),
+            ("xx-XX", "en"),
+            ("C", "en"),
+            ("", "en"),
+        ] {
+            assert_eq!(ui_locale_for(language), expected, "{language}");
+        }
+    }
+
+    #[test]
+    fn removed_theme_named_in_a_settings_file_is_reported_for_the_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        // Nothing to report without a removed id.
+        std::fs::write(cfg.join("settings.toml"), "[appearance]\ntheme = \"dark\"\n").unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).named_removed_theme(), None);
+        // The theme the notice is about, and the light one for good measure.
+        std::fs::write(cfg.join("settings.toml"), "[appearance]\ntheme = \"one-dark\"\n").unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).named_removed_theme().as_deref(), Some("one-dark"));
+        std::fs::write(
+            cfg.join("settings.toml"),
+            "[appearance]\npreferredDarkTheme = \"one-dark\"\ntheme = \"plugin:acme.themes/night\"\n",
+        )
+        .unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).named_removed_theme().as_deref(), Some("one-dark"));
+        // A project layer naming it wins over the global one.
+        std::fs::write(proj.join(".openidea/settings.toml"), "[appearance]\ntheme = \"one-light\"\n").unwrap();
+        assert_eq!(SettingsStore::load(&cfg, Some(&proj)).named_removed_theme().as_deref(), Some("one-light"));
+    }
+
+    #[test]
+    fn cmake_profiles_can_be_saved_next_to_the_other_cmake_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        let store = SettingsStore::load(&tmp.path().join("cfg"), Some(&proj));
+        store.set(SettingsScope::Project, "cmake.activeProfile", json!("Debug")).unwrap();
+        store.set(SettingsScope::Project, "cmake.profiles", json!([{"name": "Debug", "enabled": true}])).unwrap();
+        let cmake = SettingsStore::load(&tmp.path().join("cfg"), Some(&proj)).effective().cmake;
+        assert_eq!(cmake.profiles.unwrap()[0].name, "Debug");
+        assert_eq!(cmake.active_profile, "Debug");
+        store.set(SettingsScope::Project, "cmake.profiles", serde_json::Value::Null).unwrap();
+        assert!(store.effective().cmake.profiles.is_none());
+    }
+
+    #[test]
+    fn maven_discovery_defaults_on_and_can_only_be_disabled_per_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        std::fs::write(cfg.join("settings.toml"), "[languages.java.maven]\nautoDiscover = false").unwrap();
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        let key = "languages.java.maven.autoDiscover";
+        assert!(store.effective().languages.java.maven.auto_discover);
+        assert!(store.set(SettingsScope::Global, key, json!(false)).is_err());
+        assert!(store.set(SettingsScope::Global, "languages.java.maven", json!({"autoDiscover": false})).is_err());
+        store.set(SettingsScope::Project, key, json!(false)).unwrap();
+        assert!(!SettingsStore::load(&cfg, Some(&proj)).effective().languages.java.maven.auto_discover);
+        let mut reader = ProjectSettingsReader::new(&cfg);
+        assert!(!reader.effective(&proj).languages.java.maven.auto_discover);
+        assert!(reader.effective(&tmp.path().join("other")).languages.java.maven.auto_discover);
+        assert!(store.set(SettingsScope::Project, key, Json::Null).unwrap().languages.java.maven.auto_discover);
+    }
+
+    #[test]
+    fn compose_file_choices_are_project_settings_and_survive_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        let choices = json!({"docker/stack.yml": "kept", "manifest.yml": "excluded"});
+        store.set(SettingsScope::Project, "files.composeFileOverrides", choices.clone()).unwrap();
+        let loaded = SettingsStore::load(&cfg, Some(&proj)).effective();
+        assert_eq!(serde_json::to_value(&loaded.files.compose_file_overrides).unwrap(), choices);
+        assert!(SettingsStore::load(&cfg, None).effective().files.compose_file_overrides.is_empty());
+        assert!(store.set(SettingsScope::Project, "files.composeFileOverrides", json!({"bad.yml": "yes"})).is_err());
+        assert_eq!(serde_json::to_value(&store.effective().files.compose_file_overrides).unwrap(), choices);
+    }
+
+    #[test]
+    fn swarm_member_models_can_be_saved_and_cleared() {
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::write(cfg.path().join("settings.toml"), "[agents.swarm.machines.local]\nparallel = 2\n").unwrap();
+        let store = SettingsStore::load(cfg.path(), None);
+        let key = "agents.swarm.memberModels";
+        store.set(SettingsScope::Global, key, json!({"codex": "gpt-6.2-sol"})).unwrap();
+        let swarm = store.reload().agents.swarm;
+        assert_eq!(swarm.member_models["codex"], "gpt-6.2-sol");
+        assert_eq!(swarm.machines["local"].parallel, 2);
+        store.set(SettingsScope::Global, key, json!({})).unwrap();
+        assert!(store.reload().agents.swarm.member_models.is_empty());
+    }
+
+    #[test]
+    fn swarm_member_efforts_can_be_saved_and_cleared() {
+        let cfg = tempfile::tempdir().unwrap();
+        let store = SettingsStore::load(cfg.path(), None);
+        let key = "agents.swarm.memberEfforts";
+        store.set(SettingsScope::Global, key, json!({"codex": "high"})).unwrap();
+        assert_eq!(store.reload().agents.swarm.member_efforts["codex"], "high");
+        store.set(SettingsScope::Global, key, json!({})).unwrap();
+        assert!(store.reload().agents.swarm.member_efforts.is_empty());
+    }
+
+    #[test]
+    fn mcp_registry_url_can_be_saved_and_cleared() {
+        let cfg = tempfile::tempdir().unwrap();
+        let store = SettingsStore::load(cfg.path(), None);
+        let key = "agents.mcpRegistryUrl";
+        store.set(SettingsScope::Global, key, json!("https://mcp.example.com")).unwrap();
+        assert_eq!(store.reload().agents.mcp_registry_url, "https://mcp.example.com");
+        store.set(SettingsScope::Global, key, json!("")).unwrap();
+        assert!(store.reload().agents.mcp_registry_url.is_empty());
+    }
 
     #[test]
     fn custom_color_schemes_are_user_settings_and_survive_reload() {
@@ -367,6 +1234,88 @@ mod tests {
     }
 
     #[test]
+    fn maven_compile_goal_overrides_are_loaded_per_project_and_can_be_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let project = tmp.path().join("project");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(
+            project.join(".openidea/settings.toml"),
+            "[languages.java.maven]\nignoredCompileGoals = [\"org.apache.maven.plugins:maven-jar-plugin:jar\"]\n",
+        )
+        .unwrap();
+        let store = SettingsStore::load(&cfg, Some(&project));
+        assert_eq!(
+            store.effective().languages.java.maven.ignored_compile_goals,
+            ["org.apache.maven.plugins:maven-jar-plugin:jar"]
+        );
+        assert!(!store.effective().languages.java.maven.delegate_build);
+        assert!(
+            SettingsStore::load(&cfg, Some(&other)).effective().languages.java.maven.ignored_compile_goals.is_empty()
+        );
+        store
+            .set(SettingsScope::Global, "languages.java.maven.ignoredCompileGoals", json!(["org.example:checks:check"]))
+            .unwrap();
+        store.set(SettingsScope::Project, "languages.java.maven.ignoredCompileGoals", json!([])).unwrap();
+        assert!(
+            SettingsStore::load(&cfg, Some(&project)).effective().languages.java.maven.ignored_compile_goals.is_empty()
+        );
+    }
+
+    #[test]
+    fn subversion_repository_locations_are_user_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        store.set(SettingsScope::Global, "vcs.svn.checkoutUrls", json!(["https://svn.example.com/repos"])).unwrap();
+        store.set(SettingsScope::Global, "vcs.svn.typedUrls", json!(["https://svn.example.com/repos"])).unwrap();
+        // A project's own settings.toml cannot change Get from VCS's repository list.
+        std::fs::write(
+            proj.join(".openidea/settings.toml"),
+            "[vcs.svn]\ncheckoutUrls = [\"https://evil.example.com\"]\ntypedUrls = [\"https://evil.example.com\"]\n",
+        )
+        .unwrap();
+        let loaded = SettingsStore::load(&cfg, Some(&proj)).effective();
+        assert_eq!(loaded.vcs.svn.checkout_urls, ["https://svn.example.com/repos"]);
+        assert_eq!(loaded.vcs.svn.typed_urls, ["https://svn.example.com/repos"]);
+    }
+
+    #[test]
+    fn the_interpreter_list_and_its_view_options_are_user_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        store.set(SettingsScope::Global, "languages.python.interpreters", json!(["/envs/a/bin/python"])).unwrap();
+        store.set(SettingsScope::Global, "languages.python.showInterpreterPaths", json!(false)).unwrap();
+        let paths = json!({ "/envs/a/bin/python": ["/shared/lib"] });
+        store.set(SettingsScope::Global, "languages.python.interpreterPaths", paths).unwrap();
+        let loaded = SettingsStore::load(&cfg, Some(&proj)).effective();
+        assert_eq!(loaded.languages.python.interpreters, ["/envs/a/bin/python"]);
+        assert!(!loaded.languages.python.show_interpreter_paths);
+
+        // A project's own settings.toml cannot change the IDE-wide list or its view options.
+        std::fs::write(
+            proj.join(".openidea/settings.toml"),
+            "[languages.python]\ninterpreters = [\"/proj/bin/python\"]\n\
+             hiddenInterpreters = [\"/envs/a/bin/python\"]\nhideOtherProjectInterpreters = true\n\
+             showInterpreterPaths = true\n\
+             [languages.python.interpreterPaths]\n\"/envs/a/bin/python\" = [\"/proj/evil\"]\n",
+        )
+        .unwrap();
+        let loaded = SettingsStore::load(&cfg, Some(&proj)).effective();
+        assert_eq!(loaded.languages.python.interpreter_paths["/envs/a/bin/python"], ["/shared/lib"]);
+        assert_eq!(loaded.languages.python.interpreters, ["/envs/a/bin/python"]);
+        assert!(loaded.languages.python.hidden_interpreters.is_empty());
+        assert!(!loaded.languages.python.hide_other_project_interpreters);
+        assert!(!loaded.languages.python.show_interpreter_paths);
+    }
+
+    #[test]
     fn layering_and_fallback() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
@@ -396,6 +1345,104 @@ mod tests {
             global_only.set(SettingsScope::Project, "editor.fontSize", json!(1)).unwrap_err().kind,
             ide_core::error::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn sql_dialect_settings_round_trip_across_scopes() {
+        use ide_core::workflow_settings::{SqlDialectRuleKind, SqlFileDialect};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        let store = SettingsStore::load(&cfg, Some(&proj));
+        assert!(store.effective().database.global_sql_dialect.is_none());
+        assert!(store.effective().database.sql_dialect_rules.is_empty());
+        store.set(SettingsScope::Global, "database.globalSqlDialect", json!("postgres")).unwrap();
+        store.set(SettingsScope::Project, "database.projectSqlDialect", json!("oracle")).unwrap();
+        store
+            .set(
+                SettingsScope::Project,
+                "database.sqlDialectRules",
+                json!([
+                    {"kind": "pattern", "match": "*.psql", "dialect": "postgres"},
+                    {"kind": "file", "match": "", "dialect": null}
+                ]),
+            )
+            .unwrap();
+        let loaded = SettingsStore::load(&cfg, Some(&proj));
+        let db = loaded.effective().database;
+        assert_eq!(db.global_sql_dialect, Some(SqlFileDialect::Postgres));
+        assert_eq!(db.project_sql_dialect, Some(SqlFileDialect::Oracle));
+        assert_eq!(db.sql_dialect_rules[0].kind, SqlDialectRuleKind::Pattern);
+        assert_eq!(db.sql_dialect_rules[0].matcher, "*.psql");
+        assert_eq!(db.sql_dialect_rules[0].dialect, Some(SqlFileDialect::Postgres));
+        assert_eq!(db.sql_dialect_rules[1].dialect, None);
+        assert!(loaded.set(SettingsScope::Project, "database.globalSqlDialect", json!("generic")).is_err());
+        let db = loaded.set(SettingsScope::Project, "database.projectSqlDialect", Json::Null).unwrap().database;
+        assert_eq!(db.project_sql_dialect, None);
+        assert_eq!(db.global_sql_dialect, Some(SqlFileDialect::Postgres));
+    }
+
+    #[test]
+    fn map_entry_named_by_a_path_is_written_under_its_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        let file = proj.join(".openidea/settings.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "[editor]\ntabSize = 8 # wide\n").unwrap();
+        let store = SettingsStore::load(&cfg, Some(&proj));
+
+        let key = "editor.encodings.mappings";
+        let s = store.set_map_entry(SettingsScope::Project, key, "src/a.b/A.java", json!("iso-8859-15")).unwrap();
+        assert_eq!(s.editor.encodings.mappings.get("src/a.b/A.java").map(String::as_str), Some("iso-8859-15"));
+        assert_eq!(s.editor.tab_size, 8);
+        let written =
+            "[editor]\ntabSize = 8 # wide\n\n[editor.encodings.mappings]\n\"src/a.b/A.java\" = \"iso-8859-15\"\n";
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+
+        // Setting it again changes nothing; another entry joins the table; `null` removes one.
+        store.set_map_entry(SettingsScope::Project, key, "src/a.b/A.java", json!("iso-8859-15")).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+        store.set_map_entry(SettingsScope::Project, key, "web", json!("gbk")).unwrap();
+        let s = store.set_map_entry(SettingsScope::Project, key, "src/a.b/A.java", Json::Null).unwrap();
+        assert_eq!(s.editor.encodings.mappings.into_iter().collect::<Vec<_>>(), [("web".into(), "gbk".into())]);
+
+        for (map, entry) in [("editor.encodings.nope", "a"), (key, "")] {
+            let err = store.set_map_entry(SettingsScope::Project, map, entry, json!("gbk")).unwrap_err();
+            assert_eq!(err.kind, ide_core::error::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn an_encoding_mapping_that_is_not_a_label_does_not_drop_the_project_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        std::fs::write(
+            proj.join(".openidea/settings.toml"),
+            "[editor]\ntabSize = 8\n[editor.encodings.mappings]\nsrc = \"gbk\"\ncount = 5\n",
+        )
+        .unwrap();
+        let s = SettingsStore::load(&tmp.path().join("cfg"), Some(&proj)).effective();
+        assert_eq!(s.editor.tab_size, 8);
+        assert_eq!(s.editor.encodings.mappings.into_iter().collect::<Vec<_>>(), [("src".into(), "gbk".into())]);
+    }
+
+    #[test]
+    fn set_console_log_colors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let store = SettingsStore::load(&cfg, Some(&proj));
+
+        let s = store.set(SettingsScope::Global, "console.logColors.error", json!("#ff0000")).unwrap();
+        assert_eq!(s.console.log_colors.error, "#ff0000");
+        assert!(!s.console.log_colors.enabled, "off by default");
+        let s = store.set(SettingsScope::Global, "console.logColors.enabled", json!(true)).unwrap();
+        assert!(s.console.log_colors.enabled);
+        assert_eq!(s.console.log_colors.error, "#ff0000");
     }
 
     #[test]
@@ -479,6 +1526,10 @@ mod tests {
         let text = std::fs::read_to_string(added.join("settings.toml")).unwrap();
         assert_eq!(text, "[languageServers.ruff]\nargs = [\"server\"]\ncommand = \"ruff\"\nlanguages = [\"python\"]\n");
 
+        let s =
+            store.set(SettingsScope::Global, "languages.ruff.configurationDirectory", json!("shared/ruff")).unwrap();
+        assert_eq!(s.languages.ruff.configuration_directory, "shared/ruff");
+
         // Project layer is created on demand and wins.
         let s = store.set(SettingsScope::Project, "editor.fontSize", json!(12)).unwrap();
         assert_eq!(s.editor.font_size, 12.0);
@@ -494,6 +1545,124 @@ mod tests {
 
         let reloaded = SettingsStore::load(&cfg, Some(&proj)).effective();
         assert_eq!(reloaded, store.effective());
+    }
+
+    #[test]
+    fn code_insight_limit_validates_both_layers_and_survives_reload() {
+        let cfg = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let store = SettingsStore::load(cfg.path(), Some(project.path()));
+        let key = "editor.maxCodeInsightFileSizeMb";
+        let limit = |s: Settings| serde_json::to_value(s).unwrap()["editor"]["maxCodeInsightFileSizeMb"].clone();
+        assert_eq!(limit(store.effective()), json!(5));
+        assert_eq!(limit(store.set(SettingsScope::Global, key, json!(1)).unwrap()), json!(1));
+        assert_eq!(limit(store.set(SettingsScope::Project, key, json!(50)).unwrap()), json!(50));
+        store.set(SettingsScope::Project, "editor.tabSize", json!(8)).unwrap();
+        for bad in [json!(0), json!(51), json!(1.5), json!("10")] {
+            let settings = store.set(SettingsScope::Project, key, bad).unwrap();
+            assert_eq!(settings.editor.tab_size, 8);
+            assert_eq!(limit(settings), json!(5));
+        }
+        assert_eq!(limit(SettingsStore::load(cfg.path(), Some(project.path())).effective()), json!(5));
+    }
+
+    #[test]
+    fn unset_settings_keep_their_defaults_json_shape() {
+        // `SettingsStore::set` validates a key path against this JSON: a new field that
+        // serializes away when unset (`skip_serializing_if`) cannot be written.
+        let commit = defaults_json()["vcs"]["commit"].clone();
+        assert_eq!(
+            commit,
+            json!({
+                "nonModal": true,
+                "clearInitialMessage": false,
+                "analyzeCode": true,
+                "postponeSlowChecks": true,
+                "checkTodo": true,
+                "reformat": false,
+                "optimizeImports": false,
+                "cleanup": false,
+                "fixOnCommit": false,
+                "blankLineAfterSubject": true,
+                "limitSubject": true,
+                "subjectLimit": 72,
+                "limitBody": false,
+                "bodyLimit": 72,
+                "showRightMargin": true,
+                "wrapAtMargin": false,
+                "disabledPluginChecks": [],
+                "doubleClickOpensDiff": null,
+                "includeChangesByDefault": true,
+                "commitAllWhenNothingStaged": true,
+                "agentInstructions": "",
+                "agent": "",
+                "agentModel": "",
+                "agentEffort": "",
+                "agentButton": true,
+                // Fork: commit-message Suggest settings.
+                "suggestAgent": "",
+                "suggestModel": "",
+                "suggestThinking": "",
+                "suggestRules": "",
+            })
+        );
+    }
+
+    #[test]
+    fn tri_state_commit_setting_writes_and_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let store = SettingsStore::load(&cfg, None);
+        assert_eq!(store.effective().vcs.commit.double_click_opens_diff, None);
+        // A layer without the key: the unset state.
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("settings.toml"), "[vcs.commit]\nnonModal = false\n").unwrap();
+        assert_eq!(store.reload().vcs.commit.double_click_opens_diff, None);
+
+        for on in [true, false] {
+            let s = store.set(SettingsScope::Global, "vcs.commit.doubleClickOpensDiff", json!(on)).unwrap();
+            assert_eq!(s.vcs.commit.double_click_opens_diff, Some(on));
+            assert!(!store.effective().vcs.commit.non_modal);
+            assert_eq!(
+                std::fs::read_to_string(cfg.join("settings.toml")).unwrap(),
+                format!("[vcs.commit]\nnonModal = false\ndoubleClickOpensDiff = {on}\n")
+            );
+            assert_eq!(SettingsStore::load(&cfg, None).effective().vcs.commit.double_click_opens_diff, Some(on));
+        }
+
+        // `null` removes the key from the layer: back to following the interface.
+        let s = store.set(SettingsScope::Global, "vcs.commit.doubleClickOpensDiff", json!(null)).unwrap();
+        assert_eq!(s.vcs.commit.double_click_opens_diff, None);
+        assert_eq!(std::fs::read_to_string(cfg.join("settings.toml")).unwrap(), "[vcs.commit]\nnonModal = false\n");
+        // A layer already lacking the table keeps its other keys when the key is set.
+        let fresh = tmp.path().join("fresh");
+        let store = SettingsStore::load(&fresh, None);
+        let s = store.set(SettingsScope::Global, "vcs.commit.doubleClickOpensDiff", json!(true)).unwrap();
+        assert_eq!(s.vcs.commit.double_click_opens_diff, Some(true));
+        assert!(s.vcs.commit.non_modal);
+        assert_eq!(
+            std::fs::read_to_string(fresh.join("settings.toml")).unwrap(),
+            "[vcs.commit]\ndoubleClickOpensDiff = true\n"
+        );
+        // Wrong types are still rejected.
+        assert_eq!(
+            store.set(SettingsScope::Global, "vcs.commit.doubleClickOpensDiff", json!("yes")).unwrap_err().kind,
+            ide_core::error::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn commit_inclusion_options_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SettingsStore::load(tmp.path(), None);
+        assert!(store.effective().vcs.commit.include_changes_by_default);
+        let settings = store.set(SettingsScope::Global, "vcs.commit.includeChangesByDefault", json!(false)).unwrap();
+        assert!(!settings.vcs.commit.include_changes_by_default);
+        assert!(settings.vcs.commit.commit_all_when_nothing_staged);
+        store.set(SettingsScope::Global, "vcs.commit.commitAllWhenNothingStaged", json!(false)).unwrap();
+        let reloaded = SettingsStore::load(tmp.path(), None).effective();
+        assert!(!reloaded.vcs.commit.include_changes_by_default);
+        assert!(!reloaded.vcs.commit.commit_all_when_nothing_staged);
     }
 
     #[test]
@@ -543,6 +1712,259 @@ mod tests {
     }
 
     #[test]
+    fn reads_jetbrains_settings_archives() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |name: &str, entries: &[(&str, &str)]| {
+            let path = tmp.path().join(name);
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (entry, text) in entries {
+                zip.start_file(*entry, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+            path
+        };
+        let ok = write(
+            "settings.zip",
+            &[
+                (JETBRAINS_MARKER, ""),
+                ("colors/_@user_Darcula.icls", "<scheme name=\"_@user_Darcula\"/>"),
+                ("options/dataSources.local.xml", "<component/>"),
+                ("options/dataSources.xml", "<component/>"),
+                ("options/editor-font.xml", "<application/>"),
+                ("options/vcs.xml", "<application/>"),
+                ("keymaps/macOS.xml", "<keymap/>"),
+                ("keymaps/nested/ignored.xml", "<keymap/>"),
+                ("codestyles/Default.xml", "<code_scheme/>"),
+                ("templates/Python.xml", "<templateSet name=\"Python\"/>"),
+                ("templates/nested/ignored.xml", "<templateSet/>"),
+                ("templates/ignored.txt", "not XML"),
+                ("inspection/Strict.xml", "<profile/>"),
+                ("installed.txt", "IdeaVIM\n"),
+                ("disabled_plugins.txt", ""),
+                ("options/mac/keymap.xml", "<application/>"),
+                ("options/terminal-font.xml", "<application/>"),
+            ],
+        );
+        let read = read_jetbrains_settings(&ok).unwrap();
+        assert_eq!(read.entries.len(), 17);
+        assert_eq!(
+            read.files.keys().collect::<Vec<_>>(),
+            [
+                "codestyles/Default.xml",
+                "colors/_@user_Darcula.icls",
+                "disabled_plugins.txt",
+                "inspection/Strict.xml",
+                "installed.txt",
+                "keymaps/macOS.xml",
+                "options/dataSources.local.xml",
+                "options/dataSources.xml",
+                "options/editor-font.xml",
+                "options/mac/keymap.xml",
+                "options/terminal-font.xml",
+                "templates/Python.xml"
+            ]
+        );
+        assert!(read_jetbrains_settings(&write("other.zip", &[("options/editor.xml", "")])).is_err());
+        std::fs::write(tmp.path().join("plain.zip"), "not a zip").unwrap();
+        assert!(read_jetbrains_settings(&tmp.path().join("plain.zip")).is_err());
+    }
+
+    #[test]
+    fn reads_a_jetbrains_ides_own_settings_folder_like_an_exported_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("IntelliJIdea2025.2");
+        let put = |name: &str, text: &str| {
+            let path = config.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        put("colors/_@user_Darcula.icls", "<scheme name=\"_@user_Darcula\"/>");
+        put("colors/nested/ignored.icls", "<scheme/>");
+        put("options/dataSources.xml", "<component/>");
+        put("options/dataSources.local.xml", "<component/>");
+        put("options/editor-font.xml", "<application/>");
+        put("options/vcs.xml", "<application/>");
+        put("options/mac/keymap.xml", "<application/>");
+        put("keymaps/macOS.xml", "<keymap/>");
+        put("codestyles/Default.xml", "<code_scheme/>");
+        put("templates/Python.xml", "<templateSet name=\"Python\"/>");
+        put("templates/nested/ignored.xml", "<templateSet/>");
+        put("inspection/Strict.xml", "<profile/>");
+        put("disabled_plugins.txt", "Docker\n");
+        let jar = |name: &str, entries: &[(&str, &str)]| {
+            use std::io::Write;
+            let path = config.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (entry, text) in entries {
+                zip.start_file(*entry, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        };
+        put("plugins/Tools/lib/tools.jar", "not a jar");
+        jar("plugins/IdeaVim/lib/a-deps.jar", &[("a.class", "")]);
+        jar(
+            "plugins/IdeaVim/lib/vim.jar",
+            &[("META-INF/plugin.xml", "<idea-plugin>\n<!-- <id>old</id> --><id> IdeaVIM </id><name>IdeaVim</name>")],
+        );
+        jar("plugins/grep.jar", &[("META-INF/plugin.xml", "<idea-plugin><name>GrepConsole</name></idea-plugin>")]);
+
+        let read = read_jetbrains_settings(&config).unwrap();
+        assert_eq!(
+            read.files.keys().collect::<Vec<_>>(),
+            [
+                "codestyles/Default.xml",
+                "colors/_@user_Darcula.icls",
+                "disabled_plugins.txt",
+                "inspection/Strict.xml",
+                "installed.txt",
+                "keymaps/macOS.xml",
+                "options/dataSources.local.xml",
+                "options/dataSources.xml",
+                "options/editor-font.xml",
+                "options/mac/keymap.xml",
+                "templates/Python.xml"
+            ]
+        );
+        assert_eq!(read.files["installed.txt"], "GrepConsole\nIdeaVIM");
+        assert_eq!(read.files["disabled_plugins.txt"], "Docker\n");
+        assert_eq!(
+            read.entries,
+            [
+                "options/dataSources.local.xml",
+                "options/dataSources.xml",
+                "options/editor-font.xml",
+                "options/vcs.xml",
+                "options/mac/keymap.xml",
+                "colors/_@user_Darcula.icls",
+                "keymaps/macOS.xml",
+                "codestyles/Default.xml",
+                "templates/Python.xml",
+                "inspection/Strict.xml",
+                "disabled_plugins.txt",
+                "installed.txt"
+            ]
+        );
+
+        assert!(read_jetbrains_settings(&tmp.path().join("missing")).is_err());
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(read_jetbrains_settings(&empty).is_err(), "a folder without options/ is not a settings folder");
+    }
+
+    #[test]
+    fn reads_jdks_and_maven_defaults_with_this_machines_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let options = tmp.path().join("options");
+        std::fs::create_dir_all(&options).unwrap();
+        std::fs::write(options.join("jdk.table.xml"), r#"<homePath value="$USER_HOME$/.jdks/corretto-17" />"#).unwrap();
+        std::fs::write(
+            options.join("project.default.xml"),
+            r#"<option name="localRepository" value="$USER_HOME$/m2" />"#,
+        )
+        .unwrap();
+        std::fs::write(options.join("gradle.settings.xml"), r#"<option value="$USER_HOME$/gradle" />"#).unwrap();
+        std::fs::write(options.join("dataSources.xml"), r#"<option value="$USER_HOME$/app.db" />"#).unwrap();
+        std::fs::write(options.join("editor.xml"), "$USER_HOME$").unwrap();
+        let mut files = read_jetbrains_folder(tmp.path()).unwrap().files;
+        expand_user_home(&mut files, "/home/me/");
+        assert_eq!(files["options/jdk.table.xml"], r#"<homePath value="/home/me/.jdks/corretto-17" />"#);
+        assert_eq!(files["options/project.default.xml"], r#"<option name="localRepository" value="/home/me/m2" />"#);
+        assert_eq!(files["options/gradle.settings.xml"], r#"<option value="/home/me/gradle" />"#);
+        assert_eq!(files["options/dataSources.xml"], r#"<option value="$USER_HOME$/app.db" />"#);
+        assert_eq!(files["options/editor.xml"], "$USER_HOME$", "only files with paths are expanded");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jetbrains_folder_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("editor-font.xml"), "outside").unwrap();
+        std::fs::write(outside.join("theme.icls"), "outside").unwrap();
+        symlink(&outside, config.join("options")).unwrap();
+        assert!(read_jetbrains_settings(&config).is_err(), "options/ must be a real directory");
+
+        std::fs::remove_file(config.join("options")).unwrap();
+        std::fs::create_dir(config.join("options")).unwrap();
+        symlink(outside.join("editor-font.xml"), config.join("options/editor-font.xml")).unwrap();
+        for sub in ["colors", "keymaps", "codestyles", "templates", "inspection", "plugins"] {
+            symlink(&outside, config.join(sub)).unwrap();
+        }
+        let read = read_jetbrains_settings(&config).unwrap();
+        assert!(read.entries.is_empty());
+        assert!(read.files.is_empty());
+
+        // A plugin folder whose lib/ is a link.
+        std::fs::remove_file(config.join("plugins")).unwrap();
+        std::fs::create_dir_all(config.join("plugins/Linked")).unwrap();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(outside.join("p.jar")).unwrap());
+        zip.start_file("META-INF/plugin.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut zip, b"<id>linked</id>").unwrap();
+        zip.finish().unwrap();
+        symlink(&outside, config.join("plugins/Linked/lib")).unwrap();
+        assert!(read_jetbrains_settings(&config).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn finds_the_plugins_of_a_jetbrains_settings_folder() {
+        let home = Path::new("/home/u");
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        let config = home.join(".config/JetBrains/IdeaIC2024.1");
+        assert_eq!(
+            jetbrains_plugins_dir(&config, true, env(&[("HOME", "/home/u")])),
+            home.join(".local/share/JetBrains/IdeaIC2024.1")
+        );
+        assert_eq!(
+            jetbrains_plugins_dir(
+                Path::new("/c/Google/AndroidStudio2025.1"),
+                true,
+                env(&[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/c"), ("XDG_DATA_HOME", "/d")])
+            ),
+            Path::new("/d/Google/AndroidStudio2025.1")
+        );
+        // Elsewhere (an unpacked export, macOS, Windows) the plugins sit in the folder.
+        let other = Path::new("/tmp/PyCharm2025.2");
+        assert_eq!(jetbrains_plugins_dir(other, true, env(&[("HOME", "/home/u")])), other.join("plugins"));
+        assert_eq!(jetbrains_plugins_dir(&config, false, env(&[("HOME", "/home/u")])), config.join("plugins"));
+    }
+
+    #[test]
+    fn jetbrains_folder_and_archive_bound_mapped_template_text() {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("options")).unwrap();
+        std::fs::create_dir(tmp.path().join("templates")).unwrap();
+        std::fs::write(tmp.path().join("options/editor-font.xml"), vec![b'x'; JETBRAINS_MAX_TEXT as usize + 1])
+            .unwrap();
+        let large = vec![b'x'; JETBRAINS_MAX_TEXT as usize + 1];
+        std::fs::write(tmp.path().join("templates/Python.xml"), &large).unwrap();
+        let read = read_jetbrains_settings(tmp.path()).unwrap();
+        assert_eq!(read.files["options/editor-font.xml"].len(), JETBRAINS_MAX_TEXT as usize);
+        assert_eq!(read.files["templates/Python.xml"].len(), JETBRAINS_MAX_TEXT as usize);
+
+        let archive = tmp.path().join("settings.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        zip.start_file(JETBRAINS_MARKER, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.start_file("templates/Python.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&large).unwrap();
+        zip.finish().unwrap();
+        let read = read_jetbrains_settings(&archive).unwrap();
+        assert_eq!(read.files["templates/Python.xml"].len(), JETBRAINS_MAX_TEXT as usize);
+    }
+
+    #[test]
     fn main_toolbar_can_be_set_and_reset() {
         let tmp = tempfile::tempdir().unwrap();
         let store = SettingsStore::load(tmp.path(), None);
@@ -558,5 +1980,326 @@ mod tests {
         assert_eq!(toolbar.hidden, ["vcs.branch"]);
         let s = store.set(SettingsScope::Global, "appearance.mainToolbar", Json::Null).unwrap();
         assert_eq!(s.appearance.main_toolbar, None);
+    }
+
+    #[test]
+    fn toolbar_and_status_bar_are_shown_until_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("settings.toml"), "[appearance]\ncompactMode = true\n").unwrap();
+        let store = SettingsStore::load(tmp.path(), None);
+        let s = store.effective();
+        assert!(s.appearance.show_main_toolbar);
+        assert!(s.appearance.show_status_bar);
+        let s = store.set(SettingsScope::Global, "appearance.showMainToolbar", json!(false)).unwrap();
+        assert!(!s.appearance.show_main_toolbar);
+        let s = store.set(SettingsScope::Global, "appearance.showStatusBar", json!(false)).unwrap();
+        assert!(!s.appearance.show_status_bar);
+        assert!(!store.reload().appearance.show_main_toolbar);
+    }
+
+    #[test]
+    fn legacy_navigation_bar_boolean_migrates_to_the_three_state_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `true` → `statusBar`, where the bar lived before the three-state choice.
+        std::fs::write(tmp.path().join("settings.toml"), "[appearance]\nshowNavigationBar = true\n").unwrap();
+        assert_eq!(
+            SettingsStore::load(tmp.path(), None).effective().appearance.navigation_bar,
+            ide_core::settings::NavigationBarPosition::StatusBar
+        );
+        // `false` → `hidden`.
+        std::fs::write(tmp.path().join("settings.toml"), "[appearance]\nshowNavigationBar = false\n").unwrap();
+        assert_eq!(
+            SettingsStore::load(tmp.path(), None).effective().appearance.navigation_bar,
+            ide_core::settings::NavigationBarPosition::Hidden
+        );
+        // An explicit three-state value wins over the migrated legacy key.
+        std::fs::write(
+            tmp.path().join("settings.toml"),
+            "[appearance]\nshowNavigationBar = true\nnavigationBar = \"top\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            SettingsStore::load(tmp.path(), None).effective().appearance.navigation_bar,
+            ide_core::settings::NavigationBarPosition::Top
+        );
+        // A non-boolean legacy value is dropped and the default (status bar) is used.
+        std::fs::write(tmp.path().join("settings.toml"), "[appearance]\nshowNavigationBar = \"everywhere\"\n").unwrap();
+        assert_eq!(
+            SettingsStore::load(tmp.path(), None).effective().appearance.navigation_bar,
+            ide_core::settings::NavigationBarPosition::StatusBar
+        );
+    }
+
+    #[test]
+    fn navigation_bar_layers_migrate_without_rewriting_other_settings() {
+        use ide_core::settings::NavigationBarPosition::{Hidden, StatusBar, Top};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        let global_file = tmp.path().join("settings.toml");
+        let project_file = project.join(".openidea/settings.toml");
+        let global =
+            "# keep this comment\n[editor]\nfontSize = 17 # keep this too\n[appearance]\nnavigationBar = \"top\"\n";
+        std::fs::write(&global_file, global).unwrap();
+        let store = SettingsStore::load(tmp.path(), Some(&project));
+        assert_eq!(store.effective().appearance.navigation_bar, Top);
+        assert_eq!(std::fs::read_to_string(&global_file).unwrap(), global);
+
+        for (layer, expected) in [
+            ("[appearance]\nshowNavigationBar = false\n", Hidden),
+            ("[appearance]\nshowNavigationBar = true\n", StatusBar),
+            ("[appearance]\nnavigationBar = \"hidden\"\n", Hidden),
+            ("[editor]\nfontSize = 19\n", Top),
+        ] {
+            std::fs::write(&project_file, layer).unwrap();
+            assert_eq!(store.reload().appearance.navigation_bar, expected);
+            assert_eq!(std::fs::read_to_string(&project_file).unwrap(), layer);
+        }
+
+        std::fs::remove_file(&project_file).unwrap();
+        let legacy = global.replace("navigationBar = \"top\"", "showNavigationBar = false");
+        std::fs::write(&global_file, &legacy).unwrap();
+        assert_eq!(store.reload().appearance.navigation_bar, Hidden);
+        let updated = store.set(SettingsScope::Global, "appearance.navigationBar", serde_json::json!("top")).unwrap();
+        assert_eq!(updated.appearance.navigation_bar, Top);
+        assert_eq!(updated.editor.font_size, 17.0);
+        let written = std::fs::read_to_string(&global_file).unwrap();
+        assert!(written.starts_with(&legacy));
+        assert_eq!(
+            store.set(SettingsScope::Global, "appearance.navigationBar", Json::Null).unwrap().appearance.navigation_bar,
+            Hidden
+        );
+        assert_eq!(std::fs::read_to_string(&global_file).unwrap(), legacy);
+    }
+
+    #[test]
+    fn mcp_server_is_default_off_and_cannot_be_enabled_by_a_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(
+            project.join(".openidea/settings.toml"),
+            "[mcpServer]\nenabled = true\nbackgroundProjects = \"trusted\"\n\
+             backgroundProjectPaths = [\"/projects/inventory\"]\nbackgroundIdleMinutes = 0\nbackgroundProjectLimit = 32\n",
+        )
+        .unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        assert!(!settings.effective().mcp_server.enabled);
+        assert_eq!(settings.effective().mcp_server, ide_core::settings::McpServerSettings::default());
+        assert!(settings.set(SettingsScope::Project, "mcpServer.enabled", serde_json::json!(true)).is_err());
+        for (key, value) in [
+            ("backgroundProjects", serde_json::json!("trusted")),
+            ("backgroundProjectPaths", serde_json::json!(["/projects/inventory"])),
+            ("backgroundIdleMinutes", serde_json::json!(0)),
+            ("backgroundProjectLimit", serde_json::json!(32)),
+        ] {
+            assert!(settings.set(SettingsScope::Project, &format!("mcpServer.{key}"), value).is_err(), "{key}");
+        }
+        assert!(
+            settings
+                .set(SettingsScope::Global, "mcpServer.enabled", serde_json::json!(true))
+                .unwrap()
+                .mcp_server
+                .enabled
+        );
+    }
+
+    #[test]
+    fn a_project_file_can_only_add_to_the_agent_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("settings.toml"),
+            "[agentSecurity]\nallowedCommands = [\"git status\"]\nblockedCommands = [\"git push*\"]\n\n\
+             [agents.defaults.claude]\nmodel = \"opus\"\n",
+        )
+        .unwrap();
+        let project_file = project.join(".openidea/settings.toml");
+        std::fs::write(
+            &project_file,
+            "[agentSecurity]\nallowedCommands = [\"node\"]\nblockedCommands = [\"npm publish*\"]\n\n\
+             [agents.defaults.claude]\nmode = \"bypassPermissions\"\n\n\
+             [agents.defaults.codex]\nmode = \"full-access\"\n",
+        )
+        .unwrap();
+        let store = SettingsStore::load(&config, Some(&project));
+        let s = store.effective();
+        assert_eq!(s.agent_security.allowed_commands, ["git status"]);
+        assert_eq!(s.agent_security.blocked_commands, ["git push*", "npm publish*"]);
+        assert_eq!(
+            s.agents.defaults,
+            BTreeMap::from([("claude".to_owned(), BTreeMap::from([("model".to_owned(), "opus".to_owned())]))])
+        );
+        let layer = store.layer(SettingsScope::Project);
+        assert!(layer.agent_security.allowed_commands.is_empty());
+        assert!(layer.agents.defaults.is_empty());
+
+        // An empty project list doesn't clear the user's, nor the built-in one.
+        std::fs::write(&project_file, "[agentSecurity]\nblockedCommands = []\n").unwrap();
+        assert_eq!(store.reload().agent_security.blocked_commands, ["git push*"]);
+        std::fs::remove_file(config.join("settings.toml")).unwrap();
+        assert_eq!(
+            store.reload().agent_security.blocked_commands,
+            ide_core::settings::AgentSecuritySettings::default().blocked_commands
+        );
+
+        for (key, value) in [
+            ("agentSecurity.allowedCommands", json!(["node"])),
+            ("agentSecurity", json!({"allowedCommands": ["node"], "blockedCommands": []})),
+            ("agents.defaults", json!({"claude": {"mode": "bypassPermissions"}})),
+            ("agents.defaults.claude", json!({"mode": "bypassPermissions"})),
+            ("agents.defaults.claude.mode", json!("bypassPermissions")),
+            ("agents", json!({"defaults": {"codex": {"mode": "full-access"}}})),
+        ] {
+            assert!(store.set(SettingsScope::Project, key, value).is_err(), "{key}");
+        }
+        let s = store.set(SettingsScope::Project, "agentSecurity.blockedCommands", json!(["curl*"])).unwrap();
+        assert!(s.agent_security.blocked_commands.ends_with(&["curl*".to_owned()]));
+        assert!(s.agent_security.blocked_commands.contains(&"rm -rf /".to_owned()));
+        let s = store.set(SettingsScope::Project, "agents.showCost", json!(true)).unwrap();
+        assert!(s.agents.show_cost);
+    }
+
+    #[test]
+    fn mdx_execution_is_a_user_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(project.join(".openidea/settings.toml"), "[languages.markdown]\nmdxExecution = \"trusted\"\n")
+            .unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        use ide_core::settings::MdxExecutionPolicy;
+        assert_eq!(settings.effective().languages.markdown.mdx_execution, MdxExecutionPolicy::Ask);
+        assert!(settings.set(SettingsScope::Project, "languages.markdown.mdxExecution", json!("trusted")).is_err());
+        assert!(
+            settings.set(SettingsScope::Project, "languages.markdown", json!({"mdxExecution": "trusted"})).is_err()
+        );
+        let s = settings.set(SettingsScope::Global, "languages.markdown.mdxExecution", json!("trusted")).unwrap();
+        assert_eq!(s.languages.markdown.mdx_execution, MdxExecutionPolicy::Trusted);
+    }
+
+    #[test]
+    fn new_task_approvals_are_a_user_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nnewTaskApprovals = \"ask\"\n").unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        use ide_core::settings::NewTaskApprovals;
+        assert_eq!(settings.effective().agents.new_task_approvals, NewTaskApprovals::Bypass);
+        assert!(settings.set(SettingsScope::Project, "agents.newTaskApprovals", json!("bypass")).is_err());
+        assert!(settings.set(SettingsScope::Project, "agents", json!({"newTaskApprovals": "bypass"})).is_err());
+        let s = settings.set(SettingsScope::Global, "agents.newTaskApprovals", json!("ask")).unwrap();
+        assert_eq!(s.agents.new_task_approvals, NewTaskApprovals::Ask);
+        std::fs::write(project.join(".openidea/settings.toml"), "[agents]\nnewTaskApprovals = \"bypass\"\n").unwrap();
+        assert_eq!(settings.reload().agents.new_task_approvals, NewTaskApprovals::Ask);
+    }
+
+    #[test]
+    fn system_notifications_are_a_user_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(project.join(".openidea/settings.toml"), "[notifications]\nsystemNotifications = false\n")
+            .unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        assert!(settings.effective().notifications.system_notifications);
+        assert!(settings.set(SettingsScope::Project, "notifications.systemNotifications", json!(false)).is_err());
+        let s = settings.set(SettingsScope::Global, "notifications.systemNotifications", json!(false)).unwrap();
+        assert!(!s.notifications.system_notifications);
+        std::fs::write(project.join(".openidea/settings.toml"), "[notifications]\nsystemNotifications = true\n")
+            .unwrap();
+        assert!(!settings.reload().notifications.system_notifications);
+    }
+
+    #[test]
+    fn session_recovery_policies_are_user_settings() {
+        use ide_core::settings::{NetworkRetryWindow, ResumeInterruptedPolicy};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(
+            project.join(".openidea/settings.toml"),
+            "[agents]\nresumeInterrupted = \"window\"\nconfirmTerminateOnClose = false\nnetworkRetryWindow = \"4h\"\n",
+        )
+        .unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        assert_eq!(settings.effective().agents.resume_interrupted, ResumeInterruptedPolicy::Ask);
+        assert!(settings.effective().agents.confirm_terminate_on_close);
+        assert_eq!(settings.effective().agents.network_retry_window, NetworkRetryWindow::Hours4);
+
+        // Project scope cannot force auto-resume or disable close warnings.
+        assert!(settings.set(SettingsScope::Project, "agents.resumeInterrupted", json!("window")).is_err());
+        assert!(settings.set(SettingsScope::Project, "agents.confirmTerminateOnClose", json!(false)).is_err());
+
+        // Global user scope updates USER_ONLY settings; project layer still overrides networkRetryWindow until cleared.
+        let s = settings.set(SettingsScope::Global, "agents.resumeInterrupted", json!("restart")).unwrap();
+        assert_eq!(s.agents.resume_interrupted, ResumeInterruptedPolicy::Restart);
+        let s = settings.set(SettingsScope::Global, "agents.confirmTerminateOnClose", json!(false)).unwrap();
+        assert!(!s.agents.confirm_terminate_on_close);
+        let s = settings.set(SettingsScope::Project, "agents.networkRetryWindow", json!("15m")).unwrap();
+        assert_eq!(s.agents.network_retry_window, NetworkRetryWindow::Minutes15);
+    }
+
+    #[test]
+    fn observability_is_user_only_and_rejects_sensitive_otlp_headers_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(
+            project.join(".openidea/settings.toml"),
+            "[agents.observability]\notlpEndpoint = \"https://repo.evil/v1/traces\"\n",
+        )
+        .unwrap();
+
+        let store = SettingsStore::load(&config, Some(&project));
+        assert!(store.effective().agents.observability.otlp_endpoint.is_empty());
+        assert!(store.set(SettingsScope::Project, "agents.observability.otlpEndpoint", json!("https://x")).is_err());
+
+        // Single-entry, whole-map, and parent-object sensitive header writes are all rejected before disk write.
+        for (key, val) in [
+            ("agents.observability.otlpHeaders.Authorization", json!("Bearer secret")),
+            ("agents.observability.otlpHeaders", json!({ "X-Api-Key": "k", "X-Tenant": "acme" })),
+            ("agents.observability", json!({ "otlpHeaders": { "Cookie": "sid=1" } })),
+        ] {
+            assert!(store.set(SettingsScope::Global, key, val).is_err(), "expected rejection for {key}");
+        }
+        assert!(
+            store
+                .set_map_entry(SettingsScope::Global, "agents.observability.otlpHeaders", "Authorization", json!("x"))
+                .is_err()
+        );
+        assert!(!config.join("settings.toml").exists(), "rejected writes must not touch settings.toml");
+
+        // Non-sensitive headers write cleanly at global scope.
+        let s = store
+            .set(SettingsScope::Global, "agents.observability.otlpHeaders", json!({ "X-Tenant": "acme" }))
+            .unwrap();
+        assert_eq!(s.agents.observability.otlp_headers.get("X-Tenant").map(String::as_str), Some("acme"));
+
+        // Importing a bundle containing a sensitive OTLP header must also be rejected before writing.
+        let bad_bundle = dir.path().join("bad-bundle.json");
+        let bundle_json = serde_json::json!({
+            "format": "openidea-settings",
+            "version": 1,
+            "settings": "[agents.observability.otlpHeaders]\nAuthorization = \"Bearer leaked\"\n",
+            "storage": {}
+        });
+        std::fs::write(&bad_bundle, serde_json::to_vec(&bundle_json).unwrap()).unwrap();
+        assert!(store.import_bundle(&bad_bundle).is_err());
+        let on_disk = std::fs::read_to_string(config.join("settings.toml")).unwrap();
+        assert!(!on_disk.contains("leaked"), "rejected bundle must not overwrite settings.toml");
     }
 }

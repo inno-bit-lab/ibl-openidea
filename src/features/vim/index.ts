@@ -8,26 +8,13 @@ import { executeAction, registerActions } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { registerKeyClaim } from "@/platform/keymap";
 import { registerEditorContribution } from "@/editor/api";
-import { registerSettingsPage, registerStatusItem, showStatusInfo } from "@/workbench/contributions";
-import { lazyComponent } from "@/ui";
+import { registerOverlay, registerStatusItem, showStatusInfo } from "@/workbench/contributions";
+import { showVimActionList, VimActionListOverlay } from "./ActionList";
 import { vimKeyClaim } from "./conflicts";
 import { loadRcFile } from "./rcFile";
 import { setVimEnabled, syncVimSettingsFromStorage, useVimSettings } from "./settings";
+import { VIM_SETTINGS_PAGE } from "./settingsPages";
 import { VimStatus } from "./VimStatus";
-
-export const VIM_SETTINGS_PAGE = "editor.vim";
-
-/** Settings › Editor › Vim (also used by the Settings window). */
-export function activateSettingsPages(): () => void {
-  return registerSettingsPage({
-    id: VIM_SETTINGS_PAGE,
-    title: "Vim",
-    group: "Editor",
-    order: 45,
-    keywords: ["vim", "ideavim", "ideavimrc", "emulation", "shortcut conflicts", "handler"],
-    component: lazyComponent(() => import("./VimSettingsPage").then((m) => m.VimSettingsPage)),
-  });
-}
 
 type Engine = typeof import("./engine");
 
@@ -40,10 +27,12 @@ export function activate(): () => void {
   const loadEngine = () => (engine ??= import("./engine"));
 
   const reloadRc = async (quiet: boolean) => {
-    const [e, rc] = await Promise.all([loadEngine(), loadRcFile()]);
-    const problems = e.applyRcCommands(rc.commands);
-    rcApplied = true;
-    for (const p of problems) console.warn(`vimrc: ${p}`);
+    const [e, rc] = await Promise.all([useVimSettings.getState().enabled ? loadEngine() : engine, loadRcFile()]);
+    if (e) {
+      const problems = e.applyRcCommands(rc.commands);
+      rcApplied = true;
+      for (const p of problems) console.warn(`vimrc: ${p}`);
+    }
     if (!quiet)
       showStatusInfo(rc.commands.length ? "Vim: rc file reloaded" : "Vim: no ~/.openideavimrc or ~/.ideavimrc");
   };
@@ -52,18 +41,21 @@ export function activate(): () => void {
     const gen = ++generation;
     setContext("vimMode", enabled);
     if (!enabled) {
+      setContext("vim.mode", "");
       contribution?.();
       contribution = null;
+      void engine?.then((e) => e.setLineNumberOptionsActive(false));
       return;
     }
     const e = await loadEngine();
     if (!rcApplied) await reloadRc(true).catch((err) => console.error("vimrc failed", err));
     if (gen !== generation || contribution) return;
+    e.setLineNumberOptionsActive(true);
     contribution = registerEditorContribution({
       id: "vim",
       order: 0,
       embedded: true,
-      extensions: () => e.vimExtension(),
+      extensions: (ctx) => e.vimExtension(ctx),
     });
   };
 
@@ -76,7 +68,7 @@ export function activate(): () => void {
     unsubscribe,
     syncVimSettingsFromStorage(),
     registerKeyClaim(vimKeyClaim(() => useVimSettings.getState())),
-    activateSettingsPages(),
+    registerOverlay({ id: "vim.actionList", component: VimActionListOverlay }),
     registerStatusItem({
       id: "vim.mode",
       align: "right",
@@ -100,8 +92,16 @@ export function activate(): () => void {
         title: "Reload .ideavimrc",
         category: "Tools",
         keywords: ["vim", "vimrc", "openideavimrc"],
-        when: "vimMode",
-        run: () => reloadRc(false),
+        enabled: ({ ctx, arg }) => ctx.vimMode === true || arg === "settings",
+        run: ({ arg }) => reloadRc(arg === "settings"),
+      },
+      {
+        id: "vim.actionList",
+        title: "Vim Action List…",
+        description: "Browse action IDs for :action and .ideavimrc mappings",
+        category: "Tools",
+        keywords: ["vim", "actionlist", "ideavimrc", "action id"],
+        run: ({ arg }) => showVimActionList(typeof arg === "string" ? arg : ""),
       },
       {
         id: "vim.settings",
@@ -117,6 +117,7 @@ export function activate(): () => void {
     contribution?.();
     contribution = null;
     setContext("vimMode", false);
+    setContext("vim.mode", "");
     disposers.reverse().forEach((d) => d());
   };
 }

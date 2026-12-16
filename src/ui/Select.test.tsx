@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within, waitFor } from "@testing-library/react";
-import { Select, type SelectOption } from "./Select";
+import { StrictMode, useState } from "react";
+import { Select, SelectListbox, type SelectOption } from "./Select";
+import { useI18n } from "@/platform/i18n";
+import { Dialog } from "./Dialog";
 
 const options: SelectOption[] = [
   { value: "9router", label: "9router", section: true },
@@ -25,6 +28,22 @@ const query = (value: string) => fireEvent.change(screen.getByRole("textbox"), {
 const key = (key: string, target = list()) => fireEvent.keyDown(target, { key });
 
 describe("Select", () => {
+  it("lists names containing the query before loose subsequence matches, then picks the first with Enter (#10304)", () => {
+    const branches = [
+      "origin/feature-a-20240830-15615",
+      "origin/feature-b-25916-20830",
+      "origin/feature-c-20260814-25030",
+    ].map((name) => ({ value: name, label: name }));
+    const changed = setup(true, branches);
+    query("20830");
+    expect(labels()).toEqual([
+      "origin/feature-b-25916-20830",
+      "origin/feature-a-20240830-15615",
+      "origin/feature-c-20260814-25030",
+    ]);
+    key("Enter", screen.getByRole("textbox"));
+    expect(changed).toHaveBeenCalledExactlyOnceWith("origin/feature-b-25916-20830");
+  });
   it("focuses the search input when opened", async () => {
     setup();
     await waitFor(() => expect(screen.getByRole("textbox")).toHaveFocus());
@@ -89,6 +108,17 @@ describe("Select", () => {
     query("beam");
     expect(labels()).toEqual(["Beam", "Beta amber"]);
   });
+  // #9327: a loose subsequence ran over the detail and provider text too, so "neon" also matched
+  // models whose description merely contains n…e…o…n in order.
+  it("fuzzily matches the model name only, not its description or provider", () => {
+    setup(true, [
+      { value: "acme", label: "Acme", section: true },
+      { value: "acme/nano", label: "Nano Editor", detail: "open-beta", keywords: "acme" },
+      { value: "acme/neon", label: "Gemini 4 Neon", detail: "gemini-4-neon", keywords: "acme" },
+    ]);
+    query("neon");
+    expect(labels()).toEqual(["Gemini 4 Neongemini-4-neon"]);
+  });
   it("keeps non-searchable type-ahead prefix-only and shows every option", () => {
     const changed = setup(false);
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
@@ -96,6 +126,39 @@ describe("Select", () => {
     key("m");
     key("Enter");
     expect(changed).toHaveBeenCalledExactlyOnceWith("other/BlueMoon");
+  });
+  it("opens a searchable list from a key typed on the closed trigger, with that key as the query", async () => {
+    const onChange = vi.fn();
+    render(
+      <Select
+        aria-label="Branch"
+        options={[
+          { value: "main", label: "main" },
+          { value: "develop", label: "develop" },
+          { value: "feature/dev-tools", label: "feature/dev-tools" },
+        ]}
+        value="main"
+        searchable
+        onChange={onChange}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "Branch" });
+    fireEvent.keyDown(trigger, { key: "d", ctrlKey: true });
+    fireEvent.keyDown(trigger, { key: "Shift" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.keyDown(trigger, { key: "d" });
+    const search = screen.getByRole("textbox");
+    expect(search).toHaveValue("d");
+    fireEvent.change(search, { target: { value: "dev" } });
+    expect(labels()).toEqual(["develop", "feature/dev-tools"]);
+    key("Enter", search);
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("develop");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+  it("leaves typed keys to type-ahead when the list is not searchable", () => {
+    render(<Select aria-label="Model" options={options} value={null} onChange={() => {}} />);
+    fireEvent.keyDown(screen.getByRole("button", { name: "Model" }), { key: "b" });
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
   it("does not confuse a heading value with a real option value", () => {
     const changed = setup(false, [
@@ -105,4 +168,77 @@ describe("Select", () => {
     key("Enter");
     expect(changed).toHaveBeenCalledExactlyOnceWith("a");
   });
+});
+
+describe("Select preview lifecycle", () => {
+  const rows = [
+    { value: "a", label: "A" },
+    { value: "b", label: "B" },
+  ];
+
+  it("restores using the newly selected value when closing", () => {
+    const preview = vi.fn();
+    function Picker() {
+      const [value, setValue] = useState("a");
+      return (
+        <Select
+          aria-label="Theme"
+          value={value}
+          options={rows}
+          onChange={setValue}
+          onPreview={(next) => preview(next, value)}
+        />
+      );
+    }
+    render(<Picker />);
+    fireEvent.click(screen.getByRole("button", { name: "Theme" }));
+    expect(preview).toHaveBeenLastCalledWith("a", "a");
+    key("ArrowDown");
+    expect(preview).toHaveBeenLastCalledWith("b", "a");
+    key("Enter");
+    expect(preview).toHaveBeenLastCalledWith(null, "b");
+  });
+
+  it("keeps the initial preview active under Strict Mode and clears it on unmount", () => {
+    const preview = vi.fn();
+    const { unmount } = render(
+      <StrictMode>
+        <SelectListbox value="b" options={rows} onChoose={vi.fn()} onPreview={preview} />
+      </StrictMode>,
+    );
+    expect(preview).toHaveBeenLastCalledWith("b");
+    unmount();
+    expect(preview).toHaveBeenLastCalledWith(null);
+  });
+
+  it("closes only the list on Escape inside a dialog and restores trigger focus", () => {
+    const close = vi.fn();
+    render(
+      <Dialog open title="Settings" onClose={close}>
+        <Select aria-label="Theme" value="b" options={rows} onChange={vi.fn()} />
+      </Dialog>,
+    );
+    const trigger = screen.getByRole("button", { name: "Theme" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(within(list()).getByRole("option", { name: "B" })).toHaveAttribute("aria-selected", "true");
+    key("Escape");
+    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(close).not.toHaveBeenCalled();
+    expect(trigger).toHaveFocus();
+  });
+});
+
+it("preserves user values when their labels match translated UI text", () => {
+  const previous = useI18n.getState().texts;
+  useI18n.setState({ texts: { Cancel: "取消" } });
+  try {
+    const changed = setup(false, [{ value: "Cancel", label: "Cancel", verbatim: true }]);
+    expect(within(list()).getByRole("option", { name: "Cancel" })).toBeInTheDocument();
+    key("c");
+    key("Enter");
+    expect(changed).toHaveBeenCalledWith("Cancel");
+  } finally {
+    useI18n.setState({ texts: previous });
+  }
 });

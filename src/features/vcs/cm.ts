@@ -1,10 +1,12 @@
 /**
  * CodeMirror setup for the VCS viewers (diff, merge, local history): token
- * based theme + syntax colours and lazy language loading by file name.
+ * based theme + syntax colours and lazy language loading through the editor's
+ * language pipeline, so colours match the editor.
  */
-import { HighlightStyle, LanguageDescription, syntaxHighlighting, type LanguageSupport } from "@codemirror/language";
+import { syntaxHighlighting, type LanguageSupport } from "@codemirror/language";
 import {
   Compartment,
+  EditorSelection,
   EditorState,
   RangeSet,
   RangeSetBuilder,
@@ -17,26 +19,49 @@ import {
   Decoration,
   EditorView,
   GutterMarker,
+  RectangleMarker,
   ViewPlugin,
+  gutter,
   gutterLineClass,
   highlightActiveLine,
   keymap,
+  layer,
+  lineNumberMarkers,
+  lineNumberWidgetMarker,
   lineNumbers,
+  tooltips,
   WidgetType,
   type DecorationSet,
   type ViewUpdate,
 } from "@codemirror/view";
 import { getChunks, mergeViewSiblings, type Chunk } from "@codemirror/merge";
-import { defaultKeymap } from "@codemirror/commands";
 import { search, searchKeymap } from "@codemirror/search";
-import { tags as t } from "@lezer/highlight";
+import { scrollbarMarks, type ScrollbarMark } from "@/editor/api";
+import { editorBaseKeymap, embeddedEditorKeys } from "@/editor/core/cm/baseKeymap";
+import { imeSyllableSpaces } from "@/editor/core/cm/imeCommit";
+import { openideaHighlightStyle } from "@/editor/core/cm/highlight";
+import { inlineBackground } from "@/editor/core/cm/inlineBg";
+import { languageDescriptionFor, loadSupport } from "@/editor/core/cm/languages";
+import { occurrenceSearch } from "@/editor/core/cm/editing";
 import { findExtension } from "@/editor/core/cm/find";
-import { caretExtension } from "@/editor/core/cm/prefs";
-import { fontExtension } from "@/editor/core/cm/setup";
-import { caretStyles, findLocals, findStyles } from "@/editor/core/cm/theme";
+import { overviewLane } from "@/editor/core/cm/lanes";
+import { LINE_INSET, LINE_INSET_VAR } from "@/editor/core/cm/lineInset";
+import { growToLineBoxes, rowBoxes } from "@/editor/core/cm/selectionLayer";
+import { caretExtension, fontZoom as fontZoomField, richTextCopyExtension } from "@/editor/core/cm/prefs";
+import { braceMatching, fontExtension, tooltipBounds } from "@/editor/core/cm/setup";
+import {
+  bracketStyles,
+  caretStyles,
+  EDITOR_BRACE,
+  findLocals,
+  findStyles,
+  markWidgetStyles,
+  overviewStyles,
+} from "@/editor/core/cm/theme";
+import { fileTabSizeExtension } from "@/editor/core/fileTabSize";
 import { editorPrefs } from "@/platform/editorSettings";
 import { useProject } from "@/platform/project";
-import { hasInnerFragments } from "./diffOptions";
+import { getDiffInsights, hasInnerFragments } from "./diffOptions";
 
 /** IDEA's change types (TextDiffType): both sides have text, only the new side, only the old side. */
 export type DiffKind = "modified" | "inserted" | "deleted";
@@ -63,8 +88,6 @@ const lineDecos = byKind((kind) => ({
   coarse: Decoration.line({ class: `cm-diffLine cm-diffLine-${kind}` }),
   fine: Decoration.line({ class: `cm-diffLine cm-diffLine-${kind} cm-diffLine-fine` }),
 }));
-
-const wordDecos = byKind((kind) => Decoration.mark({ class: `cm-diffWord cm-diffWord-${kind}` }));
 
 /** A word on the other side only: a thin bar where it would be (DiffEmptyHighlighterRenderer). */
 class EmptyWordMarker extends WidgetType {
@@ -130,31 +153,102 @@ function lineDeco(view: EditorView): DecorationSet {
   return builder.finish();
 }
 
+/** A piece of an inner fragment within one line, in the colour of its type. */
+export interface DiffWordPiece {
+  from: number;
+  to: number;
+  kind: DiffKind;
+}
+
 /**
- * The inner fragments of chunks whose words were compared, each in the colour
- * of its own type (SimpleDiffChangeUi.createInlineHighlighter); a fragment
- * empty on this side is a thin bar.
+ * The inner fragments of chunks whose words were compared, each in the colour of its own type
+ * (SimpleDiffChangeUi.createInlineHighlighter), cut at line ends; `empty` gets the fragments empty
+ * on this side. The unified view's are the words of its own lines, all of one type.
  */
-function wordDeco(view: EditorView): DecorationSet {
+export function diffWordPieces(view: EditorView, empty?: (pos: number, kind: DiffKind) => void): DiffWordPiece[] {
   const info = getChunks(view.state);
-  // The unified view highlights words itself (`highlightChanges`).
-  if (!info || !info.side || !mergeViewSiblings(view)) return Decoration.none;
+  const unified = !mergeViewSiblings(view);
+  if (!info || (!unified && !info.side)) return [];
   const isA = info.side === "a";
+  const unifiedKind: DiffKind = view.dom.classList.contains("cm-unified-left") ? "deleted" : "inserted";
   const { from: vpFrom, to: vpTo } = view.viewport;
-  const builder = new RangeSetBuilder<Decoration>();
+  const { doc } = view.state;
+  const pieces: DiffWordPiece[] = [];
+  const add = (from: number, to: number, kind: DiffKind) => {
+    for (let pos = from; pos < to;) {
+      const line = doc.lineAt(pos);
+      const end = Math.min(to, line.to);
+      if (end > pos) pieces.push({ from: pos, to: end, kind });
+      pos = line.to + 1;
+    }
+  };
+  const moved = getDiffInsights(info.chunks)
+    .moves.map((m) => (isA ? { from: m.fromA, to: m.toA } : { from: m.fromB, to: m.toB }))
+    .sort((a, b) => a.from - b.from);
+  let moveIndex = 0;
   for (const chunk of info.chunks) {
     const base = isA ? chunk.fromA : chunk.fromB;
     if (base > vpTo) break;
     if ((isA ? chunk.toA : chunk.toB) < vpFrom || !hasInnerFragments(chunk)) continue;
     for (const c of chunk.changes) {
       const [from, to] = isA ? [c.fromA, c.toA] : [c.fromB, c.toB];
-      const kind = kindOf(c.fromA !== c.toA, c.fromB !== c.toB);
-      if (from < to) builder.add(base + from, base + to, wordDecos[kind]);
-      else builder.add(base + from, base + from, emptyWordDecos[kind]);
+      const kind = unified ? unifiedKind : kindOf(c.fromA !== c.toA, c.fromB !== c.toB);
+      let cursor = base + from;
+      const end = base + to;
+      while (moveIndex < moved.length && moved[moveIndex]!.to <= cursor) moveIndex++;
+      if (from === to) {
+        if (!moved[moveIndex] || moved[moveIndex]!.from > cursor) empty?.(cursor, kind);
+        continue;
+      }
+      // Moved ranges have their own comparison against the actual counterpart.
+      for (let i = moveIndex; i < moved.length && moved[i]!.from < end; i++) {
+        const move = moved[i]!;
+        if (move.from > cursor) add(cursor, Math.min(move.from, end), kind);
+        cursor = Math.max(cursor, move.to);
+      }
+      if (cursor < end) add(cursor, end, kind);
     }
   }
+  return pieces;
+}
+
+/** The thin bars of fragments empty on this side of a side-by-side pane. */
+function emptyWordDeco(view: EditorView): DecorationSet {
+  const builder = new RangeSetBuilder<Decoration>();
+  if (mergeViewSiblings(view)) diffWordPieces(view, (pos, kind) => builder.add(pos, pos, emptyWordDecos[kind]));
   return builder.finish();
 }
+
+/**
+ * The word backgrounds, drawn under the text as IDEA paints its highlighters: full line height,
+ * one rectangle per visual row so a soft-wrapped fragment covers only its text. Painted, not
+ * marked: a mark that fills the line height has to be an inline-block, which wraps as one box and
+ * so ignores the line's hanging indent.
+ */
+const wordLayer = layer({
+  above: false,
+  class: "cm-diffWordLayer",
+  markers(view) {
+    const out: RectangleMarker[] = [];
+    const rows = rowBoxes(view);
+    for (const { from, to, kind } of diffWordPieces(view)) {
+      const className = `cm-diffWord cm-diffWord-${kind}`;
+      for (let start = from; start < to;) {
+        const rowEnd = Math.min(to, view.moveToLineBoundary(EditorSelection.cursor(start, 1), true, true).head);
+        if (rowEnd <= start) break;
+        const glyphs = RectangleMarker.forRange(view, className, EditorSelection.range(start, rowEnd));
+        out.push(...growToLineBoxes(glyphs, className, rows));
+        start = rowEnd;
+      }
+    }
+    return out;
+  },
+  update: (u) =>
+    u.docChanged ||
+    u.viewportChanged ||
+    u.geometryChanged ||
+    getChunks(u.startState)?.chunks !== getChunks(u.state)?.chunks,
+});
 
 class LineClassMarker extends GutterMarker {
   constructor(readonly elementClass: string) {
@@ -186,7 +280,7 @@ function changedGutterMarkers(state: EditorState): RangeSet<GutterMarker> {
 }
 
 /** Recomputes `build` when the document, viewport or chunks change. */
-const chunkDecorations = (build: (view: EditorView) => DecorationSet) =>
+export const chunkDecorations = (build: (view: EditorView) => DecorationSet) =>
   ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
@@ -207,68 +301,142 @@ const chunkDecorations = (build: (view: EditorView) => DecorationSet) =>
 
 const changedLines = chunkDecorations(lineDeco);
 
+/** Stripe colours by type (TextDiffType.getMarkerColor: the keys' ERROR_STRIPE_COLOR). */
+const stripeColor = byKind((kind) => `var(--diff-${kind}-stripe)`);
+
+/** The diff viewer's layouts, as the overview lane sees them. */
+export type DiffLayout = "split" | "unified";
+
+/**
+ * The changes on the overview lane as marks across its width, after IDEA's diff error stripe
+ * (DiffDrawUtil.LineHighlighterBuilder): a side-by-side pane marks each chunk's lines in the
+ * chunk's type, an empty side a point where the lines would be. The unified view has no modified type: the old lines are marked deleted and the
+ * new ones inserted (createUnifiedChunkHighlighters); the old lines sit above the new ones in a
+ * widget, so their mark is a point on top of the inserted lines.
+ */
+export function diffScrollbarMarks(state: EditorState, unified: boolean, unifiedOnLeft = false): ScrollbarMark[] {
+  const info = getChunks(state);
+  if (!info) return [];
+  if (unified)
+    return info.chunks.flatMap((c) => {
+      const marks: ScrollbarMark[] = [];
+      if (c.fromB !== c.toB)
+        marks.push({
+          from: c.fromB,
+          to: c.endB,
+          color: stripeColor[unifiedOnLeft ? "deleted" : "inserted"],
+          kind: "full",
+        });
+      if (c.fromA !== c.toA)
+        marks.push({
+          from: unifiedOnLeft ? c.endB : c.fromB,
+          color: stripeColor[unifiedOnLeft ? "inserted" : "deleted"],
+          kind: "full",
+          priority: 1,
+        });
+      return marks;
+    });
+  const isA = info.side === "a";
+  return info.chunks.map((c) => ({
+    from: isA ? c.fromA : c.fromB,
+    to: isA ? c.endA : c.endB,
+    color: stripeColor[chunkKind(c)],
+    kind: "full",
+  }));
+}
+
+type ChunkMarks = { chunks: readonly Chunk[] | undefined; marks: readonly ScrollbarMark[] };
+
+/** Recomputed when the chunks change, which can happen without a document change (MergeView, `updateOriginalDoc`). */
+const chunkMarks = (unified: boolean, unifiedOnLeft: boolean) =>
+  StateField.define<ChunkMarks>({
+    create: (state) => ({ chunks: getChunks(state)?.chunks, marks: diffScrollbarMarks(state, unified, unifiedOnLeft) }),
+    update: (value, tr) => {
+      const chunks = getChunks(tr.state)?.chunks;
+      return chunks === value.chunks ? value : { chunks, marks: diffScrollbarMarks(tr.state, unified, unifiedOnLeft) };
+    },
+    provide: (f) => scrollbarMarks.from(f, (v) => v.marks),
+  });
+
+/**
+ * The overview lane with the diff's changes, over the pane's scrollbar. Every
+ * diff pane scrolls itself, so each carries its own lane.
+ */
+export function diffOverview(layout: DiffLayout, unifiedOnLeft = false): Extension {
+  return [chunkMarks(layout === "unified", unifiedOnLeft), overviewLane];
+}
+
 /**
  * IDEA's "Highlight words" for a side-by-side pane: the inner fragments of
  * chunks whose words were compared, over their lighter line background.
  */
 export const diffWords: Extension = [
-  chunkDecorations(wordDeco),
+  wordLayer,
+  chunkDecorations(emptyWordDeco),
   EditorView.editorAttributes.of({ class: "cm-diffWords" }),
 ];
 
-export const viewerHighlight = HighlightStyle.define([
-  {
-    tag: [t.keyword, t.modifier, t.controlKeyword, t.operatorKeyword, t.definitionKeyword],
-    color: "var(--syn-keyword)",
-  },
-  { tag: [t.string, t.special(t.string), t.regexp, t.character], color: "var(--syn-string)" },
-  { tag: [t.typeName, t.className, t.namespace, t.tagName], color: "var(--syn-type)" },
-  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: "var(--syn-function)" },
-  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: "var(--syn-comment)", fontStyle: "italic" },
-  { tag: [t.annotation, t.meta, t.attributeName], color: "var(--syn-annotation)" },
-  { tag: [t.number, t.bool, t.null, t.atom], color: "var(--syn-number)" },
-  { tag: [t.constant(t.variableName), t.standard(t.variableName)], color: "var(--syn-constant)" },
-  { tag: [t.punctuation, t.bracket, t.operator], color: "var(--syn-punct)" },
-  { tag: [t.propertyName], color: "var(--syn-property)" },
-  { tag: [t.variableName], color: "var(--syn-variable)" },
-  { tag: t.invalid, color: "var(--syn-invalid)" },
-  { tag: t.heading, fontWeight: "var(--fw-code-bold, 700)", color: "var(--fg-strong)" },
-  { tag: t.link, color: "var(--link)", textDecoration: "underline" },
-]);
-
 export const viewerTheme = EditorView.theme(
   {
+    ...overviewStyles,
+    ...bracketStyles,
+    "&.cm-editor": { height: "100%" },
     "&": {
-      height: "100%",
-      backgroundColor: "var(--bg-app)",
-      color: "var(--fg)",
+      // The editor colour scheme's surface and text, as the regular editor (a scheme other than
+      // the theme's own changes these, not the UI's `--bg-app` / `--fg`).
+      backgroundColor: "var(--bg-editor, var(--bg-island, var(--bg-app)))",
+      color: "var(--fg-editor, var(--fg))",
       fontSize: "var(--openidea-editor-font-size, var(--fs-code))",
       ...findLocals,
+      "--editor-brace": EDITOR_BRACE,
     },
     ".cm-scroller": {
+      backgroundColor: "inherit",
       fontFamily: "var(--openidea-editor-font, var(--font-mono))",
       fontWeight: "var(--fw-code, 400)",
       lineHeight: "var(--openidea-editor-line-height, var(--lh-code))",
-      fontVariantLigatures: "none",
     },
-    "&.cm-openidea-ligatures .cm-scroller": { fontVariantLigatures: "normal" },
-    ".cm-content": { caretColor: "var(--caret, var(--fg-strong))", WebkitUserSelect: "text", userSelect: "text" },
+    ".cm-content": {
+      padding: "0 0 4px",
+      caretColor: "var(--caret, var(--fg-strong))",
+      cursor: "text",
+      WebkitUserSelect: "text",
+      userSelect: "text",
+    },
+    ".cm-line": { [LINE_INSET_VAR]: `${LINE_INSET}px`, padding: `0 2px 0 var(${LINE_INSET_VAR})` },
+    // The overview lane lies over the scrollbar and the right end of the text: the end of the
+    // longest line, or of the unified view's old lines, stays clear of it.
+    ".cm-line, .cm-diffChunkRow": { paddingRight: "calc(2px + var(--cm-overview-width, 0px))" },
     ...caretStyles,
     "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, ::selection": {
       backgroundColor: "var(--bg-selected-strong)",
+      // Unset (the default `inherit`): the declaration drops and the syntax colours show through.
+      color: "var(--fg-editor-selection)",
+    },
+    ".cm-openidea-selected, &.cm-focused .cm-openidea-selected": {
+      "--openidea-selected-bg": "var(--bg-selected-strong)",
+      color: "var(--fg-editor-selection)",
     },
     ".cm-activeLine": { backgroundColor: "var(--bg-current-line)" },
     ".cm-gutters": {
-      backgroundColor: "var(--bg-app)",
+      backgroundColor: "var(--bg-editor-gutter, var(--bg-editor, var(--bg-island, var(--bg-app))))",
       color: "var(--fg-gutter)",
       border: "none",
     },
     ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 12px", minWidth: "32px" },
+    ".cm-gutters-after .cm-lineNumbers .cm-gutterElement": { padding: "0 12px 0 8px" },
     ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--fg-secondary)" },
     // Side-by-side panes colour lines by their chunk's type (changedLines) instead of the library's tint.
     "&.cm-merge-a .cm-changedLine, &.cm-merge-b .cm-changedLine": { backgroundColor: "transparent" },
     // The unified view's own line tint (cm-inlineChangedLine), keyed to the inserted colour.
     ".cm-inlineChangedLine": { backgroundColor: diffTint("inserted", 70) },
+    // `ChunkRows` draws these rows instead.
+    "&.cm-diffOwnRows .cm-deletedChunk": { display: "none" },
+    "&.cm-unified-left .cm-inlineChangedLine, &.cm-unified-left .cm-diffLine-inserted": {
+      backgroundColor: diffTint("deleted", 70),
+    },
+    "&.cm-unified-left .cm-inlineChangedLine.cm-diffLine-fine": { backgroundColor: diffTint("deleted", 28) },
+    "&.cm-unified-left .cm-changedText": { background: diffTint("deleted", 85) },
     ".cm-line.cm-diffLine-modified": { backgroundColor: diffTint("modified", 70) },
     ".cm-line.cm-diffLine-inserted": { backgroundColor: diffTint("inserted", 70) },
     ".cm-line.cm-diffLine-deleted": { backgroundColor: diffTint("deleted", 70) },
@@ -287,17 +455,21 @@ export const viewerTheme = EditorView.theme(
         },
         {
           [`.cm-diffGutter-fine.cm-diffGutter-${k}`]: {
-            backgroundColor: `color-mix(in srgb, var(--diff-${k}) 40%, var(--bg-app))`,
+            backgroundColor: `color-mix(in srgb, var(--diff-${k}) 40%, var(--bg-editor, var(--bg-app)))`,
           },
         },
       ]),
     ),
-    // Full line height, as IDEA paints them: an inline background only covers the font's height,
-    // leaving stripes between the lines of a multi-line fragment.
-    ".cm-diffWord": { display: "inline-block" },
     ".cm-diffWord-modified": { backgroundColor: diffTint("modified", 85) },
     ".cm-diffWord-inserted": { backgroundColor: diffTint("inserted", 85) },
     ".cm-diffWord-deleted": { backgroundColor: diffTint("deleted", 85) },
+    // The word layer sits under the lines' translucent tint of the same colour, so it paints the
+    // colour whole: seen through the tint it reads as a word highlight drawn over the line.
+    ...Object.fromEntries(
+      KINDS.map((k) => [`.cm-diffWordLayer .cm-diffWord-${k}`, { backgroundColor: `var(--diff-${k})` }]),
+    ),
+    // The unified view's own word marks: the word layer paints them.
+    "&.cm-diffWords .cm-line .cm-changedText": { background: "none" },
     ".cm-diffWordEmpty": {
       display: "inline-block",
       width: "2px",
@@ -305,58 +477,102 @@ export const viewerTheme = EditorView.theme(
       margin: "0 -1px",
       verticalAlign: "top",
     },
-    // The unified view: old lines deleted, new lines inserted.
-    ".cm-deletedChunk": { backgroundColor: diffTint("deleted", 70) },
-    "&.cm-diffWords .cm-deletedChunk": { backgroundColor: diffTint("deleted", 28) },
-    ".cm-deletedChunk .cm-deletedText": { background: diffTint("deleted", 85) },
+    // The unified view: old lines deleted, new lines inserted. The old lines of a chunk whose words
+    // were compared sit right above its first new line and take the lighter colour too.
+    // Rows start at the column of the document's lines (`.cm-line` insets `LINE_INSET`).
+    ".cm-diffChunkRows": {
+      [LINE_INSET_VAR]: `${LINE_INSET}px`,
+      position: "relative",
+      // The word layer's negative z-index stays inside the block, above its tint.
+      isolation: "isolate",
+    },
+    ".cm-diffChunkRow": { paddingLeft: `var(${LINE_INSET_VAR})` },
+    ...Object.fromEntries(
+      (["deleted", "inserted"] as const).flatMap((k) => [
+        [`.cm-diffChunkRows-${k}`, { backgroundColor: diffTint(k, 70) }],
+        [`&.cm-diffWords .cm-diffChunkRows-${k}.cm-diffChunkRows-fine`, { backgroundColor: diffTint(k, 28) }],
+        [`.cm-diffChunkRows-${k} .cm-diffChunkWordRect`, { backgroundColor: diffTint(k, 85) }],
+      ]),
+    ),
+    ".cm-diffChunkWordLayer": { position: "absolute", inset: "0", zIndex: "-1", pointerEvents: "none" },
+    ".cm-diffChunkWordRect": { position: "absolute" },
+    ".cm-content .cm-line.cm-unified-commit-selected, .cm-diffChunkRows > .cm-unified-commit-selected": {
+      backgroundColor: "var(--bg-editor-selection)",
+      color: "var(--fg-editor-selection)",
+    },
     "&.cm-merge-a .cm-changedText": { background: diffTint("deleted", 85) },
     "&.cm-merge-b .cm-changedText": { background: diffTint("inserted", 85) },
     ".cm-changeGutter": { width: "3px", paddingLeft: "0" },
     "&.cm-merge-a .cm-changedLineGutter, .cm-deletedLineGutter": { background: "var(--gutter-deleted)" },
     "&.cm-merge-b .cm-changedLineGutter": { background: "var(--gutter-modified)" },
     ".cm-collapsedLines": {
-      padding: "2px 10px",
-      background: "var(--bg-elev)",
-      color: "var(--fg-subtle)",
+      WebkitUserSelect: "none",
+      userSelect: "none",
+      minHeight: "max(27px, var(--openidea-editor-line-height, var(--lh-code)))",
+      padding: "0",
+      background: "var(--bg-editor)",
+    },
+    ".cm-collapsedLines > button": {
+      display: "flex",
+      alignItems: "center",
+      gap: "var(--space-1)",
+      width: "100%",
+      minHeight: "inherit",
+      padding: "0 var(--space-3)",
+      color: "var(--fg-secondary)",
       fontFamily: "var(--font-ui)",
-      fontSize: "var(--fs-small)",
-      cursor: "pointer",
+      fontSize: "var(--fs-ui)",
+      lineHeight: "1.4",
+      textAlign: "start",
+    },
+    ".cm-collapsedLines > button:hover, .cm-collapsedLines > button:focus-visible": {
+      backgroundColor: "var(--bg-hover)",
+      color: "var(--fg-strong)",
+    },
+    ".cm-collapsedLines > button:focus-visible": { outlineOffset: "-2px" },
+    ".cm-collapsedLines > button::after": {
+      content: '""',
+      flex: "1",
+      height: "var(--space-1)",
+      marginInlineStart: "var(--space-2)",
+      background: "repeating-linear-gradient(-45deg, var(--diff-separator-wave) 0 1px, transparent 1px 5px)",
+    },
+    ".cm-diffCollapseLabel": {
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
     },
     ".cm-collapsedLines:before": { content: "none" },
     ".cm-collapsedLines:after": { content: "none" },
-    ".cm-chunkButtons button": {
-      font: "inherit",
-      fontFamily: "var(--font-ui)",
-      fontSize: "var(--fs-tiny)",
-      padding: "0 6px",
-      border: "1px solid var(--border-strong)",
-      borderRadius: "var(--radius-small)",
-      background: "var(--bg-elev)",
-      color: "var(--fg-secondary)",
-    },
     ".cm-panels": { backgroundColor: "var(--bg-elev)", color: "var(--fg)" },
-    ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, var(--accent) 22%, transparent)" },
+    ".cm-searchMatch": inlineBackground("color-mix(in srgb, var(--accent) 22%, transparent)"),
     ...findStyles,
+    ...markWidgetStyles,
   },
   { dark: true },
 );
 
 const caretSlot = new Compartment();
 const fontSlot = new Compartment();
+const braceSlot = new Compartment();
+
+const braceExtension = (): Extension => (editorPrefs().codeEditing.highlightBraces ? braceMatching : []);
 
 const editorSettings = () => useProject.getState().settings?.editor;
 
 /**
- * The editor's caret (Settings › Editor › General › Appearance) and font
- * (Settings › Editor › Font), kept in step with the settings.
+ * The editor's caret (Settings › Editor › General › Appearance), font
+ * (Settings › Editor › Font) and brace highlight, kept in step with the settings.
  */
 function viewerEditorLook(): Extension {
   return [
     caretSlot.of(caretExtension(editorPrefs())),
     fontSlot.of(fontExtension(editorSettings())),
+    braceSlot.of(braceExtension()),
     ViewPlugin.define((view) => {
       let appearance = editorPrefs().appearance;
       let editor = editorSettings();
+      let braces = editorPrefs().codeEditing.highlightBraces;
       const unsubscribe = useProject.subscribe(() => {
         const effects: StateEffect<unknown>[] = [];
         const next = editorPrefs();
@@ -368,6 +584,10 @@ function viewerEditorLook(): Extension {
           editor = editorSettings();
           effects.push(fontSlot.reconfigure(fontExtension(editor)));
         }
+        if (next.codeEditing.highlightBraces !== braces) {
+          braces = next.codeEditing.highlightBraces;
+          effects.push(braceSlot.reconfigure(braceExtension()));
+        }
         if (effects.length) view.dispatch({ effects });
       });
       return { destroy: unsubscribe };
@@ -375,48 +595,140 @@ function viewerEditorLook(): Extension {
   ];
 }
 
+export class LineNumber extends GutterMarker {
+  constructor(readonly number: string) {
+    super();
+  }
+  eq(other: LineNumber) {
+    return this.number === other.number;
+  }
+  toDOM() {
+    return document.createTextNode(this.number);
+  }
+}
+
+export function maxLineNumber(lines: number): number {
+  let last = 9;
+  while (last < lines) last = last * 10 + 9;
+  return last;
+}
+
+/**
+ * Line numbers after the text, facing the divider: IDEA mirrors the left editor of a
+ * side-by-side diff (TwosideTextDiffViewer moves its scrollbar to the left, and a mirrored
+ * editor draws its gutter on the right). `lineNumbers()` has no `side`, so this is its gutter.
+ */
+const lineNumbersAfter = (offset = 0): Extension =>
+  gutter({
+    class: "cm-lineNumbers",
+    side: "after",
+    renderEmptyElements: false,
+    markers: (view) => view.state.facet(lineNumberMarkers),
+    lineMarker: (view, line, others) =>
+      others.some((m) => m.toDOM) ? null : new LineNumber(String(view.state.doc.lineAt(line.from).number + offset)),
+    widgetMarker: (view, widget, block) => {
+      for (const marker of view.state.facet(lineNumberWidgetMarker)) {
+        const result = marker(view, widget, block);
+        if (result) return result;
+      }
+      return null;
+    },
+    initialSpacer: (view) => new LineNumber(String(maxLineNumber(view.state.doc.lines + offset))),
+    updateSpacer: (spacer, update) => {
+      const max = String(maxLineNumber(update.view.state.doc.lines + offset));
+      return (spacer as LineNumber).number === max ? spacer : new LineNumber(max);
+    },
+  });
+
 /**
  * Base extensions for a read-only (or editable) viewer pane. `findBar`: the
  * viewer shows the editor's find bar (FindPanel) instead of CodeMirror's panel.
+ * `lineNumbers: "after"` puts them on the right, for the left pane of a side-by-side diff.
+ * `path`: the file shown, whose tab size the pane draws tabs with.
  * `firstLine`: the number shown for the pane's first line (an excerpt of a file).
  */
 export function viewerBase(opts: {
   readOnly: boolean;
-  lineNumbers?: boolean;
+  lineNumbers?: boolean | "after";
   findBar?: boolean;
+  path?: string;
+  fontZoom?: number;
   firstLine?: number;
 }): Extension[] {
   const offset = opts.firstLine && opts.firstLine > 1 ? Math.floor(opts.firstLine) - 1 : 0;
   return [
-    opts.lineNumbers === false ? [] : lineNumbers(offset > 0 ? { formatNumber: (n) => String(n + offset) } : undefined),
+    opts.lineNumbers === false
+      ? []
+      : opts.lineNumbers === "after"
+        ? lineNumbersAfter(offset)
+        : lineNumbers(offset > 0 ? { formatNumber: (n) => String(n + offset) } : undefined),
     viewerEditorLook(),
+    opts.path === undefined ? [] : fileTabSizeExtension(opts.path),
+    fontZoomField.init(() => opts.fontZoom ?? 0),
     highlightActiveLine(),
     opts.findBar
-      ? [findExtension(), keymap.of(defaultKeymap)]
-      : [search({ top: true }), keymap.of([...searchKeymap, ...defaultKeymap])],
-    syntaxHighlighting(viewerHighlight),
+      ? [findExtension(), keymap.of(editorBaseKeymap)]
+      : [search({ top: true }), keymap.of([...searchKeymap, ...editorBaseKeymap])],
+    embeddedEditorKeys,
+    syntaxHighlighting(openideaHighlightStyle),
     viewerTheme,
     changedLines,
     EditorState.readOnly.of(opts.readOnly),
     EditorView.editable.of(!opts.readOnly),
+    // Input-method commits typed into an editable pane, as in the editor.
+    opts.readOnly ? [] : imeSyllableSpaces,
+    // Add Selection for Next Occurrence, Clone Caret: several carets, as in the editor.
+    EditorState.allowMultipleSelections.of(true),
+    occurrenceSearch,
+    richTextCopyExtension(false),
     // Non-editable revision panes still need keyboard selection and copy.
     opts.readOnly ? EditorView.contentAttributes.of({ tabindex: "0" }) : [],
   ];
 }
 
-let languagesPromise: Promise<readonly LanguageDescription[]> | null = null;
-const cache = new Map<string, Promise<LanguageSupport | null>>();
+/**
+ * Tooltips of a pane showing an open document (quick docs, ⌘-hover info), parented to the
+ * body as the editor's are, so the pane neither clips them nor keeps them under the tool
+ * window stripes, and they move left to fit.
+ */
+export const documentTooltips: Extension = tooltips({
+  parent: typeof document === "undefined" ? undefined : document.body,
+  tooltipSpace: tooltipBounds,
+});
 
-/** Loads the language for `fileName` (by extension / name), or null. */
-export function languageFor(fileName: string): Promise<LanguageSupport | null> {
-  const name = fileName.slice(fileName.lastIndexOf("/") + 1);
-  const hit = cache.get(name);
-  if (hit) return hit;
-  languagesPromise ??= import("@codemirror/language-data").then((m) => m.languages);
-  const p = languagesPromise
-    .then((langs) => LanguageDescription.matchFilename(langs, name))
-    .then((desc) => (desc ? desc.load() : null))
+/** The first line of a side's text, which decides hashbang-only scripts' language. */
+export const firstLineOf = (text: string): string => text.slice(0, text.search(/\r?\n|$/));
+
+const extLangCache = new Map<string, LanguageSupport | null>();
+
+function cacheExt(path: string, firstLine?: string | null): string | null {
+  if (firstLine?.startsWith("#!")) return null;
+  const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const dot = path.lastIndexOf(".");
+  if (dot <= slash + 1) return null;
+  return path.slice(dot + 1).toLowerCase();
+}
+
+/** Synchronously returns a previously resolved language for `path`'s extension, if cached. */
+export function cachedLanguageFor(path: string, firstLine?: string | null): LanguageSupport | null | undefined {
+  const ext = cacheExt(path, firstLine);
+  return ext !== null && extLangCache.has(ext) ? extLangCache.get(ext) : undefined;
+}
+
+/**
+ * Loads the language `path` is shown with in the editor (`languageDescriptionFor`: Override
+ * File Type, File Types patterns, hashbangs, framework modes, then the extension) through
+ * the editor's pipeline (`loadSupport`): the same modes, tag patches and `data-language`
+ * attribute, so colours match. `firstLine` is the shown text's (`firstLineOf`); without it
+ * the file's own counts.
+ */
+export function languageFor(path: string, firstLine?: string | null): Promise<LanguageSupport | null> {
+  const ext = cacheExt(path, firstLine);
+  return languageDescriptionFor(path, firstLine ?? undefined)
+    .then((desc) => (desc ? loadSupport(desc) : null))
+    .then((support) => {
+      if (ext !== null) extLangCache.set(ext, support);
+      return support;
+    })
     .catch(() => null);
-  cache.set(name, p);
-  return p;
 }

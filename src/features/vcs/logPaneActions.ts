@@ -1,33 +1,76 @@
-import { focusRepo } from "./store";
 /**
  * Actions of the Git Log's inner panes: the Branches pane toolbar, Graph Options'
  * linear-branch actions and the changed-files pane (toolbar and context menu).
  */
 import { create } from "zustand";
-import type { Branch } from "@/bindings";
-import { registerActions, type Action } from "@/platform/actions";
+import { gateByVcsKind } from "./vcsKind";
+import type { Branch, Commit } from "@/bindings";
+import { executeAction, registerActions, type Action } from "@/platform/actions";
 import { notifications, toolWindowService } from "@/workbench/contributions";
 import {
   deleteBranches,
+  favoriteBranches,
   newBranch,
   newBranchInRepos,
-  toggleFavoriteBranch,
+  setFavoriteBranch,
   updateBranches,
-  type RepoBranch,
 } from "./branchOps";
+import { isFavoriteBranch } from "./branches";
 import {
+  applySelectedChanges,
+  canCreatePatchFromLogChanges,
+  canOpenRepositoryVersion,
   changesArg,
-  compareChangeWithLocal,
+  compareChangesWithLocal,
   getFromRevision,
+  historyFileChanges,
   openChangeSource,
   revertSelectedChanges,
   showChangesDiff,
   useLogChanges,
+  type LogChange,
 } from "./logChanges";
 import { logOptions } from "./logOptions";
-import { goToRef, updateLogOptions } from "./logStore";
+import { goToRef, selectedCommits, toggleCherryHighlight, updateLogOptions, useGitLog } from "./logStore";
+import { commitKey } from "./multiRoot";
+import { dropSelectedChanges, extractSelectedChanges } from "./rebase";
+import { copyLogChangesAsPatch, showCreatePatchForLogChanges } from "./patches";
+import { openRevisionFile } from "./revisionInput";
+import { currentRepoRoot, focusRepo } from "./store";
+import type { BranchComparisonTarget, BranchComparisonData } from "./CompareBranches";
+import { showCompareRevisions } from "./operations";
 
 const VCS = "vcsAvailable";
+const LOG = "vcsAvailable || projectOpen || vcsLogFocus";
+
+function editSelectedFiles(arg: unknown, edit: (commit: Commit, changes: LogChange[]) => Promise<void>) {
+  const selection = arg as { commit?: Commit; changes?: unknown } | undefined;
+  if (selection?.commit) void edit(selection.commit, changesArg(selection.changes));
+}
+
+function showFocusedHistoryDiff() {
+  const selected = selectedCommits();
+  if (selected.length === 2) {
+    void executeAction("vcs.log.compareVersions");
+    return;
+  }
+  if (selected.length !== 1) return;
+
+  const state = useGitLog.getState();
+  const tab = state.logTabs.find((item) => item.id === state.shownLog);
+  if (tab?.kind !== "history") return;
+
+  const commit = selected[0]!;
+  const changes = useLogChanges.getState();
+  // The details pane loads asynchronously after a row selection. Never diff a stale pane.
+  if (changes.commits.length !== 1 || commitKey(changes.commits[0]!) !== commitKey(commit)) {
+    notifications().notify({ group: "vcs", level: "info", title: "Revision changes are still loading" });
+    return;
+  }
+
+  const relevant = historyFileChanges(commit, tab.target, changes.all);
+  if (relevant.length) void showChangesDiff(relevant, false, relevant);
+}
 
 /** A ref selected in the Branches pane. */
 export interface BranchTarget {
@@ -50,39 +93,71 @@ function branchArg(arg: unknown): BranchTarget | null {
   return branchTargets(arg)[0] ?? null;
 }
 
-/** The targets that are branches, each with its repository. */
-const repoBranches = (targets: readonly BranchTarget[]): RepoBranch[] =>
-  targets.flatMap((t) => (t.branch ? [{ branch: t.branch, repo: t.repo }] : []));
-
-const withBranch =
-  (fn: (b: Branch) => unknown): Action["run"] =>
-  async ({ arg }) => {
-    const target = branchArg(arg);
-    if (target?.repo) await focusRepo(target.repo);
-    const b = target?.branch;
-    if (b) void fn(b);
-  };
+/** The first target's branch in each repository it was picked in: a favorite when it is one in any, then set in all (IDEA). */
+async function toggleFavoriteTargets(targets: readonly BranchTarget[]) {
+  const picked = targets.filter((t) => t.branch && t.ref === targets[0]?.ref);
+  const favorite = picked.some((t) => isFavoriteBranch(t.branch!, favoriteBranches(t.repo)));
+  if (picked[0]?.repo) await focusRepo(picked[0].repo);
+  return Promise.all(picked.map((t) => setFavoriteBranch(t.branch!, !favorite, t.repo)));
+}
 
 const targetList = (t: BranchTarget | readonly BranchTarget[] | null): readonly BranchTarget[] =>
   !t ? [] : "ref" in t ? [t] : t;
 
-/** Delete is offered for branches other than the current one (any of them, for several). */
+/** Fork: Delete is offered for branches other than the current one (any of them, for several). */
 export function canDeleteBranch(t: BranchTarget | readonly BranchTarget[] | null): boolean {
   return targetList(t).some((x) => !!x.branch && !x.branch.current);
 }
 
-/** Update fast-forwards a local branch with an upstream, or updates the repository of the current one (any of them, for several). */
+/** Update needs a local branch with an upstream (fork: any of them, for several). */
 export function canUpdateBranch(t: BranchTarget | readonly BranchTarget[] | null): boolean {
-  return targetList(t).some((x) => !!x.branch && !x.branch.remote && (x.branch.current || !!x.branch.upstream));
+  return targetList(t).some((x) => !!x.branch && !x.branch.remote && !!x.branch.upstream);
 }
 
 export function registerLogPaneActions(): () => void {
-  return registerActions([
+  return registerActions(gateByVcsKind(logPaneActions()));
+}
+
+/** The Log pane's actions; what only Git has is gated by `gateByVcsKind`. */
+function logPaneActions(): Action[] {
+  return [
+    {
+      id: "vcs.log.highlightNotCherryPicked",
+      title: "Not Cherry-Picked Commits",
+      description: "Highlight commits that have not been cherry-picked to the current branch",
+      category: "Git Log",
+      when: LOG,
+      toggled: () => !!useGitLog.getState().cherryHighlight,
+      run: toggleCherryHighlight,
+    },
+    {
+      id: "vcs.log.compareBranches",
+      title: "Compare with Current",
+      category: "Git Log",
+      when: LOG,
+      hidden: true,
+      enabled: ({ arg }) => typeof (arg as BranchComparisonTarget | undefined)?.rev === "string",
+      // Fork: the two-pane Compare editor (and the Git log it reuses) loads when first asked for.
+      run: ({ arg }) =>
+        void import("./CompareBranches").then((m) => m.showCompareBranches(arg as BranchComparisonTarget)),
+    },
+    {
+      id: "vcs.log.compareBranchTrees",
+      title: "Show Branch Diff",
+      category: "Git Log",
+      when: LOG,
+      hidden: true,
+      enabled: ({ arg }) => typeof (arg as { repo?: string } | undefined)?.repo === "string",
+      run: ({ arg }) => {
+        const { branch, current, repo } = arg as BranchComparisonData & { repo: string };
+        showCompareRevisions(branch.rev, current.rev, branch.name, current.name, repo);
+      },
+    },
     {
       id: "vcs.log.showBranches",
       title: "Show Branches",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       toggled: () => logOptions().showBranches,
       run: () => {
         updateLogOptions({ showBranches: !logOptions().showBranches });
@@ -94,7 +169,7 @@ export function registerLogPaneActions(): () => void {
       title: "Collapse Linear Branches",
       category: "Git Log",
       icon: "collapse-all",
-      when: VCS,
+      when: LOG,
       run: () => updateLogOptions({ collapseLinear: true }),
     },
     {
@@ -102,7 +177,7 @@ export function registerLogPaneActions(): () => void {
       title: "Expand Linear Branches",
       category: "Git Log",
       icon: "expand-all",
-      when: VCS,
+      when: LOG,
       run: () => updateLogOptions({ collapseLinear: false }),
     },
 
@@ -114,16 +189,19 @@ export function registerLogPaneActions(): () => void {
       icon: "plus",
       when: VCS,
       hidden: true,
-      run: async ({ arg }) => {
+      run: ({ arg }) => {
         const targets = branchTargets(arg);
-        const repos = [...new Set(targets.flatMap((x) => (x.repo ? [x.repo] : [])))];
-        const t = targets[0] ?? null;
-        const from = t && t.ref !== "HEAD" && !t.branch?.current ? t.ref : undefined;
-        // Selected in several repositories: the new branch goes into each of them.
-        if (repos.length > 1)
-          return void newBranchInRepos(repos, targets.every((x) => x.ref === from) ? from : undefined);
-        if (t?.repo) await focusRepo(t.repo);
-        void newBranch(from);
+        const target = targets[0];
+        const source = target?.branch ?? (target && target.ref !== "HEAD" ? { tag: target.ref } : undefined);
+        const roots = [
+          ...new Set(
+            targets.flatMap(({ ref, repo, branch }) =>
+              repo && ref === target?.ref && branch?.remote === target.branch?.remote ? [repo] : [],
+            ),
+          ),
+        ];
+        if (roots.length) void newBranchInRepos(roots, source);
+        else void newBranch(source);
       },
     },
     {
@@ -133,7 +211,7 @@ export function registerLogPaneActions(): () => void {
       icon: "git-pull",
       when: VCS,
       hidden: true,
-      run: ({ arg }) => void updateBranches(repoBranches(branchTargets(arg))),
+      run: ({ arg }) => updateBranches(branchTargets(arg)),
     },
     {
       id: "vcs.log.branches.delete",
@@ -142,7 +220,7 @@ export function registerLogPaneActions(): () => void {
       icon: "trash",
       when: VCS,
       hidden: true,
-      run: ({ arg }) => void deleteBranches(repoBranches(branchTargets(arg))),
+      run: ({ arg }) => deleteBranches(branchTargets(arg)),
     },
     {
       id: "vcs.log.branches.toggleFavorite",
@@ -151,19 +229,18 @@ export function registerLogPaneActions(): () => void {
       icon: "star",
       when: VCS,
       hidden: true,
-      run: withBranch(toggleFavoriteBranch),
+      run: ({ arg }) => toggleFavoriteTargets(branchTargets(arg)),
     },
     {
       id: "vcs.log.branches.navigate",
       title: "Navigate Log to Selected Branch",
       category: "Git Log",
       icon: "locate",
-      when: VCS,
+      when: LOG,
       hidden: true,
       run: async ({ arg }) => {
         const t = branchArg(arg);
-        if (t?.repo) await focusRepo(t.repo);
-        if (t && !(await goToRef(t.ref)))
+        if (t && !(await goToRef(t.ref, t.repo)))
           notifications().notify({ group: "vcs", level: "warning", title: `'${t.ref}' was not found in the log` });
       },
     },
@@ -174,42 +251,87 @@ export function registerLogPaneActions(): () => void {
       title: "Show Diff",
       category: "Git Log",
       icon: "diff",
-      when: VCS,
+      when: LOG,
       hidden: true,
-      run: ({ arg }) => void showChangesDiff(changesArg(arg)),
+      keyWhen: "vcsLogChangesFocus || vcsLogRevisionFocus",
+      run: ({ arg, ctx }) => {
+        const selection = arg as { changes?: LogChange[]; chain?: LogChange[] } | undefined;
+        if (selection?.changes && selection.chain) {
+          void showChangesDiff(selection.changes, false, selection.chain);
+          return;
+        }
+        if (ctx.vcsLogRevisionFocus) {
+          showFocusedHistoryDiff();
+          return;
+        }
+        void showChangesDiff(changesArg(arg));
+      },
     },
     {
       id: "vcs.log.changes.compareWithLocal",
       title: "Compare with Local",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       hidden: true,
-      run: ({ arg }) => {
-        const c = changesArg(arg)[0];
-        if (c) void compareChangeWithLocal(c, "after");
-      },
+      run: ({ arg }) => void compareChangesWithLocal(changesArg(arg), "after"),
     },
     {
       id: "vcs.log.changes.compareBeforeWithLocal",
       title: "Compare Before with Local",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       hidden: true,
-      run: ({ arg }) => {
-        const c = changesArg(arg)[0];
-        if (c) void compareChangeWithLocal(c, "before");
-      },
+      run: ({ arg }) => void compareChangesWithLocal(changesArg(arg), "before"),
     },
     {
       id: "vcs.log.changes.jumpToSource",
       title: "Jump to Source",
       category: "Git Log",
       icon: "edit",
-      when: VCS,
+      when: LOG,
       hidden: true,
       run: ({ arg }) => {
         for (const c of changesArg(arg)) if (c.after) void openChangeSource(c);
       },
+    },
+    {
+      id: "vcs.log.changes.openRepositoryVersion",
+      title: "Open Repository Version",
+      description: "Open the selected files as they exist after the change",
+      category: "Git Log",
+      when: LOG,
+      hidden: true,
+      keyWhen: "vcsLogChangesFocus",
+      enabled: ({ arg }) => canOpenRepositoryVersion(changesArg(arg)),
+      run: ({ arg }) => {
+        for (const change of changesArg(arg)) {
+          if (!change.after || change.link === "dir") continue;
+          const repo = change.repo ?? currentRepoRoot();
+          if (repo) openRevisionFile(repo, change.after, change.path);
+        }
+      },
+    },
+    {
+      id: "vcs.log.changes.createPatch",
+      title: "Create Patch…",
+      category: "Git Log",
+      icon: "patch",
+      when: LOG,
+      hidden: true,
+      keyWhen: "vcsLogChangesFocus",
+      enabled: ({ arg }) => canCreatePatchFromLogChanges(changesArg(arg)),
+      run: ({ arg }) => showCreatePatchForLogChanges(changesArg(arg), useLogChanges.getState().commits),
+    },
+    {
+      id: "vcs.log.changes.copyPatch",
+      title: "Copy as Patch to Clipboard",
+      category: "Git Log",
+      icon: "copy",
+      when: LOG,
+      hidden: true,
+      keyWhen: "vcsLogChangesFocus",
+      enabled: ({ arg }) => canCreatePatchFromLogChanges(changesArg(arg)),
+      run: ({ arg }) => copyLogChangesAsPatch(changesArg(arg)),
     },
     {
       id: "vcs.log.changes.getFromRevision",
@@ -218,6 +340,31 @@ export function registerLogPaneActions(): () => void {
       when: VCS,
       hidden: true,
       run: ({ arg }) => void getFromRevision(changesArg(arg)),
+    },
+    {
+      id: "vcs.log.changes.apply",
+      title: "Apply Selected Changes",
+      category: "Git Log",
+      icon: "check",
+      when: VCS,
+      hidden: true,
+      run: ({ arg }) => void applySelectedChanges(changesArg(arg)),
+    },
+    {
+      id: "vcs.log.changes.extract",
+      title: "Extract Selected Changes",
+      category: "Git Log",
+      when: VCS,
+      hidden: true,
+      run: ({ arg }) => editSelectedFiles(arg, extractSelectedChanges),
+    },
+    {
+      id: "vcs.log.changes.drop",
+      title: "Drop Selected Changes",
+      category: "Git Log",
+      when: VCS,
+      hidden: true,
+      run: ({ arg }) => editSelectedFiles(arg, dropSelectedChanges),
     },
     {
       id: "vcs.log.changes.revert",
@@ -232,18 +379,27 @@ export function registerLogPaneActions(): () => void {
       id: "vcs.log.changes.groupByDirectory",
       title: "Group by Directory",
       category: "Git Log",
-      when: VCS,
+      when: LOG,
       toggled: () => logOptions().groupByDirectory,
       run: () => updateLogOptions({ groupByDirectory: !logOptions().groupByDirectory }),
+    },
+    {
+      id: "vcs.log.changes.showOnlyAffected",
+      title: "Show Only Affected Changes",
+      category: "Git Log",
+      when: LOG,
+      hidden: true,
+      toggled: () => logOptions().showOnlyAffected,
+      run: () => updateLogOptions({ showOnlyAffected: !logOptions().showOnlyAffected }),
     },
     {
       id: "vcs.log.changes.diffPreview",
       title: "Show Diff Preview",
       category: "Git Log",
       description: "Selecting a changed file shows its diff in the editor's preview tab",
-      when: VCS,
+      when: LOG,
       toggled: () => logOptions().diffPreview,
       run: () => updateLogOptions({ diffPreview: !logOptions().diffPreview }),
     },
-  ]);
+  ];
 }

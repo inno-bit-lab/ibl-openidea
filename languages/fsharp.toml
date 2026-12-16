@@ -1,10 +1,11 @@
 id = "fsharp"
 name = "F#"
-extensions = ["fs", "fsi", "fsx"]
+extensions = ["fs", "fsx"]
 line-comment = "//"
 block-comment = ["(*", "*)"]
 indent = { tab-size = 4, insert-spaces = true }
 ui-mode = "F#"
+tree-sitter = "fsharp"
 
 [[language-servers]]
 name = "fsautocomplete"
@@ -18,4 +19,4 @@ initialization-options = { AutomaticWorkspaceInit = true }
 adapter = "netcoredbg"
 command = "netcoredbg"
 args = ["--interpreter=vscode"]
-install-hint = "Install Samsung netcoredbg (https://github.com/Samsung/netcoredbg/releases)"
+install-hint = "Install netcoredbg (.NET debugger) in Settings › Languages & Frameworks › Language Servers"

@@ -6,11 +6,32 @@ use ide_run::wrap::{self, program_name};
 use std::path::Path;
 
 const GRADLE_INIT: &str = r#"// Written by OpenIDEA for Run with Coverage.
-allprojects {
-    plugins.withId('java') {
-        apply plugin: 'jacoco'
-        tasks.withType(Test).configureEach { t -> t.finalizedBy(tasks.named('jacocoTestReport')) }
-        tasks.named('jacocoTestReport') { r -> r.reports { xml.required.set(true) } }
+import org.gradle.util.GradleVersion
+// `configureEach` (lazy) is Gradle 4.9+; older ones configure each task as it is added.
+def each = { tasks, Closure action -> GradleVersion.current() >= GradleVersion.version('4.9') ? tasks.configureEach(action) : tasks.all(action) }
+// Isolated Projects forbids reading other projects (`allprojects`, `projectsEvaluated`): there
+// (Gradle 8.8+) each project is configured on its own instead. Its `BuildFeatures` (8.5+) is
+// only injected, so a class compiled here reads it.
+def isolated = false
+// When that fails, the build is treated as one without Isolated Projects.
+if (GradleVersion.current() >= GradleVersion.version('8.8')) try {
+    def features = new GroovyClassLoader(Gradle.classLoader).parseClass('''
+        abstract class OpenideaIsolatedProjects implements org.gradle.api.Plugin<org.gradle.api.invocation.Gradle> {
+            @javax.inject.Inject abstract org.gradle.api.configuration.BuildFeatures getFeatures()
+            boolean active
+            void apply(org.gradle.api.invocation.Gradle gradle) { active = features.isolatedProjects.active.getOrElse(false) }
+        }''')
+    gradle.pluginManager.apply(features)
+    isolated = gradle.plugins.getPlugin(features).active
+} catch (Throwable ignored) {}
+def eachProject = { Closure action -> isolated ? gradle.lifecycle.beforeProject(action) : allprojects(action) }
+eachProject { p ->
+    p.plugins.withId('java') {
+        p.apply plugin: 'jacoco'
+        each(p.tasks.withType(Test)) { t -> t.finalizedBy('jacocoTestReport') }
+        def xml = p.tasks.getByName('jacocoTestReport').reports.xml
+        // `Report.required` is Gradle 6.1+, `enabled` is gone in 8.0.
+        if (xml.hasProperty('required')) xml.required.set(true) else xml.enabled = true
     }
 }
 "#;
@@ -23,11 +44,15 @@ fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-fn unsupported(reason: impl Into<String>) -> CoveragePrepared {
+pub(crate) fn unsupported(reason: impl Into<String>) -> CoveragePrepared {
     CoveragePrepared::Unsupported { reason: reason.into() }
 }
 
-fn missing(tool: &str, message: impl Into<String>, install: Option<(Vec<String>, &Path)>) -> CoveragePrepared {
+pub(crate) fn missing(
+    tool: &str,
+    message: impl Into<String>,
+    install: Option<(Vec<String>, &Path)>,
+) -> CoveragePrepared {
     CoveragePrepared::MissingTool {
         tool: tool.to_owned(),
         message: message.into(),
@@ -38,7 +63,7 @@ fn missing(tool: &str, message: impl Into<String>, install: Option<(Vec<String>,
     }
 }
 
-fn ready(
+pub(crate) fn ready(
     runner: &str,
     config: &RunConfig,
     command: String,
@@ -52,21 +77,51 @@ fn ready(
     }
 }
 
+/// Whether this configuration uses the local PHPUnit or Pest coverage runner.
+pub fn is_php_test(config: &RunConfig) -> bool {
+    php_runner(config).is_some()
+}
+
+/// Runner name and position of its first option, after the script when launched through PHP.
+fn php_runner(config: &RunConfig) -> Option<(&'static str, usize)> {
+    if config.kind != "phpunit" {
+        return None;
+    }
+    let command = config.command.rsplit(['/', '\\']).next()?;
+    let (runner, at) = match command {
+        "php" | "php.exe" => (config.args.first()?.rsplit(['/', '\\']).next()?, 1),
+        _ => (command, 0),
+    };
+    match runner {
+        "phpunit" | "phpunit.bat" | "phpunit.phar" => Some(("PHPUnit", at)),
+        "pest" | "pest.bat" | "pest.phar" => Some(("Pest", at)),
+        _ => None,
+    }
+}
+
 /// How to run `config` with coverage. `out` is an empty directory for the run's
 /// data; it must exist (the Gradle init script is written there). Probes tools,
 /// so call it from a blocking thread.
 pub fn prepare(root: &Path, config: &RunConfig, out: &Path) -> CoveragePrepared {
+    if config.kind == "xcode-test" {
+        return xcode(root, config, out);
+    }
     let dir = wrap::run_dir(root, config);
+    if let Some((runner, at)) = php_runner(config) {
+        return php(config, &dir, out, runner, at);
+    }
     let program = program_name(&config.command);
     let first = config.args.first().map(String::as_str).unwrap_or_default();
     match program.as_str() {
         "cargo" => cargo(config, &dir, out),
+        "dotnet" => crate::dotnet::prepare(config, &dir, out),
         "go" if first == "test" => go(config, &dir, out),
         "go" => unsupported("Go coverage is collected by `go test`; run a test configuration with coverage."),
         "mvn" | "mvnw" => maven(config, &dir),
         "gradle" | "gradlew" => gradle(config, &dir, out),
         "npm" | "pnpm" | "yarn" | "bun" => npm(root, config, &dir, out),
         "node" | "npx" | "tsx" | "ts-node" => c8(root, config, &dir, out),
+        "ruby" | "bundle" | "rake" | "rspec" | "rails" => ruby(root, config, &dir, out),
         "deno" => unsupported("Coverage of Deno tasks is not supported yet."),
         "java" => unsupported(
             "Coverage of Java applications needs the JaCoCo agent; run a Maven or Gradle test configuration with coverage.",
@@ -76,6 +131,30 @@ pub fn prepare(root: &Path, config: &RunConfig, out: &Path) -> CoveragePrepared 
             None => unsupported(format!("No coverage runner is known for '{}'.", config.name)),
         },
     }
+}
+
+fn php(config: &RunConfig, dir: &Path, out: &Path, runner: &str, at: usize) -> CoveragePrepared {
+    for arg in &config.args[at..] {
+        match arg.split_once('=').map_or(arg.as_str(), |(name, _)| name) {
+            "--no-coverage" => {
+                return unsupported("Remove --no-coverage from the PHP test configuration to run with coverage.");
+            }
+            "--coverage-cobertura" => {
+                return unsupported("Remove --coverage-cobertura so the IDE can choose the report path.");
+            }
+            _ => {}
+        }
+    }
+    let mut launch = config.clone();
+    launch.args.splice(at..at, [s("--coverage-cobertura"), path(&out.join("coverage.cobertura.xml"))]);
+    launch.env.insert(s("XDEBUG_MODE"), s("coverage"));
+    let report = CoverageReportSpec::Cobertura {
+        runner: s(runner),
+        dir: out.into(),
+        base: dir.into(),
+        hint: s("Enable Xdebug or PCOV and configure the PHPUnit source filter."),
+    };
+    CoveragePrepared::Ready { runner: s(runner), launch: Box::new(launch), report }
 }
 
 fn cargo(config: &RunConfig, dir: &Path, out: &Path) -> CoveragePrepared {
@@ -234,6 +313,65 @@ fn c8(root: &Path, config: &RunConfig, dir: &Path, out: &Path) -> CoveragePrepar
     ready("c8", config, path(&c8), args, report)
 }
 
+/// Loaded first (`ide_run::ruby_preload`) when the project never starts SimpleCov itself.
+const SIMPLECOV_PRELOAD: &str = r#"# Written by OpenIDEA for Run with Coverage.
+begin
+  require "simplecov"
+rescue LoadError
+  # `bundle exec` is a Ruby process too and loads this before Bundler puts the project's gems on
+  # the load path; the Ruby it starts loads bundler/setup first and finds SimpleCov.
+  return
+end
+SimpleCov.coverage_dir(ENV.fetch("OPENIDEA_COVERAGE_DIR"))
+SimpleCov.start do
+  add_filter %r{^/(test|spec|features)/}
+  enable_coverage :branch
+end
+"#;
+
+/// Files where a project conventionally starts SimpleCov.
+const SIMPLECOV_STARTERS: &[&str] =
+    &[".simplecov", "spec/spec_helper.rb", "spec/rails_helper.rb", "test/test_helper.rb", "test/minitest_helper.rb"];
+
+fn ruby(root: &Path, config: &RunConfig, dir: &Path, out: &Path) -> CoveragePrepared {
+    let bundled = [dir, root].iter().any(|d| d.join("Gemfile").is_file());
+    let mentions = |file: &str| {
+        [dir, root].iter().any(|d| std::fs::read_to_string(d.join(file)).is_ok_and(|t| t.contains("simplecov")))
+    };
+    if bundled && !mentions("Gemfile.lock") && !mentions("Gemfile") {
+        return missing(
+            "simplecov",
+            "Ruby coverage needs the simplecov gem in the project's Gemfile.",
+            Some((vec![s("bundle"), s("add"), s("simplecov"), s("--group"), s("test")], dir)),
+        );
+    }
+    let starts = |d: &Path| {
+        SIMPLECOV_STARTERS.iter().any(|f| {
+            std::fs::read_to_string(d.join(f))
+                .is_ok_and(|t| t.contains("SimpleCov.start") || f.starts_with(".simplecov"))
+        })
+    };
+    let mut config = config.clone();
+    let resultset = if [dir, root].iter().any(|d| starts(d)) {
+        // The project's own configuration decides where the report goes (default `coverage/`).
+        // Drop the previous run's data: SimpleCov merges into it.
+        let results = dir.join("coverage");
+        let _ = std::fs::remove_file(results.join(".resultset.json"));
+        results.join(".resultset.json")
+    } else {
+        let preload = out.join("openidea_simplecov.rb");
+        if let Err(e) = std::fs::write(&preload, SIMPLECOV_PRELOAD) {
+            return unsupported(format!("Cannot write the SimpleCov preload: {e}"));
+        }
+        config.env.insert(s("OPENIDEA_COVERAGE_DIR"), path(out));
+        // `out` lives under the IDE's data directory, which may have spaces (RUBYOPT cannot take them).
+        ide_run::ruby_preload::add(&mut config.env, out, "openidea_simplecov", true);
+        out.join(".resultset.json")
+    };
+    let report = CoverageReportSpec::SimpleCov { path: resultset.into(), base: dir.to_path_buf().into() };
+    ready("SimpleCov", &config, config.command.clone(), config.args.clone(), report)
+}
+
 fn python(config: &RunConfig, dir: &Path, out: &Path, py: wrap::PythonCommand) -> CoveragePrepared {
     if py.target.is_empty() {
         return unsupported("Coverage needs a Python script or module to run.");
@@ -261,13 +399,28 @@ fn python(config: &RunConfig, dir: &Path, out: &Path, py: wrap::PythonCommand) -
     argv.extend(py.target.iter().cloned());
     let report = CoverageReportSpec::Exported {
         runner: s("coverage.py"),
-        argv: with(&["-m", "coverage", "lcov", "-o", &path(&lcov)]),
+        // `--fail-under=0`: a `[report] fail_under` the run misses must not lose its report.
+        argv: with(&["-m", "coverage", "lcov", "--fail-under=0", "-o", &path(&lcov)]),
         cwd: dir.to_path_buf().into(),
         env: config.env.clone(),
         lcov: lcov.into(),
     };
     let (command, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec())).unwrap_or_default();
     ready("coverage.py", &config, command, args, report)
+}
+
+/// `xcodebuild test` with coverage on, into a result bundle of its own (`xcode::prepare_test`
+/// adds it at launch).
+fn xcode(root: &Path, config: &RunConfig, out: &Path) -> CoveragePrepared {
+    let mut config = config.clone();
+    if let Some(at) = config.args.iter().position(|a| a == "-enableCodeCoverage") {
+        config.args.drain(at..(at + 2).min(config.args.len()));
+    }
+    config.args.extend([s("-enableCodeCoverage"), s("YES")]);
+    let bundle = out.join("coverage.xcresult");
+    config.extras.params.insert(s(ide_run::xcode::RESULT_BUNDLE_PARAM), path(&bundle));
+    let report = CoverageReportSpec::Xccov { bundle: bundle.into(), root: root.to_path_buf().into() };
+    ready("xccov", &config, config.command.clone(), config.args.clone(), report)
 }
 
 #[cfg(test)]
@@ -296,6 +449,97 @@ mod tests {
         match p {
             CoveragePrepared::Ready { launch, report, .. } => (launch, report),
             other => panic!("not ready: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn php_coverage_keeps_the_runner_and_selected_test() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("coverage data");
+        for (command, script, runner) in [
+            ("phpunit", None, "PHPUnit"),
+            ("vendor/bin/pest", None, "Pest"),
+            (r"C:\My Project\vendor\bin\phpunit.bat", None, "PHPUnit"),
+            ("tools/pest.phar", None, "Pest"),
+            ("php", Some("vendor/bin/phpunit"), "PHPUnit"),
+            (r"C:\PHP\php.exe", Some(r"my tools\pest.phar"), "Pest"),
+        ] {
+            let mut config = cfg("phpunit", command, &["-c", "phpunit.xml", "--filter", "testDuty", "DutyTest.php"]);
+            if let Some(script) = script {
+                config.args.insert(0, s(script));
+            }
+            config.cwd = Some("app".into());
+            config.env.insert(s("XDEBUG_MODE"), s("debug"));
+            config.env.insert(s("APP_ENV"), s("test"));
+            let original = config.clone();
+            let plan = prepare(root.path(), &config, &out);
+            let (run, report) = launch(&plan);
+            let mut expected = original.clone();
+            let at = usize::from(script.is_some());
+            expected.args.splice(at..at, [s("--coverage-cobertura"), path(&out.join("coverage.cobertura.xml"))]);
+            expected.env.insert(s("XDEBUG_MODE"), s("coverage"));
+            assert_eq!(run, &expected);
+            assert_eq!(config, original);
+            assert!(matches!(report, CoverageReportSpec::Cobertura { runner: label, dir, base, .. }
+                if label == runner && dir.0 == out && base.0 == root.path().join("app")));
+        }
+    }
+
+    #[test]
+    fn php_coverage_reads_only_this_runs_class_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("first run");
+        std::fs::create_dir(&out).unwrap();
+        let config = cfg("phpunit", "vendor/bin/pest", &[]);
+        let plan = prepare(root.path(), &config, &out);
+        let (run, report) = launch(&plan);
+        std::fs::write(
+            &run.args[1],
+            r#"<coverage><sources><source>src/Shipping</source></sources>
+                <packages><package name="Charges.php"><classes><class filename="Charges.php">
+                <methods><method name="dutyFree"><lines><line number="16" hits="2"/></lines></method></methods>
+                <lines><line number="16" hits="2"/><line number="21" hits="0"/></lines>
+                </class></classes></package></packages></coverage>"#,
+        )
+        .unwrap();
+        let suite = crate::collect(report).unwrap();
+        assert_eq!(suite.runner, "Pest");
+        assert!(!suite.has_branches);
+        assert_eq!(suite.files.len(), 1);
+        let file = &suite.files[0];
+        assert_eq!(file.path.0, root.path().join("src/Shipping/Charges.php"));
+        assert_eq!((file.lines_covered, file.lines_total), (1, 2));
+        assert_eq!((file.lines[0].line, file.lines[0].hits), (15, 2));
+        assert_eq!((file.lines[1].line, file.lines[1].hits), (20, 0));
+
+        let next = prepare(root.path(), &config, &root.path().join("second run"));
+        let error = crate::collect(launch(&next).1).unwrap_err();
+        assert_eq!(
+            error.message,
+            "the run produced no coverage report. Enable Xdebug or PCOV and configure the PHPUnit source filter."
+        );
+    }
+
+    #[test]
+    fn php_coverage_rejects_conflicting_flags_and_skips_wrappers() {
+        let root = tempfile::tempdir().unwrap();
+        for flag in ["--no-coverage", "--no-coverage=1", "--coverage-cobertura", "--coverage-cobertura=own.xml"] {
+            let config = cfg("phpunit", "php", &["vendor/bin/pest", flag, "own.xml"]);
+            let plan = prepare(root.path(), &config, root.path());
+            let option = flag.split('=').next().unwrap();
+            assert!(matches!(plan, CoveragePrepared::Unsupported { reason } if reason.contains(option)));
+        }
+        for config in [
+            cfg("shell", "phpunit", &[]),
+            cfg("php", "php", &["vendor/bin/pest"]),
+            cfg("phpunit", "composer", &["test"]),
+            cfg("phpunit", "php.cmd", &["vendor/bin/pest"]),
+            cfg("phpunit", r"tools\php.bat", &["phpunit.phar"]),
+            cfg("phpunit", "php", &["-d", "xdebug.mode=coverage", "vendor/bin/phpunit"]),
+            cfg("phpunit", "php", &["test.php"]),
+            cfg("phpunit", "my-pest", &[]),
+        ] {
+            assert!(matches!(prepare(root.path(), &config, root.path()), CoveragePrepared::Unsupported { .. }));
         }
     }
 
@@ -331,7 +575,10 @@ mod tests {
         let p = prepare(dir.path(), &cfg("gradle", "./gradlew", &[":app:test", "--tests", "*Calc"]), dir.path());
         let (l, report) = launch(&p);
         assert_eq!(l.args[0], "--init-script");
-        assert!(std::fs::read_to_string(&l.args[1]).unwrap().contains("jacoco"));
+        let script = std::fs::read_to_string(&l.args[1]).unwrap();
+        assert!(script.contains("p.apply plugin: 'jacoco'"), "{script}");
+        // `Report.required` is Gradle 6.1+, `configureEach` 4.9+ (#3864).
+        assert!(script.contains("else xml.enabled = true") && script.contains(": tasks.all(action)"), "{script}");
         assert!(matches!(report, CoverageReportSpec::Jacoco { .. }));
     }
 
@@ -398,6 +645,91 @@ mod tests {
         ));
     }
 
+    /// `bundle exec` loads the preload before Bundler sets up the project's gems: without SimpleCov
+    /// on the load path it must step aside instead of failing the launcher.
+    #[test]
+    fn simplecov_preload_tolerates_a_ruby_without_the_gem() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out dir");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("openidea_simplecov.rb"), SIMPLECOV_PRELOAD).unwrap();
+        let status = std::process::Command::new("ruby")
+            .args(["-e", "exit 0"])
+            .env("RUBYLIB", &out)
+            .env("RUBYOPT", "-ropenidea_simplecov")
+            .env("OPENIDEA_COVERAGE_DIR", &out)
+            .env("GEM_HOME", dir.path().join("empty gems"))
+            .env("GEM_PATH", dir.path().join("empty gems"))
+            .status();
+        // No Ruby on this machine: nothing to check.
+        let Ok(status) = status else { return };
+        assert!(status.success());
+    }
+
+    #[test]
+    fn ruby_runs_get_simplecov() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // The IDE's data directory has spaces on macOS (`Application Support`).
+        let out = root.join("out dir");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(root.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+        let config = cfg("rspec", "bundle", &["exec", "rspec"]);
+        // Bundler project without the gem: install hint.
+        match prepare(root, &config, &out) {
+            CoveragePrepared::MissingTool { tool, install: Some(i), .. } => {
+                assert_eq!(tool, "simplecov");
+                assert_eq!(i.args, ["add", "simplecov", "--group", "test"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Gem present, never started: preloaded through RUBYOPT, report in `out`.
+        std::fs::write(root.join("Gemfile"), "gem 'simplecov'\n").unwrap();
+        let p = prepare(root, &config, &out);
+        let (l, report) = launch(&p);
+        assert_eq!(
+            (l.command.as_str(), l.args.as_slice()),
+            ("bundle", ["exec".to_owned(), "rspec".to_owned()].as_slice())
+        );
+        assert!(l.env["RUBYOPT"].contains("-ropenidea_simplecov"));
+        assert!(std::env::split_paths(&l.env["RUBYLIB"]).any(|d| d == out));
+        assert_eq!(l.env["OPENIDEA_COVERAGE_DIR"], out.to_string_lossy());
+        assert!(out.join("openidea_simplecov.rb").is_file());
+        assert!(
+            matches!(report, CoverageReportSpec::SimpleCov { path, .. } if (path.as_ref() as &Path).starts_with(&out))
+        );
+        // Started by the project: untouched environment, stale data dropped, report in `coverage/`.
+        std::fs::create_dir_all(root.join("test")).unwrap();
+        std::fs::create_dir_all(root.join("coverage")).unwrap();
+        std::fs::write(root.join("coverage/.resultset.json"), "{}").unwrap();
+        std::fs::write(root.join("test/test_helper.rb"), "require 'simplecov'\nSimpleCov.start\n").unwrap();
+        let p = prepare(root, &cfg("ruby", "ruby", &["-Ilib", "test/a_test.rb"]), &out);
+        let (l, report) = launch(&p);
+        assert!(!l.env.contains_key("RUBYOPT"));
+        assert_eq!(l.args, ["-Ilib", "test/a_test.rb"]);
+        assert!(!root.join("coverage/.resultset.json").exists());
+        assert!(
+            matches!(report, CoverageReportSpec::SimpleCov { path, .. } if (path.as_ref() as &Path).ends_with("coverage/.resultset.json"))
+        );
+    }
+
+    #[test]
+    fn xcode_tests_turn_coverage_on_into_their_own_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = cfg("xcode-test", "xcodebuild", &["test", "-scheme", "App", "-enableCodeCoverage", "NO"]);
+        let p = prepare(dir.path(), &config, dir.path());
+        let (l, report) = launch(&p);
+        assert_eq!(l.args, ["test", "-scheme", "App", "-enableCodeCoverage", "YES"]);
+        let bundle = dir.path().join("coverage.xcresult");
+        assert_eq!(l.extras.params[ide_run::xcode::RESULT_BUNDLE_PARAM], bundle.to_string_lossy());
+        assert!(matches!(report, CoverageReportSpec::Xccov { bundle: b, .. } if (b.as_ref() as &Path) == bundle));
+
+        // A trailing flag without a value is replaced too.
+        let config = cfg("xcode-test", "xcodebuild", &["test", "-enableCodeCoverage"]);
+        let p = prepare(dir.path(), &config, dir.path());
+        assert_eq!(launch(&p).0.args, ["test", "-enableCodeCoverage", "YES"]);
+    }
+
     #[test]
     fn unknown_commands_are_unsupported() {
         let dir = tempfile::tempdir().unwrap();
@@ -405,5 +737,98 @@ mod tests {
             prepare(dir.path(), &cfg("make", "make", &["all"]), dir.path()),
             CoveragePrepared::Unsupported { .. }
         ));
+    }
+
+    /// The coverage init script on a real Gradle, with and without Isolated Projects (#8261).
+    /// Needs `JAVA_HOME` and Gradle (`OPENIDEA_TEST_GRADLE`, else `gradle` on the search path).
+    #[test]
+    fn gradle_init_script_configures_each_project() {
+        let gradle = std::env::var_os("JAVA_HOME").and_then(|_| {
+            std::env::var_os("OPENIDEA_TEST_GRADLE")
+                .map(std::path::PathBuf::from)
+                .or_else(|| ide_core::process::find_executable("gradle", &ide_core::tool_path::search_path()))
+        });
+        let Some(gradle) = gradle else {
+            eprintln!("skipped: needs JAVA_HOME and gradle (OPENIDEA_TEST_GRADLE)");
+            return;
+        };
+        let version = std::process::Command::new(&gradle).arg("--version").output().unwrap();
+        let version =
+            String::from_utf8_lossy(&version.stdout).lines().find_map(|l| l.strip_prefix("Gradle ").map(str::to_owned));
+        let mut parts = version
+            .expect("a `Gradle x.y` line")
+            .trim()
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect::<Vec<_>>();
+        parts.resize(2, 0);
+        let temp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(temp.path()).unwrap();
+        let script = base.join("coverage.init.gradle");
+        std::fs::write(&script, GRADLE_INIT).unwrap();
+        for (name, props) in [
+            ("plain", ""),
+            (
+                "isolated",
+                "org.gradle.configuration-cache=true\norg.gradle.isolated-projects=true\norg.gradle.unsafe.isolated-projects=true\n",
+            ),
+        ] {
+            if name == "isolated" && (parts[0], parts[1]) < (8, 8) {
+                // Before Gradle 8.8 the script keeps reading every project, as the plain build checked.
+                continue;
+            }
+            let root = base.join(name);
+            for (rel, text) in [
+                ("gradle.properties", format!("org.gradle.daemon=false\n{props}")),
+                ("settings.gradle", "include 'lib'\n".to_owned()),
+                ("build.gradle", String::new()),
+                (
+                    "lib/build.gradle",
+                    "plugins { id 'java' }\nrepositories { mavenCentral() }\n\
+                     dependencies { testImplementation 'org.junit.jupiter:junit-jupiter:5.11.0'; \
+                     testRuntimeOnly 'org.junit.platform:junit-platform-launcher' }\n\
+                     test { useJUnitPlatform() }\n"
+                        .to_owned(),
+                ),
+                (
+                    "lib/src/main/java/l/L.java",
+                    "package l;\npublic class L { public static int one() { return 1; } }\n".to_owned(),
+                ),
+                (
+                    "lib/src/test/java/l/LTest.java",
+                    "package l;\nclass LTest { @org.junit.jupiter.api.Test void one() { L.one(); } }\n".to_owned(),
+                ),
+            ] {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let report = root.join("lib/build/reports/jacoco/test/jacocoTestReport.xml");
+            // With Isolated Projects the configuration cache is on: a miss, then a hit.
+            for pass in if name == "isolated" { &["miss", "hit"][..] } else { &["run"][..] } {
+                // Fresh test results and execution data, so each pass runs the tests under the agent.
+                for dir in ["lib/build/jacoco", "lib/build/test-results", "lib/build/reports"] {
+                    let _ = std::fs::remove_dir_all(root.join(dir));
+                }
+                let out = std::process::Command::new(&gradle)
+                    .args(["--console=plain", "--init-script"])
+                    .arg(&script)
+                    .arg(":lib:test")
+                    .current_dir(&root)
+                    .output()
+                    .unwrap();
+                let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                assert!(out.status.success(), "{name} {pass}:\n{text}");
+                let xml =
+                    std::fs::read_to_string(&report).unwrap_or_else(|_| panic!("{name} {pass}: no report\n{text}"));
+                assert_eq!(text.contains("Reusing configuration cache."), *pass == "hit", "{name} {pass}:\n{text}");
+                let method =
+                    xml.split(r#"<method name="one" desc="()I""#).nth(1).and_then(|m| m.split("</method>").next());
+                assert!(
+                    method.is_some_and(|m| m.contains(r#"<counter type="LINE" missed="0" covered="1"/>"#)),
+                    "{name} {pass}: {xml}"
+                );
+            }
+        }
     }
 }

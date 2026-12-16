@@ -6,22 +6,42 @@
   flex-direction: column;
 }
 
+.unityNotice {
+  flex: none;
+  padding: 8px 12px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  border-bottom: 1px solid var(--border);
+}
+.unityNoticeActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin-top: var(--space-1);
+}
+.unityNoticeActions button {
+  color: var(--link);
+  cursor: pointer;
+  text-align: start;
+}
+.unityNoticeActions button:hover {
+  color: var(--link-hover);
+}
+
 .content {
   flex: 1;
   min-width: 0;
   height: 100%;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1);
   border-radius: var(--radius-row);
 }
 
 .icon {
   flex: none;
-  color: var(--fg-muted);
-}
-.folderIcon {
-  color: var(--fg-subtle);
+  color: var(--fg-icon);
 }
 .faded {
   opacity: 0.55;
@@ -32,29 +52,70 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.rootName {
+.labelGroup {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow: hidden;
+  /* Room for the error wavy underline below the line box without changing row layout height. */
+  padding-block: var(--space-1);
+  margin-block: calc(-1 * var(--space-1));
+}
+.labelGroup .label {
   flex: none;
-  max-width: 60%;
+  max-inline-size: 100%;
+}
+.selectedSegment {
+  text-decoration: underline;
 }
 .rootLabel {
   color: var(--fg-strong);
+  font-weight: 600;
+}
+.moduleLabel {
   font-weight: 600;
 }
 /* IDEA's "excluded" look: ignored / excluded entries are dimmed. */
 .excluded {
   color: var(--vcs-ignored);
 }
-.excludedRow {
-  background: color-mix(in srgb, var(--vcs-ignored) 14%, transparent);
+.deprecated {
+  text-decoration-line: line-through;
 }
 .error {
-  text-decoration: underline wavy var(--danger);
+  /* Room for the wave below the line box, which the ellipsis' overflow would clip. */
+  padding-block: var(--space-1);
+  margin-block: calc(-1 * var(--space-1));
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: var(--danger);
   text-decoration-skip-ink: none;
   text-underline-offset: 3px;
 }
+/* The error's wavy underline takes the text decoration; the strike-out is drawn underneath. */
+.deprecated.error {
+  background: linear-gradient(currentColor, currentColor) 0 55% / 100% 1px no-repeat;
+}
+.suffix {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  margin-left: 6px;
+  overflow: hidden;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+.suffixSegment {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
 .detail {
   min-width: 0;
-  margin-left: 4px;
+  margin-inline-start: var(--space-1);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -108,7 +169,7 @@
   z-index: var(--z-tooltip);
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   height: 22px;
   padding: 0 8px;
   border-radius: var(--radius-small);
@@ -133,8 +194,30 @@
   width: 16px;
   height: 16px;
 }
-.runnable {
+.overlay {
   position: absolute;
   inset: 0;
   pointer-events: none;
+}
+
+/* Corner mark on the 16px stack. Inline width/height beat --oi-tree-icon-size. */
+.typeBadge {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+
+/* OS folders over the blank area: they attach to the workspace, so the whole view is the target. */
+.viewDropTarget::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--accent);
+  pointer-events: none;
+  z-index: 1;
+}
+
+:global(:root[data-form-factor="phone"]) .detail {
+  max-width: 40vw;
 }

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { _addEditor, _removeEditor, type TextEditorHandle } from "@/editor/api";
-import { useExecutionPoint } from "../state";
+import { adoptSession, useDebug, useExecutionPoint } from "../state";
 import { useOverlays } from "../ui/popoverStore";
 import {
   calleeName,
@@ -56,6 +56,12 @@ describe("locating Smart Step Into targets", () => {
     expect(locateStepTargets(line, 3, [target(1, "missing()")])).toBeNull();
   });
 
+  it("ends a target at a column on the whole name when it has supplementary-plane letters", () => {
+    expect(locateStepTargets("x = 𠮷f(1)", 3, [target(1, "whatever", 4)])).toEqual([{ id: 1, from: 4, to: 7 }]);
+    expect(locateStepTargets("x = 𠮷f(1)", 3, [target(1, "whatever", 5)])).toBeNull();
+    expect(locateStepTargets("x = 𠮷f(1)", 3, [target(1, "whatever", 1, 5)])).toBeNull();
+  });
+
   it("rejects identifier suffixes, preserving UTF-16 offsets and nested calls", () => {
     const line = "𐐀foo() αfoo() $foo() _foo() foo(foo())";
     const from = line.indexOf("foo(foo");
@@ -92,6 +98,8 @@ describe("picking in the editor", () => {
   });
 
   function setup() {
+    useDebug.setState({ sessions: {}, active: null });
+    adoptSession(3, { status: "paused", selectedThread: 1, stoppedThread: 1 });
     const ctx = { doc: 1, path: "/p/app.py", language: "python", uiMode: null, readOnly: false };
     const view = new EditorView({
       state: EditorState.create({ doc: "def f():\n    x = parse(str(i))\n", extensions: [smartStepTargets(ctx)] }),

@@ -3,12 +3,12 @@
 //!
 //! Each ACP session runs its own `claude` process, whose session id is the ACP one.
 //! The CLI writes a session's transcript only once it has a message, so a fork or an
-//! undo that has not been prompted yet is kept as a pending start (`<temp>/openidea-claude/
-//! <id>.json`): loading that session, from this connection or a fresh one, starts it that
-//! way.
+//! undo that has not been prompted yet is kept as a pending start (`claude/<id>.json` in this
+//! user's temporary folder, `ide_core::private_temp`): loading that session, from this
+//! connection or a fresh one, starts it that way.
 
-mod cli;
-mod history;
+pub(crate) mod cli;
+pub(crate) mod history;
 mod settings;
 mod tools;
 mod translate;
@@ -22,7 +22,7 @@ use ide_jsonrpc::{Handler, Peer, RpcError, codes};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use settings::Settings;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -31,6 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use translate::{Translator, Update};
 
+use crate::SESSION_STATE_UPDATE;
 use crate::provider::ProviderSpec;
 
 /// How long the CLI gets to answer a control request.
@@ -58,15 +59,128 @@ pub(crate) fn connect(
     on_stderr: Box<dyn Fn(String) + Send + Sync>,
 ) -> std::io::Result<Peer> {
     let config = Config {
-        program: super::newest_install(&spec.command),
+        program: spec.executable().to_owned(),
         args: spec.args.clone(),
         env: spec.env.clone(),
         config_dir: cli::config_dir(&spec.env),
-        pending_dir: std::env::temp_dir().join("openidea-claude"),
+        pending_dir: ide_core::private_temp::dir("claude")?,
         cwd: cwd.to_path_buf(),
     };
     let shim = Shim::new(config, Arc::new(cli::Process), Arc::from(on_stderr));
     Ok(super::serve(shim, client))
+}
+
+/// [`connect`] to `claude` on another machine, started in `cwd` there by `start`.
+pub(crate) fn connect_remote(
+    spec: &ProviderSpec,
+    cwd: &str,
+    client: Arc<dyn Handler>,
+    on_stderr: Box<dyn Fn(String) + Send + Sync>,
+    start: cli::StartRemote,
+) -> std::io::Result<Peer> {
+    let config = Config {
+        program: spec.executable().to_owned(),
+        args: spec.args.clone(),
+        env: spec.env.clone(),
+        // Its transcripts are on that machine.
+        config_dir: None,
+        pending_dir: ide_core::private_temp::dir("claude")?,
+        cwd: PathBuf::from(cwd),
+    };
+    let shim = Shim::new(config, Arc::new(cli::Remote(start)), Arc::from(on_stderr));
+    Ok(super::serve(shim, client))
+}
+
+/// What discovery found: ACP `availableCommands`, `configOptions` for the configured model,
+/// and each model's settings (effort, ultracode) by model value.
+pub(crate) struct Discovered {
+    pub commands: Vec<Value>,
+    pub options: Value,
+    pub settings: Vec<(String, Vec<Value>)>,
+}
+
+/// Discover the slash commands and the model, mode, effort and ultracode options without a
+/// prompt, ACP session, or pending session file.
+pub(crate) async fn discover(spec: ProviderSpec, cwd: PathBuf) -> Result<Discovered, String> {
+    tokio::time::timeout(Duration::from_secs(5), async move {
+        let spec = tokio::task::spawn_blocking(move || {
+            let spec = spec.resolve_for_launch(&cwd).prepare_node(&cwd)?;
+            Ok::<_, ide_core::IdeError>((spec, cwd))
+        });
+        let (spec, cwd) = spec.await.map_err(|e| e.to_string())?.map_err(|e| e.message)?;
+        let mut args = spec.args;
+        args.extend(Start::New { id: uuid::Uuid::new_v4().to_string() }.args());
+        // Metadata discovery must not launch project-configured MCP servers.
+        args.extend(["--strict-mcp-config".into(), "--mcp-config".into(), "{\"mcpServers\":{}}".into()]);
+        let mut launch = Launch { program: spec.command, args, cwd, env: spec.env };
+        let mut no_bypass = false;
+        let (init, mut stdin, _stop, mut lines) = loop {
+            let output = Arc::new(Mutex::new(VecDeque::new()));
+            let on_stderr: OnStderr = {
+                let output = output.clone();
+                Arc::new(move |line: String| keep_output(&output, &line))
+            };
+            let mut io = cli::Process.launch(&launch, on_stderr).map_err(|e| e.to_string())?;
+            let stop = io.kill.clone().drop_guard();
+            let mut lines = BufReader::new(io.stdout).lines();
+            let init = control(
+                &mut io.stdin,
+                &mut lines,
+                "commands",
+                json!({ "subtype": "initialize", "perTaskStopAffordance": true }),
+            )
+            .await;
+            match init {
+                Err(_) if !no_bypass && refused_root(&output).await => {
+                    no_bypass = true;
+                    launch.args.retain(|a| a != cli::ALLOW_BYPASS);
+                }
+                init => {
+                    let init = init?.ok_or("Claude Code did not initialize")?;
+                    break (init, io.stdin, stop, lines);
+                }
+            }
+        };
+        // The effort and model the user configured; without them the options show the defaults.
+        let applied = tokio::time::timeout(
+            Duration::from_secs(2),
+            control(&mut stdin, &mut lines, "settings", json!({ "subtype": "get_settings" })),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or_default();
+        let mut settings = Settings::from_cli(&init, &applied);
+        settings.no_bypass = no_bypass;
+        Ok(Discovered {
+            commands: settings.commands.clone(),
+            options: settings.options(),
+            settings: settings.settings_by_model(),
+        })
+    })
+    .await
+    .map_err(|_| "Claude Code command discovery timed out".to_owned())?
+}
+
+/// Sends one control request and waits for its response; `None` when the CLI answered with an error.
+async fn control(
+    stdin: &mut (impl AsyncWriteExt + Unpin),
+    lines: &mut tokio::io::Lines<impl AsyncBufReadExt + Unpin>,
+    id: &str,
+    request: Value,
+) -> Result<Option<Value>, String> {
+    let line = json!({ "type": "control_request", "request_id": id, "request": request });
+    stdin.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
+    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        if msg["type"] == "control_response" && msg["response"]["request_id"] == id {
+            let response = &msg["response"];
+            return Ok((response["subtype"] == "success").then(|| response["response"].clone()));
+        }
+    }
+    Err("Claude Code exited".into())
 }
 
 struct Config {
@@ -93,11 +207,25 @@ pub(super) struct Shim {
     /// The client shows subagents as sessions (`clientCapabilities.subagents`).
     subagents: AtomicBool,
     closed: AtomicBool,
+    /// Claude Code refused `--allow-dangerously-skip-permissions` (it runs as root): later
+    /// processes start without it.
+    no_bypass: AtomicBool,
 }
 
 struct Session {
     id: String,
     cwd: PathBuf,
+    mcp_config: Option<tempfile::TempPath>,
+    /// MCP servers switched off for this session (`--disallowedTools`), its own config's too.
+    mcp_off: Vec<String>,
+    /// The staged skills folder passed as `--add-dir` (its `.claude/skills` holds the copies).
+    skills_add_dir: Option<PathBuf>,
+    /// The workspace's other roots, each passed as `--add-dir`.
+    additional_dirs: Vec<String>,
+    /// Combined `--settings` JSON (`skillOverrides`, `autoMemoryEnabled`).
+    cli_settings: Option<String>,
+    /// `_meta.openidea.ephemeral`: `--no-session-persistence`, nothing saved under `~/.claude`.
+    ephemeral: bool,
     shim: Weak<Shim>,
     st: Mutex<State>,
     /// Serializes (re)starting the process.
@@ -115,12 +243,16 @@ struct State {
     chosen: Vec<(String, String)>,
     tr: Translator,
     turn: Option<Turn>,
+    /// Claude is working without a client prompt to own the turn.
+    autonomous: bool,
     /// A stop that came while no turn ran.
     cancel_at: Option<Instant>,
     /// When the usage limit the CLI last reported as reached resets.
     limit_resets_ms: Option<f64>,
     terminal_only: Vec<String>,
     titled: bool,
+    /// A title is being read or generated.
+    titling: bool,
 }
 
 struct Turn {
@@ -139,12 +271,47 @@ enum TurnEnd {
 
 struct Proc {
     tx: mpsc::UnboundedSender<String>,
+    /// The process's last lines of output that aren't protocol messages (stderr, a crash).
+    output: Arc<Mutex<VecDeque<String>>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     /// Client permission requests in flight, by the CLI's request id.
     asks: Mutex<HashMap<String, CancellationToken>>,
     kill: CancellationToken,
     next: AtomicU64,
     gone: AtomicBool,
+}
+
+/// Lines of the process's own output kept for the message when it exits.
+const OUTPUT_TAIL: usize = 20;
+
+fn keep_output(output: &Mutex<VecDeque<String>>, line: &str) {
+    let mut output = output.lock();
+    if output.len() == OUTPUT_TAIL {
+        output.pop_front();
+    }
+    output.push_back(line.trim_end().to_owned());
+}
+
+/// Whether the exited process said it refuses bypass mode as root. Its stderr is read apart from
+/// stdout, so the line may arrive just after stdout ended.
+async fn refused_root(output: &Mutex<VecDeque<String>>) -> bool {
+    for _ in 0..10 {
+        if cli::refuses_root(output.lock().iter()) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// "Claude Code exited.", with its last lines of output when it printed any (why it stopped:
+/// not signed in, a crash, a missing dependency).
+fn exit_message(output: &VecDeque<String>) -> String {
+    if output.is_empty() {
+        "Claude Code exited.".into()
+    } else {
+        format!("Claude Code exited:\n{}", output.iter().map(String::as_str).collect::<Vec<_>>().join("\n"))
+    }
 }
 
 type RpcResult = Result<Value, (i64, String, Option<Value>)>;
@@ -203,6 +370,7 @@ impl Shim {
             sessions: Mutex::new(HashMap::new()),
             subagents: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            no_bypass: AtomicBool::new(false),
         })
     }
 
@@ -225,13 +393,15 @@ impl Shim {
     }
 
     fn pending_path(&self, id: &str) -> PathBuf {
-        self.config.pending_dir.join(format!("{id}.json"))
+        let name: String =
+            id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        self.config.pending_dir.join(format!("{name}.json"))
     }
 
     fn save_pending(&self, id: &str, start: Option<&Start>) {
         let path = self.pending_path(id);
         let result = match start {
-            Some(s) => std::fs::create_dir_all(&self.config.pending_dir)
+            Some(s) => create_private_dir(&self.config.pending_dir)
                 .and_then(|()| std::fs::write(&path, serde_json::to_vec(&start_json(s)).unwrap_or_default())),
             None => std::fs::remove_file(&path).or_else(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => Ok(()),
@@ -252,7 +422,31 @@ impl Shim {
         Some(history::transcript(self.config.config_dir.as_deref()?, cwd, id))
     }
 
+    /// Whether session `id` is in the configuration directory, copied there from another one
+    /// if need be (see [`history::adopt`]).
+    fn adopt(&self, cwd: &Path, id: &str) -> bool {
+        self.config.config_dir.as_deref().is_some_and(|dir| history::adopt(dir, cwd, id))
+    }
+
     /// The conversation a session started with `start` begins with.
+    /// `start` (a fork's) cut after the source's first `turns` turns; `None` when the
+    /// transcript can't be read or has fewer turns.
+    fn pin_fork(&self, cwd: &Path, start: &Start, id: &str, turns: usize) -> Option<Start> {
+        let chain = match self.base_chain(cwd, start) {
+            Ok(chain) => chain,
+            Err(e) => {
+                tracing::debug!("Claude Code fork {id}: can't read the source transcript: {e}");
+                return None;
+            }
+        };
+        let refs: Vec<&Value> = chain.iter().collect();
+        Some(match (start, history::keep(&refs, turns)?) {
+            (_, None) => Start::New { id: id.to_owned() },
+            (Start::Fork { from, .. }, Some(at)) => Start::Fork { from: from.clone(), id: id.to_owned(), at: Some(at) },
+            _ => return None,
+        })
+    }
+
     fn base_chain(&self, cwd: &Path, start: &Start) -> Result<Vec<Value>, String> {
         let (id, at) = match start {
             Start::New { .. } => return Ok(Vec::new()),
@@ -264,9 +458,33 @@ impl Shim {
         Ok(history::chain(&entries, at.as_deref()).into_iter().cloned().collect())
     }
 
-    fn add_session(self: &Arc<Self>, id: &str, cwd: PathBuf, start: Start, pending: bool) -> Arc<Session> {
+    fn add_session(
+        self: &Arc<Self>,
+        id: &str,
+        cwd: PathBuf,
+        start: Start,
+        pending: bool,
+        params: &Value,
+    ) -> Arc<Session> {
+        let mcp_off = mcp_off(params);
+        let mcp_config = mcp_config(params).and_then(|json| match write_mcp_config(&json) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                tracing::warn!("Claude Code session {id}: cannot write its MCP configuration: {e}");
+                None
+            }
+        });
+        let skills = params.pointer("/_meta/openidea/skills");
+        let memory = params.pointer("/_meta/openidea/memory");
+        let cli_settings = build_cli_settings(skills, memory);
         let session = Arc::new(Session {
             id: id.to_owned(),
+            mcp_config,
+            mcp_off,
+            skills_add_dir: skills.and_then(|s| s.get("claudeAddDir")).and_then(Value::as_str).map(PathBuf::from),
+            additional_dirs: additional_dirs(params),
+            cli_settings,
+            ephemeral: params.pointer("/_meta/openidea/ephemeral").and_then(Value::as_bool).unwrap_or(false),
             shim: Arc::downgrade(self),
             st: Mutex::new(State {
                 proc: None,
@@ -276,10 +494,12 @@ impl Shim {
                 chosen: Vec::new(),
                 tr: Translator::new(id, cwd.clone(), self.subagents.load(Ordering::Acquire)),
                 turn: None,
+                autonomous: false,
                 cancel_at: None,
                 limit_resets_ms: None,
                 terminal_only: Vec::new(),
                 titled: false,
+                titling: false,
             }),
             cwd,
             starting: tokio::sync::Mutex::new(()),
@@ -294,8 +514,17 @@ impl Shim {
     /// processes later, so `initialize` asks the CLI directly.
     fn version(&self) -> Option<String> {
         let mut cmd = std::process::Command::new(&self.config.program);
-        ide_core::process::prepare(&mut cmd);
-        let out = cmd.arg("--version").envs(ide_core::process::shell_env()).output().ok()?;
+        if Path::new(&self.config.program).file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("node")) {
+            let prefix_len = self.config.args.iter().take_while(|arg| arg.starts_with('-')).count();
+            if let Some(prefix) = self.config.args.get(..=prefix_len) {
+                cmd.args(prefix);
+            }
+        }
+        cmd.current_dir(&self.config.cwd)
+            .envs(ide_core::process::shell_env_in(&self.config.cwd))
+            .envs(self.config.env.iter().map(|(key, value)| (key, value)));
+        ide_core::process::prepare_tool(&mut cmd, None);
+        let out = cmd.arg("--version").output().ok()?;
         let text = ide_core::output_encoding::decode_tool_output(&out.stdout);
         text.split_whitespace().next().filter(|v| out.status.success() && !v.is_empty()).map(str::to_owned)
     }
@@ -311,8 +540,9 @@ impl Shim {
                     "agentCapabilities": {
                         "loadSession": true,
                         "promptCapabilities": { "image": true, "embeddedContext": true },
-                        "sessionCapabilities": { "fork": {} },
-                        "_meta": { "openidea": { "rollback": true, "steer": true } },
+                        "sessionCapabilities": { "fork": {}, "additionalDirectories": {} },
+                        "mcpCapabilities": { "stdio": true, "http": true, "sse": true },
+                        "_meta": { "openidea": { "rollback": true, "steer": true, "backgroundTasks": true, "contextUsage": true } },
                     },
                     "agentInfo": { "name": "claude", "title": "Claude Code", "version": self.version() },
                     "authMethods": [],
@@ -320,7 +550,8 @@ impl Shim {
             }
             "session/new" => {
                 let id = new_uuid(false);
-                let session = self.add_session(&id, self.cwd_of(&params), Start::New { id: id.clone() }, false);
+                let session =
+                    self.add_session(&id, self.cwd_of(&params), Start::New { id: id.clone() }, false, &params);
                 rt.block_on(session.ensure()).map_err(|e| self.start_error(&session, e))?;
                 session.announce_commands();
                 Ok(json!({ "sessionId": id, "configOptions": session.st.lock().settings.options() }))
@@ -329,14 +560,17 @@ impl Shim {
                 let id = params.get("sessionId").and_then(Value::as_str).ok_or_else(|| invalid("no sessionId"))?;
                 let cwd = self.cwd_of(&params);
                 let (start, pending) = match self.load_pending(id) {
-                    Some(s) => (s, true),
-                    None if self.transcript(&cwd, id).is_some_and(|p| p.exists()) => {
-                        (Start::Resume { id: id.to_owned(), at: None }, false)
+                    Some(s) => {
+                        if let Start::Resume { id: from, .. } | Start::Fork { from, .. } = &s {
+                            self.adopt(&cwd, from);
+                        }
+                        (s, true)
                     }
+                    None if self.adopt(&cwd, id) => (Start::Resume { id: id.to_owned(), at: None }, false),
                     None => return Err(invalid(format!("no Claude Code session {id} in {}", cwd.display()))),
                 };
                 let chain = self.base_chain(&cwd, &start).map_err(internal)?;
-                let session = self.add_session(id, cwd, start, pending);
+                let session = self.add_session(id, cwd, start, pending, &params);
                 rt.block_on(session.ensure()).map_err(|e| self.start_error(&session, e))?;
                 if method == "session/load" {
                     session.replay(&chain);
@@ -345,27 +579,63 @@ impl Shim {
                 Ok(json!({ "configOptions": session.st.lock().settings.options() }))
             }
             "session/fork" => {
-                let source = self.session(&params)?;
-                let id = new_uuid(false);
-                let (start, settings) = {
-                    let st = source.st.lock();
-                    let start = match &st.start {
-                        Start::New { .. } if !st.pending && st.titled_or_prompted() => {
-                            Start::Fork { from: source.id.clone(), id: id.clone(), at: None }
+                let source_id =
+                    params.get("sessionId").and_then(Value::as_str).ok_or_else(|| invalid("no sessionId"))?;
+                let source = self.sessions.lock().get(source_id).cloned();
+                // The host names the fork's session id so the task knows it before the CLI
+                // starts; only a canonical UUID is accepted.
+                let requested = params.pointer("/_meta/openidea/forkSessionId").and_then(Value::as_str);
+                if let Some(target) = requested
+                    && !crate::canonical_uuid(target)
+                {
+                    return Err(invalid("A fork session id must be a canonical UUID"));
+                }
+                let id = requested.map_or_else(|| new_uuid(false), str::to_owned);
+                if self.sessions.lock().contains_key(&id) {
+                    return Err(invalid(format!("session {id} is already open")));
+                }
+                let cwd = source.as_ref().map_or_else(|| self.cwd_of(&params), |session| session.cwd.clone());
+                let (start, settings) = match &source {
+                    Some(source) => {
+                        let st = source.st.lock();
+                        let start = match &st.start {
+                            Start::New { .. } if !st.pending && st.titled_or_prompted() => {
+                                Start::Fork { from: source.id.clone(), id: id.clone(), at: None }
+                            }
+                            Start::New { .. } => Start::New { id: id.clone() },
+                            Start::Resume { id: from, at } | Start::Fork { from, at, .. } if st.pending => {
+                                Start::Fork { from: from.clone(), id: id.clone(), at: at.clone() }
+                            }
+                            _ => Start::Fork { from: source.id.clone(), id: id.clone(), at: None },
+                        };
+                        (start, st.settings.clone())
+                    }
+                    // A recorded session is not open in this connection: the CLI forks it
+                    // from its transcript on disk when the task's first prompt starts it.
+                    None => (Start::Fork { from: source_id.to_owned(), id: id.clone(), at: None }, Settings::default()),
+                };
+                // Pinned now: the source may go on (or be running a turn) before the fork starts.
+                let wanted = params.pointer("/_meta/openidea/forkTurns").and_then(Value::as_u64);
+                let mut kept = None;
+                let start = match wanted {
+                    Some(turns) => match self.pin_fork(&cwd, &start, &id, turns as usize) {
+                        Some(pinned) => {
+                            kept = Some(turns);
+                            pinned
                         }
-                        Start::New { .. } => Start::New { id: id.clone() },
-                        Start::Resume { id: from, at } | Start::Fork { from, at, .. } if st.pending => {
-                            Start::Fork { from: from.clone(), id: id.clone(), at: at.clone() }
-                        }
-                        _ => Start::Fork { from: source.id.clone(), id: id.clone(), at: None },
-                    };
-                    (start, st.settings.clone())
+                        None => start,
+                    },
+                    None => start,
                 };
                 self.save_pending(&id, Some(&start));
-                let session = self.add_session(&id, source.cwd.clone(), start, true);
+                let session = self.add_session(&id, cwd, start, true, &params);
                 session.st.lock().settings = settings;
                 let options = session.st.lock().settings.options();
-                Ok(json!({ "sessionId": id, "configOptions": options }))
+                let mut reply = json!({ "sessionId": id, "configOptions": options });
+                if let Some(turns) = kept {
+                    reply["_meta"] = json!({ "openidea": { "forkTurns": turns } });
+                }
+                Ok(reply)
             }
             "session/set_config_option" | "session/set_mode" => {
                 let session = self.session(&params)?;
@@ -376,7 +646,12 @@ impl Shim {
                         params.get("value"),
                     ),
                 };
-                let value = value.and_then(Value::as_str).ok_or_else(|| invalid("no value"))?.to_owned();
+                // A boolean option arrives as a JSON bool (ACP v2), or as its two value strings.
+                let value = match value {
+                    Some(Value::Bool(b)) if option == settings::ULTRACODE => b.to_string(),
+                    Some(Value::String(s)) => s.clone(),
+                    _ => return Err(invalid("no value")),
+                };
                 rt.block_on(session.set(&option, &value)).map_err(internal)?;
                 Ok(match method {
                     "session/set_mode" => json!({}),
@@ -394,6 +669,27 @@ impl Shim {
             "_openidea/steer" => {
                 let session = self.session(&params)?;
                 session.steer(params.get("prompt").cloned().unwrap_or_default()).map_err(invalid)?;
+                Ok(json!({}))
+            }
+            "_openidea/context_usage" => {
+                let session = self.session(&params)?;
+                let proc = session.st.lock().proc.clone().ok_or_else(|| internal("Claude Code is not running"))?;
+                let usage = rt.block_on(proc.control(json!({ "subtype": "get_context_usage" }))).map_err(internal)?;
+                // The meter shows the same numbers as these details from now on.
+                let n = |k: &str| usage.get(k).and_then(Value::as_u64);
+                if let (Some(used), Some(size)) = (n("totalTokens"), n("maxTokens").filter(|m| *m > 0)) {
+                    let update = session.st.lock().tr.on_context_usage(used, size);
+                    if let Some(shim) = session.shim() {
+                        shim.notify(vec![update]);
+                    }
+                }
+                Ok(usage)
+            }
+            "_openidea/stop_task" => {
+                let session = self.session(&params)?;
+                let task = params.get("taskId").and_then(Value::as_str).ok_or_else(|| invalid("no taskId"))?;
+                let proc = session.st.lock().proc.clone().ok_or_else(|| internal("Claude Code is not running"))?;
+                rt.block_on(proc.control(json!({ "subtype": "stop_task", "task_id": task }))).map_err(internal)?;
                 Ok(json!({}))
             }
             "_openidea/rollback" => {
@@ -484,11 +780,12 @@ impl Shim {
 impl super::Shim for Shim {
     fn attach(&self, client: Peer) {
         let _ = self.client.set(client.clone());
-        // The client went away: so do the processes.
-        let weak = self.me.clone();
+        // The client went away: so do the processes. Held until then: the connection drops
+        // its handler (this shim) as it closes, and the sessions would go without stopping.
+        let me = self.me.upgrade();
         tokio::spawn(async move {
             client.closed().await;
-            if let Some(me) = weak.upgrade() {
+            if let Some(me) = me {
                 me.closed.store(true, Ordering::Release);
                 let sessions: Vec<Arc<Session>> = me.sessions.lock().drain().map(|(_, s)| s).collect();
                 for s in sessions {
@@ -496,6 +793,15 @@ impl super::Shim for Shim {
                 }
             }
         });
+    }
+}
+
+impl Drop for Session {
+    /// A session dropped without being stopped (the shim went away) takes its process along.
+    fn drop(&mut self) {
+        if let Some(p) = self.st.get_mut().proc.take() {
+            p.kill.cancel();
+        }
     }
 }
 
@@ -549,16 +855,49 @@ impl Session {
             old.end();
         }
         let mut args = shim.config.args.clone();
+        if let Some(config) = &self.mcp_config {
+            args.extend(["--mcp-config".to_owned(), config.to_string_lossy().into_owned()]);
+        }
+        if !self.mcp_off.is_empty() {
+            args.extend(["--disallowedTools".to_owned(), self.mcp_off.join(",")]);
+        }
+        // The staged skills: `.claude/skills` of the added directory is discovered like the
+        // project's own, and the settings hold the modes of the skills it sees natively too.
+        if let Some(dir) = &self.skills_add_dir {
+            args.extend(["--add-dir".to_owned(), dir.to_string_lossy().into_owned()]);
+        }
+        for dir in &self.additional_dirs {
+            args.extend(["--add-dir".to_owned(), dir.clone()]);
+        }
+        if let Some(settings) = &self.cli_settings {
+            args.extend(["--settings".to_owned(), settings.clone()]);
+        }
+        if self.ephemeral {
+            args.push("--no-session-persistence".to_owned());
+        }
         args.extend(start.args());
-        let launch =
-            Launch { program: shim.config.program.clone(), args, cwd: self.cwd.clone(), env: shim.config.env.clone() };
+        let no_bypass = shim.no_bypass.load(Ordering::Acquire);
+        if no_bypass {
+            args.retain(|a| a != cli::ALLOW_BYPASS);
+        }
+        let env = shim.config.env.clone();
+        let launch = Launch { program: shim.config.program.clone(), args, cwd: self.cwd.clone(), env };
+        let output = Arc::new(Mutex::new(VecDeque::new()));
+        let on_stderr: OnStderr = {
+            let (output, forward) = (output.clone(), shim.on_stderr.clone());
+            Arc::new(move |line: String| {
+                keep_output(&output, &line);
+                forward(line);
+            })
+        };
         let io = shim
             .cli
-            .launch(&launch, shim.on_stderr.clone())
+            .launch(&launch, on_stderr)
             .map_err(|e| format!("Couldn't start Claude Code (`{}`): {e}", shim.config.program))?;
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let proc = Arc::new(Proc {
             tx,
+            output,
             pending: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
             kill: io.kill.clone(),
@@ -596,10 +935,11 @@ impl Session {
                 };
                 let Some(line) = line else { break };
                 let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                    if !line.trim().is_empty()
-                        && let Some(s) = weak.upgrade().and_then(|s| s.shim())
-                    {
-                        (s.on_stderr)(line);
+                    if !line.trim().is_empty() {
+                        keep_output(&reader_proc.output, &line);
+                        if let Some(s) = weak.upgrade().and_then(|s| s.shim()) {
+                            (s.on_stderr)(line);
+                        }
                     }
                     continue;
                 };
@@ -611,11 +951,21 @@ impl Session {
                 session.on_exit(&reader_proc);
             }
         });
-        let init = proc.control(json!({ "subtype": "initialize" })).await?;
+        // Stop ends the turn only: the client stops background tasks one by one.
+        let init = match proc.control(json!({ "subtype": "initialize", "perTaskStopAffordance": true })).await {
+            Ok(init) => init,
+            Err(_) if !no_bypass && refused_root(&proc.output).await => {
+                tracing::info!("claude session {}: Claude Code runs as root; starting it without bypass mode", self.id);
+                shim.no_bypass.store(true, Ordering::Release);
+                return Box::pin(self.launch(start)).await;
+            }
+            Err(e) => return Err(e),
+        };
         let applied = proc.control(json!({ "subtype": "get_settings" })).await.unwrap_or_default();
         let chosen = {
             let mut st = self.st.lock();
             st.settings = Settings::from_cli(&init, &applied);
+            st.settings.no_bypass = no_bypass;
             st.proc = Some(proc.clone());
             st.start = start;
             st.chosen.clone()
@@ -636,6 +986,10 @@ impl Session {
                 let level = if value == "default" { Value::Null } else { json!(value) };
                 json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": level } })
             }
+            settings::ULTRACODE => json!({
+                "subtype": "apply_flag_settings",
+                "settings": { settings::ULTRACODE: value == "true" }
+            }),
             _ => return Err(format!("no setting {option}")),
         };
         proc.control(request).await?;
@@ -643,6 +997,11 @@ impl Session {
         match option {
             settings::MODE => st.settings.mode = value.to_owned(),
             settings::MODEL => st.settings.set_model(value),
+            settings::ULTRACODE => {
+                if let Some(u) = st.settings.ultracode.as_mut() {
+                    u.on = value == "true";
+                }
+            }
             _ => st.settings.effort = value.to_owned(),
         }
         Ok(())
@@ -737,7 +1096,7 @@ impl Session {
     fn steer(&self, prompt: Value) -> Result<(), String> {
         let uuid = new_uuid(true);
         let mut message = user_message(&prompt, &uuid, true);
-        message["priority"] = json!("now");
+        message["priority"] = json!("next");
         let mut st = self.st.lock();
         let proc = st.proc.clone().ok_or("Claude Code is not running")?;
         let turn = st.turn.as_mut().filter(|t| !t.cancelled).ok_or("no turn is running")?;
@@ -751,16 +1110,13 @@ impl Session {
     fn cancel(&self) {
         let proc = {
             let mut st = self.st.lock();
-            match st.turn.as_mut() {
-                Some(t) => {
-                    t.cancelled = true;
-                    st.proc.clone()
-                }
-                None => {
-                    st.cancel_at = Some(Instant::now());
-                    None
-                }
+            if let Some(turn) = st.turn.as_mut() {
+                turn.cancelled = true;
+            } else if !st.autonomous {
+                st.cancel_at = Some(Instant::now());
+                return;
             }
+            st.proc.clone()
         };
         if let (Some(proc), Some(shim)) = (proc, self.shim()) {
             shim.rt.spawn(async move {
@@ -820,7 +1176,7 @@ impl Session {
         let updates = self.st.lock().tr.stop_children();
         let Some(shim) = self.shim() else { return };
         shim.notify(updates);
-        self.fail_turn("Claude Code exited.");
+        self.fail_turn(&exit_message(&proc.output.lock()));
         if !shim.closed.load(Ordering::Acquire)
             && let Some(client) = shim.client.get()
         {
@@ -861,11 +1217,27 @@ impl Session {
         let mut updates = Vec::new();
         let mut finished = None;
         let mut read_title = false;
+        let mut refresh_usage = false;
         {
             let mut st = self.st.lock();
             let st = &mut *st;
+            if st.turn.is_none()
+                && let Some(running) = autonomous_state(&msg)
+                && running != st.autonomous
+            {
+                st.autonomous = running;
+                let state = if running { "running" } else { "idle" };
+                updates.push(Update {
+                    session: self.id.clone(),
+                    update: json!({ "sessionUpdate": SESSION_STATE_UPDATE, "state": state }),
+                });
+            }
             match kind {
                 "system" => match msg.get("subtype").and_then(Value::as_str) {
+                    Some("compact_boundary") => {
+                        refresh_usage = msg.pointer("/compact_metadata/post_tokens").is_none_or(Value::is_null);
+                        updates.extend(st.tr.on_message(&msg));
+                    }
                     Some("init") => {
                         st.terminal_only = strings(msg.get("terminal_slash_commands"));
                     }
@@ -891,9 +1263,10 @@ impl Session {
                             update: json!({ "sessionUpdate": "available_commands_update", "availableCommands": st.settings.commands }),
                         });
                     }
-                    Some("session_state_changed") if msg.get("state").and_then(Value::as_str) == Some("idle") => {
-                        // A stopped turn whose result never came (stopped before it started).
-                        if st.turn.as_ref().is_some_and(|t| t.cancelled) {
+                    Some("session_state_changed") => {
+                        let state = msg.get("state").and_then(Value::as_str);
+                        if state == Some("idle") && st.turn.as_ref().is_some_and(|t| t.cancelled) {
+                            // A stopped turn whose result never came (stopped before it started).
                             finished = st.turn.take().map(|t| (t, TurnEnd::Stop("cancelled")));
                         }
                     }
@@ -904,6 +1277,7 @@ impl Session {
                     if info.get("status").and_then(Value::as_str) == Some("rejected") {
                         st.limit_resets_ms = info.get("resetsAt").and_then(Value::as_f64).map(|s| s * 1000.0);
                     }
+                    updates.extend(st.tr.on_rate_limit(&info));
                 }
                 "command_lifecycle" => {
                     let uuid = msg.get("command_uuid").and_then(Value::as_str);
@@ -915,7 +1289,11 @@ impl Session {
                         } else {
                             "end_turn"
                         };
-                        finished = st.turn.take().map(|t| (t, TurnEnd::Stop(stop)));
+                        finished = st.turn.take().map(|mut t| {
+                            // Claude Code reports a turn that failed as cancelled here.
+                            let failure = t.failure.take().filter(|_| !t.cancelled);
+                            (t, failure.unwrap_or(TurnEnd::Stop(stop)))
+                        });
                     }
                 }
                 "assistant" if msg.get("parent_tool_use_id").is_none_or(Value::is_null) => {
@@ -940,7 +1318,8 @@ impl Session {
                     } else if matches!(st.start, Start::New { .. }) {
                         st.start = Start::Resume { id: self.id.clone(), at: None };
                     }
-                    read_title = !st.titled;
+                    read_title = !st.titled && !st.titling;
+                    st.titling |= read_title;
                     if let Some(turn) = st.turn.as_ref()
                         && belongs(turn, &msg)
                     {
@@ -963,21 +1342,75 @@ impl Session {
         if read_title {
             self.read_title();
         }
+        if refresh_usage {
+            self.refresh_usage();
+        }
     }
 
-    /// Sends the title Claude Code gave the session, once it has one.
+    /// Sends what the context holds after a compaction that didn't report it, as Claude Code
+    /// counts it (`get_context_usage`); until then the meter would show the count from before.
+    fn refresh_usage(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let Some(proc) = me.st.lock().proc.clone() else { return };
+            let usage = match proc.control(json!({ "subtype": "get_context_usage" })).await {
+                Ok(usage) => usage,
+                Err(e) => {
+                    tracing::debug!("reading claude context usage after compaction: {e}");
+                    return;
+                }
+            };
+            let n = |k: &str| usage.get(k).and_then(Value::as_u64);
+            let (Some(used), Some(size)) = (n("totalTokens"), n("maxTokens").filter(|m| *m > 0)) else { return };
+            let update = me.st.lock().tr.on_context_usage(used, size);
+            if let Some(shim) = me.shim() {
+                shim.notify(vec![update]);
+            }
+        });
+    }
+
+    /// Sends the session's title once it has one: the one in its transcript, or else one
+    /// Claude Code is asked for, as it titles no session run the way the Agent SDK runs it.
+    /// Without a title the next turn tries again.
     fn read_title(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let Some(title) = chain_title(&me) else { return };
-            me.st.lock().titled = true;
-            if let Some(shim) = me.shim() {
+        tokio::spawn(async move {
+            let reader = me.clone();
+            let entries = tokio::task::spawn_blocking(move || transcript_entries(&reader)).await.ok().flatten();
+            let mut title = entries.as_deref().and_then(history::title);
+            if title.is_none()
+                && let Some(source) = entries.as_deref().and_then(history::title_source)
+            {
+                title = me.generate_title(source).await;
+            }
+            {
+                let mut st = me.st.lock();
+                st.titling = false;
+                if title.is_none() {
+                    return;
+                }
+                st.titled = true;
+            }
+            if let (Some(title), Some(shim)) = (title, me.shim()) {
                 shim.notify(vec![Update {
                     session: me.id.clone(),
                     update: json!({ "sessionUpdate": "session_info_update", "title": title }),
                 }]);
             }
         });
+    }
+
+    /// A title Claude Code generates from `source`, also written to the transcript.
+    async fn generate_title(&self, source: String) -> Option<String> {
+        let proc = self.st.lock().proc.clone()?;
+        let request = json!({ "subtype": "generate_session_title", "description": source, "persist": true });
+        match proc.control(request).await {
+            Ok(r) => r.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned),
+            Err(e) => {
+                tracing::debug!("generating a claude session title: {e}");
+                None
+            }
+        }
     }
 
     async fn on_cli_request(self: &Arc<Self>, proc: &Arc<Proc>, msg: Value) {
@@ -1104,42 +1537,69 @@ fn permission_result(
     }
 }
 
-/// `AskUserQuestion`: each question as a permission request whose options are its
-/// answers; `None` when one is not answered.
+/// `AskUserQuestion`: one permission request carrying all its questions, answered with a
+/// JSON object of question to the chosen labels and typed text; `None` when skipped.
 async fn ask_questions<F, Fut>(input: &Value, call: &Value, ask: F) -> Option<Value>
 where
     F: Fn(Value, Value) -> Fut,
     Fut: std::future::Future<Output = Option<String>>,
 {
-    let mut answers = serde_json::Map::new();
-    for q in input.get("questions").and_then(Value::as_array).into_iter().flatten() {
-        let question = q.get("question").and_then(Value::as_str).unwrap_or_default();
-        let labels: Vec<&str> = q
-            .get("options")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|o| o.get("label")?.as_str())
-            .collect();
-        let mut options: Vec<Value> = labels
-            .iter()
-            .enumerate()
-            .map(|(i, l)| json!({ "optionId": format!("answer-{i}"), "name": l, "kind": "allow_once" }))
-            .collect();
-        options.push(json!({ "optionId": "reject", "name": "Skip", "kind": "reject_once" }));
-        let mut call = call.clone();
-        call["title"] = json!(question);
-        let chosen = ask(call, Value::Array(options)).await?;
-        let i: usize = chosen.strip_prefix("answer-")?.parse().ok()?;
-        answers.insert(question.to_owned(), json!(labels.get(i)?));
-    }
+    let questions = input.get("questions")?;
+    let mut call = call.clone();
+    call["title"] = questions.pointer("/0/question").cloned().unwrap_or_else(|| json!("Claude has a question"));
+    call["_meta"] = json!({ "questions": questions });
+    let options = json!([{ "optionId": "reject", "name": "Skip", "kind": "reject_once" }]);
+    let chosen = ask(call, options).await?;
+    let chosen: serde_json::Map<String, Value> = serde_json::from_str(&chosen).ok()?;
+    let answers = questions
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            let question = entry.get("question")?.as_str()?;
+            let items: Vec<&str> = chosen.get(question)?.as_array()?.iter().filter_map(Value::as_str).collect();
+            let multi = entry.get("multiSelect").and_then(Value::as_bool) == Some(true);
+            let answer = if multi { join_answers(&items) } else { items.first()?.to_string() };
+            Some((question.to_owned(), json!(answer)))
+        })
+        .collect();
     Some(Value::Object(answers))
+}
+
+/// A multi-select answer as Claude Code's own question UI writes it: comma-joined, with an
+/// item that holds the separator or a quote JSON-quoted so it reads back as one item.
+fn join_answers(items: &[&str]) -> String {
+    items
+        .iter()
+        .map(
+            |item| if item.contains(", ") || item.contains('"') { json!(item).to_string() } else { (*item).to_owned() },
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Some CLI versions omit `session_state_changed`. A background notification alone
+/// needn't wake Claude, but a new model request does. Its result also ends a stopped turn.
+fn autonomous_state(msg: &Value) -> Option<bool> {
+    if msg.get("parent_tool_use_id").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
+    match (msg["type"].as_str()?, msg["subtype"].as_str()) {
+        ("system", Some("session_state_changed")) => match msg["state"].as_str()? {
+            "running" => Some(true),
+            "idle" => Some(false),
+            _ => None,
+        },
+        ("system", Some("status")) if msg["status"] == "requesting" => Some(true),
+        ("result", _) if msg["origin"]["kind"] != "human" => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether `result` ends `turn`: it answers the turn's last message, or (stopped) any of
 /// its messages, or names none (the CLI's own error before the turn began).
 fn belongs(turn: &Turn, result: &Value) -> bool {
-    if result.get("origin").is_some_and(|o| !o.is_null()) {
+    // Prompts are sent with the origin `human`, and their results echo it.
+    if result.get("origin").is_some_and(|o| !o.is_null() && o.get("kind").and_then(Value::as_str) != Some("human")) {
         return false;
     }
     let mut uuids = strings(result.get("user_message_uuids"));
@@ -1300,9 +1760,13 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 
 /// The title in a session's transcript (or that of the session it continues).
 fn chain_title(session: &Session) -> Option<String> {
+    history::title(&transcript_entries(session)?)
+}
+
+fn transcript_entries(session: &Session) -> Option<Vec<Value>> {
     let shim = session.shim()?;
     let path = shim.transcript(&session.cwd, &session.id).filter(|p| p.exists())?;
-    history::title(&history::read(&path).ok()?)
+    history::read(&path).ok()
 }
 
 fn start_json(start: &Start) -> Value {
@@ -1322,4 +1786,87 @@ fn start_from_json(v: &Value) -> Option<Start> {
         return Some(Start::Resume { id, at: s("at") });
     }
     Some(Start::Fork { from: s("fork")?, id: s("id")?, at: s("at") })
+}
+
+/// Writes `json` to a new file only this user can read (removed when the path is dropped).
+fn write_mcp_config(json: &str) -> std::io::Result<tempfile::TempPath> {
+    let mut file = tempfile::Builder::new().prefix("openidea-mcp-").suffix(".json").tempfile()?;
+    std::io::Write::write_all(&mut file, json.as_bytes())?;
+    Ok(file.into_temp_path())
+}
+
+/// The servers switched off for the session (`_meta.openidea.mcpServersOff`) as Claude Code
+/// permission rules that deny all of a server's tools (`mcp__<server>`), so a server of
+/// Claude Code's own configuration stays off too.
+/// Combines `skillOverrides` from `_meta.openidea.skills.claudeSettings` with
+/// `autoMemoryEnabled` from `_meta.openidea.memory` into one `--settings` JSON.
+fn build_cli_settings(skills: Option<&Value>, memory: Option<&Value>) -> Option<String> {
+    let mut root = skills
+        .and_then(|s| s.get("claudeSettings"))
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(raw).ok())
+        .unwrap_or_default();
+
+    if let Some(auto) = memory.and_then(|m| m.get("claudeAutoMemory")).and_then(Value::as_bool) {
+        root.insert("autoMemoryEnabled".into(), json!(auto));
+    }
+
+    (!root.is_empty()).then(|| serde_json::to_string(&Value::Object(root)).expect("settings serialize"))
+}
+
+/// The session's `additionalDirectories`: the workspace's other roots.
+fn additional_dirs(params: &Value) -> Vec<String> {
+    let dirs = params.get("additionalDirectories").and_then(Value::as_array);
+    dirs.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+fn mcp_off(params: &Value) -> Vec<String> {
+    params
+        .pointer("/_meta/openidea/mcpServersOff")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| {
+            let name: String =
+                name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            format!("mcp__{name}")
+        })
+        .collect()
+}
+
+/// ACP `mcpServers` as Claude Code's `--mcp-config` JSON (`None` when there are none).
+fn mcp_config(params: &Value) -> Option<String> {
+    let servers = params.get("mcpServers")?.as_array()?;
+    let pairs = |v: Option<&Value>| -> serde_json::Map<String, Value> {
+        v.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p.get("name")?.as_str()?.to_owned(), p.get("value")?.clone())))
+            .collect()
+    };
+    let mut out = serde_json::Map::new();
+    for server in servers {
+        let Some(name) = server.get("name").and_then(Value::as_str) else { continue };
+        let entry = match server.get("type").and_then(Value::as_str) {
+            Some(kind @ ("http" | "sse")) => {
+                json!({ "type": kind, "url": server.get("url"), "headers": pairs(server.get("headers")) })
+            }
+            _ => json!({
+                "command": server.get("command"),
+                "args": server.get("args").cloned().unwrap_or_else(|| json!([])),
+                "env": pairs(server.get("env")),
+            }),
+        };
+        out.insert(name.to_owned(), entry);
+    }
+    (!out.is_empty()).then(|| json!({ "mcpServers": out }).to_string())
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }

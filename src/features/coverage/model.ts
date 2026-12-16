@@ -16,11 +16,16 @@ const runsJvmTests = (args: readonly string[]) =>
 /**
  * Whether a coverage runner is known for `config` (cheap; the backend decides for real):
  * cargo test / run / nextest, go test, Maven / Gradle tests, package.json test scripts,
- * Node.js programs and Python.
+ * Node.js programs, PHPUnit and Pest, Python and Ruby (scripts, rspec, test rake tasks).
  */
 export function coverageSupports(config: Pick<RunConfig, "command" | "args" | "kind" | "isTest">): boolean {
+  if (config.kind === "xcode-test") return true;
   const program = programName(config.command);
   const args = config.args;
+  if (config.kind === "phpunit") {
+    const runner = /(^|[/\\])php(\.exe)?$/.test(config.command) ? args[0] : config.command;
+    if (runner && /(^|[/\\])(phpunit|pest)(\.phar|\.bat)?$/.test(runner)) return true;
+  }
   switch (program) {
     case "cargo": {
       const sub = args.find((a) => !a.startsWith("+"));
@@ -28,6 +33,8 @@ export function coverageSupports(config: Pick<RunConfig, "command" | "args" | "k
     }
     case "go":
       return args[0] === "test";
+    case "dotnet":
+      return config.kind === "dotnet-test" || args[0] === "test";
     case "mvn":
     case "mvnw":
     case "gradle":
@@ -43,6 +50,13 @@ export function coverageSupports(config: Pick<RunConfig, "command" | "args" | "k
     case "tsx":
     case "ts-node":
       return true;
+    case "ruby":
+    case "rspec":
+      return true;
+    case "bundle":
+    case "rake":
+    case "rails":
+      return config.isTest;
   }
   return (
     config.kind === "python" ||
@@ -54,7 +68,8 @@ export function coverageSupports(config: Pick<RunConfig, "command" | "args" | "k
 
 /** Percentage (0–100), or null when there is nothing to cover. */
 export function percent(covered: number, total: number): number | null {
-  return total > 0 ? (covered / total) * 100 : null;
+  // Multiply first: (29 / 100) * 100 is 28.999999999999996, which floors to 28.
+  return total > 0 ? (covered * 100) / total : null;
 }
 
 /** IDEA style: `85% (17/20)`, whole percent unless below 1. */

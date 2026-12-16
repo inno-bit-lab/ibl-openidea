@@ -10,13 +10,21 @@
 </p>
 
 <p align="center">
+  English · <a href="README.zh-CN.md">简体中文</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/inno-bit-lab/ibl-openidea/releases/latest"><b>Download</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://openidea.sh">Website</a>
+  &nbsp;·&nbsp;
+  <a href="https://openidea.sh/en/introduction">Docs</a>
   &nbsp;·&nbsp;
   <a href="#benchmark">Benchmark</a>
   &nbsp;·&nbsp;
-  <a href="#build">Build</a>
+  <a href="#plugins">Plugins</a>
   &nbsp;·&nbsp;
-  <a href="https://discord.gg/2Zy4yn7gP">Discord</a>
+  <a href="#community">Community</a>
 </p>
 
 https://github.com/user-attachments/assets/234dd54c-1255-4b3a-b35c-533d78d737c0
@@ -26,6 +34,19 @@ its search-everything habits — to a native app with a Rust core.
 
 Editor, code insight, debugger, Git, terminal, database and HTTP clients,
 for 60+ languages. Builds for macOS, Windows and Linux.
+
+IBLOpenIdea releases ship the Windows x64 installers and a Linux x86_64 AppImage; other
+platforms are built only on request. The Homebrew cask `l0ng-ai/tap/openidea` installs
+upstream OpenIDEA, not this fork.
+
+## Sponsors
+
+<table>
+  <tr>
+    <td width="180" align="center"><a href="https://openidea.hualong-ai.com/"><img src=".github/assets/hualong.png" alt="HuaLongAI" width="150"></a></td>
+    <td>Thanks to <strong>HuaLongAI</strong> for sponsoring this project!<br>HuaLongAI is a stable, efficient API relay service for Codex, DeepSeek and Claude models, with 100% direct access to official sources, undiluted models and an average SLA above 99.2%. It offers transparent, token-level billing you can verify line by line, plus enterprise contracts and invoices. <a href="https://openidea.hualong-ai.com/">Sign up through OpenIDEA to get $2 in free credit.</a></td>
+  </tr>
+</table>
 
 ## Benchmark
 
@@ -47,23 +68,28 @@ IDEA analyses Python more deeply, so "ready" doesn't mean the same work on
 both sides. Both are measured from the outside, the same way: see
 [`perf/compare`](perf/compare) to run it on your machine and projects.
 
-## Build
+## Plugins
 
-```sh
-pnpm install
-pnpm tauri dev
-```
+Plugins add actions, completion, quick fixes, tool windows, custom editors,
+themes, file icons and languages. They run as sandboxed WebAssembly components;
+themes, icon themes and languages need no code at all.
 
-Rust 1.96, Node 22, pnpm and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+Install them from Settings › Plugins, or start your own with
+`openidea-plugin new` — see [Writing OpenIDEA plugins](https://openidea.sh/en/plugins).
+The plugin API is still a preview.
 
-Native notebook execution tests are opt-in and need two distinct Python environments
-with `ipykernel` installed:
+## Community
 
-```sh
-OPENIDEA_TEST_PYTHON=/first/env/bin/python \
-OPENIDEA_TEST_PYTHON_SECOND=/second/env/bin/python \
-cargo test -p ide-notebook --test kernel_runtime -- --ignored --test-threads=1
-```
+- [Discord](https://discord.gg/AsZqMgxZm) — questions, feedback and release news.
+- QQ group (ID `959996167`) — scan to join:
+
+  <img src=".github/assets/qq-group-qr.png" alt="OpenIDEA QQ group QR code" width="200">
+
+- WeChat group — scan to join:
+
+  <img src=".github/assets/wechat-group-7.png" alt="WeChat group QR code" width="200">
+
+- Contributing: see [CONTRIBUTING.md](CONTRIBUTING.md) and the [contributor docs](https://openidea.sh/en/contribute/setup).
 
 ## License
 

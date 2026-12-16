@@ -52,7 +52,12 @@ pub(super) fn call_fields(name: &str, input: &Value, cwd: &Path) -> Value {
         "Skill" => (s("skill").map_or_else(|| "Load skill".into(), |k| format!("Load skill: {k}")), "other"),
         _ => (mcp_title(name), "other"),
     };
-    let mut out = json!({ "title": title, "kind": kind, "rawInput": input });
+    let mut out = json!({
+        "title": title,
+        "kind": kind,
+        "rawInput": input,
+        "_meta": { "openidea": { "attribution": tool_attribution(name, input) } },
+    });
     if let Some(p) = path
         && matches!(kind, "read" | "edit" | "search")
     {
@@ -69,7 +74,57 @@ pub(super) fn call_fields(name: &str, input: &Value, cwd: &Path) -> Value {
     out
 }
 
-/// What the input itself shows: an edit's change, a command's purpose, a plan.
+fn tool_attribution(name: &str, input: &Value) -> Value {
+    if let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
+        return json!({
+            "rawName": name,
+            "category": "mcp",
+            "mcpServer": server,
+            "mcpTool": tool,
+            "confidence": "observed",
+        });
+    }
+    if name == "Skill" {
+        let mut attr = json!({
+            "rawName": name,
+            "category": "skill",
+            "confidence": "observed",
+        });
+        if let Some(skill) = input.get("skill").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+            attr["skillName"] = json!(skill);
+        }
+        return attr;
+    }
+    let category = if is_agent(name) {
+        "subagent"
+    } else if matches!(
+        name,
+        "Bash"
+            | "PowerShell"
+            | "Read"
+            | "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "Glob"
+            | "Grep"
+            | "WebFetch"
+            | "WebSearch"
+            | "ExitPlanMode"
+            | "EnterPlanMode"
+    ) {
+        "builtin"
+    } else {
+        "other"
+    };
+    json!({
+        "rawName": name,
+        "category": category,
+        "confidence": "observed",
+    })
+}
+
+/// What the input itself shows: an edit's change, a fetch prompt, a plan.
 fn input_content(name: &str, input: &Value) -> Vec<Value> {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     match name {
@@ -93,7 +148,7 @@ fn input_content(name: &str, input: &Value) -> Vec<Value> {
             _ => Vec::new(),
         },
         "ExitPlanMode" => s("plan").map(|p| vec![text(p)]).unwrap_or_default(),
-        "Bash" | "WebFetch" => s("description").or_else(|| s("prompt")).map(|d| vec![text(d)]).unwrap_or_default(),
+        "WebFetch" => s("description").or_else(|| s("prompt")).map(|d| vec![text(d)]).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -142,6 +197,22 @@ pub(super) fn result_fields(name: &str, input: &Value, block: &Value, structured
         let t = result_text(block);
         if !t.is_empty() {
             content.push(text(&t));
+        }
+    }
+    if let Some(blocks) = block.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) != Some("image") {
+                continue;
+            }
+            let Some(source) = block.get("source") else { continue };
+            if source.get("type").and_then(Value::as_str) != Some("base64") {
+                continue;
+            }
+            let data = source.get("data").and_then(Value::as_str).unwrap_or_default();
+            let mime = source.get("media_type").and_then(Value::as_str).unwrap_or_default();
+            if !data.is_empty() && mime.starts_with("image/") {
+                content.push(json!({"type": "content", "content": {"type": "image", "mimeType": mime, "data": data}}));
+            }
         }
     }
     let mut out = json!({ "status": if failed { "failed" } else { "completed" } });
@@ -225,9 +296,48 @@ mod tests {
         assert_eq!(read["locations"], json!([{"path": "/x/b.rs", "line": 10}]));
         let bash = call_fields("Bash", &json!({"command": "ls\npwd", "description": "List"}), cwd);
         assert_eq!((bash["title"].as_str(), bash["kind"].as_str()), (Some("ls …"), Some("execute")));
+        assert_eq!(bash["rawInput"]["description"], "List");
+        assert!(bash.get("content").is_none());
         assert_eq!(call_fields("Grep", &json!({"pattern": "fn", "path": "/w/src"}), cwd)["title"], "grep \"fn\" src");
         assert_eq!(call_fields("mcp__docs__read", &json!({}), cwd)["title"], "docs: read");
         assert_eq!(call_fields("WebSearch", &json!({"query": "q"}), cwd)["kind"], "fetch");
+    }
+
+    #[test]
+    fn image_tool_results_keep_text_and_inline_images() {
+        let result = result_fields(
+            "Read",
+            &json!({"file_path": "/w/preview.png"}),
+            &json!({"content": [
+                {"type": "text", "text": "Preview ready"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}}
+            ]}),
+            None,
+        );
+        assert_eq!(result["status"], "completed");
+        assert_eq!(
+            result["content"],
+            json!([
+                text("Preview ready"),
+                {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="}}
+            ])
+        );
+    }
+
+    #[test]
+    fn failed_shell_tool_images_keep_fallback_error_text() {
+        let result = result_fields(
+            "Bash",
+            &json!({}),
+            &json!({"is_error": true, "content": [
+                {"type": "text", "text": "Preview command failed"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}}
+            ]}),
+            Some(&json!({"stdout": "", "stderr": ""})),
+        );
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["content"][0], text("Preview command failed"));
+        assert_eq!(result["content"][1]["content"]["type"], "image");
     }
 
     #[test]

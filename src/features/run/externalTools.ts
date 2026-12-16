@@ -9,7 +9,9 @@ import { splitCommandLine } from "@/platform/commandLine";
 import type { RunConfig } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { onWorkflowSettingsChange, workflowSettings, type ExternalToolValid } from "@/platform/workflowSettings";
-import { notifications } from "@/workbench/contributions";
+import { isVirtualUri } from "@/platform/virtualDocs";
+import type { MenuItem } from "@/ui";
+import { notifications, projectViewContextLead, registerMenuGroup } from "@/workbench/contributions";
 import { promptValue } from "./dialogs";
 import { startRun, useRun } from "./store";
 
@@ -73,14 +75,27 @@ export function expandMacros(text: string, ctx: MacroContext, prompt = ""): stri
   return text.replace(MACRO_RE, (all, name: string) => (name === "Prompt" ? prompt : (macroValue(name, ctx) ?? all)));
 }
 
+/**
+ * The file macros resolve against, as IDEA's data context: the Project view's file while the
+ * tree is the user's context (it hands the context back on editor focus or a tab switch), else
+ * the editor's file.
+ */
+function contextFile(editorPath: string | null): string | null {
+  const lead = projectViewContextLead();
+  if (lead && !lead.dir && !isVirtualUri(lead.path)) return lead.path;
+  return editorPath;
+}
+
 function currentContext(): MacroContext | null {
   const project = useProject.getState().project;
   if (!project) return null;
   const ed = activeEditor();
+  const filePath = contextFile(ed?.ctx.path ?? null);
   let line: number | null = null;
   let column: number | null = null;
   let selectedText = "";
-  if (ed) {
+  // The caret macros describe the editor, so only when it shows the file the macros use.
+  if (ed && ed.ctx.path === filePath) {
     const state = ed.view.state;
     const sel = state.selection.main;
     const l = state.doc.lineAt(sel.head);
@@ -91,7 +106,7 @@ function currentContext(): MacroContext | null {
   return {
     projectRoot: project.root,
     projectName: project.name,
-    filePath: ed?.ctx.path ?? null,
+    filePath,
     line,
     column,
     selectedText,
@@ -172,8 +187,31 @@ function toolActions(tools: readonly ExternalToolValid[]): Action[] {
     }));
 }
 
-/** Keeps one action per enabled tool registered. */
+/**
+ * The editor and Project view context menus' External Tools: one submenu per tool group (the
+ * default group is "External Tools"), each running its tool against the menu's file.
+ */
+export function externalToolMenuItems(tools: readonly ExternalToolValid[]): MenuItem[] {
+  const groups = new Map<string, MenuItem[]>();
+  for (const t of tools) {
+    if (!t.enabled) continue;
+    const group = t.group || "External Tools";
+    const items = groups.get(group) ?? [];
+    items.push({ kind: "action", action: `externalTools.${t.id}` });
+    groups.set(group, items);
+  }
+  // A custom group name is the user's own text; the default one is translated.
+  return [...groups].map(([label, submenu]) => ({ label, submenu, verbatim: label !== "External Tools" }));
+}
+
+/** Keeps one action per enabled tool registered, and lists them in the context menus. */
 export function registerExternalTools(): () => void {
+  const disposeMenu = registerMenuGroup({
+    id: "externalTools",
+    menus: ["editor", "projectView"],
+    order: 85,
+    items: () => externalToolMenuItems(workflowSettings().externalTools),
+  });
   let dispose = registerActions(toolActions(workflowSettings().externalTools));
   const unsub = onWorkflowSettingsChange(
     (s) => s.externalTools,
@@ -185,5 +223,6 @@ export function registerExternalTools(): () => void {
   return () => {
     unsub();
     dispose();
+    disposeMenu();
   };
 }

@@ -21,37 +21,63 @@ fn groovy_string(s: &str) -> String {
     out
 }
 
+const HEADER: &str = r#"// Written by OpenIDEA: VM options of the run configuration.
+import org.gradle.util.GradleVersion
+// `configureEach` (lazy) is Gradle 4.9+; older ones configure each task as it is added.
+def each = { tasks, Closure action -> GradleVersion.current() >= GradleVersion.version('4.9') ? tasks.configureEach(action) : tasks.all(action) }
+// Isolated Projects forbids reading other projects (`allprojects`, `projectsEvaluated`): there
+// (Gradle 8.8+) each project is configured on its own instead. Its `BuildFeatures` (8.5+) is
+// only injected, so a class compiled here reads it.
+def isolated = false
+// When that fails, the build is treated as one without Isolated Projects.
+if (GradleVersion.current() >= GradleVersion.version('8.8')) try {
+    def features = new GroovyClassLoader(Gradle.classLoader).parseClass('''
+        abstract class OpenideaIsolatedProjects implements org.gradle.api.Plugin<org.gradle.api.invocation.Gradle> {
+            @javax.inject.Inject abstract org.gradle.api.configuration.BuildFeatures getFeatures()
+            boolean active
+            void apply(org.gradle.api.invocation.Gradle gradle) { active = features.isolatedProjects.active.getOrElse(false) }
+        }''')
+    gradle.pluginManager.apply(features)
+    isolated = gradle.plugins.getPlugin(features).active
+} catch (Throwable ignored) {}
+def eachProject = { Closure action -> isolated ? gradle.lifecycle.beforeProject(action) : allprojects(action) }
+"#;
+
 /// The init script adding `jvm_args` (one argument each) to the forked JVMs.
 pub fn init_script(jvm_args: &[String]) -> String {
     let list = jvm_args.iter().map(|a| groovy_string(a)).collect::<Vec<_>>().join(", ");
     format!(
-        "// Written by OpenIDEA: VM options of the run configuration.\n\
-         allprojects {{\n    \
-             tasks.withType(JavaExec).configureEach {{ jvmArgs([{list}]) }}\n    \
-             tasks.withType(Test).configureEach {{ jvmArgs([{list}]) }}\n\
+        "{HEADER}eachProject {{ p ->\n    \
+             each(p.tasks.withType(JavaExec)) {{ t -> t.jvmArgs([{list}]) }}\n    \
+             each(p.tasks.withType(Test)) {{ t -> t.jvmArgs([{list}]) }}\n\
          }}\n"
     )
 }
 
-/// Where the scripts are written.
-pub fn default_dir() -> PathBuf {
-    std::env::temp_dir().join("openidea-gradle")
+/// Where the scripts are written: a folder of this user, as Gradle runs what it finds there.
+pub fn default_dir() -> std::io::Result<PathBuf> {
+    ide_core::private_temp::dir("gradle")
 }
 
 /// Writes the script for `jvm_args` under `dir` (named by its content, so launches share
 /// it and nothing needs deleting) and returns its path.
 pub fn write_init_script(dir: &Path, jvm_args: &[String]) -> std::io::Result<PathBuf> {
+    write_script(dir, "jvm-args", &init_script(jvm_args))
+}
+
+/// Writes the init script `text` under `dir` as `<prefix>-<hash>.init.gradle` (written
+/// once per content, so launches share it) and returns its path.
+pub fn write_script(dir: &Path, prefix: &str, text: &str) -> std::io::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
-    let text = init_script(jvm_args);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
-    let file = dir.join(format!("jvm-args-{:016x}.init.gradle", h.finish()));
+    let file = dir.join(format!("{prefix}-{:016x}.init.gradle", h.finish()));
     if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
         return Ok(file);
     }
     std::fs::create_dir_all(dir)?;
     let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, &text)?;
+    std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &file).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
@@ -70,8 +96,10 @@ mod tests {
     fn adds_each_argument_to_java_exec_and_test_tasks() {
         let script = init_script(&args(&["-Ddemo.flag=on", "--add-opens", "java.base/java.lang=ALL-UNNAMED"]));
         let list = "['-Ddemo.flag=on', '--add-opens', 'java.base/java.lang=ALL-UNNAMED']";
-        assert!(script.contains(&format!("tasks.withType(JavaExec).configureEach {{ jvmArgs({list}) }}")), "{script}");
-        assert!(script.contains(&format!("tasks.withType(Test).configureEach {{ jvmArgs({list}) }}")), "{script}");
+        assert!(script.contains(&format!("each(p.tasks.withType(JavaExec)) {{ t -> t.jvmArgs({list}) }}")), "{script}");
+        assert!(script.contains(&format!("each(p.tasks.withType(Test)) {{ t -> t.jvmArgs({list}) }}")), "{script}");
+        // Gradle before 4.9 has no `configureEach` (#3864).
+        assert!(script.contains("? tasks.configureEach(action) : tasks.all(action)"), "{script}");
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! Project-incarnation notebook ownership and whole-batch execution admission.
 use crate::ops::Channel;
+use base64::Engine;
 use ide_core::error::ErrorKind;
-use ide_core::{CancellationToken, IdeError, IdeEvent, IdeResult, SharedSink};
-use ide_notebook::kernel::{KernelManager, KernelOutput};
+use ide_core::{CancellationToken, IdeError, IdeEvent, IdeResult, IpcPath, SharedSink};
+use ide_notebook::kernel::{KernelManager, KernelOutput, KernelTarget};
 use ide_notebook::{NotebookDocument, NotebookEdit, NotebookSnapshot};
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 #[serde(rename_all = "camelCase")]
 pub struct NotebookOutputEvent {
     pub id: String,
-    pub path: String,
+    pub path: IpcPath,
     pub cell: String,
     pub msg_id: String,
     pub kind: String,
@@ -26,6 +27,32 @@ pub struct NotebookOutputEvent {
     pub version: u32,
     pub dirty: bool,
     pub changed_cells: Vec<String>,
+}
+
+/// One row of the Jupyter Variables tool window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct NotebookVariable {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub value: String,
+}
+
+const VARIABLES: &str = include_str!("notebook_variables.py");
+
+/// The rows from the `user_expressions` of the variables request.
+fn parse_variables(reply: &serde_json::Value) -> IdeResult<Vec<NotebookVariable>> {
+    let rows = &reply["rows"];
+    if rows["status"] != "ok" {
+        let reason = rows["evalue"].as_str().unwrap_or("no result");
+        return Err(IdeError::new(ErrorKind::Protocol, format!("could not read the kernel's variables: {reason}")));
+    }
+    // The value is a base64 str, so its text/plain is that text in quotes.
+    let text = rows["data"]["text/plain"].as_str().unwrap_or_default().trim_matches(['\'', '"']);
+    let bad =
+        |error: String| IdeError::new(ErrorKind::Protocol, format!("could not read the kernel's variables: {error}"));
+    let json = base64::engine::general_purpose::STANDARD.decode(text).map_err(|e| bad(e.to_string()))?;
+    serde_json::from_slice(&json).map_err(|e| bad(e.to_string()))
 }
 
 #[derive(Default)]
@@ -43,6 +70,8 @@ struct ManagedDocument {
 }
 
 struct DocumentState {
+    // Split tabs and path aliases in one window share a single frontend session.
+    windows: HashSet<String>,
     document: NotebookDocument,
     generation: u64,
     transitioning: bool,
@@ -84,6 +113,14 @@ pub struct NotebookService {
     registry: Arc<Mutex<Registry>>,
     kernels: Arc<KernelManager>,
     sink: SharedSink,
+    observer: parking_lot::RwLock<Option<Arc<dyn NotebookObserver>>>,
+}
+
+/// Learns each open notebook's contents after every change of them, and when it closes (the
+/// language servers' copy of its code cells).
+pub trait NotebookObserver: Send + Sync {
+    fn changed(&self, path: &Path, snapshot: &NotebookSnapshot);
+    fn closed(&self, path: &Path);
 }
 
 impl NotebookService {
@@ -121,10 +158,30 @@ impl NotebookService {
                 }
             }),
         );
-        Arc::new(Self { registry, kernels: Arc::new(kernels), sink })
+        Arc::new(Self { registry, kernels: Arc::new(kernels), sink, observer: Default::default() })
+    }
+
+    pub fn set_observer(&self, observer: Arc<dyn NotebookObserver>) {
+        *self.observer.write() = Some(observer);
+    }
+
+    /// Called with the document's state locked, so observers see its changes in order.
+    fn changed(&self, path: &Path, snapshot: &NotebookSnapshot) {
+        if let Some(observer) = self.observer.read().clone() {
+            observer.changed(path, snapshot);
+        }
+    }
+
+    /// The file of an open notebook.
+    pub fn path_of(&self, id: &str) -> IdeResult<PathBuf> {
+        Ok(self.resolve(id)?.path.clone())
     }
 
     pub fn open(&self, path: &Path) -> IdeResult<NotebookSnapshot> {
+        self.open_for(path, "")
+    }
+
+    pub(crate) fn open_for(&self, path: &Path, window: &str) -> IdeResult<NotebookSnapshot> {
         let path = dunce::canonicalize(path)?;
         // Serialize first load with path insertion: split views share one incarnation.
         let mut registry = self.registry.lock();
@@ -132,10 +189,14 @@ impl NotebookService {
             return Err(IdeError::cancelled());
         }
         if let Some(id) = registry.paths.get(&path) {
-            return snapshot(&registry.documents[id]);
+            let mut state = registry.documents[id].state.lock();
+            mutable(&state)?;
+            state.windows.insert(window.to_owned());
+            return Ok(state.document.snapshot());
         }
         let document = NotebookDocument::load(&path)?;
         let initial = document.snapshot();
+        self.changed(&path, &initial);
         let id = initial.id.clone();
         registry.paths.insert(path.clone(), id.clone());
         registry.documents.insert(
@@ -144,6 +205,7 @@ impl NotebookService {
                 id,
                 path,
                 state: Mutex::new(DocumentState {
+                    windows: HashSet::from([window.to_owned()]),
                     document,
                     generation: 0,
                     transitioning: false,
@@ -173,7 +235,9 @@ impl NotebookService {
         let document = self.resolve(id)?;
         let mut state = document.state.lock();
         mutable(&state)?;
-        state.document.edit(version, edit)
+        let snapshot = state.document.edit(version, edit)?;
+        self.changed(&document.path, &snapshot);
+        Ok(snapshot)
     }
 
     pub fn save(&self, id: &str) -> IdeResult<NotebookSnapshot> {
@@ -190,7 +254,9 @@ impl NotebookService {
         if state.active.is_some() {
             return Err(IdeError::unavailable("stop notebook execution before undo or redo"));
         }
-        if redo { state.document.redo() } else { state.document.undo() }
+        let snapshot = if redo { state.document.redo() } else { state.document.undo() }?;
+        self.changed(&document.path, &snapshot);
+        Ok(snapshot)
     }
 
     pub async fn interrupt(&self, id: &str) -> IdeResult<()> {
@@ -223,10 +289,29 @@ impl NotebookService {
         Ok(())
     }
 
+    /// Takes a notebook another program changed on disk, as an editor reloads a file without
+    /// unsaved changes: only while nothing here is unsaved, running or in a lifecycle
+    /// transition, and without touching its kernel. `None` when there was nothing to take.
+    pub fn reload_external(&self, id: &str) -> IdeResult<Option<NotebookSnapshot>> {
+        let document = self.resolve(id)?;
+        let mut state = document.state.lock();
+        if state.closed
+            || state.transitioning
+            || state.active.is_some()
+            || state.document.is_dirty()
+            || !state.document.changed_on_disk()
+        {
+            return Ok(None);
+        }
+        let snapshot = state.document.reload()?;
+        self.changed(&document.path, &snapshot);
+        Ok(Some(snapshot))
+    }
+
     pub async fn reload(&self, id: &str, restart: bool) -> IdeResult<NotebookSnapshot> {
         let document = self.resolve(id)?;
         let _control = document.control.lock().await;
-        let batch = invalidate(&document)?;
+        let batch = invalidate(&mut document.state.lock())?;
         let result = async {
             let _ = self.kernels.interrupt(&document.path).await;
             self.drain(&document, batch).await?;
@@ -238,7 +323,10 @@ impl NotebookService {
                 snapshot(&document)
             } else {
                 self.kernels.shutdown_kernel(&document.path).await?;
-                document.state.lock().document.reload()
+                let mut state = document.state.lock();
+                let snapshot = state.document.reload()?;
+                self.changed(&document.path, &snapshot);
+                Ok(snapshot)
             }
         }
         .await;
@@ -260,16 +348,41 @@ impl NotebookService {
 
     /// Frontend disposal may arrive after project replacement has already retired this id.
     pub async fn close(&self, id: &str) -> IdeResult<()> {
+        self.close_for(id, "").await
+    }
+
+    pub(crate) async fn close_window(&self, window: &str, views: &crate::ProjectViews) {
+        let ids: Vec<_> = self.registry.lock().documents.keys().cloned().collect();
+        for id in ids {
+            if let Err(error) = self.release(&id, window, Some(views)).await {
+                tracing::warn!("notebook window cleanup: {error}");
+            }
+        }
+    }
+
+    pub(crate) async fn close_for(&self, id: &str, window: &str) -> IdeResult<()> {
+        self.release(id, window, None).await
+    }
+
+    async fn release(&self, id: &str, window: &str, detached: Option<&crate::ProjectViews>) -> IdeResult<()> {
         let document = match self.resolve(id) {
             Ok(document) => document,
             Err(error) if error.kind == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
         let _control = document.control.lock().await;
-        if document.state.lock().closed {
-            return Ok(());
-        }
-        let batch = invalidate(&document)?;
+        let batch = {
+            let mut state = document.state.lock();
+            if state.closed || !state.windows.contains(window) || detached.is_some_and(|views| views.contains(window)) {
+                return Ok(());
+            }
+            if state.windows.len() > 1 {
+                state.windows.remove(window);
+                return Ok(());
+            }
+            // Keep the last owner on failure so it can retry. Exclude new opens atomically.
+            invalidate(&mut state)?
+        };
         let result = async {
             let _ = self.kernels.interrupt(&document.path).await;
             self.drain(&document, batch).await?;
@@ -284,7 +397,60 @@ impl NotebookService {
         let mut registry = self.registry.lock();
         registry.documents.remove(id);
         registry.paths.remove(&document.path);
+        drop(registry);
+        if let Some(observer) = self.observer.read().clone() {
+            observer.closed(&document.path);
+        }
         Ok(())
+    }
+
+    /// The variables of the notebook's running kernel; `None` when no kernel runs.
+    pub async fn variables(&self, id: &str) -> IdeResult<Option<Vec<NotebookVariable>>> {
+        let document = self.resolve(id)?;
+        if document.state.lock().active.is_some() {
+            return Err(IdeError::unavailable("notebook is running"));
+        }
+        let expressions = HashMap::from([("rows".to_owned(), r#"globals().pop("_openidea_variables")()"#.to_owned())]);
+        match self.kernels.inspect(&document.path, VARIABLES, expressions).await? {
+            Some(reply) => parse_variables(&reply).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens the debugger of the notebook's kernel, starting `target` first (or replacing a
+    /// kernel of another target). Also returns the notebook's code cells as (URI, source), read
+    /// when called, and the prefix of its cell URIs: what Debug Cell needs (see
+    /// `ide_notebook::kernel::debug`).
+    pub(crate) async fn debugger(
+        &self,
+        id: &str,
+        target: KernelTarget,
+        cancel: CancellationToken,
+    ) -> IdeResult<(ide_notebook::kernel::KernelDebugger, impl Fn() -> Vec<(String, String)> + Send + 'static, String)>
+    {
+        let document = self.resolve(id)?;
+        if document.state.lock().active.is_some() {
+            return Err(IdeError::unavailable("notebook is running"));
+        }
+        // The drop-down's kernel, which may not be the one running yet.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(IdeError::cancelled()),
+            result = self.kernels.start(&document.path, target) => result?,
+        }
+        let debugger = self.kernels.debugger(&document.path)?;
+        let prefix = ide_lsp::cell_uri(&document.path, "");
+        // Read again on each use: cells are added and edited while the session runs.
+        let cells = move || {
+            let Ok(snapshot) = snapshot(&document) else { return Vec::new() };
+            snapshot
+                .cells
+                .into_iter()
+                .filter(|cell| cell.cell_type == "code")
+                .map(|cell| (ide_lsp::cell_uri(&document.path, &cell.id), cell.source))
+                .collect()
+        };
+        Ok((debugger, cells, prefix))
     }
 
     pub(crate) fn admit(
@@ -299,7 +465,7 @@ impl NotebookService {
     pub(crate) async fn execute(
         self: &Arc<Self>,
         admission: ExecutionAdmission,
-        python: PathBuf,
+        target: KernelTarget,
         on_output: Channel<NotebookOutputEvent>,
     ) -> IdeResult<NotebookSnapshot> {
         let document = admission.guard.document.clone();
@@ -308,7 +474,7 @@ impl NotebookService {
         tokio::spawn(async move {
             let ExecutionAdmission { guard, generation, plan } = admission;
             let result =
-                service.run_batch(document.clone(), generation, plan, python, guard.batch.clone(), on_output).await;
+                service.run_batch(document.clone(), generation, plan, target, guard.batch.clone(), on_output).await;
             drop(guard);
             match result {
                 Ok(()) => snapshot(&document),
@@ -324,7 +490,7 @@ impl NotebookService {
         document: Arc<ManagedDocument>,
         generation: u64,
         plan: Vec<(String, String)>,
-        python: PathBuf,
+        target: KernelTarget,
         batch: Arc<Batch>,
         on_output: Channel<NotebookOutputEvent>,
     ) -> IdeResult<()> {
@@ -352,7 +518,7 @@ impl NotebookService {
                 .kernels
                 .execute(
                     &document.path,
-                    &python,
+                    target.clone(),
                     &source,
                     batch.cancel.clone(),
                     Arc::new(move |output: KernelOutput| {
@@ -459,9 +625,8 @@ fn snapshot(document: &ManagedDocument) -> IdeResult<NotebookSnapshot> {
     Ok(state.document.snapshot())
 }
 
-fn invalidate(document: &ManagedDocument) -> IdeResult<Option<Arc<Batch>>> {
-    let mut state = document.state.lock();
-    mutable(&state)?;
+fn invalidate(state: &mut DocumentState) -> IdeResult<Option<Arc<Batch>>> {
+    mutable(state)?;
     state.transitioning = true;
     state.generation += 1;
     if let Some(batch) = &state.active {
@@ -536,7 +701,7 @@ fn commit_output(
     };
     Ok(Some(NotebookOutputEvent {
         id: document.id.clone(),
-        path: document.path.to_string_lossy().into_owned(),
+        path: document.path.clone().into(),
         cell: cell.to_owned(),
         msg_id: output.msg_id,
         kind: output.kind,
@@ -551,6 +716,21 @@ fn commit_output(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn variables_are_decoded_from_the_user_expression() {
+        let rows = r#"[{"name": "x", "type": "int", "value": "1"}]"#;
+        let text = format!("'{}'", base64::engine::general_purpose::STANDARD.encode(rows));
+        let reply = json!({"rows": {"status": "ok", "data": {"text/plain": text}, "metadata": {}}});
+        assert_eq!(
+            parse_variables(&reply).unwrap(),
+            vec![NotebookVariable { name: "x".into(), type_name: "int".into(), value: "1".into() }]
+        );
+        let failed =
+            json!({"rows": {"status": "error", "ename": "NameError", "evalue": "name 'get_ipython' is not defined"}});
+        assert!(parse_variables(&failed).unwrap_err().message.contains("get_ipython"));
+        assert!(parse_variables(&json!({})).is_err());
+    }
 
     fn fixture() -> (tempfile::TempDir, Arc<NotebookService>, NotebookSnapshot) {
         let dir = tempfile::tempdir().unwrap();
@@ -573,6 +753,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_observer_follows_every_change_of_an_open_notebook_and_its_close() {
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<String>>);
+        impl NotebookObserver for Seen {
+            fn changed(&self, path: &Path, snapshot: &NotebookSnapshot) {
+                let sources: Vec<&str> = snapshot.cells.iter().map(|c| c.source.as_str()).collect();
+                let name = path.file_name().unwrap().to_string_lossy();
+                self.0.lock().push(format!("{name}: {}", sources.join(" | ")));
+            }
+            fn closed(&self, path: &Path) {
+                self.0.lock().push(format!("closed {}", path.file_name().unwrap().to_string_lossy()));
+            }
+        }
+        let (dir, service, initial) = fixture();
+        let seen = Arc::new(Seen::default());
+        service.set_observer(seen.clone());
+        service.close(&initial.id).await.unwrap();
+        let opened = service.open(&dir.path().join("session.ipynb")).unwrap();
+        assert_eq!(
+            service.path_of(&opened.id).unwrap(),
+            dunce::canonicalize(dir.path().join("session.ipynb")).unwrap()
+        );
+        let edit = NotebookEdit::SetSource { cell: "second".into(), source: "print(x + 1)".into() };
+        let edited = service.edit(&opened.id, opened.version, edit).unwrap();
+        service.undo(&opened.id, false).unwrap();
+        // A second view of the open notebook changes nothing.
+        service.open(&dir.path().join("session.ipynb")).unwrap();
+        assert!(edited.version > opened.version);
+        service.close(&opened.id).await.unwrap();
+        assert_eq!(
+            *seen.0.lock(),
+            [
+                "closed session.ipynb",
+                "session.ipynb: x = 1 | print(x) | notes",
+                "session.ipynb: x = 1 | print(x + 1) | notes",
+                "session.ipynb: x = 1 | print(x) | notes",
+                "closed session.ipynb",
+            ]
+        );
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn canonical_split_opens_share_incarnation_but_reopen_and_projects_do_not() {
         let (dir, service, initial) = fixture();
         let alternate = dir.path().join(".").join("session.ipynb");
@@ -590,6 +813,16 @@ mod tests {
         assert_eq!(service.get(&reopened.id).unwrap().id, reopened.id);
         service.shutdown().await;
         other.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_notebook_path_reaches_the_ui_as_the_project_tree_names_it() {
+        let (dir, service, _) = fixture();
+        let ui_path =
+            format!("{}/session.ipynb", ide_core::ipc_path::to_ipc(&dunce::canonicalize(dir.path()).unwrap()));
+        let snapshot = service.open(Path::new(&ui_path)).unwrap();
+        assert_eq!(serde_json::to_value(&snapshot).unwrap()["path"], ui_path);
+        service.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -705,7 +938,7 @@ mod tests {
         );
         assert_eq!(service.get(&initial.id).unwrap().version, deleted.version);
         let other = initial.cells[1].id.clone();
-        invalidate(&document).unwrap();
+        invalidate(&mut document.state.lock()).unwrap();
         assert!(admission.guard.batch.cancel.is_cancelled());
         assert!(
             commit_output(
@@ -759,6 +992,51 @@ mod tests {
             if error.kind == ErrorKind::NotFound));
         drop(admission);
         service.shutdown().await;
+    }
+
+    #[test]
+    fn a_change_on_disk_reloads_only_a_notebook_without_unsaved_changes() {
+        let (dir, service, initial) = fixture();
+        let path = dir.path().join("session.ipynb");
+        // Nothing changed on disk, or only this notebook's own save: nothing to take.
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+        let external = |source: &str| {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+                    "cells": [
+                        {"id":"first","cell_type":"code","metadata":{},"source":source,"outputs":[
+                            {"output_type":"stream","name":"stdout","text":"ran elsewhere\n"}
+                        ],"execution_count":1},
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        external("x = 2");
+        let reloaded = service.reload_external(&initial.id).unwrap().expect("taken from disk");
+        assert_eq!(reloaded.id, initial.id);
+        assert!(reloaded.version > initial.version);
+        assert_eq!(reloaded.cells.len(), 1);
+        assert_eq!(reloaded.cells[0].source, "x = 2");
+        assert_eq!(reloaded.cells[0].execution_count, Some(1));
+        assert!(!reloaded.dirty);
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+
+        // Unsaved changes here win: the change on disk is left for Save to report.
+        let edited = service
+            .edit(
+                &reloaded.id,
+                reloaded.version,
+                NotebookEdit::SetSource { cell: "first".into(), source: "mine".into() },
+            )
+            .unwrap();
+        external("x = 3");
+        assert!(service.reload_external(&initial.id).unwrap().is_none());
+        assert_eq!(service.get(&initial.id).unwrap().cells[0].source, "mine");
+        assert_eq!(service.get(&initial.id).unwrap().version, edited.version);
     }
 
     #[test]

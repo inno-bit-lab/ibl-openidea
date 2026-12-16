@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { useMemo } from "react";
+import { addContributedSnippets, SettingsPageFocusContext, type SettingsPageFocus } from "@/workbench/contributions";
+import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { LiveTemplatesPage, groupTemplates } from "../settings/LiveTemplatesPage";
 import { PostfixPage } from "../settings/PostfixPage";
 import { FileTemplatesPage } from "../settings/FileTemplatesPage";
@@ -7,16 +10,118 @@ import { NewFileDialogHost, openNewFileDialog } from "../files/NewFileDialog";
 import { ChooserHost } from "../popup/Chooser";
 import { showChooser } from "../popup/store";
 import { BUILTIN_TEMPLATES } from "../live/builtins";
-import { useLiveTemplates } from "../live/store";
+import { removeTemplate, saveTemplate, useLiveTemplates } from "../live/store";
 import { usePostfixSettings } from "../postfix/store";
 import { reloadFileTemplates, resetInclude, saveInclude, setTemplateScheme, useFileTemplates } from "../files/store";
 import { useProject } from "@/platform/project";
 import type { ProjectInfo } from "@/platform/ipc";
 
+function FocusedPage({ focus, consume }: SettingsPageFocus) {
+  const value = useMemo<SettingsPageFocus>(() => ({ focus, consume }), [focus, consume]);
+  return (
+    <SettingsPageFocusContext.Provider value={value}>
+      <LiveTemplatesPage />
+    </SettingsPageFocusContext.Provider>
+  );
+}
+
 describe("settings pages", () => {
   it("groups and filters live templates", () => {
     const groups = groupTemplates(BUILTIN_TEMPLATES, "psvm");
-    expect(groups.map(([g]) => g)).toEqual(["Java"]);
+    expect(groups.map(([group, templates]) => [group, templates.map((t) => t.abbrev)])).toEqual([
+      ["Java", ["psvm"]],
+      ["Kotlin", ["psvma", "psvmo"]],
+    ]);
+  });
+
+  it("opens a live template for editing with the keyboard", async () => {
+    const user = userEvent.setup();
+    render(<LiveTemplatesPage />);
+    const java = screen.getByRole("group", { name: "Java" });
+    const toggle = within(java).getByRole("button", { name: "Collapse Java" });
+    toggle.focus();
+    await user.tab();
+    expect(within(java).getByRole("checkbox", { name: "Enable psvm" })).toHaveFocus();
+    await user.tab();
+    const template = within(java).getByRole("button", { name: /psvm/ });
+    expect(template).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(template).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Abbreviation")).toHaveValue("psvm");
+  });
+
+  it("folds and expands a language group", () => {
+    render(<LiveTemplatesPage />);
+    const java = screen.getByRole("group", { name: "Java" });
+    const toggle = within(java).getByRole("button", { name: "Collapse Java" });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    // IDEA-style hierarchy: the group node shows a chevron + folder; template rows carry no icon.
+    expect(toggle.querySelector('[class*="groupChevron"]')).toBeInTheDocument();
+    expect(toggle.querySelector('[class*="groupIcon"]')).toBeInTheDocument();
+    const psvm = within(java).getByRole("button", { name: /psvm/ });
+    expect(psvm.querySelectorAll("svg")).toHaveLength(0);
+    expect(within(java).getByText("psvm")).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(java).queryByText("psvm")).toBeNull();
+
+    // Filtering reveals matches even when their group is folded, and disables toggling so a
+    // stray click cannot change fold state that only surfaces after the filter is cleared.
+    fireEvent.change(screen.getByLabelText("Filter templates"), { target: { value: "psvm" } });
+    const filteredJava = screen.getByRole("group", { name: "Java" });
+    const filteredToggle = within(filteredJava).getByRole("button", { name: "Collapse Java" });
+    expect(within(filteredJava).getByText("psvm")).toBeInTheDocument();
+    expect(filteredToggle).toBeDisabled();
+    fireEvent.click(filteredToggle);
+    fireEvent.change(screen.getByLabelText("Filter templates"), { target: { value: "" } });
+    expect(screen.getByRole("group", { name: "Java" }).querySelector('[aria-expanded="false"]')).toBeInTheDocument();
+    expect(within(screen.getByRole("group", { name: "Java" })).queryByText("psvm")).toBeNull();
+  });
+
+  it("reveals the group of a template opened by id", async () => {
+    saveTemplate({
+      id: "user.folded",
+      group: "Folded group",
+      abbrev: "folded",
+      description: "",
+      body: "$END$",
+      contexts: ["any"],
+    });
+    const consume = vi.fn();
+    const page = (focus: string | null) => <FocusedPage focus={focus} consume={consume} />;
+    const view = render(page(null));
+    try {
+      const group = screen.getByRole("group", { name: "Folded group" });
+      fireEvent.click(within(group).getByRole("button", { name: /^Collapse / }));
+      expect(within(group).queryByText("folded")).toBeNull();
+
+      view.rerender(page("user.folded"));
+      await waitFor(() => {
+        expect(consume).toHaveBeenCalledOnce();
+        expect(within(screen.getByRole("group", { name: "Folded group" })).getByText("folded")).toBeInTheDocument();
+      });
+      expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("folded");
+    } finally {
+      view.unmount();
+      removeTemplate("user.folded");
+    }
+  });
+
+  it("reveals a template moved into a folded group", () => {
+    const id = "user.moved";
+    saveTemplate({ id, group: "User", abbrev: "move-template", description: "", body: "$END$", contexts: ["any"] });
+    const view = render(<LiveTemplatesPage />);
+    try {
+      const java = screen.getByRole("group", { name: "Java" });
+      fireEvent.click(within(java).getByRole("button", { name: "Collapse Java" }));
+      fireEvent.click(screen.getByText("move-template"));
+      fireEvent.change(screen.getByLabelText("Group"), { target: { value: "Java" } });
+      expect(within(java).getByText("move-template")).toBeVisible();
+    } finally {
+      view.unmount();
+      removeTemplate(id);
+    }
   });
 
   it("edits a live template", () => {
@@ -28,6 +133,133 @@ describe("settings pages", () => {
     expect(screen.getByText("Restore Default")).toBeInTheDocument();
     fireEvent.click(screen.getByText("Restore Default"));
     expect(useLiveTemplates.getState().templates.find((t) => t.id === "java.psvm")?.description).toBe("main() method");
+  });
+
+  it("duplicates a custom live template and selects the editable copy", () => {
+    const source = {
+      id: "user.duplicate-source",
+      group: "Custom group",
+      abbrev: "duplicate-me",
+      description: "Source template",
+      body: "const $NAME$ = $VALUE$;$END$",
+      contexts: ["typescript", "sql-statement"],
+      variables: [
+        { name: "NAME", defaultValue: '"name"' },
+        { name: "VALUE", defaultValue: '"value"' },
+      ],
+      enabled: false,
+      scope: "any" as const,
+    };
+    saveTemplate(source);
+    const previousIds = new Set(useLiveTemplates.getState().templates.map((t) => t.id));
+    let copyId: string | undefined;
+    const view = render(<LiveTemplatesPage />);
+    try {
+      fireEvent.click(screen.getByText(source.abbrev));
+      const duplicate = screen.getByRole("button", { name: "Duplicate Template" });
+      expect(duplicate).toBeEnabled();
+      fireEvent.click(duplicate);
+
+      const copy = useLiveTemplates.getState().templates.find((t) => !previousIds.has(t.id));
+      if (!copy) throw new Error("Duplicate was not created");
+      copyId = copy.id;
+      expect(copy).toEqual({ ...source, id: copy.id, abbrev: "ABBREVIATION" });
+      expect(useLiveTemplates.getState().custom.templates[copy.id]).toEqual(copy);
+      expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("ABBREVIATION");
+      expect(screen.getByLabelText("Abbreviation")).toHaveValue("ABBREVIATION");
+      expect(screen.getByLabelText("Description")).toHaveValue(source.description);
+      expect(screen.getByLabelText("Description")).toBeEnabled();
+      expect(screen.getByLabelText("Group")).toHaveValue(source.group);
+      expect(screen.getByLabelText("Template text")).toHaveValue(source.body);
+      expect(screen.getByLabelText("Contexts")).toHaveValue(source.contexts.join(", "));
+      expect(screen.getByLabelText("NAME default value")).toHaveValue('"name"');
+      expect(screen.getByLabelText("VALUE default value")).toHaveValue('"value"');
+    } finally {
+      view.unmount();
+      removeTemplate(source.id);
+      if (copyId) removeTemplate(copyId);
+    }
+  });
+
+  it("unfolds the destination group when adding or duplicating a template", () => {
+    saveTemplate({
+      id: "user.fold-source",
+      group: "Fold group",
+      abbrev: "foldme",
+      description: "",
+      body: "$END$",
+      contexts: ["any"],
+    });
+    const previousIds = new Set(useLiveTemplates.getState().templates.map((t) => t.id));
+    const created: string[] = [];
+    const view = render(<LiveTemplatesPage />);
+    try {
+      fireEvent.click(screen.getByText("foldme"));
+      const group = screen.getByRole("group", { name: "Fold group" });
+      fireEvent.click(within(group).getByRole("button", { name: /^Collapse / }));
+      expect(within(group).getByRole("button", { name: /^Expand / })).toHaveAttribute("aria-expanded", "false");
+
+      // Duplicate into a folded group: it unfolds and the copy is rendered/selected.
+      fireEvent.click(screen.getByRole("button", { name: "Duplicate Template" }));
+      let unfolded = screen.getByRole("group", { name: "Fold group" });
+      expect(within(unfolded).getByRole("button", { name: /^Collapse / })).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("ABBREVIATION");
+
+      // Fold again, then add: the new row is likewise revealed in the same group.
+      unfolded = screen.getByRole("group", { name: "Fold group" });
+      fireEvent.click(within(unfolded).getByRole("button", { name: /^Collapse / }));
+      expect(within(unfolded).getByRole("button", { name: /^Expand / })).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(screen.getByRole("button", { name: "Add Template" }));
+      unfolded = screen.getByRole("group", { name: "Fold group" });
+      expect(within(unfolded).getByRole("button", { name: /^Collapse / })).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("abbr");
+
+      created.push(
+        ...useLiveTemplates
+          .getState()
+          .templates.filter((t) => !previousIds.has(t.id))
+          .map((t) => t.id),
+      );
+    } finally {
+      view.unmount();
+      removeTemplate("user.fold-source");
+      for (const id of created) removeTemplate(id);
+    }
+  });
+
+  it("selects the template it was opened on (Save as Live Template)", async () => {
+    saveTemplate({
+      id: "user.saved",
+      group: "User",
+      abbrev: "abbr",
+      description: "",
+      body: "go($$x);",
+      contexts: ["typescript"],
+    });
+    const consume = vi.fn();
+    const page = (focus: string | null) => <FocusedPage focus={focus} consume={consume} />;
+    const view = render(page(null));
+    try {
+      fireEvent.change(screen.getByLabelText("Filter templates"), { target: { value: "psvm" } });
+      expect(screen.getByText("Select a template to edit it")).toBeInTheDocument();
+      view.rerender(page("user.saved"));
+      await waitFor(() => expect(consume).toHaveBeenCalledOnce());
+      expect(screen.getByLabelText("Filter templates")).toHaveValue("");
+      expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("abbr");
+      expect(screen.getByLabelText("Template text")).toHaveValue("go($$x);");
+    } finally {
+      view.unmount();
+      removeTemplate("user.saved");
+    }
+  });
+
+  it("shows nothing selected when opened on a template that is gone", async () => {
+    const consume = vi.fn();
+    const view = render(<FocusedPage focus="user.missing" consume={consume} />);
+    await waitFor(() => expect(consume).toHaveBeenCalledOnce());
+    expect(screen.queryByRole("button", { pressed: true })).toBeNull();
+    expect(screen.getByText("Select a template to edit it")).toBeInTheDocument();
+    view.unmount();
   });
 
   it("toggles postfix templates", () => {
@@ -77,6 +309,15 @@ describe("settings pages", () => {
 });
 
 describe("dialogs", () => {
+  it("offers Exception inside New Java Class", () => {
+    render(<NewFileDialogHost />);
+    act(() => openNewFileDialog({ directory: "/p/src/main/java/com/acme" }));
+    expect(screen.queryByText("Exception")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Java Class"));
+    expect(screen.getByText("Exception")).toBeInTheDocument();
+    expect(screen.getByText("Class")).toBeInTheDocument();
+  });
+
   it("shows the template chooser then the name step", () => {
     render(<NewFileDialogHost />);
     act(() => openNewFileDialog({ directory: "/p/src/main/kotlin/com/acme" }));
@@ -171,4 +412,57 @@ describe("dialogs", () => {
     fireEvent.keyDown(screen.getByRole("dialog").querySelector("[tabindex='0']")!, { key: "t" });
     expect(picked).toBe("t");
   });
+});
+
+it("shows plugin snippets as read-only live templates and duplicates them as editable user templates", () => {
+  const off = addContributedSnippets([
+    {
+      id: "plugin-snippet:test:file:0",
+      pluginName: "SQL plugin",
+      language: "sql",
+      prefixes: ["selectrows"],
+      body: "SELECT ${1:column}$0",
+      description: "Select rows",
+    },
+  ]);
+  const previousIds = new Set(useLiveTemplates.getState().templates.map((t) => t.id));
+  let copyId: string | undefined;
+  const view = render(<LiveTemplatesPage />);
+  try {
+    fireEvent.click(screen.getByText("selectrows"));
+    expect(screen.getByLabelText("Description")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove Template" })).toBeDisabled();
+    expect(screen.getByLabelText("Enable selectrows")).toBeDisabled();
+
+    const duplicate = screen.getByRole("button", { name: "Duplicate Template" });
+    expect(duplicate).toBeEnabled();
+    fireEvent.click(duplicate);
+    const copy = useLiveTemplates.getState().templates.find((t) => !previousIds.has(t.id));
+    if (!copy) throw new Error("Duplicate was not created");
+    copyId = copy.id;
+    expect(copy).toMatchObject({
+      id: expect.stringMatching(/^user\./),
+      group: "SQL plugin",
+      abbrev: "ABBREVIATION",
+      description: "Select rows",
+      body: "SELECT $P1$$END$",
+      contexts: ["sql"],
+      scope: "any",
+      variables: [{ name: "P1", defaultValue: '"column"' }],
+    });
+    expect(copy).not.toHaveProperty("pluginOrigin");
+    expect(useLiveTemplates.getState().custom.templates[copy.id]).toEqual(copy);
+    expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("ABBREVIATION");
+    expect(screen.getByLabelText("Description")).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Remove Template" })).toBeEnabled();
+
+    act(() => off());
+    expect(screen.queryByText("selectrows")).toBeNull();
+    expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("ABBREVIATION");
+    expect(screen.getByLabelText("Template text")).toHaveValue("SELECT $P1$$END$");
+  } finally {
+    act(() => off());
+    view.unmount();
+    if (copyId) removeTemplate(copyId);
+  }
 });

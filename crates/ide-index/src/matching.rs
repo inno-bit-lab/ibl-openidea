@@ -4,15 +4,21 @@
 //! (bit-mask pre-filter, nucleo score, exact/prefix boosts) and keeps the best
 //! few; the survivors then get match indices, CamelHump and recency boosts and
 //! are re-sorted.
+//!
+//! The scan streams the compact tables in `data` (`HotFiles`/`HotDirs`/`SymTable`):
+//! only the hot fields per candidate and strings from contiguous arenas, with the
+//! thread-local matcher and one UTF-32 buffer per scan rather than per candidate.
 
-use crate::data::{FileEntry, IndexData, char_mask};
+use crate::data::{DirRow, FileEntry, FileRow, IndexData, SymTable, char_mask};
 use crate::{FileMatch, SymbolFilter, SymbolMatch};
 use ide_core::SymbolKind;
 use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
 
 const TIER_NAME: u32 = 1 << 20;
 const EXACT: u32 = 4000;
@@ -26,6 +32,8 @@ const TYPE_LIKE: u32 = 20;
 
 thread_local! {
     static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT.match_paths()));
+    /// An ASCII candidate with `_` read as `-`, for a folding [`Needle`].
+    static FOLDED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_matcher<R>(f: impl FnOnce(&mut Matcher) -> R) -> R {
@@ -38,25 +46,74 @@ struct Needle {
     original: String,
     utf32: Utf32String,
     mask: u64,
+    /// A file or folder needle with `-` or `_`: either matches both in a candidate
+    /// (`bit_matcher` finds `bit-matcher/`); both sides are matched with `_` read as `-`.
+    fold: bool,
 }
 
 impl Needle {
     fn new(s: &str) -> Self {
         let lower = s.to_lowercase();
-        Self { mask: char_mask(&lower), utf32: Utf32String::from(lower.as_str()), lower, original: s.to_owned() }
+        Self {
+            mask: char_mask(&lower),
+            utf32: Utf32String::from(lower.as_str()),
+            lower,
+            original: s.to_owned(),
+            fold: false,
+        }
+    }
+
+    /// A needle for file and folder names, whose `-` and `_` match each other.
+    fn file(s: &str) -> Self {
+        let mut needle = Self::new(s);
+        needle.fold = needle.lower.contains(['-', '_']);
+        if needle.fold {
+            needle.utf32 = Utf32String::from(needle.lower.replace('_', "-").as_str());
+        }
+        needle
     }
 
     fn is_empty(&self) -> bool {
         self.lower.is_empty()
     }
 
+    /// `hay` as the matcher reads it; for a folding needle, a copy with `_` as `-`.
+    fn hay<'a>(&self, hay: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
+        if !self.fold {
+            return Utf32Str::new(hay, buf);
+        }
+        // The same characters `Utf32Str::new` would give, so match indices stay valid.
+        if matches!(Utf32Str::new(hay, &mut *buf), Utf32Str::Ascii(_)) {
+            buf.clear();
+            buf.extend(hay.bytes().map(char::from));
+        }
+        for c in buf.iter_mut() {
+            if *c == '_' {
+                *c = '-';
+            }
+        }
+        Utf32Str::Unicode(buf)
+    }
+
     fn score(&self, m: &mut Matcher, hay: &str, buf: &mut Vec<char>) -> Option<u32> {
-        m.fuzzy_match(Utf32Str::new(hay, buf), self.utf32.slice(..)).map(u32::from)
+        m.fuzzy_match(self.hay(hay, buf), self.utf32.slice(..)).map(u32::from)
+    }
+
+    /// `hay` is pure ASCII: skip `Utf32Str::new`'s check and UTF-32 conversion.
+    fn score_ascii(&self, m: &mut Matcher, hay: &str) -> Option<u32> {
+        if !self.fold {
+            return m.fuzzy_match(Utf32Str::Ascii(hay.as_bytes()), self.utf32.slice(..)).map(u32::from);
+        }
+        FOLDED.with_borrow_mut(|folded| {
+            folded.clear();
+            folded.extend(hay.bytes().map(|b| if b == b'_' { b'-' } else { b }));
+            m.fuzzy_match(Utf32Str::Ascii(folded), self.utf32.slice(..)).map(u32::from)
+        })
     }
 
     fn indices(&self, m: &mut Matcher, hay: &str, buf: &mut Vec<char>, out: &mut Vec<u32>) -> Option<u32> {
         out.clear();
-        let s = m.fuzzy_indices(Utf32Str::new(hay, buf), self.utf32.slice(..), out).map(u32::from);
+        let s = m.fuzzy_indices(self.hay(hay, buf), self.utf32.slice(..), out).map(u32::from);
         out.sort_unstable();
         out.dedup();
         s
@@ -68,8 +125,8 @@ impl Needle {
         let mut b = 0;
         if n.eq_ignore_ascii_case(q) {
             b += EXACT;
-        } else if let Some(dot) = name.find('.')
-            && name.as_bytes()[..dot].eq_ignore_ascii_case(q)
+        } else if let Some(dot) = n.iter().position(|&b| b == b'.')
+            && n[..dot].eq_ignore_ascii_case(q)
         {
             b += EXACT_STEM;
         } else if n.len() >= q.len() && n[..q.len()].eq_ignore_ascii_case(q) {
@@ -82,22 +139,63 @@ impl Needle {
     }
 }
 
+/// Nucleo positions in `hay` as the UTF-16 units the UI slices by (every IPC offset is UTF-16),
+/// shifted by `base`. Like `Utf32Str::new`, a position is a byte when every grapheme starts
+/// with an ASCII char and a grapheme otherwise; each covers all of its units.
+fn utf16_indices(hay: &str, positions: &[u32], base: u32) -> Vec<u32> {
+    if hay.is_ascii() {
+        return positions.iter().map(|p| p + base).collect();
+    }
+    let mut buf = Vec::new();
+    // (positions, UTF-16 units) of each grapheme, in order: a match on its first char marks it whole.
+    let spans: Vec<(u32, u32)> = if matches!(Utf32Str::new(hay, &mut buf), Utf32Str::Ascii(_)) {
+        hay.graphemes(true).map(|g| (g.len() as u32, g.encode_utf16().count() as u32)).collect()
+    } else {
+        hay.graphemes(true).map(|g| (1, g.encode_utf16().count() as u32)).collect()
+    };
+    let (mut out, mut pos, mut unit) = (Vec::with_capacity(positions.len()), 0, base);
+    let mut next = positions.iter().copied().peekable();
+    for (width, units) in spans {
+        pos += width;
+        if next.peek().is_some_and(|&p| p < pos) {
+            out.extend(unit..unit + units);
+            while next.next_if(|&p| p < pos).is_some() {}
+        }
+        unit += units;
+    }
+    out
+}
+
 /// Word starts in `s` (char indices): start, after a separator, lower→Upper, letter→digit.
 fn hump_bonus(s: &str, indices: &[u32]) -> u32 {
     if indices.is_empty() {
         return 0;
     }
-    let chars: Vec<char> = s.chars().collect();
-    let is_start = |i: usize| {
-        if i == 0 {
-            return true;
+    // One pass over `s`: `indices` is sorted, and whether position `i` is a
+    // word start only needs the char before it, so no `Vec<char>` is collected.
+    let is_start = |prev: Option<char>, c: char| match prev {
+        None => true,
+        Some(p) => {
+            !p.is_alphanumeric()
+                || (p.is_lowercase() && c.is_uppercase())
+                || (!p.is_ascii_digit() && c.is_ascii_digit())
         }
-        let (p, c) = (chars[i - 1], chars[i]);
-        !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()) || (!p.is_ascii_digit() && c.is_ascii_digit())
     };
-    let humps = indices.iter().filter(|&&i| (i as usize) < chars.len() && is_start(i as usize)).count() as u32;
-    let first = if is_start(indices[0] as usize) { FIRST_AT_START } else { 0 };
-    humps * HUMP + first
+    let (mut humps, mut next, mut first_start) = (0u32, 0usize, false);
+    let (mut prev, mut at) = (None, 0u32);
+    for c in s.chars() {
+        if next < indices.len() && indices[next] == at {
+            let started = is_start(prev, c);
+            humps += u32::from(started);
+            if next == 0 {
+                first_start = started;
+            }
+            next += 1;
+        }
+        prev = Some(c);
+        at += 1;
+    }
+    humps * HUMP + u32::from(first_start) * FIRST_AT_START
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +203,9 @@ struct Cand {
     slot: u32,
     sym: u32,
     score: u32,
+    /// Candidate name/rel length: the first tie-break key, cached so ranking a pool
+    /// does not chase it through the tables.
+    len: u32,
 }
 
 fn keep_best(mut v: Vec<Cand>, k: usize, tiebreak: &impl Fn(&Cand, &Cand) -> Ordering) -> Vec<Cand> {
@@ -119,52 +220,108 @@ fn scan(
     data: &IndexData,
     pool: usize,
     tiebreak: &(impl Fn(&Cand, &Cand) -> Ordering + Sync),
-    per_file: impl Fn(u32, &FileEntry, &mut Vec<Cand>) + Sync,
+    per_file: impl Fn(u32, &FileRow, &mut Matcher, &mut Vec<Cand>) + Sync,
 ) -> Vec<Cand> {
-    data.files
+    scan_until(data, pool, tiebreak, &|| false, per_file).unwrap_or_default()
+}
+
+fn scan_until(
+    data: &IndexData,
+    pool: usize,
+    tiebreak: &(impl Fn(&Cand, &Cand) -> Ordering + Sync),
+    stopped: &(impl Fn() -> bool + Sync),
+    per_file: impl Fn(u32, &FileRow, &mut Matcher, &mut Vec<Cand>) + Sync,
+) -> Option<Vec<Cand>> {
+    // One row per slot, so this is exactly the old scan over `files`: same item
+    // order and count, and free slots are skipped exactly like `None` was, keeping
+    // the pruning boundaries (and therefore the candidate pool) unchanged.
+    data.hot
+        .rows
         .par_iter()
         .enumerate()
         .with_min_len(256)
-        .fold(Vec::new, |mut acc, (slot, e)| {
-            if let Some(e) = e {
-                per_file(slot as u32, e, &mut acc);
+        .try_fold(Vec::new, |mut acc, (slot, row)| {
+            if stopped() {
+                return None;
+            }
+            if row.live {
+                with_matcher(|m| per_file(slot as u32, row, m, &mut acc));
                 if acc.len() >= pool * 2 {
                     acc = keep_best(acc, pool, tiebreak);
                 }
             }
-            acc
+            Some(acc)
         })
-        .reduce(Vec::new, |mut a, b| {
+        .try_reduce(Vec::new, |mut a, b| {
             a.extend(b);
-            if a.len() >= pool * 2 { keep_best(a, pool, tiebreak) } else { a }
+            Some(if a.len() >= pool * 2 { keep_best(a, pool, tiebreak) } else { a })
         })
 }
 
 pub(crate) struct Recents<'a> {
     pub paths: &'a [PathBuf],
+    /// Position of each path, so ranking a survivor does not scan the list.
+    /// Duplicates keep their first position, like `position`.
+    ranks: HashMap<&'a Path, usize>,
 }
 
-impl Recents<'_> {
-    fn rank(&self, path: &std::path::Path) -> Option<usize> {
-        self.paths.iter().position(|p| p == path)
+impl<'a> Recents<'a> {
+    pub(crate) fn new(paths: &'a [PathBuf]) -> Self {
+        let mut ranks = HashMap::with_capacity(paths.len());
+        for (i, p) in paths.iter().enumerate() {
+            ranks.entry(p.as_path()).or_insert(i);
+        }
+        Self { paths, ranks }
     }
 
-    fn bonus(&self, path: &std::path::Path) -> u32 {
-        self.rank(path).map_or(0, |r| RECENT_MAX.saturating_sub(r as u32 * 12))
+    fn bonus(&self, path: &Path) -> u32 {
+        self.ranks.get(path).map_or(0, |&r| RECENT_MAX.saturating_sub(r as u32 * 12))
     }
 }
 
-/// `Foo.kt:12:3` -> `Foo.kt`; `\` -> `/`; strips leading `./` and `/`.
-fn normalize_file_query(q: &str) -> String {
+/// `Foo.kt:12:3` -> `Foo.kt`; `\` -> `/`; a pasted absolute path under `root` -> its project-relative
+/// form; strips leading `./` and `/`.
+fn normalize_file_query(q: &str, root: Option<&Path>) -> String {
     let mut q = q.trim().replace('\\', "/");
+    // `\\?\C:\a` (verbatim) and `\\.\C:\a` name `C:/a`.
+    if let Some(rest) = verbatim_target(&q) {
+        q = rest.to_owned();
+    }
     while let Some((head, tail)) = q.rsplit_once(':')
         && !tail.is_empty()
         && tail.bytes().all(|b| b.is_ascii_digit())
     {
         q = head.to_owned();
     }
+    if let Some(root) = root
+        && let Some(rel) = strip_root(&q, root)
+    {
+        q = rel;
+    }
     let q = q.trim_start_matches("./").trim_start_matches('/');
     q.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Path a `\\?\` / `\\.\` verbatim prefix points at, for a `/`-separated path.
+fn verbatim_target(q: &str) -> Option<&str> {
+    q.strip_prefix("//?/").or_else(|| q.strip_prefix("//./"))
+}
+
+/// `q` (already `/`-separated) below `root`, without the separating slash. A drive-letter root
+/// compares like Windows, where case does not matter.
+fn strip_root(q: &str, root: &Path) -> Option<String> {
+    let root = root.to_string_lossy().replace('\\', "/");
+    let root = verbatim_target(&root).unwrap_or(&root);
+    let root = root.trim_end_matches('/');
+    let windows = root.as_bytes().get(1) == Some(&b':');
+    let head = q.get(..root.len())?;
+    if head != root && !(windows && head.eq_ignore_ascii_case(root)) {
+        return None;
+    }
+    match q.get(root.len()..)? {
+        "" => Some(String::new()),
+        tail => tail.strip_prefix('/').map(str::to_owned),
+    }
 }
 
 enum FileQuery {
@@ -172,11 +329,17 @@ enum FileQuery {
     Path { dir: Needle, name: Needle },
 }
 
-pub(crate) fn find_files(data: &IndexData, recents: &Recents, query: &str, limit: usize) -> Vec<FileMatch> {
+pub(crate) fn find_files(
+    data: &IndexData,
+    recents: &Recents,
+    query: &str,
+    root: Option<&Path>,
+    limit: usize,
+) -> Vec<FileMatch> {
     if limit == 0 {
         return Vec::new();
     }
-    let q = normalize_file_query(query);
+    let q = normalize_file_query(query, root);
     if q.is_empty() {
         return recents
             .paths
@@ -193,39 +356,41 @@ pub(crate) fn find_files(data: &IndexData, recents: &Recents, query: &str, limit
             .collect();
     }
     let fq = match q.rsplit_once('/') {
-        Some((dir, name)) => FileQuery::Path { dir: Needle::new(dir), name: Needle::new(name) },
-        None => FileQuery::Name(Needle::new(&q)),
+        Some((dir, name)) => FileQuery::Path { dir: Needle::file(dir), name: Needle::file(name) },
+        None => FileQuery::Name(Needle::file(&q)),
     };
-    let tiebreak = |a: &Cand, b: &Cand| {
-        let (ea, eb) = (file(data, a.slot), file(data, b.slot));
-        ea.rel.len().cmp(&eb.rel.len()).then_with(|| ea.rel.cmp(&eb.rel))
-    };
+    let tiebreak = |a: &Cand, b: &Cand| a.len.cmp(&b.len).then_with(|| data.hot.rel(a.slot).cmp(data.hot.rel(b.slot)));
     let pool = limit * 4 + 64;
-    let mut cands = scan(data, pool, &tiebreak, |slot, e, acc| {
+    let mut cands = scan(data, pool, &tiebreak, |slot, row, m, acc| {
         let mut buf = Vec::new();
-        if let Some(score) = with_matcher(|m| base_file_score(m, &fq, e, &mut buf)) {
-            acc.push(Cand { slot, sym: u32::MAX, score });
+        if let Some(score) = base_file_score(m, &fq, row, data.hot.text(), &mut buf) {
+            acc.push(Cand { slot, sym: u32::MAX, score, len: row.rel.len });
         }
     });
     // Recent files always compete for the final ranking.
-    for p in recents.paths {
-        if let Some(e) = data.get(p) {
+    with_matcher(|m| {
+        let mut buf = Vec::new();
+        for p in recents.paths {
+            if data.get(p).is_none() {
+                continue;
+            }
             let Some(slot) = data.slot(p) else { continue };
-            if !cands.iter().any(|c| c.slot == slot) {
-                let mut buf = Vec::new();
-                if let Some(score) = with_matcher(|m| base_file_score(m, &fq, e, &mut buf)) {
-                    cands.push(Cand { slot, sym: u32::MAX, score });
-                }
+            if cands.iter().any(|c| c.slot == slot) {
+                continue;
+            }
+            let Some(row) = data.hot.row_of_slot(slot) else { continue };
+            if let Some(score) = base_file_score(m, &fq, row, data.hot.text(), &mut buf) {
+                cands.push(Cand { slot, sym: u32::MAX, score, len: row.rel.len });
             }
         }
-    }
+    });
     let mut out: Vec<(u32, &FileEntry, Vec<u32>)> = with_matcher(|m| {
         let mut buf = Vec::new();
         cands
             .iter()
             .filter_map(|c| {
                 let e = file(data, c.slot);
-                let indices = file_indices(m, &fq, e, &mut buf)?;
+                let (indices, utf16) = file_indices(m, &fq, e, &mut buf)?;
                 let display_bonus = match &fq {
                     FileQuery::Name(_) if c.score >= TIER_NAME => {
                         let name_idx: Vec<u32> = indices.iter().map(|i| i - e.name_start_chars).collect();
@@ -233,7 +398,7 @@ pub(crate) fn find_files(data: &IndexData, recents: &Recents, query: &str, limit
                     }
                     _ => hump_bonus(&e.rel, &indices),
                 };
-                Some((c.score + display_bonus + recents.bonus(&e.path), e, indices))
+                Some((c.score + display_bonus + recents.bonus(&e.path), e, utf16.unwrap_or(indices)))
             })
             .collect()
     });
@@ -251,84 +416,191 @@ pub(crate) fn find_files(data: &IndexData, recents: &Recents, query: &str, limit
         .collect()
 }
 
+/// Fuzzy folder search over the folders holding indexed files: folder-name matches beat
+/// path matches; `/` in the query matches the whole path. `rel_path` ends in `/`.
+pub(crate) fn find_dirs(data: &IndexData, query: &str, root: Option<&Path>, limit: usize) -> Vec<FileMatch> {
+    let q = normalize_file_query(query, root);
+    if limit == 0 || q.is_empty() {
+        return Vec::new();
+    }
+    let by_path = q.contains('/');
+    let needle = Needle::file(q.trim_end_matches('/'));
+    let text = data.dirs_hot.text();
+    // (score, rel without the trailing `/`, UTF-16 offset of the name when it matched by name)
+    let (mut best, _): (Vec<_>, Vec<char>) = data
+        .dirs_hot
+        .rows
+        .par_iter()
+        .fold(
+            || (Vec::new(), Vec::new()),
+            |(mut found, mut buf), row: &DirRow| {
+                let rel = row.rel(text);
+                let trimmed = &rel[..rel.len() - 1];
+                let name = &trimmed[row.name_start as usize..];
+                with_matcher(|m| {
+                    let hit = if !by_path
+                        && needle.mask & row.name_mask == needle.mask
+                        && let Some(s) = needle.score(m, name, &mut buf)
+                    {
+                        Some((
+                            TIER_NAME + s * 4 + needle.name_boost(name),
+                            Some(trimmed[..row.name_start as usize].encode_utf16().count() as u32),
+                        ))
+                    } else if needle.mask & row.rel_mask != needle.mask {
+                        None
+                    } else {
+                        needle.score(m, trimmed, &mut buf).map(|s| (s, None))
+                    };
+                    if let Some((s, at)) = hit {
+                        found.push((s, rel, row.path.as_path(), at));
+                    }
+                });
+                (found, buf)
+            },
+        )
+        .reduce(
+            || (Vec::new(), Vec::new()),
+            |mut a, b| {
+                a.0.extend(b.0);
+                a
+            },
+        );
+    let order = |a: &(u32, &str, &Path, Option<u32>), b: &(u32, &str, &Path, Option<u32>)| {
+        b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(b.1))
+    };
+    if best.len() > limit {
+        best.select_nth_unstable_by(limit, order);
+        best.truncate(limit);
+    }
+    // Match indices and the CamelHump bonus `find_files` gives, so equal matches rank alike.
+    let mut out: Vec<FileMatch> = with_matcher(|m| {
+        let (mut buf, mut idx) = (Vec::new(), Vec::new());
+        best.into_iter()
+            .map(|(score, rel, path, name_at)| {
+                let trimmed = &rel[..rel.len() - 1];
+                let (bonus, indices) = match name_at {
+                    Some(at) => {
+                        let name = &trimmed[trimmed.rfind('/').map_or(0, |i| i + 1)..];
+                        needle.indices(m, name, &mut buf, &mut idx);
+                        (hump_bonus(name, &idx), utf16_indices(name, &idx, at))
+                    }
+                    None => {
+                        needle.indices(m, trimmed, &mut buf, &mut idx);
+                        (hump_bonus(trimmed, &idx), utf16_indices(trimmed, &idx, 0))
+                    }
+                };
+                FileMatch { path: path.to_path_buf().into(), rel_path: rel.to_owned(), score: score + bonus, indices }
+            })
+            .collect()
+    });
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    out
+}
+
 fn file(data: &IndexData, slot: u32) -> &FileEntry {
     data.files[slot as usize].as_ref().expect("candidate slots are live")
 }
 
-fn base_file_score(m: &mut Matcher, q: &FileQuery, e: &FileEntry, buf: &mut Vec<char>) -> Option<u32> {
+fn base_file_score(m: &mut Matcher, q: &FileQuery, row: &FileRow, text: &str, buf: &mut Vec<char>) -> Option<u32> {
+    // Strings are sliced only once their mask passes, so a rejected row costs two masks.
     match q {
         FileQuery::Name(n) => {
-            if n.mask & e.name_mask == n.mask
-                && let Some(s) = n.score(m, e.name(), buf)
-            {
-                return Some(TIER_NAME + s * 4 + n.name_boost(e.name()));
+            if n.mask & row.name_mask == n.mask {
+                let name = row.name(text);
+                let s = if row.ascii { n.score_ascii(m, name) } else { n.score(m, name, buf) };
+                if let Some(s) = s {
+                    return Some(TIER_NAME + s * 4 + n.name_boost(name));
+                }
             }
-            if n.mask & e.rel_mask == n.mask {
-                return n.score(m, &e.rel, buf);
+            if n.mask & row.rel_mask == n.mask {
+                let rel = row.rel(text);
+                return if row.ascii { n.score_ascii(m, rel) } else { n.score(m, rel, buf) };
             }
             None
         }
-        FileQuery::Path { dir, name } => {
-            let name_score = if name.is_empty() {
+        FileQuery::Path { dir, name: n } => {
+            let name_score = if n.is_empty() {
                 0
             } else {
-                if name.mask & e.name_mask != name.mask {
+                if n.mask & row.name_mask != n.mask {
                     return None;
                 }
-                name.score(m, e.name(), buf)? * 4 + name.name_boost(e.name())
+                let name = row.name(text);
+                let s = if row.ascii { n.score_ascii(m, name) } else { n.score(m, name, buf) }?;
+                s * 4 + n.name_boost(name)
             };
-            let dir_str = e.dir();
-            if dir.mask & char_mask(dir_str) != dir.mask {
+            if dir.mask & row.dir_mask != dir.mask {
                 return None;
             }
-            let dir_score = dir.score(m, dir_str, buf)?;
+            let dir_str = row.dir(text);
+            let dir_score = if row.ascii { dir.score_ascii(m, dir_str) } else { dir.score(m, dir_str, buf) }?;
             Some(TIER_NAME + name_score + dir_score)
         }
     }
 }
 
-fn file_indices(m: &mut Matcher, q: &FileQuery, e: &FileEntry, buf: &mut Vec<char>) -> Option<Vec<u32>> {
-    let mut idx = Vec::new();
+/// Match positions within `e.rel`: the matcher's, for ranking, and UTF-16 units for the UI
+/// (`None` when `e.rel` is ASCII, where the two are the same).
+fn file_indices(
+    m: &mut Matcher,
+    q: &FileQuery,
+    e: &FileEntry,
+    buf: &mut Vec<char>,
+) -> Option<(Vec<u32>, Option<Vec<u32>>)> {
+    let (mut idx, mut out) = (Vec::new(), Vec::new());
+    let mut out16 = (!e.rel.is_ascii()).then(Vec::new);
+    let mut add = |hay: &str, idx: &[u32], at_name: bool| {
+        out.extend(idx.iter().map(|i| i + if at_name { e.name_start_chars } else { 0 }));
+        if let Some(out16) = &mut out16 {
+            let base = if at_name { e.dir().encode_utf16().count() as u32 } else { 0 };
+            out16.extend(utf16_indices(hay, idx, base));
+        }
+    };
     match q {
         FileQuery::Name(n) => {
             if n.indices(m, e.name(), buf, &mut idx).is_some() {
-                return Some(idx.into_iter().map(|i| i + e.name_start_chars).collect());
+                add(e.name(), &idx, true);
+            } else {
+                n.indices(m, &e.rel, buf, &mut idx)?;
+                add(&e.rel, &idx, false);
             }
-            n.indices(m, &e.rel, buf, &mut idx)?;
-            Some(idx)
         }
         FileQuery::Path { dir, name } => {
             dir.indices(m, e.dir(), buf, &mut idx)?;
-            let mut out = idx.clone();
+            add(e.dir(), &idx, false);
             if !name.is_empty() {
                 name.indices(m, e.name(), buf, &mut idx)?;
-                out.extend(idx.iter().map(|i| i + e.name_start_chars));
+                add(e.name(), &idx, true);
             }
-            Some(out)
         }
     }
+    Some((out, out16))
 }
 
 fn symbol_score(
     m: &mut Matcher,
     name: &Needle,
     container: Option<&Needle>,
-    s: &crate::data::Sym,
+    syms: &SymTable,
+    i: u32,
     buf: &mut Vec<char>,
 ) -> Option<u32> {
-    if name.mask & s.mask != name.mask {
-        return None;
-    }
-    let mut score = if name.is_empty() { 0 } else { name.score(m, &s.name, buf)? * 4 };
-    score += name.name_boost(&s.name);
+    let symbol = syms.name(i);
+    let mut score = if name.is_empty() { 0 } else { name.score(m, symbol, buf)? * 4 };
+    score += name.name_boost(symbol);
     if let Some(cq) = container {
-        let c = s.container.as_deref()?;
+        let c = syms.container(i)?;
         if cq.mask & char_mask(c) != cq.mask {
             return None;
         }
         score += cq.score(m, c, buf)? + cq.name_boost(c) / 4;
     }
-    if s.kind.is_type_like() {
+    if syms.kind(i).is_type_like() {
         score += TYPE_LIKE;
     }
     Some(score)
@@ -353,97 +625,209 @@ pub(crate) fn find_symbols(
     filter: SymbolFilter,
     limit: usize,
 ) -> Vec<SymbolMatch> {
+    find_symbols_until(data, recents, query, filter, limit, &|_| true, &|| false).unwrap_or_default()
+}
+
+pub(crate) fn find_symbols_until(
+    data: &IndexData,
+    recents: &Recents,
+    query: &str,
+    filter: SymbolFilter,
+    limit: usize,
+    include: &(impl Fn(&Path) -> bool + Sync),
+    stopped: &(impl Fn() -> bool + Sync),
+) -> Option<Vec<SymbolMatch>> {
     let q: String = query.trim().chars().filter(|c| !c.is_whitespace()).collect();
     if q.is_empty() || limit == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let (container_q, name_q) = split_symbol_query(&q);
     let name = Needle::new(name_q);
     let container = container_q.map(Needle::new);
-    let sym = |c: &Cand| &file(data, c.slot).symbols[c.sym as usize];
-    let tiebreak = |a: &Cand, b: &Cand| {
-        let (sa, sb) = (sym(a), sym(b));
-        sa.name.len().cmp(&sb.name.len()).then_with(|| file(data, a.slot).rel.cmp(&file(data, b.slot).rel))
-    };
+    let syms = &data.syms;
+    let tiebreak = |a: &Cand, b: &Cand| a.len.cmp(&b.len).then_with(|| data.hot.rel(a.slot).cmp(data.hot.rel(b.slot)));
     let pool = limit * 4 + 64;
-    let cands = scan(data, pool, &tiebreak, |slot, e, acc| {
-        if e.symbols.is_empty() {
+    let cands = scan_until(data, pool, &tiebreak, stopped, |slot, row, m, acc| {
+        // Whole-file pre-filter: when the union of the file's symbol masks
+        // already misses a query character, no symbol can match.
+        if row.sym_len == 0 || name.mask & row.sym_mask != name.mask {
             return;
         }
-        with_matcher(|m| {
-            let mut buf = Vec::new();
-            for (i, s) in e.symbols.iter().enumerate() {
-                if filter == SymbolFilter::Types && !s.kind.is_type_like() {
-                    continue;
-                }
-                if let Some(score) = symbol_score(m, &name, container.as_ref(), s, &mut buf) {
-                    acc.push(Cand { slot, sym: i as u32, score });
-                }
+        let e = file(data, slot);
+        if !include(&e.path) {
+            return;
+        }
+        let mut buf = Vec::new();
+        for (k, head) in syms.heads(row.sym_start, row.sym_len).iter().enumerate() {
+            if stopped() {
+                break;
             }
-        });
-    });
+            if filter == SymbolFilter::Types && !syms.kind(row.sym_start + k as u32).is_type_like() {
+                continue;
+            }
+            if name.mask & head.mask != name.mask {
+                continue;
+            }
+            let i = row.sym_start + k as u32;
+            if let Some(score) = symbol_score(m, &name, container.as_ref(), syms, i, &mut buf) {
+                acc.push(Cand { slot, sym: i, score, len: head.name.len });
+            }
+        }
+    })?;
+    if stopped() {
+        return None;
+    }
     let mut out: Vec<(u32, Cand, Vec<u32>)> = with_matcher(|m| {
         let mut buf = Vec::new();
         cands
             .into_iter()
+            .take_while(|_| !stopped())
             .filter_map(|c| {
-                let s = sym(&c);
+                let symbol = syms.name(c.sym);
                 let e = file(data, c.slot);
                 let mut idx = Vec::new();
                 if !name.is_empty() {
-                    name.indices(m, &s.name, &mut buf, &mut idx)?;
+                    name.indices(m, symbol, &mut buf, &mut idx)?;
                 }
-                let bonus = hump_bonus(&s.name, &idx) + recents.bonus(&e.path) / 4;
+                let bonus = hump_bonus(symbol, &idx) + recents.bonus(&e.path) / 4;
                 Some((c.score + bonus, c, idx))
             })
             .collect()
     });
     out.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| tiebreak(&a.1, &b.1)).then_with(|| sym(&a.1).range.cmp(&sym(&b.1).range))
+        b.0.cmp(&a.0).then_with(|| tiebreak(&a.1, &b.1)).then_with(|| syms.range(a.1.sym).cmp(&syms.range(b.1.sym)))
     });
     out.truncate(limit);
-    out.into_iter()
+    let results = out
+        .into_iter()
         .map(|(score, c, indices)| {
             let e = file(data, c.slot);
-            let s = &e.symbols[c.sym as usize];
             SymbolMatch {
-                name: s.name.to_string(),
-                kind: s.kind,
-                container: s.container.as_deref().map(str::to_owned),
+                name: syms.name(c.sym).to_string(),
+                kind: syms.kind(c.sym),
+                container: syms.container(c.sym).map(str::to_owned),
                 path: e.path.clone().into(),
                 rel_path: e.rel.to_string(),
-                range: s.range,
+                range: syms.range(c.sym),
+                definition: syms.definition(c.sym),
+                flavor: syms.flavor(c.sym),
                 score,
-                indices,
+                indices: utf16_indices(syms.name(c.sym), &indices, 0),
             }
         })
-        .collect()
+        .collect();
+    (!stopped()).then_some(results)
 }
 
 /// Symbols named exactly `name` (and of `kind`, when given), by path then position.
 pub(crate) fn symbols_named(data: &IndexData, name: &str, kind: Option<SymbolKind>, limit: usize) -> Vec<SymbolMatch> {
+    symbols_named_within(data, name, kind, &[], limit)
+}
+
+/// Symbols named exactly `name` (and of `kind`, when given) whose file is inside one of
+/// `roots` (empty = every indexed file), by path then position. Filtering while walking
+/// entries keeps symbols outside the roots from materialising or filling the cap.
+pub(crate) fn symbols_named_within(
+    data: &IndexData,
+    name: &str,
+    kind: Option<SymbolKind>,
+    roots: &[PathBuf],
+    limit: usize,
+) -> Vec<SymbolMatch> {
     let mask = char_mask(name);
+    let within = |e: &FileEntry| roots.is_empty() || roots.iter().any(|root| e.path.starts_with(root));
+    let syms = &data.syms;
+    let mut out: Vec<SymbolMatch> = data
+        .files
+        .iter()
+        .flatten()
+        .filter(|e| within(e))
+        .flat_map(|e| {
+            (e.sym_start..e.sym_start + e.sym_len)
+                .filter(|&i| syms.mask(i) == mask && syms.name(i) == name && kind.is_none_or(|k| syms.kind(i) == k))
+                .map(move |i| SymbolMatch {
+                    name: syms.name(i).to_string(),
+                    kind: syms.kind(i),
+                    container: syms.container(i).map(str::to_owned),
+                    path: e.path.clone().into(),
+                    rel_path: e.rel.to_string(),
+                    range: syms.range(i),
+                    definition: syms.definition(i),
+                    flavor: syms.flavor(i),
+                    score: 0,
+                    indices: Vec::new(),
+                })
+        })
+        .collect();
+    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.range.cmp(&b.range)));
+    out.truncate(limit);
+    out
+}
+
+/// Symbols of `kind` whose name starts with `prefix` (CSS custom properties: `--`), by path
+/// then position.
+pub(crate) fn symbols_prefixed(data: &IndexData, prefix: &str, kind: SymbolKind, limit: usize) -> Vec<SymbolMatch> {
+    let syms = &data.syms;
     let mut out: Vec<SymbolMatch> = data
         .files
         .iter()
         .flatten()
         .flat_map(|e| {
-            e.symbols.iter().filter(|s| s.mask == mask && &*s.name == name && kind.is_none_or(|k| s.kind == k)).map(
-                move |s| SymbolMatch {
-                    name: s.name.to_string(),
-                    kind: s.kind,
-                    container: s.container.as_deref().map(str::to_owned),
+            (e.sym_start..e.sym_start + e.sym_len)
+                .filter(|&i| syms.kind(i) == kind && syms.name(i).starts_with(prefix))
+                .map(move |i| SymbolMatch {
+                    name: syms.name(i).to_string(),
+                    kind,
+                    container: syms.container(i).map(str::to_owned),
                     path: e.path.clone().into(),
                     rel_path: e.rel.to_string(),
-                    range: s.range,
+                    range: syms.range(i),
+                    definition: syms.definition(i),
+                    flavor: syms.flavor(i),
                     score: 0,
                     indices: Vec::new(),
-                },
-            )
+                })
         })
         .collect();
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.range.cmp(&b.range)));
     out.truncate(limit);
+    out
+}
+
+/// Symbols named exactly one of `names` whose file is inside `root`, at most `limit` per
+/// name, by path then position: one walk over the index for every name an agent reply shows.
+pub(crate) fn symbols_named_any(data: &IndexData, names: &[String], root: &Path, limit: usize) -> Vec<SymbolMatch> {
+    let wanted: Vec<(u64, &str)> = names.iter().map(|name| (char_mask(name), name.as_str())).collect();
+    let syms = &data.syms;
+    let mut out: Vec<SymbolMatch> = data
+        .files
+        .iter()
+        .flatten()
+        .filter(|entry| entry.path.starts_with(root))
+        .flat_map(|entry| {
+            (entry.sym_start..entry.sym_start + entry.sym_len)
+                .filter(|&at| wanted.iter().any(|&(mask, name)| syms.mask(at) == mask && syms.name(at) == name))
+                .map(move |at| SymbolMatch {
+                    name: syms.name(at).to_string(),
+                    kind: syms.kind(at),
+                    container: syms.container(at).map(str::to_owned),
+                    path: entry.path.clone().into(),
+                    rel_path: entry.rel.to_string(),
+                    range: syms.range(at),
+                    definition: syms.definition(at),
+                    flavor: syms.flavor(at),
+                    score: 0,
+                    indices: Vec::new(),
+                })
+        })
+        .collect();
+    out.sort_by(|left, right| left.rel_path.cmp(&right.rel_path).then_with(|| left.range.cmp(&right.range)));
+    let mut kept: HashMap<String, usize> = HashMap::new();
+    out.retain(|symbol| {
+        let count = kept.entry(symbol.name.clone()).or_default();
+        *count += 1;
+        *count <= limit
+    });
     out
 }
 
@@ -453,8 +837,18 @@ mod tests {
 
     #[test]
     fn normalizes_queries() {
-        assert_eq!(normalize_file_query(" ./src\\main.rs:12:4 "), "src/main.rs");
-        assert_eq!(normalize_file_query("/a b"), "ab");
+        let root = Path::new("E:/work/sample");
+        assert_eq!(normalize_file_query(" ./src\\main.rs:12:4 ", None), "src/main.rs");
+        assert_eq!(normalize_file_query("/a b", None), "ab");
+        // A pasted absolute path names an indexed file (#4079 follow-up).
+        assert_eq!(normalize_file_query(r"E:\work\sample\pkg\Config.go", Some(root)), "pkg/Config.go");
+        assert_eq!(normalize_file_query(r"e:/WORK/sample\pkg/Config.go", Some(root)), "pkg/Config.go");
+        assert_eq!(normalize_file_query(r"\\?\E:\work\sample\src\App.kt", Some(root)), "src/App.kt");
+        assert_eq!(normalize_file_query(r"E:\work\sample\pkg\Config.go:12:4", Some(root)), "pkg/Config.go");
+        // Outside the project, and a POSIX root, keep the path as given.
+        assert_eq!(normalize_file_query(r"E:\elsewhere\x.go", Some(root)), "E:/elsewhere/x.go");
+        assert_eq!(normalize_file_query("/home/me/Src/a.rs", Some(Path::new("/home/me/src"))), "home/me/Src/a.rs");
+        assert_eq!(normalize_file_query("/home/me/src/a.rs", Some(Path::new("/home/me/src"))), "a.rs");
         assert_eq!(split_symbol_query("Order.save"), (Some("Order"), "save"));
         assert_eq!(split_symbol_query("a::b::C::new"), (Some("C"), "new"));
         assert_eq!(split_symbol_query("save"), (None, "save"));
@@ -465,5 +859,74 @@ mod tests {
     fn humps() {
         assert!(hump_bonus("OrderController", &[0, 5, 6]) > hump_bonus("OrderController", &[0, 3, 6]));
         assert_eq!(hump_bonus("abc", &[]), 0);
+    }
+
+    fn index(rels: &[&str]) -> IndexData {
+        let mut data = IndexData::default();
+        for rel in rels {
+            let record =
+                crate::data::FileRecord { mtime: 0, size: 0, hash: [0; 32], symbols: Vec::new(), ignored: false };
+            let (entry, symbols) = FileEntry::new(Path::new("/p").join(rel), (*rel).to_owned(), record);
+            data.insert(entry, symbols);
+        }
+        data
+    }
+
+    fn files(data: &IndexData, q: &str) -> Vec<String> {
+        find_files(data, &Recents::new(&[]), q, None, 20).into_iter().map(|m| m.rel_path).collect()
+    }
+
+    fn dirs(data: &IndexData, q: &str) -> Vec<String> {
+        find_dirs(data, q, None, 20).into_iter().map(|m| m.rel_path).collect()
+    }
+
+    #[test]
+    fn dash_and_underscore_match_each_other_in_file_and_folder_names() {
+        let data =
+            index(&["bit-matcher/lib.rs", "line_parser/lib.rs", "docs/token-stream.rs", "docs/frame_sampler.rs"]);
+        assert_eq!(dirs(&data, "bit_matcher"), ["bit-matcher/"]);
+        assert_eq!(dirs(&data, "line-parser"), ["line_parser/"]);
+        assert_eq!(files(&data, "token_stream"), ["docs/token-stream.rs"]);
+        assert_eq!(files(&data, "frame-sampler"), ["docs/frame_sampler.rs"]);
+        assert_eq!(files(&data, "docs/token_stream"), ["docs/token-stream.rs"]);
+        // As before: a space or no separator matches any; `.` is not a word separator here.
+        assert_eq!(dirs(&data, "bit matcher"), ["bit-matcher/"]);
+        assert_eq!(dirs(&data, "bitmatcher"), ["bit-matcher/"]);
+        assert!(dirs(&data, "bit.matcher").is_empty());
+    }
+
+    #[test]
+    fn the_exact_separator_ranks_first() {
+        let data = index(&["src/bit-matcher.rs", "src/bit_matcher.rs"]);
+        assert_eq!(files(&data, "bit_matcher"), ["src/bit_matcher.rs", "src/bit-matcher.rs"]);
+        assert_eq!(files(&data, "bit-matcher"), ["src/bit-matcher.rs", "src/bit_matcher.rs"]);
+    }
+
+    #[test]
+    fn highlights_the_other_separator() {
+        let data = index(&["bit-matcher/lib.rs", "docs/token-stream.rs"]);
+        assert_eq!(find_dirs(&data, "bit_matcher", None, 1)[0].indices, (0..11).collect::<Vec<u32>>());
+        let file = &find_files(&data, &Recents::new(&[]), "token_stream", None, 1)[0];
+        assert_eq!(file.indices, (5..17).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn indices_are_utf16_units_of_the_displayed_path() {
+        let found =
+            |path: &str, q: &str| find_files(&index(&[path]), &Recents::new(&[]), q, None, 1)[0].indices.clone();
+        let units = |r: std::ops::Range<u32>| r.collect::<Vec<u32>>();
+        // An astral char before the match: one char, two UTF-16 units.
+        assert_eq!(found("🚀docs/readme.md", "readme"), units(7..13));
+        assert_eq!(found("🚀docs/readme.md", "docs/readme"), [units(2..6), units(7..13)].concat());
+        // A matched astral char covers both of its units.
+        assert_eq!(found("notes/𠮷野.md", "𠮷"), units(6..8));
+        // The matcher counts graphemes: an emoji with a variation selector is one position.
+        assert_eq!(found("notes/❤️readme.md", "readme"), units(8..14));
+        // ...and bytes when every grapheme starts with an ASCII char (a decomposed é).
+        assert_eq!(found("x/cafe\u{301}-readme.md", "readme"), units(8..14));
+        // A matched base letter takes its combining mark along.
+        assert_eq!(found("x/cafe\u{301}.md", "cafe"), units(2..7));
+        let data = index(&["🚀docs/readme.md"]);
+        assert_eq!(find_dirs(&data, "docs", None, 1)[0].indices, units(2..6));
     }
 }

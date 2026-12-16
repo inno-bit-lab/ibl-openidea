@@ -1,15 +1,37 @@
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type PointerEvent,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
+import { useFormFactor } from "@/platform/formFactor";
 import clsx from "clsx";
 import { usePlatform } from "@/platform/platformInfo";
-import { Button, IconButton } from "./Button";
 import { Icon } from "./icons";
-import { FOCUSABLE, onWindowDeactivate, openLayer, trapTab } from "./popupState";
-import { useTx } from "@/platform/i18n";
+import { Button, IconButton } from "./Button";
+import {
+  FOCUSABLE,
+  dismissPopups,
+  onWindowDeactivate,
+  openLayer,
+  topPopupElement,
+  trapTab,
+  type LayerHandle,
+} from "./popupState";
+import { PopupAncestry } from "./Popup";
+import { tx, useGivenTx } from "@/platform/i18n";
 import { selectableText } from "./selectableText";
-import appIcon from "../../src-tauri/icons/128x128.png";
+import logo from "@/assets/openidea-logo.svg";
 import styles from "./Dialog.module.css";
 import { isImeKey } from "@/platform/ime";
+import { lockDragCursor, type DragCursor } from "./dragCursor";
+import { installSwipe, scrolledFromTop } from "./swipe";
+import { hasPrimaryModifier, registerKeyClaim, suspendKeyboardDispatch } from "@/platform/keymap";
 
 /**
  * `default`: filled accent button, triggered by Enter. `cancel`: Esc / close
@@ -40,6 +62,8 @@ export function useDialogPlatform(override?: DialogPlatform): DialogPlatform {
   const os = usePlatform((s) => s.os);
   return override ?? dialogPlatformOf(os);
 }
+
+const MAC_CLOSE_BUTTONS: readonly DialogButton[] = [{ label: "Close", role: "cancel" }];
 
 const MAC_ORDER: Record<DialogButtonRole, number> = { cancel: -10, extra: 0, default: 100 };
 
@@ -74,7 +98,7 @@ export function DialogButtons({
   platform?: DialogPlatform;
 }) {
   const platform = useDialogPlatform(override);
-  const tx = useTx();
+  const given = useGivenTx();
   return (
     <div className={styles.buttons}>
       {orderDialogButtons(buttons, platform).map((b) => (
@@ -82,14 +106,89 @@ export function DialogButtons({
           key={b.label}
           variant={b.role === "default" ? "primary" : "secondary"}
           disabled={b.disabled}
-          title={tx(b.title)}
+          title={given(b.title)}
           data-autofocus={b.autoFocus ? "" : undefined}
           data-dialog-default={b.role === "default" ? "" : undefined}
           onClick={b.onClick ?? (b.role === "cancel" ? onCancel : undefined)}
         >
-          {tx(b.label)}
+          {given(b.label)}
         </Button>
       ))}
+    </div>
+  );
+}
+
+/** What a phone dialog's content shows in its header instead: a way back and a title (a sub-page). */
+export interface SheetNav {
+  back: () => void;
+  backLabel: string;
+  title?: ReactNode;
+}
+
+export const SheetNavContext = createContext<(nav: SheetNav | null) => void>(() => {});
+
+/** A dialog's content at a sub-page: on a phone the header's Cancel becomes `‹ backLabel`. */
+export function useSheetNav(nav: SheetNav | null) {
+  const set = useContext(SheetNavContext);
+  useEffect(() => {
+    set(nav);
+    return () => set(null);
+  }, [set, nav]);
+}
+
+/** A phone dialog's header: Cancel (or Close) or a way back, the title, and the default button. */
+function SheetHeader({
+  title,
+  buttons,
+  nav,
+  onClose,
+}: {
+  title?: ReactNode;
+  buttons?: readonly DialogButton[];
+  nav: SheetNav | null;
+  onClose: () => void;
+}) {
+  const given = useGivenTx();
+  const cancel = buttons?.find((b) => b.role === "cancel");
+  const done = buttons?.find((b) => b.role === "default");
+  return (
+    <div className={styles.sheetHeader} data-dialog-titlebar="">
+      {nav ? (
+        <button
+          type="button"
+          className={styles.sheetRound}
+          aria-label={given(nav.backLabel)}
+          title={given(nav.backLabel)}
+          onClick={nav.back}
+        >
+          <Icon name="chevron-left" size={18} />
+        </button>
+      ) : (
+        <button
+          type="button"
+          className={styles.sheetRound}
+          aria-label={given(cancel?.label ?? "Cancel")}
+          title={given(cancel?.label ?? "Cancel")}
+          onClick={cancel?.onClick ?? onClose}
+        >
+          <Icon name="close" size={16} />
+        </button>
+      )}
+      <span className={styles.sheetTitle}>{nav?.title ?? title}</span>
+      {done ? (
+        <button
+          type="button"
+          className={clsx(styles.sheetRound, styles.sheetDone)}
+          aria-label={given(done.label)}
+          disabled={done.disabled}
+          data-dialog-default=""
+          onClick={done.onClick}
+        >
+          <Icon name="check" size={18} />
+        </button>
+      ) : (
+        <span className={styles.sheetSpacer} aria-hidden="true" />
+      )}
     </div>
   );
 }
@@ -98,10 +197,18 @@ export interface DialogProps {
   open: boolean;
   /** Cancel: Escape, the close button / light, and `cancel` buttons without a handler. */
   onClose: () => void;
+  /** Keep workbench shortcuts out of blocking prompts; dialog-local keys still work. */
+  blockWorkbenchShortcuts?: boolean;
+  /** Present compact phone controls in a content-sized bottom sheet. */
+  phoneBottomSheet?: boolean;
+  /** Opt into the compact single-action message layout. */
+  variant?: "message";
   title?: ReactNode;
   children: ReactNode;
   /** Footer buttons; ordered per platform (see `orderDialogButtons`). */
   buttons?: readonly DialogButton[];
+  /** Run the default button on Command/Ctrl+Enter before a focused control handles Enter. */
+  primaryEnter?: boolean;
   /** Left side of the footer: checkboxes ("Don't ask again"), status, left-side actions. */
   footerStart?: ReactNode;
   /** Shows the round "?" help button at the bottom left. */
@@ -110,22 +217,46 @@ export interface DialogProps {
   footer?: ReactNode;
   width?: number | string;
   /**
-   * `both` shows a corner grip resizing the window. The content lays out again
-   * against the new size; a numeric `width` is also the minimum width.
+   * `both` enables resizing the window or popup from all edges and corners, with
+   * a visible bottom-right corner grip. The content lays out again against the
+   * new size; a numeric `width` is also the minimum width unless `minWidth` says
+   * otherwise.
    */
   resizable?: "both";
+  minWidth?: number;
+  minHeight?: number;
+  /** Height cap while content-sized; a manual resize lifts it. */
+  maxHeight?: number;
+  /** Size to open at, such as one remembered from `onResized`; kept inside the window. */
+  initialSize?: { w: number; h: number } | null;
+  /** The size a resize ended at. */
+  onResized?: (size: { w: number; h: number }) => void;
   /**
    * `top` places a lightweight modal popup (choosers, Search Everywhere) near
    * the top. Popups (also any dialog without a title) get no window title bar
-   * and are not draggable.
+   * and drag only by a `[data-dialog-drag]` element, such as their title.
    */
   position?: "center" | "top";
+  /** Use lightweight popup chrome even when the dialog is centered. */
+  popup?: boolean;
   className?: string;
   "aria-label"?: string;
   /** Close when clicking outside (default: only for `top` popups). */
   dismissOnBackdrop?: boolean;
   /** Close when the app window loses focus (default: popups only; never modal dialogs). */
   closeOnDeactivate?: boolean;
+  /**
+   * Asked on close: give focus back to what had it before the dialog (default: always). False
+   * when what the dialog opens takes focus itself.
+   */
+  restoreFocus?: () => boolean;
+  /**
+   * False for a dialog that opens over work the user is typing into: it leaves the focus and the
+   * popups where they are and answers no key typed outside it until the user clicks into it,
+   * then behaves as any modal dialog (default: true). Read once at mount: remount the dialog
+   * (e.g. with a new `key`) to change it.
+   */
+  takesFocus?: boolean;
   /** @deprecated Dialogs never dim the window behind them; kept for call sites. */
   transparentBackdrop?: boolean;
   /** @deprecated Every centred dialog has window chrome; kept for call sites. */
@@ -156,12 +287,12 @@ const MESSAGE_GLYPH: Record<MessageIconKind, ReactNode> = {
   error: <path d="M12 12l8 8M20 12l-8 8" fill="none" strokeWidth="2.6" strokeLinecap="round" />,
 };
 
-function MessageIcon({ kind }: { kind: MessageIconKind }) {
+function MessageIcon({ kind, size = 32 }: { kind: MessageIconKind; size?: number }) {
   return (
     <svg
       className={clsx(styles.messageIcon, styles[kind])}
-      width={32}
-      height={32}
+      width={size}
+      height={size}
       viewBox="0 0 32 32"
       aria-hidden="true"
     >
@@ -193,38 +324,100 @@ const ENTER_OWNERS =
 
 function DialogInner({
   onClose,
+  blockWorkbenchShortcuts = false,
+  phoneBottomSheet = false,
+  variant,
   title,
   children,
-  buttons,
+  buttons: givenButtons,
+  primaryEnter = false,
   footerStart,
   onHelp,
   footer,
-  width = 480,
+  width,
   resizable,
+  minWidth,
+  minHeight,
+  maxHeight,
+  initialSize,
+  onResized,
   position = "center",
+  popup: asPopup = false,
   className,
   dismissOnBackdrop,
   closeOnDeactivate,
+  restoreFocus,
+  takesFocus = true,
   platform: platformOverride,
   icon,
   ...aria
 }: DialogProps) {
   const ref = useRef<HTMLDivElement>(null);
   const platform = useDialogPlatform(platformOverride);
-  const tx = useTx();
-  if (typeof title === "string") title = tx(title);
-  // Choosers and untitled dialogs (Recent Files, About) are IDEA popups.
-  const popup = position === "top" || (title == null && !icon);
+  const message = variant === "message" && !!icon && icon !== "app";
+  const overlayTitleBar = usePlatform((s) => s.overlayTitleBar);
+  const given = useGivenTx();
+  if (typeof title === "string") title = given(title);
+  const popup = asPopup || position === "top" || (title == null && !icon);
+  // A phone shows a dialog as a full-screen page: Cancel and the default button in its header.
+  const sheet = useFormFactor((s) => s.formFactor === "phone") && !icon;
+  const [sheetNav, setSheetNav] = useState<SheetNav | null>(null);
+  // A macOS sheet has no close button of its own: one without footer buttons gets a Close button
+  // so it can still be closed with the mouse.
+  const buttons =
+    platform === "mac" && !popup && !icon && !givenButtons?.length && !footer ? MAC_CLOSE_BUTTONS : givenButtons;
+  const [messageWidth, setMessageWidth] = useState(370);
+  useLayoutEffect(() => {
+    if (!message || width != null || !ref.current) return;
+    const el = ref.current;
+    const actions = [...el.querySelectorAll<HTMLElement>("[data-dialog-footer] button")];
+    // Swing's button bounds include 3px on either side of the visible control.
+    const buttonsWidth =
+      actions.reduce((sum, button) => sum + button.getBoundingClientRect().width + 6, 0) +
+      Math.max(0, actions.length - 1) * 12;
+    const length = el.querySelector(`.${styles.messageBody}`)?.textContent?.length ?? 0;
+    setMessageWidth(
+      buttonsWidth <= 278 && length <= 130 ? 370 : buttonsWidth <= 348 ? 440 : Math.min(buttonsWidth, 450) + 77,
+    );
+  }, [message, width, children, title, buttons]);
+  const initialWidth = width ?? (message ? messageWidth : 480);
   const onCloseRef = useRef(onClose);
+  const sheetNavRef = useRef(sheetNav);
   const buttonsRef = useRef(buttons);
+  const primaryEnterRef = useRef(primaryEnter);
+  const restoreFocusRef = useRef(restoreFocus);
   useLayoutEffect(() => {
     onCloseRef.current = onClose;
+    sheetNavRef.current = sheetNav;
     buttonsRef.current = buttons;
+    primaryEnterRef.current = primaryEnter;
+    restoreFocusRef.current = restoreFocus;
   });
 
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [active, setActive] = useState(() => typeof document === "undefined" || document.hasFocus());
-  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+  const [size, setSize] = useState<{ w: number; h: number } | null>(() =>
+    resizable && initialSize && typeof window !== "undefined"
+      ? { w: Math.min(initialSize.w, window.innerWidth - 24), h: Math.min(initialSize.h, window.innerHeight - 24) }
+      : null,
+  );
+
+  const fittedInitialRef = useRef(false);
+  useLayoutEffect(() => {
+    if (fittedInitialRef.current) return;
+    fittedInitialRef.current = true;
+    if (!popup || !resizable || !initialSize) return;
+    const el = ref.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.height <= 0 || rect.bottom <= window.innerHeight - 12) return;
+    const minTop = Math.max(
+      12,
+      overlayTitleBar && el.parentElement ? parseFloat(getComputedStyle(el.parentElement).paddingTop) : 12,
+    );
+    const dy = Math.max(minTop - rect.top, window.innerHeight - 12 - rect.bottom);
+    if (dy < 0) setOffset((o) => ({ x: o.x, y: o.y + dy }));
+  }, [popup, resizable, initialSize, overlayTitleBar]);
 
   useEffect(() => {
     const onFocus = () => setActive(true);
@@ -237,28 +430,130 @@ function DialogInner({
     };
   }, []);
 
+  useEffect(() => {
+    if (!popup || !resizable) return;
+    const fitPopup = () => {
+      const rect = ref.current?.getBoundingClientRect();
+      if (!rect) return;
+      const left = Math.max(0, Math.min(rect.left, window.innerWidth - rect.width));
+      const top = Math.max(0, Math.min(rect.top, window.innerHeight - rect.height));
+      if (left !== rect.left || top !== rect.top) {
+        setOffset({ x: offset.x + left - rect.left, y: offset.y + top - rect.top });
+      }
+    };
+    window.addEventListener("resize", fitPopup);
+    return () => window.removeEventListener("resize", fitPopup);
+  }, [popup, resizable, offset]);
+
   const cancelOnDeactivate = closeOnDeactivate ?? popup;
   useEffect(() => {
     if (!cancelOnDeactivate) return;
     return onWindowDeactivate(() => onCloseRef.current());
   }, [cancelOnDeactivate]);
 
+  useEffect(() => (blockWorkbenchShortcuts ? suspendKeyboardDispatch() : undefined), [blockWorkbenchShortcuts]);
+
+  const ancestry = useRef(useContext(PopupAncestry));
+  // A phone sheet closes when swiped down: a bottom sheet from anywhere while its content is at
+  // the top, a full-screen one from its header (its content scrolls).
   useEffect(() => {
-    const layer = openLayer(() => ref.current);
-    const previous = document.activeElement as HTMLElement | null;
+    const el = ref.current;
+    if (!sheet || !el) return;
+    return installSwipe(el, {
+      axis: "y",
+      accept: (_touch, event) => {
+        if (topPopupElement() !== el) return false;
+        const target = event.target as Element;
+        if (target.closest("input, textarea, select, [contenteditable=true], [role=slider]")) return false;
+        if (target.closest("[data-dialog-titlebar]")) return true;
+        return phoneBottomSheet && !scrolledFromTop(target, el);
+      },
+      target: () => {
+        if (topPopupElement() !== el) return null;
+        return phoneBottomSheet ? el : el.closest<HTMLElement>("[data-dialog-backdrop]");
+      },
+      complete: () => (buttonsRef.current?.find((b) => b.role === "cancel")?.onClick ?? onCloseRef.current)(),
+    });
+  }, [sheet, phoneBottomSheet]);
+  const takesFocusRef = useRef(takesFocus);
+  useEffect(() => {
+    // Opened by `engage`: on mount, or for a dialog that takes no focus, once focus enters it.
+    let layer: LayerHandle | null = null;
+    const engage = () => {
+      dismissPopups(new Set(ancestry.current.flatMap((r) => (r.current === null ? [] : [r.current]))));
+      layer = openLayer(
+        () => ref.current,
+        undefined,
+        () => {
+          const back = sheetNavRef.current?.back;
+          if (back) back();
+          else (buttonsRef.current?.find((b) => b.role === "cancel")?.onClick ?? onCloseRef.current)();
+        },
+      );
+    };
+    let previous = document.activeElement as HTMLElement | null;
     const el = ref.current;
     // Content first (an alert's checkbox is not content), then the default button; never the title bar's close button.
+    // Keep a menu’s active item focused. Focusing a text field would open the keyboard over the page.
     const target =
-      el?.querySelector<HTMLElement>("[data-autofocus]") ??
-      (el?.hasAttribute("data-alert")
-        ? null
-        : el?.querySelector<HTMLElement>(`[data-dialog-body] :is(${FOCUSABLE})`)) ??
-      el?.querySelector<HTMLElement>("[data-dialog-footer] [data-dialog-default]:not([disabled])") ??
-      el?.querySelector<HTMLElement>(`[data-dialog-footer] :is(${FOCUSABLE})`) ??
-      el;
-    target?.focus({ preventScroll: true });
+      useFormFactor.getState().formFactor === "phone" && !el?.hasAttribute("data-alert")
+        ? (el?.querySelector<HTMLElement>('[role="menu"] [tabindex="0"]') ?? el)
+        : (el?.querySelector<HTMLElement>("[data-autofocus]:not(:disabled)") ??
+          (el?.hasAttribute("data-alert")
+            ? null
+            : el?.querySelector<HTMLElement>(`[data-dialog-body] :is(${FOCUSABLE})`)) ??
+          el?.querySelector<HTMLElement>("[data-dialog-footer] [data-dialog-default]:not([disabled])") ??
+          el?.querySelector<HTMLElement>(`[data-dialog-footer] :is(${FOCUSABLE})`) ??
+          el);
+    let lastFocused = target;
+    const onFocusIn = (e: FocusEvent) => {
+      const focused = e.target;
+      if (!(focused instanceof HTMLElement)) return;
+      if (el?.contains(focused)) {
+        if (!layer) engage();
+        lastFocused = focused;
+      } else if (!layer) previous = focused;
+      else if (!layer.containsFromHere(focused) && layer.isTop()) {
+        // A newly mounted portal can focus before its layer's effect registers it.
+        const overlay = focused.closest('[data-popup], [role="dialog"]');
+        if (overlay && el && el.compareDocumentPosition(overlay) & Node.DOCUMENT_POSITION_FOLLOWING) return;
+        // An editor opened behind this dialog may finish mounting on a later frame.
+        previous = focused;
+        (lastFocused?.isConnected ? lastFocused : target)?.focus({ preventScroll: true });
+        if (el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener("focusin", onFocusIn);
+    if (takesFocusRef.current) {
+      engage();
+      target?.focus({ preventScroll: true });
+      if (el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
+    }
+    const ownsPrimaryEnter = (e: KeyboardEvent) =>
+      primaryEnterRef.current &&
+      e.key === "Enter" &&
+      hasPrimaryModifier(e) &&
+      !(e.metaKey && e.ctrlKey) &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !isImeKey(e) &&
+      layer?.isTop() === true &&
+      !!ref.current &&
+      !ref.current.closest("[inert]") &&
+      (e.target === document.body ? takesFocusRef.current : e.target instanceof Node && ref.current.contains(e.target));
+    const onPrimaryEnter = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !ownsPrimaryEnter(e)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!e.repeat) ref.current?.querySelector<HTMLButtonElement>("button[data-dialog-default]")?.click();
+    };
+    const unclaim = registerKeyClaim(ownsPrimaryEnter);
+    document.addEventListener("keydown", onPrimaryEnter, true);
     const onKey = (e: KeyboardEvent) => {
-      if (!layer.isTop() || !ref.current) return;
+      if (!layer?.isTop() || !ref.current) return;
+      // A page frozen with `inert` (a window waiting to close) still sends keys aimed at the body here.
+      if (ref.current.closest("[inert]")) return;
+      if (!takesFocusRef.current && !(e.target instanceof Node && ref.current.contains(e.target))) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -274,21 +569,26 @@ function DialogInner({
         if (!def || def.disabled || !def.onClick) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        def.onClick();
+        // A held shortcut must not accept a second confirmation opened by the default action.
+        if (!mod || !e.repeat) def.onClick();
       }
     };
     document.addEventListener("keydown", onKey);
     return () => {
+      unclaim();
+      document.removeEventListener("keydown", onPrimaryEnter, true);
       document.removeEventListener("keydown", onKey);
+      document.removeEventListener("focusin", onFocusIn);
+      if (!layer) return;
       layer.release();
-      if (previous?.isConnected) previous.focus({ preventScroll: true });
+      if (previous?.isConnected && restoreFocusRef.current?.() !== false) previous.focus({ preventScroll: true });
     };
   }, []);
 
   const drag = (e: PointerEvent<HTMLDivElement>) => {
     if (
-      popup ||
       e.button !== 0 ||
+      !(e.target as Element).closest("[data-dialog-drag]") ||
       (e.target as Element).closest(`button, input, label, a, select, textarea, .${selectableText}`)
     )
       return;
@@ -298,13 +598,15 @@ function DialogInner({
     const start = { x: e.clientX - offset.x, y: e.clientY - offset.y };
     const rect = el.getBoundingClientRect();
     const base = { left: rect.left - offset.x, top: rect.top - offset.y };
+    const minTop = overlayTitleBar && el.parentElement ? parseFloat(getComputedStyle(el.parentElement).paddingTop) : 0;
     const move = (ev: globalThis.PointerEvent) => {
+      if (!(ev.buttons & 1)) return up();
       // Keep the title bar reachable.
       const x = Math.min(
         Math.max(ev.clientX - start.x, -base.left - rect.width + 80),
         window.innerWidth - base.left - 80,
       );
-      const y = Math.min(Math.max(ev.clientY - start.y, -base.top), window.innerHeight - base.top - 28);
+      const y = Math.min(Math.max(ev.clientY - start.y, minTop - base.top), window.innerHeight - base.top - 28);
       setOffset({ x, y });
     };
     const up = () => {
@@ -315,39 +617,111 @@ function DialogInner({
     window.addEventListener("pointerup", up);
   };
 
-  const label = aria["aria-label"] ?? (typeof title === "string" ? title : undefined);
+  const label = tx(aria["aria-label"]) ?? (typeof title === "string" ? title : undefined);
   const hasFooter = !!(buttons?.length || footerStart || onHelp || footer);
-  const canResize = resizable === "both" && !popup;
+  const canResize = resizable === "both" && !sheet;
+  const sheetExtras = buttons?.filter((b) => b.role !== "default" && b.role !== "cancel") ?? [];
+  const hasSheetFooter = !!(sheetExtras.length || footerStart || footer);
 
-  const resize = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    const el = ref.current;
-    if (!el) return;
-    e.preventDefault();
-    const start = { x: e.clientX, y: e.clientY };
-    const rect = el.getBoundingClientRect();
-    const minW = typeof width === "number" ? width : 320;
-    const chrome = el.querySelector<HTMLElement>("[data-dialog-titlebar]")?.offsetHeight ?? 0;
-    const minH = chrome + 120;
-    const origin = offset;
-    const move = (ev: globalThis.PointerEvent) => {
-      const w = Math.min(Math.max(rect.width + ev.clientX - start.x, minW), window.innerWidth - 24);
-      const h = Math.min(Math.max(rect.height + ev.clientY - start.y, minH), window.innerHeight - 24);
-      setSize({ w, h });
-      // The overlay centres the dialog: shift by half the growth so its top-left stays put.
-      setOffset({ x: origin.x + (w - rect.width) / 2, y: origin.y + (h - rect.height) / 2 });
+  const startResize =
+    (dxSign: -1 | 0 | 1, dySign: -1 | 0 | 1, cursor: DragCursor) => (e: PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const el = ref.current;
+      if (!el) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const releaseCursor = lockDragCursor(cursor);
+      const start = { x: e.clientX, y: e.clientY };
+      const rect = el.getBoundingClientRect();
+      const minW = minWidth ?? (typeof initialWidth === "number" ? initialWidth : 320);
+      const chrome = el.querySelector<HTMLElement>("[data-dialog-titlebar]")?.offsetHeight ?? 0;
+      const minH = minHeight ?? chrome + 120;
+      const minTop = Math.max(
+        12,
+        overlayTitleBar && el.parentElement ? parseFloat(getComputedStyle(el.parentElement).paddingTop) : 12,
+      );
+      const origin = offset;
+      let last: { w: number; h: number } | null = null;
+      const move = (ev: globalThis.PointerEvent) => {
+        if (!(ev.buttons & 1)) return up();
+        let w: number;
+        let nextX: number;
+        if (dxSign !== 0) {
+          const maxW =
+            rect.width > 0
+              ? Math.max(
+                  minW,
+                  Math.min(window.innerWidth - 24, dxSign > 0 ? window.innerWidth - rect.left - 12 : rect.right - 12),
+                )
+              : window.innerWidth - 24;
+          w = Math.min(Math.max(rect.width + dxSign * (ev.clientX - start.x), minW), maxW);
+          nextX = origin.x + (dxSign * (w - rect.width)) / 2;
+        } else {
+          w = size?.w ?? (rect.width > 0 ? Math.max(rect.width, minW) : minW);
+          nextX = origin.x;
+        }
+        let h: number;
+        let nextY: number;
+        if (dySign === 1) {
+          const maxH =
+            position === "top"
+              ? window.innerHeight - rect.top - 12
+              : rect.height > 0
+                ? Math.max(minH, Math.min(window.innerHeight - 24, window.innerHeight - rect.top - 12))
+                : window.innerHeight - 24;
+          h = Math.min(Math.max(rect.height + (ev.clientY - start.y), minH), maxH);
+          nextY = position === "top" ? origin.y : origin.y + (h - rect.height) / 2;
+        } else if (dySign === -1) {
+          const maxH =
+            rect.height > 0
+              ? Math.max(minH, Math.min(window.innerHeight - 24, rect.bottom - minTop))
+              : window.innerHeight - 24;
+          h = Math.min(Math.max(rect.height - (ev.clientY - start.y), minH), maxH);
+          nextY = position === "top" ? origin.y - (h - rect.height) : origin.y - (h - rect.height) / 2;
+        } else {
+          h = size?.h ?? (rect.height > 0 ? Math.max(rect.height, minH) : minH);
+          nextY = origin.y;
+        }
+        last = { w, h };
+        setSize(last);
+        setOffset({ x: nextX, y: nextY });
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        releaseCursor();
+        if (last) onResized?.(last);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
     };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-  };
+
+  const resizeHandles: ReadonlyArray<{
+    dir: string;
+    className: string | undefined;
+    dx: -1 | 0 | 1;
+    dy: -1 | 0 | 1;
+    cursor: DragCursor;
+  }> = [
+    { dir: "n", className: styles.resizeN, dx: 0, dy: -1, cursor: "ns-resize" },
+    { dir: "s", className: styles.resizeS, dx: 0, dy: 1, cursor: "ns-resize" },
+    { dir: "w", className: styles.resizeW, dx: -1, dy: 0, cursor: "ew-resize" },
+    { dir: "e", className: styles.resizeE, dx: 1, dy: 0, cursor: "ew-resize" },
+    { dir: "nw", className: styles.resizeNW, dx: -1, dy: -1, cursor: "nwse-resize" },
+    { dir: "ne", className: styles.resizeNE, dx: 1, dy: -1, cursor: "nesw-resize" },
+    { dir: "sw", className: styles.resizeSW, dx: -1, dy: 1, cursor: "nesw-resize" },
+  ];
 
   return createPortal(
     <div
-      className={clsx(styles.backdrop, position === "top" && styles.top)}
+      className={clsx(
+        styles.backdrop,
+        position === "top" && styles.top,
+        overlayTitleBar && styles.belowTitleBar,
+        sheet && styles.sheetBackdrop,
+        sheet && phoneBottomSheet && styles.bottomBackdrop,
+      )}
+      data-dialog-backdrop=""
       onPointerDown={(e) => {
         if ((dismissOnBackdrop ?? popup) && e.target === e.currentTarget) onClose();
       }}
@@ -359,71 +733,76 @@ function DialogInner({
         aria-label={label}
         tabIndex={-1}
         data-platform={platform}
+        data-phone-bar-surface={sheet ? "" : undefined}
+        data-phone-sheet={sheet ? (phoneBottomSheet ? "bottom" : "page") : undefined}
         data-alert={icon ? "" : undefined}
         data-inactive={active ? undefined : ""}
-        className={clsx(styles.dialog, popup ? styles.popup : styles.window, className)}
-        style={{
-          width: size ? size.w : width,
-          height: size?.h,
-          translate: offset.x || offset.y ? `${offset.x}px ${offset.y}px` : undefined,
-        }}
+        data-resized={size ? "" : undefined}
+        className={clsx(
+          styles.dialog,
+          sheet ? styles.sheet : popup ? styles.popup : styles.window,
+          message && styles.alert,
+          className,
+        )}
+        onPointerDown={sheet ? undefined : drag}
+        style={
+          sheet
+            ? undefined
+            : {
+                width: size ? size.w : initialWidth,
+                height: size?.h,
+                maxHeight: !size && maxHeight ? `min(${maxHeight}px, 100%)` : undefined,
+                translate: offset.x || offset.y ? `${offset.x}px ${offset.y}px` : undefined,
+              }
+        }
       >
-        {icon ? null : popup ? (
+        {sheet ? (
+          <SheetHeader title={title ?? label} buttons={buttons} nav={sheetNav} onClose={onClose} />
+        ) : icon ? null : popup ? (
           title != null && (
-            <div className={styles.popupHeader}>
+            <div className={styles.popupHeader} data-dialog-drag="">
               <span className={styles.title}>{title}</span>
             </div>
           )
         ) : platform === "mac" ? (
-          <div className={clsx(styles.titleBar, styles.macTitleBar)} onPointerDown={drag} data-dialog-titlebar="">
-            <span className={styles.lights}>
-              <button
-                type="button"
-                tabIndex={-1}
-                className={clsx(styles.light, styles.lightClose)}
-                aria-label={tx("Close")}
-                onClick={onClose}
-              >
-                <Icon name="close" size={10} className={styles.lightGlyph} />
-              </button>
-              <button type="button" tabIndex={-1} disabled className={styles.light} aria-label={tx("Minimize")} />
-              <button type="button" tabIndex={-1} disabled className={styles.light} aria-label={tx("Zoom")} />
-            </span>
+          // A sheet over the window, as the dialog windows look: the title heads the content, no
+          // window buttons of its own (Esc and Cancel or Close close it).
+          <div className={clsx(styles.titleBar, styles.macTitleBar)} data-dialog-drag="" data-dialog-titlebar="">
             <span className={styles.title}>{title}</span>
           </div>
         ) : (
-          <div className={styles.titleBar} onPointerDown={drag} data-dialog-titlebar="">
+          <div className={styles.titleBar} data-dialog-drag="" data-dialog-titlebar="">
             <span className={styles.title}>{title}</span>
             <IconButton icon="close" title="Close" size="small" tabIndex={-1} onClick={onClose} />
           </div>
         )}
         {icon ? (
-          <div className={styles.message} data-dialog-body="" onPointerDown={drag}>
+          <div className={styles.message} data-dialog-body="" data-dialog-drag="">
             {icon === "app" ? (
-              <img className={styles.messageAppIcon} src={appIcon} alt="" draggable={false} />
+              <img className={styles.messageAppIcon} src={logo} alt="" draggable={false} />
             ) : (
-              <MessageIcon kind={icon} />
+              <MessageIcon kind={icon} size={message ? 28 : 32} />
             )}
             <div className={styles.messageText}>
               {title != null && <div className={clsx(styles.messageTitle, selectableText)}>{title}</div>}
               <div className={clsx(styles.messageBody, selectableText)}>
-                {typeof children === "string" ? tx(children) : children}
+                {typeof children === "string" ? given(children) : children}
               </div>
               {footerStart && <div className={styles.messageExtra}>{footerStart}</div>}
             </div>
           </div>
         ) : (
           <div className={styles.body} data-dialog-body="">
-            {children}
+            <SheetNavContext.Provider value={setSheetNav}>{children}</SheetNavContext.Provider>
           </div>
         )}
         {icon
           ? !!buttons?.length && (
-              <div className={clsx(styles.footer, styles.messageFooter)} data-dialog-footer="" onPointerDown={drag}>
+              <div className={clsx(styles.footer, styles.messageFooter)} data-dialog-footer="" data-dialog-drag="">
                 <DialogButtons buttons={buttons} onCancel={onClose} platform={platform} />
               </div>
             )
-          : hasFooter && (
+          : (sheet ? hasSheetFooter : hasFooter) && (
               <div className={styles.footer} data-dialog-footer="">
                 {onHelp && (
                   <button type="button" className={styles.help} aria-label={tx("Help")} onClick={onHelp}>
@@ -432,17 +811,36 @@ function DialogInner({
                 )}
                 {footerStart && <div className={styles.footerStart}>{footerStart}</div>}
                 {footer}
-                {!!buttons?.length && <DialogButtons buttons={buttons} onCancel={onClose} platform={platform} />}
+                {sheet
+                  ? !!sheetExtras.length && (
+                      <DialogButtons buttons={sheetExtras} onCancel={onClose} platform={platform} />
+                    )
+                  : !!buttons?.length && <DialogButtons buttons={buttons} onCancel={onClose} platform={platform} />}
               </div>
             )}
+        {message && platform === "other" && (
+          <IconButton icon="message-close" title={tx("Close")} className={styles.messageClose} onClick={onClose} />
+        )}
         {canResize && (
-          <div
-            className={styles.resizeGrip}
-            role="separator"
-            aria-orientation="vertical"
-            aria-label={tx("Resize")}
-            onPointerDown={resize}
-          />
+          <>
+            {resizeHandles.map((h) => (
+              <div
+                key={h.dir}
+                aria-hidden="true"
+                data-resize={h.dir}
+                className={clsx(styles.resizeEdge, h.className)}
+                onPointerDown={startResize(h.dx, h.dy, h.cursor)}
+              />
+            ))}
+            <div
+              className={styles.resizeGrip}
+              data-resize="se"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={tx("Resize")}
+              onPointerDown={startResize(1, 1, "nwse-resize")}
+            />
+          </>
         )}
       </div>
     </div>,

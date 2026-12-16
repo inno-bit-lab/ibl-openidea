@@ -5,6 +5,7 @@
 import { isIgnoredName } from "@/platform/ignoredNames";
 import type { FileEntry, OutlineItem } from "@/platform/ipc";
 import { badgeKind, fileIconName } from "@/ui";
+import { fuzzyMatch } from "@/ui/match";
 
 export type NavSegment =
   | { kind: "dir"; path: string; label: string; root?: boolean }
@@ -24,9 +25,10 @@ export function navSegments(
   project: { root: string; name: string } | null,
   path: string,
   chain: readonly OutlineItem[],
+  directory = false,
 ): NavSegment[] {
   const out: NavSegment[] = [];
-  const parent = parentOf(path);
+  const parent = directory ? path : parentOf(path);
   if (project && (parent === project.root || parent.startsWith(project.root + "/"))) {
     out.push({ kind: "dir", path: project.root, label: project.name, root: true });
     const rel = parent.slice(project.root.length + 1);
@@ -36,6 +38,7 @@ export function navSegments(
       out.push({ kind: "dir", path: dir, label: part });
     }
   } else out.push({ kind: "dir", path: parent, label: nameOf(parent) || parent });
+  if (directory) return out;
   const file = nameOf(path);
   out.push({ kind: "file", path, label: file });
   const stem = file.includes(".") ? file.slice(0, file.lastIndexOf(".")) || file : file;
@@ -65,10 +68,36 @@ export function symbolChildren(path: string, items: readonly OutlineItem[]): Nav
   return items.map((item) => ({ kind: "symbol", path, label: item.name, item }));
 }
 
+export interface NavChildMatch {
+  child: NavChild;
+  indices: number[];
+}
+
+/** Speed-search filtering in the original child order, with label match positions for highlighting. */
+export function filterNavChildren(items: readonly NavChild[], query: string): NavChildMatch[] {
+  const matches: NavChildMatch[] = [];
+  for (const child of items) {
+    const indices = fuzzyMatch(child.label, query);
+    if (indices) matches.push({ child, indices });
+  }
+  return matches;
+}
+
+/**
+ * The segment whose children are the siblings of `chain[index]` (IDEA / PyCharm
+ * breadcrumb chooser): the file for a top-level symbol, else its enclosing symbol.
+ */
+export function siblingSegment(path: string, chain: readonly OutlineItem[], index: number): NavSegment {
+  const parent = index > 0 ? chain[index - 1]! : null;
+  return parent
+    ? { kind: "symbol", path, label: parent.name, item: parent }
+    : { kind: "file", path, label: nameOf(path) };
+}
+
 export function iconOf(x: NavSegment | NavChild): string {
   if (x.kind === "dir") return "root" in x && x.root ? "module" : "folder";
   if (x.kind === "file") return fileIconName(x.label);
-  return `symbol-${badgeKind(x.item.kind)}`;
+  return `symbol-${badgeKind(x.item.kind, x.path, x.item.flavor)}`;
 }
 
 /** Next active segment for ←/→ (clamped). */

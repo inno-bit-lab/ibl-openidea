@@ -41,7 +41,10 @@ function actionTitles(): Map<string, string> {
     for (const title of literals(node)) titles.set(title, `${source.fileName.slice(root.length)}:${line}`);
   };
   for (const source of program.getSourceFiles()) {
-    if (!source.fileName.startsWith(`${root}src/`) || /\.test\.tsx?$|\/__tests__\/|\/test\//.test(source.fileName))
+    if (
+      !source.fileName.startsWith(`${root}src/`) ||
+      /\.test\.tsx?$|\/__tests__\/|\/test\//.test(source.fileName.slice(root.length))
+    )
       continue;
     const visit = (node: ts.Node) => {
       if (
@@ -75,7 +78,7 @@ function actionTitles(): Map<string, string> {
 
 const titles = actionTitles();
 /** Product names shown as they are in every language. */
-const PROPER_NAMES = new Set(["Vim"]);
+const PROPER_NAMES = new Set(["Code Vision", "GitHub Actions", "GraphQL", "Vim"]);
 
 it("has a Chinese entry for every literal action title, including action factory arguments", () => {
   // Ensure the helper-argument regression cannot disappear through a scanner change.

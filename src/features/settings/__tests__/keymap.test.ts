@@ -8,6 +8,7 @@ import {
   isValidBinding,
   normalizeBinding,
   PRESETS,
+  registerExtensionBindings,
   strokeOf,
   suspendKeyboardDispatch,
   useKeymap,
@@ -17,6 +18,8 @@ import { vscodeMacos } from "@/platform/keymaps/vscode-macos";
 import {
   addBinding,
   bindingMatches,
+  parseShortcutQuery,
+  shortcutQueryMatches,
   findConflicts,
   isModified,
   removeBinding,
@@ -33,11 +36,14 @@ import {
   renameKeymap,
   validateKeymapName,
   withCustomOverrides,
+  withBindings,
   type KeymapDraft,
 } from "../keymap/model";
-import { buildKeymapTree } from "../keymap/KeymapPage";
+import { buildKeymapTree, keymapJson, keymapSearchLabels } from "../keymap/KeymapPage";
 import { groupPath } from "../keymap/groups";
+import { registerEditorActions } from "@/editor/core/actions";
 import { registerLspActions } from "@/editor/lsp/actions";
+import { matchActions } from "@/features/search/everywhere/model";
 import { _resetI18nForTests, setLocale } from "@/platform/i18n";
 
 it("finds the translated declaration action by 声明 and its English title", async () => {
@@ -54,6 +60,32 @@ it("finds the translated declaration action by 声明 and its English title", as
     dispose();
     _resetI18nForTests();
   }
+});
+
+describe("keymapJson", () => {
+  it("exports the keymap's name, base preset and every bound action", () => {
+    registerEditorActions();
+    const out = JSON.parse(
+      keymapJson("My Keymap", "intellij-macos", allActions(), { preset: "intellij-macos", overrides: {} }),
+    );
+    expect(out.name).toBe("My Keymap");
+    expect(out.basedOn).toBe("intellij-macos");
+    expect(out.actions["code.duplicateLine"]).toEqual(["Meta+D"]);
+    expect(out.actions["navigate.gotoLine"]).toEqual(["Meta+L"]);
+    // Unbound actions are omitted, not exported as empty lists.
+    expect(Object.values(out.actions).every((keys) => Array.isArray(keys) && keys.length > 0)).toBe(true);
+  });
+
+  it("exports overrides over the preset", () => {
+    registerEditorActions();
+    const out = JSON.parse(
+      keymapJson("Custom", "intellij-macos", allActions(), {
+        preset: "intellij-macos",
+        overrides: { "code.duplicateLine": ["Ctrl+T"] },
+      }),
+    );
+    expect(out.actions["code.duplicateLine"]).toEqual(["Ctrl+T"]);
+  });
 });
 
 const key = (
@@ -92,6 +124,91 @@ describe("shortcut recording + normalization", () => {
   });
 });
 
+describe("action shortcut inheritance", () => {
+  const parent = "view.jumpToSource";
+  const child = "diff.jumpToSource";
+  const draft = { preset: "intellij-windows", overrides: { [parent]: ["Ctrl+F8", "Alt+Button2"] } };
+
+  it("keeps the Services tree fallback out of Keymap and Eclipse F4 conflicts", () => {
+    const docker = "docker.jumpToSource";
+    const actions = [
+      { id: docker, title: "Docker", when: "projectOpen", sharedKeyWhen: "servicesViewFocus" },
+      { id: "navigate.typeHierarchy", title: "Type Hierarchy" },
+      { id: "db.editData", title: "Edit Data" },
+    ];
+    for (const preset of ["eclipse-macos", "eclipse-windows"]) {
+      const defaults = { preset, overrides: {} };
+      expect(resolveBindings(defaults, docker)).toEqual([]);
+      expect(findConflicts(defaults, "F4", "navigate.typeHierarchy", actions).map((c) => c.actionId)).toEqual([
+        "db.editData",
+      ]);
+    }
+    const detached = withBindings(draft, docker, resolveBindings(draft, docker));
+    expect(detached[docker]).toEqual(draft.overrides[parent]);
+  });
+
+  it("follows edits in a draft and a saved custom keymap, keeping older child overrides", () => {
+    const overrides = { ...draft.overrides, "project.open": [], "debug.jumpToSource": ["F4"] };
+    const original = useKeymap.getState();
+    try {
+      applyKeymapSettings("custom.mine", {}, { "custom.mine": { parent: draft.preset, overrides } });
+      for (const id of [child, "debug.memory.jumpToSource", "docker.jumpToSource", "find.popup.openResult"]) {
+        expect(resolveBindings({ ...draft, overrides }, id)).toEqual(draft.overrides[parent]);
+        expect(bindingsFor(id)).toEqual(draft.overrides[parent]);
+      }
+      expect(bindingsFor("project.open")).toEqual([]);
+      expect(bindingsFor("debug.jumpToSource")).toEqual(["F4"]);
+    } finally {
+      useKeymap.setState(original);
+    }
+  });
+
+  it("checks active child scopes and removes a shared conflict once without detaching children", () => {
+    const actions = [
+      { id: parent, title: "Jump to Source" },
+      { id: child, title: "Diff", when: "diffEditorFocus" },
+      { id: "project.open", title: "Project", when: "projectViewFocus" },
+      { id: "other", title: "Other", when: "projectOpen", keyWhen: "projectViewFocus" },
+      { id: "global", title: "Global" },
+    ];
+    const d = { ...draft, overrides: { ...draft.overrides, other: ["Ctrl+F8 F9"] } };
+    // A chord on a child must never offer to strip its prefix from the whole family.
+    expect(
+      findConflicts(draft, "Ctrl+F8 F9", child, [...actions, { id: "find.popup.openResult", title: "Open Result" }]),
+    ).toEqual([]);
+    expect(findConflicts(d, "Ctrl+F8", parent, actions).map((c) => c.actionId)).toEqual(["other"]);
+    const detached = { ...d, overrides: { ...d.overrides, "project.open": [] } };
+    expect(findConflicts(detached, "Ctrl+F8", parent, actions)).toEqual([]);
+    const conflicts = findConflicts(draft, "Ctrl+F8", "global", actions);
+    expect(conflicts.map((c) => c.actionId)).toEqual([parent]);
+    expect(removeConflicts(draft, conflicts)).toEqual({ [parent]: ["Alt+Button2"] });
+  });
+
+  it("checks an independent shortcut outside the view but keeps a copy of a shared key local", () => {
+    const docker = "docker.jumpToSource";
+    const actions = [
+      { id: docker, title: "Docker", when: "projectOpen", sharedKeyWhen: "servicesViewFocus" },
+      { id: "other", title: "Other", when: "projectViewFocus" },
+    ];
+    const own = { preset: draft.preset, overrides: { [docker]: ["F4", "F13"] } };
+    expect(findConflicts(own, "F4", "other", actions)).toEqual([]);
+    expect(findConflicts(own, "F13", "other", actions).map((c) => c.actionId)).toEqual([docker]);
+  });
+
+  it("detaches on edit even when empty or equal to a preset, and resets to the current parent", () => {
+    const edited = addBinding(draft, child, "F4");
+    expect(edited[child]).toEqual(["Ctrl+F8", "Alt+Button2", "F4"]);
+    const removed = removeBinding({ ...draft, overrides: edited }, child, "Alt+Button2");
+    const own = removeBinding({ ...draft, overrides: removed }, child, "Ctrl+F8");
+    expect(own[child]).toEqual(["F4"]);
+    const cleared = removeBinding({ ...draft, overrides: own }, child, "F4");
+    const next = switchPreset({ ...draft, overrides: cleared }, "vscode-windows");
+    expect(next.overrides[child]).toEqual([]);
+    expect(resolveBindings({ ...next, overrides: resetBindings(next, child) }, child)).toEqual(draft.overrides[parent]);
+    expect(resolveBindings({ ...draft, overrides: { [parent]: [] } }, child)).toEqual([]);
+  });
+});
+
 describe("overrides", () => {
   const draft: KeymapDraft = { preset: "intellij-macos", overrides: {} };
 
@@ -122,6 +239,30 @@ describe("overrides", () => {
     expect(next.overrides).toEqual({ "file.save": ["Meta+S", "Ctrl+S"] });
     expect(resolveBindings(next, "navigate.gotoFile")).toEqual(["Meta+P"]);
     expect(resolveBindings(next, "navigate.declaration")).toEqual(["F12"]);
+  });
+});
+
+describe("plugin shortcuts", () => {
+  it("show as the defaults, can be removed or changed, and take part in conflicts", () => {
+    const preset = defaultPreset();
+    const id = "plugin.acme.tidy";
+    const unregister = registerExtensionBindings(id, ["Ctrl+Alt+Shift+F9"]);
+    try {
+      const draft = { preset, overrides: {} };
+      expect(resolveBindings(draft, id)).toEqual([normalizeBinding("Ctrl+Alt+Shift+F9")]);
+      expect(isModified(draft, id)).toBe(false);
+      const removed = removeBinding(draft, id, "Ctrl+Alt+Shift+F9");
+      expect(removed[id]).toEqual([]);
+      expect(resolveBindings({ preset, overrides: removed }, id)).toEqual([]);
+      expect(resetBindings({ preset, overrides: removed }, id)).toEqual({});
+      const conflicts = findConflicts(draft, "Ctrl+Alt+Shift+F9", "acme.other", [
+        { id: "acme.other", title: "Other" },
+        { id, title: "Tidy" },
+      ]);
+      expect(conflicts.map((c) => c.actionId)).toContain(id);
+    } finally {
+      unregister();
+    }
   });
 });
 
@@ -161,6 +302,28 @@ describe("conflicts", () => {
     expect(overrides["vcs.showDiff"]).toBeUndefined();
   });
 
+  it("respects keyWhen focus scopes when reporting conflicts", () => {
+    const scoped = [
+      {
+        id: "terminal.new",
+        title: "New Terminal Tab",
+        category: "Terminal",
+        when: "projectOpen",
+        keyWhen: "terminalFocus",
+      },
+      {
+        id: "terminal.newInEditor",
+        title: "New Terminal Tab in Editor",
+        category: "Terminal",
+        when: "projectOpen",
+        keyWhen: "!terminalFocus && activeToolWindow != 'terminal' && !popupOpen",
+      },
+      { id: "vcs.update", title: "Update Project…", category: "Git", when: "vcsAvailable" },
+    ];
+    const c = findConflicts({ preset: "intellij-macos", overrides: {} }, "Meta+T", "terminal.newInEditor", scoped);
+    expect(c.map((x) => x.actionId)).toEqual(["vcs.update"]);
+  });
+
   it("evaluates when-clause overlap", () => {
     expect(whensOverlap(undefined, "editorFocus")).toBe(true);
     expect(whensOverlap("editorFocus", "editorFocus")).toBe(true);
@@ -179,10 +342,97 @@ describe("conflicts", () => {
 });
 
 describe("shortcut search", () => {
+  it.each(Object.keys(PRESETS))("keeps mouse-only selection actions configurable in %s", (preset) => {
+    const dispose = registerEditorActions();
+    const originalKeymap = useKeymap.getState();
+    try {
+      for (const [id, title] of [
+        ["editor.addOrRemoveCaret", "Add or Remove Caret"],
+        ["editor.createRectangularSelectionOnMouseDrag", "Create Rectangular Selection on Mouse Drag"],
+      ] as const) {
+        expect(matchActions(allActions(), title, { isEnabled: () => true, recent: [id] })).toEqual([]);
+        const variants: KeymapDraft["overrides"][] = [{}, { [id]: ["Alt+Button1"] }, { [id]: [] }];
+        for (const overrides of variants) {
+          useKeymap.setState({ preset, overrides });
+          expect(keymapSearchLabels()).toContain(title);
+          const tree = buildKeymapTree(allActions(), { preset, overrides }, title, "");
+          const group = tree.find((node) => node.key === "grp:Editor Actions");
+          expect(group?.kind === "group" && group.children.map((node) => node.key)).toEqual([id]);
+        }
+      }
+    } finally {
+      useKeymap.setState(originalKeymap);
+      dispose();
+    }
+  });
+
+  it("finds the identifier case action by name and by each style it converts between", () => {
+    const dispose = registerEditorActions();
+    try {
+      for (const query of ["Cycle Identifier Case", "camel", "snake", "kebab", "pascal"]) {
+        expect(matchActions(allActions(), query, { isEnabled: () => true, recent: [] }).map((a) => a.id)).toContain(
+          "code.cycleCase",
+        );
+      }
+    } finally {
+      dispose();
+    }
+  });
+
   it("matches exact bindings and chord first strokes", () => {
     expect(bindingMatches(["Meta+K Meta+C"], "Meta+K")).toBe(true);
     expect(bindingMatches(["Shift+Meta+O"], "Meta+Shift+O")).toBe(true);
     expect(bindingMatches(["Meta+O"], "Meta+Shift+O")).toBe(false);
+  });
+
+  it("reads typed shortcut text in the search field", () => {
+    const m = (bindings: string[], query: string) => {
+      const parsed = parseShortcutQuery(query);
+      return !!parsed && shortcutQueryMatches(bindings, parsed);
+    };
+    for (const q of [
+      "ctrl+shift+n",
+      "Ctrl+Shift+N",
+      "shift+ctrl+n",
+      "ctrl shift n",
+      "Ctrl + Shift + N",
+      "control+shift+n",
+    ])
+      expect(m(["Ctrl+Shift+N"], q)).toBe(true);
+    expect(m(["Ctrl+N"], "ctrl+shift+n")).toBe(false);
+    expect(m(["Ctrl+Shift+N"], "ctrl+n")).toBe(false);
+    // Only modifiers typed so far: every shortcut holding them.
+    expect(m(["Ctrl+Shift+N"], "ctrl")).toBe(true);
+    expect(m(["Ctrl+Shift+N"], "ctrl+shift")).toBe(true);
+    expect(m(["Ctrl+Shift+N"], "ctrl+shift+")).toBe(true);
+    expect(m(["Alt+N"], "ctrl")).toBe(false);
+    expect(m(["Shift+Meta+O"], "⇧⌘O")).toBe(true);
+    expect(m(["Shift+Meta+O"], "cmd+shift+o")).toBe(true);
+    expect(m(["Meta+K Meta+C"], "Meta+K, Meta+C")).toBe(true);
+    expect(m(["Meta+K Meta+C"], "cmd+k")).toBe(true);
+    expect(m(["Meta+K Meta+C"], "cmd+k cmd+x")).toBe(false);
+    expect(m(["Shift Shift"], "shift")).toBe(true);
+    expect(m(["Ctrl+Escape"], "ctrl+esc")).toBe(true);
+    expect(m(["Shift+F6"], "shift+f6")).toBe(true);
+    expect(m(["F5"], "f5")).toBe(true);
+    // Plain words stay name searches.
+    expect(parseShortcutQuery("save")).toBeNull();
+    expect(parseShortcutQuery("go to file")).toBeNull();
+    expect(parseShortcutQuery("")).toBeNull();
+  });
+
+  it("lists actions whose shortcut matches the typed text", () => {
+    const run = () => {};
+    const actions = [
+      { id: "a.one", title: "Alpha", category: "File", run },
+      { id: "a.two", title: "Beta", category: "File", run },
+    ];
+    const draft = { preset: "intellij-windows", overrides: { "a.one": ["Ctrl+Shift+N"], "a.two": ["Ctrl+N"] } };
+    const keys = (nodes: ReturnType<typeof buildKeymapTree>): string[] =>
+      nodes.flatMap((n) => (n.kind === "group" ? keys(n.children) : [n.key]));
+    expect(keys(buildKeymapTree(actions, draft, "ctrl+shift+n", ""))).toEqual(["a.one"]);
+    expect(keys(buildKeymapTree(actions, draft, "ctrl+n", ""))).toEqual(["a.two"]);
+    expect(keys(buildKeymapTree(actions, draft, "Ctrl", "")).sort()).toEqual(["a.one", "a.two"]);
   });
 
   it("filters the keymap tree by name and by shortcut", () => {
@@ -193,6 +443,11 @@ describe("shortcut search", () => {
       { id: "internal.x", title: "Internal", hidden: true, run },
     ];
     const draft = { preset: "intellij-macos", overrides: {} };
+    // Hidden from Search Everywhere but keymap-listed (Cut / Copy / Paste) still shows.
+    const copy = { id: "edit.copy", title: "Copy", category: "Edit", hidden: true, keymap: true, run };
+    const withCopy = buildKeymapTree([...actions, copy], draft, "copy", "");
+    const edit = withCopy[0]!.kind === "group" ? withCopy[0]!.children[0] : undefined;
+    expect(edit?.kind === "group" && edit.children.map((n) => n.key)).toEqual(["edit.copy"]);
     const all = buildKeymapTree(actions, draft, "", "");
     expect(all.map((n) => n.key)).toEqual(["grp:Main Menu"]);
     const menu = all[0]!.kind === "group" ? all[0]!.children : [];

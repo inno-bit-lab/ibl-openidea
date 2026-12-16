@@ -1,21 +1,35 @@
 import type { KnipConfig } from "knip";
 
 const config: KnipConfig = {
-  // Entries come from the Vite (index.html), Vitest, Playwright and package.json script plugins.
+  // Entries come from the Vite (index.html), Vitest, Playwright and package.json script plugins;
+  // standalone browser fixtures are loaded by their own HTML pages.
+  entry: ["e2e/*.fixture.{ts,tsx}", "perf/**/*.fixture.{ts,tsx}"],
   project: [
     "src/**/*.{ts,tsx,css}",
     "!src/editor/core/cm/angular/parser.terms.ts",
+    "!src/editor/core/cm/jsp/parser.terms.ts",
+    "!src/editor/core/cm/astro/parser.terms.ts",
+    "!src/editor/core/cm/django/parser.terms.ts",
+    "!src/editor/core/cm/freemarker/parser.terms.ts",
     "scripts/**/*.ts",
     "perf/**/*.ts",
+    "evals/**/*.ts",
     "e2e/**/*.ts",
+    "smoke/**/*.ts",
   ],
   ignoreExportsUsedInFile: true,
-  // lint-staged formats Rust files with the toolchain's rustfmt.
-  // Local Windows scripts run through PowerShell 7.
-  ignoreBinaries: ["rustfmt", "pwsh"],
+  // lint-staged formats Rust files with the toolchain's rustfmt; local Windows scripts run
+  // through PowerShell 7; the rest are system tools used by formatting and language smoke fixtures.
+  ignoreBinaries: ["rustfmt", "rustup", "pwsh", "composer", "make", "svn", "svnadmin", "p4"],
+  // Referenced from src/styles/fonts.css by @font-face url(), which the CSS compiler below
+  // does not see.
+  ignoreDependencies: ["@fontsource-variable/inter", "@fontsource-variable/jetbrains-mono"],
   compilers: {
-    // Fonts come in through `@import` in global.css.
-    css: (text: string) => [...text.matchAll(/(?<=@)import[^;]+/g)].join("\n"),
+    // Fonts come in through `@import` in global.css; class references come through CSS Modules `composes`.
+    css: (text: string) =>
+      [...text.matchAll(/(?<=@)import[^;]+/g), ...text.matchAll(/composes:[^;]*from\s+"([^"]+)"/g)]
+        .map((match) => (match[1] ? `import "${match[1]}";` : match[0]))
+        .join("\n"),
   },
 };
 

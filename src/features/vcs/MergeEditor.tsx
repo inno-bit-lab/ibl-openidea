@@ -1,139 +1,151 @@
-/** Three-pane merge conflict editor: Yours | Result | Theirs. */
-import { useCallback, useEffect, useRef, useState } from "react";
-import clsx from "clsx";
-import { RangeSetBuilder, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
-import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
-import { history, historyKeymap } from "@codemirror/commands";
-import { keymap } from "@codemirror/view";
-import { unifiedMergeView } from "@codemirror/merge";
+/** Three-pane merge editor: Yours | Result | Theirs, after IntelliJ's merge tool. */
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { LanguageSupport } from "@codemirror/language";
+import {
+  Compartment,
+  Prec,
+  Transaction,
+  type EditorState,
+  type Extension,
+  type TransactionSpec,
+} from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
+import { history, historyKeymap, undoDepth } from "@codemirror/commands";
 import type { MergeSides } from "@/bindings";
 import { embeddedEditorExtensions } from "@/editor/api";
+import { setFindOpen } from "@/editor/core/cm/find";
+import { FindPanel, searchAgain, seedFind, type FindTarget } from "@/editor/core/view/FindBar";
+import { formatAsFile } from "@/editor/lsp/format";
+import { executeAction } from "@/platform/actions";
+import { setContext } from "@/platform/context";
 import { tx, useTxTemplate } from "@/platform/i18n";
+import { bindingsFor, normalizeBinding, registerKeyClaim, strokeOf } from "@/platform/keymap";
 import { call, commands } from "@/platform/ipc";
-import { Button, IconButton, showContextMenu, Spinner, T } from "@/ui";
+import { copyText } from "@/ui/selectableText";
+import { Button, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
 import { editorService, type EditorInput } from "@/workbench/contributions";
 import { blameSlot, toggleAnnotations } from "./blame";
-import { languageFor, viewerBase } from "./cm";
+import { firstLineOf, languageFor, viewerBase } from "./cm";
+import { applyDiffFontZoom, currentDiffSurfaceFontZoom, useDiffFontZoomSurface } from "./diffFontZoom";
+import { loadDiffOptions, saveDiffOptions } from "./diffOptions";
+import { codeSoftWraps, softWrapActive } from "@/editor/core/cm/prefs";
+import { editorPrefs } from "@/platform/editorSettings";
+import { useProject } from "@/platform/project";
+import { registerSoftWrapSurface } from "@/workbench/softWrap";
 import { confirmDialog } from "./dialogs";
-import { initialResult, mergeTitles, resolutionText, type Resolution, type ResultConflict } from "./conflicts";
+import { focusedDiffNavigator, setFocusedDiffNavigator, type DiffNavigator } from "./diffNavigator";
+import { bindDividerWheel } from "./diffScroll";
+import { mergeDividers } from "./mergeDividers";
+import { MergeNavigation, syncMergeScroll } from "./mergeScroll";
+import { mergeTitles } from "./conflicts";
+import { acceptConflictSide, showRemainingConflicts } from "./conflictsUi";
+import {
+  mergeChanged,
+  mergeStripe,
+  mergeTheme,
+  mergeWords,
+  resultControls,
+  resultMarks,
+  sideControls,
+  sideMarks,
+  syncSide,
+  type MergeControls,
+} from "./mergeGutters";
+import { COMPARISONS, showCompareMenu, showResultMenu, showSettingsMenu, showSideMenu } from "./mergeMenus";
+import { resolveJavaImportConflicts } from "./mergeJavaImports";
+import { openDiffOverEditor } from "./diffInput";
+import {
+  clearFocusedMergeEditor,
+  refreshMergeActions,
+  setFocusedMergeEditor,
+  type MergeActionHost,
+  type MergeCommand,
+} from "./mergeActions";
+import {
+  applyNonConflicting,
+  applyTo,
+  canApply,
+  changesIn,
+  changesInSide,
+  resolveSimple,
+  revertResolved,
+  mergeField,
+  mergeHistory,
+  startMerge,
+  summarize,
+  unresolved,
+  type MergeAction,
+  type MergeSide,
+  type MergeSummary,
+} from "./mergeModel";
+import { MergeFooter, MergeToolbar } from "./MergeToolbar";
 import { baseName } from "./model";
-import { errorMessage, readWorkingText, runOp, writeFileText } from "./ops";
-import { refreshNow } from "./store";
+import { errorMessage, runOp, writeFileText } from "./ops";
+import { refreshNow, repoOf, vcsKindOf } from "./store";
 import styles from "./MergeEditor.module.css";
 
 import type { MergeData } from "./mergeKind";
+import { readClipboardPlainText } from "@/platform/clipboard";
 export { MERGE_KIND, mergeInput, type MergeData } from "./mergeKind";
 
-/** Drops the conflict at an index once a resolution replaced its text. */
-const resolvedConflict = StateEffect.define<number>();
+/** Until the result is built: nothing to step through, and no "all processed" notice yet. */
+const NOTHING_LEFT: MergeSummary = {
+  pending: 0,
+  conflicts: 0,
+  left: false,
+  all: false,
+  right: false,
+  simple: false,
+  revert: false,
+};
 
-function resolveConflict(view: EditorView, index: number, how: Resolution) {
-  const c = view.state.field(conflictField).conflicts[index];
-  if (!c) return;
-  view.dispatch({
-    changes: { from: c.from, to: c.to, insert: resolutionText(c, how) },
-    effects: resolvedConflict.of(index),
-    userEvent: "input.resolve",
-  });
+// IntelliJ's "Automatically apply non-conflicting changes" (Tools | Diff & Merge); off by default.
+const AUTO_APPLY_KEY = "openidea.merge.autoApplyNonConflicting";
+const readAutoApply = () => {
+  try {
+    return localStorage.getItem(AUTO_APPLY_KEY) === "true";
+  } catch {
+    return false;
+  }
+};
+const writeAutoApply = (on: boolean) => {
+  try {
+    localStorage.setItem(AUTO_APPLY_KEY, String(on));
+  } catch {
+    // The choice then lasts only until the editor closes.
+  }
+};
+
+// IntelliJ's "Resolve Conflicts in Import Statements" (Tools | Diff & Merge); off by default.
+const RESOLVE_IMPORTS_KEY = "openidea.merge.resolveImportConflicts";
+const readResolveImports = () => {
+  try {
+    return localStorage.getItem(RESOLVE_IMPORTS_KEY) === "true";
+  } catch {
+    return false;
+  }
+};
+const writeResolveImports = (on: boolean) => {
+  try {
+    localStorage.setItem(RESOLVE_IMPORTS_KEY, String(on));
+  } catch {
+    // The choice then lasts only until the editor closes.
+  }
+};
+
+/** A file without a language; one value, so finding none again doesn't rebuild the panes. */
+const NO_LANGUAGE: Extension = [];
+
+type MergePane = MergeSide | "result";
+type FindWatcher = (u: { docChanged: boolean; selectionSet: boolean }) => void;
+
+const FIND_ACTIONS = ["find.inFile", "find.replaceInFile", "find.next", "find.previous"];
+
+/** Whether `e` is one of the strokes bound to `actionId`. */
+function isStrokeOf(e: React.KeyboardEvent, actionId: string): boolean {
+  const stroke = strokeOf(e.nativeEvent);
+  return !!stroke && bindingsFor(actionId).some((b) => normalizeBinding(b) === stroke);
 }
-
-class ActionsWidget extends WidgetType {
-  constructor(
-    readonly index: number,
-    readonly hasBase: boolean,
-  ) {
-    super();
-  }
-  eq(o: ActionsWidget) {
-    return o.index === this.index && o.hasBase === this.hasBase;
-  }
-  toDOM(view: EditorView) {
-    const el = document.createElement("div");
-    el.className = "cm-conflict-actions";
-    const add = (label: string, how: Resolution) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.textContent = label;
-      // Keep the caret / focus in the editor; resolve on click (mouse or keyboard).
-      b.onmousedown = (e) => e.preventDefault();
-      b.onclick = (e) => {
-        e.preventDefault();
-        resolveConflict(view, this.index, how);
-      };
-      el.appendChild(b);
-    };
-    const title = document.createElement("span");
-    title.textContent = `Conflict ${this.index + 1}`;
-    el.appendChild(title);
-    add("Accept Yours", "ours");
-    add("Accept Theirs", "theirs");
-    add("Accept Both", "both");
-    if (this.hasBase) add("Use Base", "base");
-    return el;
-  }
-  ignoreEvent() {
-    return true;
-  }
-}
-
-const conflictLine = Decoration.line({ class: "cm-conflict-marker" });
-
-function decorate(state: EditorState, conflicts: readonly ResultConflict[]): DecorationSet {
-  const b = new RangeSetBuilder<Decoration>();
-  const doc = state.doc;
-  conflicts.forEach((c, i) => {
-    b.add(c.from, c.from, Decoration.widget({ widget: new ActionsWidget(i, c.base !== null), block: true, side: -1 }));
-    if (c.to <= c.from) return;
-    const endLine = doc.lineAt(c.to - 1).number;
-    for (let n = doc.lineAt(c.from).number; n <= endLine; n++) b.add(doc.line(n).from, doc.line(n).from, conflictLine);
-  });
-  return b.finish();
-}
-
-/**
- * The result's unresolved conflicts, tracked as ranges holding the base text (no
- * markers), as IDEA's merge dialog shows them. Typing at a conflict's edges stays in it.
- */
-const conflictField = StateField.define<{ conflicts: ResultConflict[]; deco: DecorationSet }>({
-  create: () => ({ conflicts: [], deco: Decoration.none }),
-  update(v, tr) {
-    const done = new Set(tr.effects.filter((e) => e.is(resolvedConflict)).map((e) => e.value as number));
-    let conflicts = v.conflicts.filter((_, i) => !done.has(i));
-    if (tr.docChanged)
-      conflicts = conflicts.map((c) => ({ ...c, from: tr.changes.mapPos(c.from, -1), to: tr.changes.mapPos(c.to, 1) }));
-    if (!tr.docChanged && !done.size) return v;
-    return { conflicts, deco: decorate(tr.state, conflicts) };
-  },
-  provide: (f) => EditorView.decorations.from(f, (v) => v.deco),
-});
-
-const resultTheme = EditorView.baseTheme({
-  ".cm-conflict-marker": {
-    backgroundColor: "color-mix(in srgb, var(--vcs-conflict) 14%, transparent)",
-    color: "var(--fg-subtle)",
-  },
-  ".cm-conflict-actions": {
-    display: "flex",
-    alignItems: "center",
-    gap: "6px",
-    padding: "3px 8px",
-    fontFamily: "var(--font-ui)",
-    fontSize: "var(--fs-small)",
-    color: "var(--vcs-conflict)",
-    background: "var(--bg-elev)",
-    borderTop: "1px solid var(--border)",
-  },
-  ".cm-conflict-actions button": {
-    padding: "0 6px",
-    border: "1px solid var(--border-strong)",
-    borderRadius: "var(--radius-small)",
-    color: "var(--fg-secondary)",
-    background: "var(--bg-control)",
-    font: "inherit",
-    lineHeight: "18px",
-  },
-  ".cm-conflict-actions button:hover": { color: "var(--fg-strong)", background: "var(--bg-control-hover)" },
-});
 
 export function MergeEditor({ input }: { input: EditorInput }) {
   const { path } = input.data as MergeData;
@@ -141,36 +153,121 @@ export function MergeEditor({ input }: { input: EditorInput }) {
     ours: string;
     theirs: string;
     base: string | null;
-    working: string;
-    merged: string | null;
     sides: MergeSides;
   } | null>(null);
+  const [binary, setBinary] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lang, setLang] = useState<Extension | null>(null);
-  const [left, setLeft] = useState(0);
+  const [summary, setSummary] = useState<MergeSummary>(NOTHING_LEFT);
+  const [autoApply, setAutoApply] = useState(readAutoApply);
+  const [resolveImports, setResolveImports] = useState(readResolveImports);
   const [resolved, setResolved] = useState(false);
+  const accepting = useRef(false);
+  const paneId = useId();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const { surfaceKey: fontZoomKey, fontZoom } = useDiffFontZoomSurface(rootRef, {
+    enabled: !binary,
+  });
+  const paneRef = useRef<MergePane>("result");
+  const [actionHost] = useState<MergeActionHost>(() => ({
+    enabled: () => false,
+    run: () => {},
+    autoApply: () => false,
+    resolveImportConflicts: () => false,
+  }));
   const oursRef = useRef<HTMLDivElement>(null);
   const resultRef = useRef<HTMLDivElement>(null);
   const theirsRef = useRef<HTMLDivElement>(null);
+  const leftDividerRef = useRef<HTMLDivElement>(null);
+  const rightDividerRef = useRef<HTMLDivElement>(null);
+  const leftHandleRef = useRef<HTMLDivElement>(null);
+  const rightHandleRef = useRef<HTMLDivElement>(null);
   const resultView = useRef<EditorView | null>(null);
+  const [navigation] = useState(() => new MergeNavigation());
   const oursView = useRef<EditorView | null>(null);
   const theirsView = useRef<EditorView | null>(null);
+  const paneView = useCallback(
+    (pane: MergePane) => (pane === "left" ? oursView : pane === "right" ? theirsView : resultView).current,
+    [],
+  );
+
+  // Find (⌘F / ⌘R / ⌘G): the editor's find bar over the focused pane, as in IDEA's merge dialog.
+  const [find, setFind] = useState<{ pane: MergePane; replace: boolean; seq: number } | null>(null);
+  const findWatchers = useRef<Record<MergePane, Set<FindWatcher>>>({
+    left: new Set(),
+    result: new Set(),
+    right: new Set(),
+  });
+  /** The pane the bar searches (the last one, once closed: closing clears its highlights). */
+  const findPane = useRef<MergePane>("result");
+  const findOpen = useRef(false);
+  const closeFind = useCallback(() => {
+    findOpen.current = false;
+    setFind(null);
+    paneView(findPane.current)?.focus();
+  }, [paneView]);
+  /** Esc in a pane: closes the find bar before it collapses the selection (a found match). */
+  const escapeFind = useCallback(() => {
+    if (!findOpen.current) return false;
+    closeFind();
+    return true;
+  }, [closeFind]);
+  // Reads only refs, so the first render's one stays valid.
+  const [findTarget] = useState<FindTarget>(() => ({
+    id: `merge:${paneId}`,
+    view: () => paneView(findPane.current),
+    watch(fn) {
+      const set = findWatchers.current[findPane.current];
+      set.add(fn);
+      return () => void set.delete(fn);
+    },
+    isOpen: () => findOpen.current,
+  }));
+  // Shared with the diff viewer's "Use Soft Wraps"; unset follows the editor's soft-wrap setting.
+  const editorSoftWrap = useProject((s) => softWrapActive(s.settings?.editor?.softWrap, editorPrefs(s.settings), path));
+  const softWrapIndent = useProject((s) => editorPrefs(s.settings).general.softWrapIndent);
+  const [savedSoftWrap, setSavedSoftWrap] = useState(() => loadDiffOptions().softWrap);
+  const softWrap = savedSoftWrap ?? editorSoftWrap;
+  const wrapRef = useRef({ on: softWrap, indent: softWrapIndent });
+  useEffect(() => {
+    wrapRef.current = { on: softWrap, indent: softWrapIndent };
+  }, [softWrap, softWrapIndent]);
+  const [wrapSlot] = useState(() => new Compartment());
+  const toggleSoftWrap = useCallback(() => {
+    const next = !wrapRef.current.on;
+    saveDiffOptions({ ...loadDiffOptions(), softWrap: next });
+    setSavedSoftWrap(next);
+  }, []);
+  const autoApplyRef = useRef(autoApply);
+  useEffect(() => {
+    autoApplyRef.current = autoApply;
+  }, [autoApply]);
+  const resolveImportsRef = useRef(resolveImports);
+  useEffect(() => {
+    resolveImportsRef.current = resolveImports;
+  }, [resolveImports]);
+  const supportsImportResolve = lang instanceof LanguageSupport && lang.language.name === "java";
   const txt = useTxTemplate();
   const titles = mergeTitles(state?.sides);
 
   const load = useCallback(async () => {
     try {
-      const [v, working] = await Promise.all([call(commands.vcsConflictVersions(path)), readWorkingText(path)]);
+      const v = await call(commands.vcsConflictVersions(path));
+      const binaryContent = !!v.binary || [v.base, v.ours, v.theirs].some((text) => text?.includes("\0"));
+      setBinary(binaryContent);
+      setError(null);
+      if (binaryContent) {
+        setState(null);
+        return;
+      }
       setState({
         ours: v.ours ?? "",
         theirs: v.theirs ?? "",
         base: v.base,
-        working: working ?? "",
-        merged: v.merged,
         sides: v.sides,
       });
-      setError(null);
     } catch (e) {
+      setBinary(false);
       setError(errorMessage(e));
     }
   }, [path]);
@@ -178,171 +275,571 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   useEffect(() => {
     void Promise.resolve().then(load);
   }, [load]);
+  // From a side's first line (hashbang-only scripts): the file on disk may start with a conflict marker.
+  const firstLine = state ? firstLineOf(state.ours || state.theirs) : undefined;
   useEffect(() => {
+    if (firstLine === undefined) return;
     let alive = true;
-    void languageFor(path).then((l) => alive && setLang(() => l ?? []));
+    void languageFor(path, firstLine).then((l) => alive && setLang(() => l ?? NO_LANGUAGE));
     return () => {
       alive = false;
     };
-  }, [path]);
+  }, [path, firstLine]);
 
   useEffect(() => {
     if (!state || lang === null || !oursRef.current || !resultRef.current || !theirsRef.current) return;
-    const side = () => [
-      viewerBase({ readOnly: true }),
+    // Like IntelliJ, the result starts as the base, with every change waiting to be decided.
+    const start = startMerge(state.ours, state.base ?? "", state.theirs);
+    // Each side against the base, line by line and then by words, as in the diff viewer.
+    const words = state.base === null ? null : mergeWords(state.base, state.ours, state.theirs);
+    const change = (index: number, action: MergeAction) => {
+      setFocusedMergeEditor(actionHost);
+      void executeAction("merge.change", { indexes: [index], action });
+    };
+    const controls: MergeControls = {
+      accept: (index, side, resolve) => change(index, { type: "accept", side, resolve }),
+      ignore: (index, side, resolve) => change(index, { type: "ignore", side: resolve ? null : side }),
+      resolveAutomatically: (index) => change(index, { type: "auto", side: "base" }),
+    };
+    const wrap = () => wrapSlot.of(codeSoftWraps(wrapRef.current.on, wrapRef.current.indent));
+    const findKeys = (pane: MergePane): Extension => [
+      EditorView.updateListener.of((u) => findWatchers.current[pane].forEach((fn) => fn(u))),
+      Prec.high(keymap.of([{ key: "Escape", run: escapeFind }])),
+    ];
+    const side = (which: MergeSide): Extension[] => [
+      // The left pane's gutter is on its right, by the divider, as in the side-by-side diff.
+      viewerBase({
+        readOnly: true,
+        path,
+        fontZoom: currentDiffSurfaceFontZoom(fontZoomKey),
+        lineNumbers: which === "left" ? "after" : true,
+        findBar: true,
+      }),
+      findKeys(which),
+      wrap(),
       lang,
       blameSlot(),
-      state.base !== null ? unifiedMergeView({ original: state.base, mergeControls: false, gutter: true }) : [],
+      EditorView.updateListener.of((u) => {
+        if (u.selectionSet) refreshMergeActions(actionHost);
+      }),
+      sideMarks(which, words),
+      sideControls(which, controls),
+      mergeStripe(which),
+      mergeTheme,
     ];
-    const ours = new EditorView({ doc: state.ours, parent: oursRef.current, extensions: side() });
-    const theirs = new EditorView({ doc: state.theirs, parent: theirsRef.current, extensions: side() });
-    // Like IDEA, start from the three-way merge (non-conflicting changes applied, conflicts
-    // showing the base) rather than the marker-laden working copy.
-    const start =
-      state.merged !== null ? initialResult(state.merged) : initialResult(state.working, state.sides.reversed);
-    const result = new EditorView({
+    const ours = new EditorView({ doc: state.ours, parent: oursRef.current, extensions: side("left") });
+    const theirs = new EditorView({ doc: state.theirs, parent: theirsRef.current, extensions: side("right") });
+    const result: EditorView = new EditorView({
       doc: start.text,
       parent: resultRef.current,
       extensions: [
-        viewerBase({ readOnly: false }),
+        viewerBase({ readOnly: false, path, fontZoom: currentDiffSurfaceFontZoom(fontZoomKey), findBar: true }),
+        findKeys("result"),
+        wrap(),
         history(),
         keymap.of(historyKeymap),
+        mergeField.init(() => start.changes),
+        mergeHistory,
         embeddedEditorExtensions(path),
+        formatAsFile.of(path),
         lang,
-        conflictField.init((s) => ({ conflicts: start.conflicts, deco: decorate(s, start.conflicts) })),
-        resultTheme,
+        resultMarks(words),
+        mergeStripe("result"),
+        resultControls(controls),
+        mergeTheme,
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) setLeft(u.state.field(conflictField).conflicts.length);
+          if (u.selectionSet || mergeChanged(u)) refreshMergeActions(actionHost);
+          if (!mergeChanged(u)) return;
+          const changes = u.state.field(mergeField);
+          ours.dispatch({ effects: syncSide.of(changes) });
+          theirs.dispatch({ effects: syncSide.of(changes) });
+          setSummary(summarize(u.state));
         }),
       ],
     });
     resultView.current = result;
-    setLeft(result.state.field(conflictField).conflicts.length);
     oursView.current = ours;
     theirsView.current = theirs;
-    // Scroll the three panes together (by scroll ratio), like IDEA's merge view.
-    const views = [ours, result, theirs];
-    let syncing = false;
-    const onScroll = (from: EditorView) => () => {
-      if (syncing) return;
-      syncing = true;
-      const s = from.scrollDOM;
-      const ratio = s.scrollTop / Math.max(1, s.scrollHeight - s.clientHeight);
-      for (const other of views) {
-        if (other === from) continue;
-        const o = other.scrollDOM;
-        o.scrollTop = ratio * Math.max(0, o.scrollHeight - o.clientHeight);
-      }
-      syncing = false;
-    };
-    const offs = views.map((v) => {
-      const h = onScroll(v);
-      v.scrollDOM.addEventListener("scroll", h, { passive: true });
-      return () => v.scrollDOM.removeEventListener("scroll", h);
-    });
+    ours.dispatch({ effects: syncSide.of(start.changes) });
+    theirs.dispatch({ effects: syncSide.of(start.changes) });
+    setSummary(summarize(result.state));
+    if (autoApplyRef.current) {
+      const spec = applyNonConflicting(result.state, "base");
+      // The starting point, not a step to undo.
+      if (spec) result.dispatch({ ...spec, annotations: Transaction.addToHistory.of(false) });
+    }
+    if (supportsImportResolve && resolveImportsRef.current) {
+      const spec = resolveJavaImportConflicts(result.state, state.ours, state.theirs);
+      if (spec) result.dispatch({ ...spec, annotations: Transaction.addToHistory.of(false) });
+    }
+    // Scroll the three panes together, lined up through their changes.
+    const stopSync = syncMergeScroll({ ours, result, theirs }, navigation);
+    const stopWheel = [leftHandleRef.current, rightHandleRef.current].map((handle) =>
+      handle ? bindDividerWheel(handle, result) : undefined,
+    );
+    const left = leftDividerRef.current;
+    const right = rightDividerRef.current;
+    const stopDividers = left && right ? mergeDividers({ ours, result, theirs }, { left, right }) : () => {};
     return () => {
-      offs.forEach((off) => off());
+      navigation.interrupt();
+      stopWheel.forEach((stop) => stop?.());
+      stopSync();
+      stopDividers();
       ours.destroy();
       theirs.destroy();
       result.destroy();
+      // The bar searched the views just destroyed.
+      findOpen.current = false;
+      setFind(null);
       resultView.current = null;
       oursView.current = null;
       theirsView.current = null;
     };
-  }, [state, lang, path]);
+  }, [state, lang, path, actionHost, supportsImportResolve, fontZoomKey, wrapSlot, escapeFind, navigation]);
+
+  useEffect(() => {
+    for (const view of [oursView.current, resultView.current, theirsView.current]) {
+      view?.dispatch({ effects: wrapSlot.reconfigure(codeSoftWraps(softWrap, softWrapIndent)) });
+    }
+  }, [softWrap, softWrapIndent, wrapSlot]);
+
+  // View › Soft-Wrap (and the panes' context menus) toggle the merge tool's soft wraps.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || !state) return;
+    return registerSoftWrapSurface(root, { enabled: () => wrapRef.current.on, toggle: toggleSoftWrap });
+  }, [state, toggleSoftWrap]);
+
+  useEffect(() => {
+    applyDiffFontZoom([oursView.current, resultView.current, theirsView.current], fontZoom);
+  }, [fontZoom]);
+
+  /**
+   * Puts the caret at a change, brings it into view and focuses the pane: CodeMirror draws the
+   * caret only in a focused editor, so a move made by a toolbar button would be invisible.
+   */
+  const moveTo = (view: EditorView, at: number) => {
+    view.dispatch({ selection: { anchor: at }, effects: EditorView.scrollIntoView(at, { y: "center" }) });
+    view.focus();
+  };
 
   const goto = (dir: 1 | -1) => {
     const v = resultView.current;
     if (!v) return;
-    const blocks = v.state.field(conflictField).conflicts;
-    if (!blocks.length) return;
+    const open = unresolved(v.state);
+    if (!open.length) return;
     const head = v.state.selection.main.head;
     const target =
       dir === 1
-        ? (blocks.find((b) => b.from > head) ?? blocks[0]!)
-        : ([...blocks].reverse().find((b) => b.to < head) ?? blocks[blocks.length - 1]!);
-    v.dispatch({
-      selection: { anchor: target.from },
-      effects: EditorView.scrollIntoView(target.from, { y: "center" }),
-    });
-    v.focus();
+        ? (open.find((c) => c.from > head) ?? open[0]!)
+        : ([...open].reverse().find((c) => c.from < head) ?? open[open.length - 1]!);
+    navigation.lead("result");
+    moveTo(v, target.from);
   };
 
-  const acceptAll = (how: Resolution) => {
+  /** Runs a command on the result; `reveal` then moves to what is left to decide. */
+  const command = (make: (s: EditorState) => TransactionSpec | null, reveal = false) => {
     const v = resultView.current;
-    if (!v) return;
-    const conflicts = v.state.field(conflictField).conflicts;
-    v.dispatch({
-      changes: conflicts.map((c) => ({ from: c.from, to: c.to, insert: resolutionText(c, how) })),
-      effects: conflicts.map((_, i) => resolvedConflict.of(i)),
-      userEvent: "input.resolve",
-    });
+    const spec = v && make(v.state);
+    if (!v || !spec) return;
+    // Map the viewport through a single edit so a growing result doesn't pull it down to the new bottom.
+    if (reveal) v.dispatch(spec);
+    else v.dispatch({ effects: v.scrollSnapshot() }, spec);
+    const first = reveal ? unresolved(v.state)[0] : undefined;
+    if (first) moveTo(v, first.from);
+  };
+
+  const closeResolved = async () => {
+    setResolved(true);
+    await refreshNow();
+    await editorService().closeInput?.(input.key);
+    showRemainingConflicts(path);
+  };
+
+  /** Saves the edited merge result as text and marks the conflict resolved (`git add`, `svn resolve`). */
+  const writeResolved = async (text: string) => {
+    const ok = await runOp(
+      tx`Resolve ${baseName(path)}`,
+      async () => {
+        await writeFileText(path, text, { save: true, exact: true });
+        // Git stages the result; another system marks the file resolved (`svn resolve`).
+        await call(vcsKindOf(repoOf(path)) === "git" ? commands.vcsStage([path]) : commands.vcsMarkResolved([path]));
+        return true;
+      },
+      { success: tx`${baseName(path)}: conflicts resolved` },
+    );
+    if (ok) await closeResolved();
   };
 
   const apply = async () => {
     const v = resultView.current;
     if (!v) return;
-    const remaining = v.state.field(conflictField).conflicts.length;
+    const remaining = unresolved(v.state).length;
     if (
       remaining > 0 &&
       !(await confirmDialog({
-        title: "Unresolved Conflicts",
+        title: "Unresolved Changes",
         message:
           remaining === 1
-            ? tx`${remaining} conflict is unresolved and keeps the base text. Save and mark the file as resolved anyway?`
-            : tx`${remaining} conflicts are unresolved and keep the base text. Save and mark the file as resolved anyway?`,
+            ? tx`${remaining} change is unresolved and keeps the base text. Save and mark the file as resolved anyway?`
+            : tx`${remaining} changes are unresolved and keep the base text. Save and mark the file as resolved anyway?`,
         okLabel: "Mark Resolved",
       }))
     )
       return;
-    const text = v.state.doc.toString();
-    const ok = await runOp(
-      `Resolve ${baseName(path)}`,
-      async () => {
-        await writeFileText(path, text, { save: true });
-        await call(commands.vcsStage([path]));
+    const separator = (state?.base ?? state?.ours ?? state?.theirs ?? "").includes("\r\n") ? "\r\n" : "\n";
+    await writeResolved(v.state.doc.sliceString(0, undefined, separator));
+  };
+
+  /** Whether the user decided or edited anything: what Accept and Cancel ask about. */
+  const modified = () => {
+    const v = resultView.current;
+    return !!v && undoDepth(v.state) > 0;
+  };
+
+  /** Accept Yours / Accept Theirs: that version as it is, whatever was done in the result. */
+  const acceptSide = async (side: MergeSide) => {
+    if ((!state && !binary) || accepting.current) return;
+    accepting.current = true;
+    try {
+      if (
+        modified() &&
+        !(await confirmDialog({
+          title: side === "left" ? "Accept Yours" : "Accept Theirs",
+          message: "The result was changed. Discard the changes and take this version as it is?",
+          okLabel: "Discard Changes",
+          danger: true,
+        }))
+      )
+        return;
+      if (await acceptConflictSide([path], side === "left" ? "ours" : "theirs")) await closeResolved();
+    } finally {
+      accepting.current = false;
+    }
+  };
+
+  const cancel = async () => {
+    if (
+      modified() &&
+      !(await confirmDialog({
+        title: "Cancel Merge",
+        message: "Exit without applying the changes made in the result?",
+        okLabel: "Exit",
+        danger: true,
+      }))
+    )
+      return;
+    await editorService().closeInput?.(input.key);
+  };
+
+  // Next / Previous Difference (F7 / Shift+F7 by default) jump between changes through
+  // the keymap, as in the diff viewer.
+  // `goto` reads only refs, so the first render's one stays valid.
+  const [nav] = useState<DiffNavigator>(() => ({
+    next: () => goto(1),
+    prev: () => goto(-1),
+    jumpToSource: () => void editorService().openFile(path, { focus: true }),
+    applyChange: () => false,
+    file: () => {},
+    showSettings: () => void actionHost.run("settings"),
+    focusOpposite: () => false,
+    close: () => false,
+    swapSides: () => false,
+    showInExternalTool: () => false,
+  }));
+  useEffect(
+    () => () => {
+      if (focusedDiffNavigator() === nav) {
+        setFocusedDiffNavigator(null);
+        setContext("diffEditorFocus", false);
+      }
+    },
+    [nav],
+  );
+
+  const setAutoApplyNonConflicting = (on: boolean) => {
+    setAutoApply(on);
+    writeAutoApply(on);
+    if (on) command((s) => applyNonConflicting(s, "base"), true);
+  };
+
+  const setResolveImportConflicts = (on: boolean) => {
+    setResolveImports(on);
+    writeResolveImports(on);
+    if (on && supportsImportResolve && state) {
+      command((s) => resolveJavaImportConflicts(s, state.ours, state.theirs), true);
+    }
+  };
+
+  const activePane = () => {
+    const which = paneRef.current;
+    return (which === "left" ? oursView : which === "right" ? theirsView : resultView).current;
+  };
+
+  const selectionDecision = (id: MergeCommand) => {
+    const view = activePane();
+    const result = resultView.current;
+    if (!view || !result) return null;
+    const { from, to } = view.state.selection.main;
+    const side = paneRef.current;
+    const indexes =
+      side === "result"
+        ? changesIn(result.state, from, to)
+        : changesInSide(result.state, side, view.state.doc, from, to);
+    let action: MergeAction;
+    if (id === "resolveAutomatically") action = { type: "auto", side: "base" };
+    else if (id === "ignore") action = { type: "ignore", side: side === "result" ? null : side };
+    else if (id === "resolveUsingYours" || id === "resolveUsingTheirs")
+      action = { type: "accept", side: id === "resolveUsingYours" ? "left" : "right", resolve: true };
+    else if (id === "accept" && side !== "result") action = { type: "accept", side, resolve: false };
+    else return null;
+    return { indexes, action };
+  };
+
+  const enabled = (id: MergeCommand) => {
+    if (id === "reload" || id === "cancel") return !resolved;
+    if (binary && !resolved) return id === "acceptYours" || id === "acceptTheirs";
+    const v = resultView.current;
+    if (!v || error || resolved) return false;
+    const available = summarize(v.state);
+    switch (id) {
+      case "applyLeft":
+        return available.left;
+      case "applyAll":
+        return available.all;
+      case "applyRight":
+        return available.right;
+      case "resolveSimple":
+        return available.simple;
+      case "revert":
+        return available.revert;
+      case "accept":
+      case "resolveUsingYours":
+      case "resolveUsingTheirs":
+      case "ignore":
+      case "resolveAutomatically": {
+        const decision = selectionDecision(id);
+        return !!decision?.indexes.some((i) => canApply(v.state.doc, v.state.field(mergeField)[i]!, decision.action));
+      }
+      case "annotate":
+        return paneRef.current !== "result";
+      case "cut":
+        return paneRef.current === "result" && !v.state.selection.main.empty;
+      case "copy":
+        return !!activePane() && !activePane()!.state.selection.main.empty;
+      case "paste":
+        return paneRef.current === "result";
+      case "resolveImportConflicts":
+        return supportsImportResolve;
+      default:
         return true;
-      },
-      { success: `${baseName(path)}: conflicts resolved` },
-    );
-    if (ok) {
-      setResolved(true);
-      await refreshNow();
-      // Like IDEA, applying the result closes the merge editor.
-      await editorService().closeInput?.(input.key);
     }
   };
 
-  // IDEA's merge view: F7 / Shift+F7 jump between conflicts; each side pane can
-  // annotate its version with Git Blame from the context menu.
-  // Each side pane blames on the branch it belongs to, so lines that only exist on
-  // the other branch show their real history instead of "Not Committed Yet".
-  const otherRev = state?.sides.commit ?? "HEAD";
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "F7") {
-      e.preventDefault();
-      goto(e.shiftKey ? -1 : 1);
+  const menuPosition = (name: "compare" | "settings") => {
+    const button = rootRef.current?.querySelector(`[data-merge-menu="${name}"]`);
+    const rect = (button ?? rootRef.current)?.getBoundingClientRect();
+    return { clientX: rect?.left ?? 0, clientY: rect?.bottom ?? 0 };
+  };
+
+  const runAction = async (id: MergeCommand, arg?: unknown) => {
+    switch (id) {
+      case "applyLeft":
+        return command((s) => applyNonConflicting(s, "left"), true);
+      case "applyAll":
+        return command((s) => applyNonConflicting(s, "base"), true);
+      case "applyRight":
+        return command((s) => applyNonConflicting(s, "right"), true);
+      case "resolveSimple":
+        return command(resolveSimple, true);
+      case "revert":
+        return command(revertResolved, true);
+      case "acceptYours":
+        return acceptSide("left");
+      case "acceptTheirs":
+        return acceptSide("right");
+      case "apply":
+        return apply();
+      case "cancel":
+        return cancel();
+      case "reload":
+        return load();
+      case "compare":
+        return showCompareMenu(menuPosition("compare"));
+      case "settings":
+        return showSettingsMenu(menuPosition("settings"), { softWrap, toggleSoftWrap });
+      case "autoApply":
+        return setAutoApplyNonConflicting(!autoApply);
+      case "resolveImportConflicts":
+        return setResolveImportConflicts(!resolveImports);
+      case "accept":
+      case "resolveUsingYours":
+      case "resolveUsingTheirs":
+      case "ignore":
+      case "resolveAutomatically": {
+        const decision = selectionDecision(id);
+        if (decision) command((s) => applyTo(s, decision.indexes, decision.action));
+        return;
+      }
+      case "change": {
+        const change = arg as { indexes: number[]; action: MergeAction } | undefined;
+        if (change) command((s) => applyTo(s, change.indexes, change.action));
+        return;
+      }
+      case "annotate": {
+        const which = paneRef.current;
+        const view = activePane();
+        if (!state || !view || which === "result") return;
+        const isHead = which === "left" ? !state.sides.reversed : state.sides.reversed;
+        await toggleAnnotations(
+          view,
+          path,
+          which === "left" ? state.ours : state.theirs,
+          isHead ? "HEAD" : (state.sides.commit ?? "HEAD"),
+        );
+        return;
+      }
+      case "cut":
+      case "copy":
+      case "paste":
+      case "selectAll": {
+        const view = activePane();
+        if (!view) return;
+        const { from, to } = view.state.selection.main;
+        if (id === "selectAll") view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+        else if (id === "paste") {
+          const text = await readClipboardPlainText().catch(() => undefined);
+          if (text !== undefined) view.dispatch({ ...view.state.replaceSelection(text), userEvent: "input.paste" });
+        } else {
+          await copyText(view.state.sliceDoc(from, to));
+          if (id === "cut") view.dispatch({ changes: { from, to }, userEvent: "delete.cut" });
+        }
+        return;
+      }
+      default: {
+        const v = resultView.current;
+        if (!state || !v || !(id in COMPARISONS)) return;
+        const versions = {
+          yours: { text: state.ours, label: txt(titles.yours) },
+          base: { text: state.base ?? "", label: tx("Base") },
+          result: { text: v.state.doc.toString(), label: tx("Result") },
+          theirs: { text: state.theirs, label: txt(titles.theirs) },
+        };
+        const [a, b] = COMPARISONS[id as keyof typeof COMPARISONS];
+        // Over the merge tool, as IntelliJ IDEA opens them: a diff tab would replace this one and
+        // reopening it would start again from the conflicted file, losing what was resolved.
+        await openDiffOverEditor({
+          path,
+          left: { type: "text", ...versions[a] },
+          right: { type: "text", ...versions[b] },
+        });
+      }
     }
   };
 
-  const sideMenu = (e: React.MouseEvent, viewRef: { current: EditorView | null }, text: string, revision?: string) => {
-    const view = viewRef.current;
-    if (!view) return;
+  useEffect(() => {
+    Object.assign(actionHost, {
+      enabled,
+      run: runAction,
+      autoApply: () => autoApply,
+      resolveImportConflicts: () => resolveImports,
+    });
+    refreshMergeActions(actionHost);
+  });
+
+  useEffect(() => {
+    // Popup focus belongs to the editor that opened it; a real focus change releases it.
+    const onFocus = (e: FocusEvent) => {
+      const target = e.target as Element | null;
+      if (!rootRef.current?.contains(target) && !target?.closest("[data-popup], [role=dialog]"))
+        clearFocusedMergeEditor(actionHost);
+    };
+    document.addEventListener("focusin", onFocus);
+    return () => {
+      document.removeEventListener("focusin", onFocus);
+      clearFocusedMergeEditor(actionHost);
+    };
+  }, [actionHost]);
+
+  const openFind = (replace: boolean) => {
+    const pane = paneRef.current;
+    if (!paneView(pane)) return;
+    if (findOpen.current && findPane.current !== pane)
+      paneView(findPane.current)?.dispatch({ effects: setFindOpen.of(false) });
+    findPane.current = pane;
+    findOpen.current = true;
+    // Replace only in the result: the two versions are read-only.
+    const withReplace = replace && pane === "result";
+    seedFind(findTarget, withReplace);
+    setFind((f) => ({ pane, replace: withReplace, seq: (f?.seq ?? 0) + 1 }));
+  };
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented) return;
+    if (isStrokeOf(e, "find.inFile")) openFind(false);
+    else if (isStrokeOf(e, "find.replaceInFile")) openFind(true);
+    else if (isStrokeOf(e, "find.next") || isStrokeOf(e, "find.previous")) {
+      if (!findOpen.current) findPane.current = paneRef.current;
+      if (!searchAgain(findTarget, isStrokeOf(e, "find.next"))) openFind(false);
+    } else if (e.key === "Escape" && findOpen.current) closeFind();
+    else return;
     e.preventDefault();
-    showContextMenu(e.nativeEvent, [
-      {
-        label: "Annotate with Git Blame",
-        icon: "changelist",
-        run: () => void toggleAnnotations(view, path, text, revision),
-      },
-    ]);
+    e.stopPropagation();
+  };
+
+  // The IDE's Find would search the editor tab last active: keep the keys for this merge.
+  useEffect(
+    () =>
+      registerKeyClaim((e, stroke) => {
+        if (!(e.target instanceof Node) || !rootRef.current?.contains(e.target)) return false;
+        return FIND_ACTIONS.some((id) => bindingsFor(id).some((b) => normalizeBinding(b) === stroke));
+      }),
+    [],
+  );
+
+  const findBar = (pane: MergePane) =>
+    find?.pane === pane && (
+      <div className={styles.findRow}>
+        <FindPanel
+          target={findTarget}
+          version={pane}
+          replace={find.replace}
+          seq={find.seq}
+          onReplaceShown={pane === "result" ? (replace) => setFind((f) => f && { ...f, replace }) : undefined}
+          onClose={closeFind}
+        />
+      </div>
+    );
+
+  const focusProps = {
+    // WebKit doesn't focus a clicked button: focus then moves to the nearest focusable
+    // ancestor, which must be this editor for the footer and toolbar buttons to keep it the
+    // focused merge editor their actions run in.
+    tabIndex: -1,
+    onFocusCapture: (e: React.FocusEvent<HTMLDivElement>) => {
+      const target = e.target as Node;
+      if (oursRef.current?.contains(target)) paneRef.current = "left";
+      else if (theirsRef.current?.contains(target)) paneRef.current = "right";
+      else if (resultRef.current?.contains(target)) paneRef.current = "result";
+      setFocusedMergeEditor(actionHost);
+      setFocusedDiffNavigator(nav);
+      setContext("diffEditorFocus", true);
+    },
+    onBlurCapture: (e: React.FocusEvent<HTMLDivElement>) => {
+      const target = e.relatedTarget as Element | null;
+      if (e.currentTarget.contains(target) || target?.closest("[data-popup], [role=dialog]")) return;
+      clearFocusedMergeEditor(actionHost);
+      if (focusedDiffNavigator() === nav) {
+        setFocusedDiffNavigator(null);
+        setContext("diffEditorFocus", false);
+      }
+    },
   };
 
   if (error)
     return (
-      <div className={styles.message}>
+      <div ref={rootRef} className={styles.message} {...focusProps}>
         {error}
-        <Button onClick={() => void load()}>
+        <Button onClick={() => void executeAction("merge.reload")}>
           <T>Retry</T>
         </Button>
       </div>
@@ -356,56 +853,115 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         </Button>
       </div>
     );
+  if (binary)
+    return (
+      <div ref={rootRef} className={styles.message} {...focusProps}>
+        <T>Binary file. Choose which version to keep.</T>
+        <div className={styles.binaryActions}>
+          <Button onClick={() => void runAction("acceptYours")}>
+            <T>Accept Yours</T>
+          </Button>
+          <Button onClick={() => void runAction("acceptTheirs")}>
+            <T>Accept Theirs</T>
+          </Button>
+          <Button onClick={() => void runAction("cancel")}>
+            <T>Cancel</T>
+          </Button>
+        </div>
+      </div>
+    );
 
+  const yourTitle = txt(titles.yours);
+  const resultTitle = tx("Result");
+  const theirTitle = txt(titles.theirs);
   return (
-    <div className={styles.root} onKeyDown={onKeyDown}>
-      <div className={styles.toolbar} role="toolbar" aria-label={tx("Merge")}>
-        <IconButton icon="arrow-up" title="Previous Conflict" size="small" onClick={() => goto(-1)} />
-        <IconButton icon="arrow-down" title="Next Conflict" size="small" onClick={() => goto(1)} />
-        <span className={styles.sep} />
-        <Button size="small" onClick={() => acceptAll("ours")}>
-          <T>Accept All Yours</T>
-        </Button>
-        <Button size="small" onClick={() => acceptAll("theirs")}>
-          <T>Accept All Theirs</T>
-        </Button>
-        <IconButton icon="refresh" title="Reload from Disk" size="small" onClick={() => void load()} />
-        <span className={clsx(styles.status, !left && styles.statusDone)}>
-          {left === 1 ? tx`${left} conflict left` : left ? tx`${left} conflicts left` : tx("All conflicts resolved")}
-        </span>
-        <Button size="small" variant="primary" onClick={() => void apply()}>
-          <T>Apply</T>
-        </Button>
-      </div>
-      <div className={styles.labels}>
-        <span>{txt(titles.yours)}</span>
-        <span>
-          <T>Result</T>
-        </span>
-        <span>{txt(titles.theirs)}</span>
-      </div>
+    <div
+      ref={rootRef}
+      className={styles.root}
+      {...focusProps}
+      onWheelCapture={navigation.interrupt}
+      onPointerDownCapture={navigation.interrupt}
+      onKeyDownCapture={navigation.interrupt}
+      onKeyDown={onKeyDown}
+    >
+      <MergeToolbar summary={summary} step={goto} run={(c) => void runAction(c)} />
+      {state && lang !== null && summary !== NOTHING_LEFT && !summary.pending && (
+        <div className={styles.processed} role="status">
+          <span className={styles.processedText}>
+            <T>All changes have been processed.</T>
+          </span>
+          <button type="button" className={styles.processedLink} onClick={() => void runAction("apply")}>
+            <T>Save changes and finish merging</T>
+          </button>
+        </div>
+      )}
       {!state || lang === null ? (
         <div className={styles.message}>
           <Spinner size={14} />
         </div>
       ) : null}
       <div className={styles.panes} hidden={!state || lang === null}>
-        <div
-          ref={oursRef}
-          className={styles.pane}
-          aria-label={tx("Your version")}
-          role="region"
-          onContextMenu={(e) => sideMenu(e, oursView, state?.ours ?? "", state?.sides.reversed ? otherRev : "HEAD")}
-        />
-        <div ref={resultRef} className={styles.pane} aria-label={tx("Result")} role="region" />
-        <div
-          ref={theirsRef}
-          className={styles.pane}
-          aria-label={tx("Their version")}
-          role="region"
-          onContextMenu={(e) => sideMenu(e, theirsView, state?.theirs ?? "", state?.sides.reversed ? "HEAD" : otherRev)}
-        />
+        <SplitGroup className={styles.paneGroup} orientation="horizontal">
+          <SplitPanel
+            id={`${paneId}-yours`}
+            role="region"
+            aria-label={tx("Your version")}
+            className={styles.sideColumn}
+            minSize="18%"
+            defaultSize="30%"
+          >
+            <div className={styles.paneTitle} title={yourTitle}>
+              <span className={styles.branchTitle}>{yourTitle}</span>
+              <span className={styles.sideTitle}>{tx("Your version")}</span>
+            </div>
+            {findBar("left")}
+            <div
+              ref={oursRef}
+              className={styles.pane}
+              onContextMenu={(e) => oursView.current && showSideMenu(e, oursView.current, "left")}
+            />
+          </SplitPanel>
+          <SplitHandle elementRef={leftHandleRef} className={styles.divider} aria-label={tx("Resize left merge pane")}>
+            <div ref={leftDividerRef} className={styles.band} aria-hidden />
+          </SplitHandle>
+          <SplitPanel id={`${paneId}-result`} role="region" aria-label={resultTitle} minSize="24%" defaultSize="40%">
+            <div className={styles.resultTitle}>{resultTitle}</div>
+            {findBar("result")}
+            <div
+              ref={resultRef}
+              className={styles.pane}
+              onContextMenu={(e) => resultView.current && showResultMenu(e, resultView.current)}
+            />
+          </SplitPanel>
+          <SplitHandle
+            elementRef={rightHandleRef}
+            className={styles.divider}
+            aria-label={tx("Resize right merge pane")}
+          >
+            <div ref={rightDividerRef} className={styles.band} aria-hidden />
+          </SplitHandle>
+          <SplitPanel
+            id={`${paneId}-theirs`}
+            role="region"
+            aria-label={tx("Their version")}
+            className={styles.sideColumn}
+            minSize="18%"
+            defaultSize="30%"
+          >
+            <div className={styles.paneTitle} title={theirTitle}>
+              <span className={styles.branchTitle}>{theirTitle}</span>
+              <span className={styles.sideTitle}>{tx("Their version")}</span>
+            </div>
+            {findBar("right")}
+            <div
+              ref={theirsRef}
+              className={styles.pane}
+              onContextMenu={(e) => theirsView.current && showSideMenu(e, theirsView.current, "right")}
+            />
+          </SplitPanel>
+        </SplitGroup>
       </div>
+      <MergeFooter run={(c) => void runAction(c)} />
     </div>
   );
 }

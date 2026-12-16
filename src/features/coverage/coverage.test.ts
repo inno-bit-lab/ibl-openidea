@@ -44,8 +44,28 @@ function file(path: string, covered: number, total: number, branches: [number, n
 const suite = (files: FileCoverage[]): CoverageSuite => ({ runner: "t", hasBranches: true, files });
 
 describe("coverageSupports", () => {
+  it("recognizes PHPUnit and Pest commands in PHP test configurations", () => {
+    const php = { kind: "phpunit", isTest: true };
+    expect(coverageSupports(cfg("phpunit", [], php))).toBe(true);
+    expect(coverageSupports(cfg("vendor/bin/pest", ["tests/Shipping"], php))).toBe(true);
+    expect(coverageSupports(cfg("C:\\My Project\\vendor\\bin\\phpunit.bat", [], php))).toBe(true);
+    expect(coverageSupports(cfg("tools/pest.phar", [], php))).toBe(true);
+    expect(coverageSupports(cfg("php", ["vendor/bin/phpunit", "--filter", "testDuty"], php))).toBe(true);
+    expect(coverageSupports(cfg("C:\\PHP\\php.exe", ["my tools\\pest.phar"], php))).toBe(true);
+    expect(coverageSupports(cfg("phpunit", []))).toBe(false);
+    expect(coverageSupports(cfg("php", ["vendor/bin/pest"], { kind: "php" }))).toBe(false);
+    expect(coverageSupports(cfg("php", ["-d", "xdebug.mode=coverage", "vendor/bin/phpunit"], php))).toBe(false);
+    expect(coverageSupports(cfg("php", ["test.php"], php))).toBe(false);
+    expect(coverageSupports(cfg("php.cmd", ["vendor/bin/pest"], php))).toBe(false);
+    expect(coverageSupports(cfg("tools\\php.bat", ["phpunit.phar"], php))).toBe(false);
+    expect(coverageSupports(cfg("composer", ["test"], php))).toBe(false);
+    expect(coverageSupports(cfg("my-pest", [], php))).toBe(false);
+  });
+
   it("knows the coverage runners", () => {
     expect(coverageSupports(cfg("cargo", ["test"]))).toBe(true);
+    expect(coverageSupports(cfg("dotnet", ["test", "T.csproj"]))).toBe(true);
+    expect(coverageSupports(cfg("dotnet", ["run"]))).toBe(false);
     expect(coverageSupports(cfg("cargo", ["+nightly", "run"]))).toBe(true);
     expect(coverageSupports(cfg("cargo", ["build"]))).toBe(false);
     expect(coverageSupports(cfg("go", ["test", "./..."]))).toBe(true);
@@ -57,7 +77,12 @@ describe("coverageSupports", () => {
     expect(coverageSupports(cfg("pnpm", ["run", "dev"]))).toBe(false);
     expect(coverageSupports(cfg("/v/bin/python3", ["-m", "pytest"]))).toBe(true);
     expect(coverageSupports(cfg("uv", ["run", "pytest"]))).toBe(true);
+    expect(coverageSupports(cfg("/v/bin/ruby", ["-Ilib", "test/a_test.rb"]))).toBe(true);
+    expect(coverageSupports(cfg("bundle", ["exec", "rspec"], { isTest: true }))).toBe(true);
+    expect(coverageSupports(cfg("bundle", ["exec", "rake", "db:migrate"]))).toBe(false);
     expect(coverageSupports(cfg("make", ["test"]))).toBe(false);
+    expect(coverageSupports(cfg("xcodebuild", ["test", "-scheme", "App"], { kind: "xcode-test" }))).toBe(true);
+    expect(coverageSupports(cfg("xcodebuild", ["build", "-scheme", "App"], { kind: "xcode" }))).toBe(false);
   });
 });
 
@@ -102,6 +127,17 @@ describe("coverage tree", () => {
     expect(formatPercent(17, 20)).toBe("85% (17/20)");
     expect(formatPercent(1, 1000)).toBe("<1% (1/1000)");
     expect(formatPercent(0, 0)).toBe("n/a");
+  });
+
+  it("shows every whole percentage of 100 without rounding it down", () => {
+    for (let n = 0; n <= 100; n++) {
+      expect(formatPercent(n, 100)).toBe(`${n}% (${n}/100)`);
+      const badges = coverageBadges(coverageTree(suite([file("/p/a.ts", n, 100)]), "/p", false));
+      expect(badges.get("/p/a.ts")).toBe(`${n}% lines`);
+    }
+    expect(formatPercent(2, 3)).toBe("66% (2/3)");
+    expect(formatPercent(1, 200)).toBe("<1% (1/200)");
+    expect(formatPercent(7, 7)).toBe("100% (7/7)");
   });
 });
 

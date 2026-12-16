@@ -6,17 +6,34 @@
  * window (`SettingsWindow`, desktop) or inside `SettingsDialog`, the in-page
  * fallback for the browser build and tests.
  */
+import { PhoneStack } from "@/ui/PhoneStack";
 import { useMemo, useRef, useState } from "react";
 import clsx from "clsx";
+import { executeAction } from "@/platform/actions";
 import { useProject } from "@/platform/project";
-import { SettingsFormContext, useSettingsPages, type SettingsPageContribution } from "@/workbench/contributions";
+import { useFormFactor } from "@/platform/formFactor";
+import {
+  SettingsFormContext,
+  SettingsPageFocusContext,
+  SettingsHeaderSlotContext,
+  useSettingsPages,
+  type SettingsPageContribution,
+} from "@/workbench/contributions";
 import {
   Dialog,
   DialogButtons,
   EmptyState,
   Icon,
+  useSheetNav,
+  SheetNavContext,
+  type SheetNav,
   IconButton,
   SearchField,
+  showContextMenu,
+  Spinner,
+  SplitGroup,
+  SplitHandle,
+  SplitPanel,
   Tree,
   type DialogButton,
   type TreeHandle,
@@ -24,16 +41,28 @@ import {
 } from "@/ui";
 import { PageContext, useSettingsFormFor } from "../components/context";
 import { SearchLabel } from "../components/Form";
-import { breadcrumb, buildPageTree, filterPageTree, flatten, groupKey, type PageNode } from "../model/pages";
+import {
+  breadcrumbNodes,
+  buildPageTree,
+  filterPageTree,
+  flatten,
+  groupKey,
+  titledPage,
+  titleRank,
+  type PageNode,
+} from "../model/pages";
 import {
   applySettings,
   closeSettings,
   pendingChanges,
   resetPage,
+  selectNextPage,
   selectPage,
+  selectPreviousPage,
   setPageScope,
   setQuery,
   settingsTitle,
+  SSH_SETTINGS_PAGE,
   useSettingsDialog,
   type Scope,
 } from "../model/staging";
@@ -63,6 +92,9 @@ const GROUP_DESCRIPTIONS: Record<string, string> = {
   Editor: "Configure code editing: completion, folding, tabs, fonts, colors, code style and inspections.",
   "Build, Execution, Deployment": "Configure build tools, run configurations, debugger and deployment.",
   "Languages & Frameworks": "Configure language servers, interpreters, SDKs and framework support.",
+  Python: "Configure the project interpreter and its packages, every interpreter the IDE knows, and Ruff.",
+  Agents: "Install coding agents and configure how they launch, chat and connect to the IDE.",
+  MCP: "Configure external MCP servers for agents and OpenIDEA's built-in IDE MCP server.",
   Tools: "Configure external tools, terminal, database and other integrations.",
   "Version Control": "Configure the settings related to version control used in your project",
 };
@@ -113,78 +145,110 @@ function ScopeSwitch({ pageId, scope }: { pageId: string; scope: Scope }) {
 function PageHost({
   node,
   page,
-  crumbs,
+  tree,
   dirty,
   onReset,
-  history,
 }: {
   node: PageNode | undefined;
   page: SettingsPageContribution | undefined;
-  crumbs: string[];
+  /** Root of the (unfiltered) page tree, for breadcrumb links. */
+  tree: PageNode[];
   dirty: boolean;
   onReset: () => void;
-  history: { back?: () => void; forward?: () => void };
 }) {
   const pageId = node?.key ?? "";
   const hasProject = useProject((s) => !!s.project);
   const newProjects = useSettingsDialog((s) => s.newProjects);
+  const history = useSettingsDialog((s) => s.history);
   const spec = page ? builtinSpec(page.id) : undefined;
   const projectScope = !!(spec?.projectScope ?? page?.projectScope) && hasProject && !newProjects;
   const scopeKey = spec?.scopeGroup ?? pageId;
-  const chosen = useSettingsDialog((s) => s.scopes[scopeKey]) ?? spec?.defaultScope;
+  const defaultScope = spec?.defaultScope ?? page?.defaultScope;
+  const chosen = useSettingsDialog((s) => s.scopes[scopeKey]) ?? defaultScope;
   const scope: Scope = projectScope && chosen === "project" ? "project" : "global";
   // Where a project value is the norm, say what the global one is for.
-  const globalNote = newProjects || (projectScope && scope === "global" && spec?.defaultScope === "project");
+  const globalNote = newProjects || (projectScope && scope === "global" && defaultScope === "project");
   const ctx = useMemo(() => ({ pageId, scope }), [pageId, scope]);
   const form = useSettingsFormFor(pageId, scope);
+  const focus = useSettingsDialog((s) => s.focus);
+  const pageFocus = useMemo(() => ({ focus, consume: () => useSettingsDialog.setState({ focus: null }) }), [focus]);
+  const [headerSlot, setHeaderSlot] = useState<HTMLElement | null>(null);
   if (!node) return <EmptyState title="Nothing found" icon="search" />;
   const Body = page?.component;
+  // IDEA's breadcrumb: the entries before the current page are links back up the tree.
+  const crumbs = breadcrumbNodes(tree, node.key);
+  const parents = crumbs.slice(0, -1);
   return (
     <PageContext.Provider value={ctx}>
       <SettingsFormContext.Provider value={form}>
-        <div className={styles.pageHeader}>
-          <div className={styles.crumbs} aria-label={tx("Breadcrumb")}>
-            {crumbs.map((c, i) => (
-              <span key={i} className={styles.crumb}>
-                {i > 0 && <Icon name="chevron-right" size={12} className={styles.crumbSep} />}
-                <span>
-                  <T>{c}</T>
+        <SettingsPageFocusContext.Provider value={pageFocus}>
+          <SettingsHeaderSlotContext.Provider value={headerSlot}>
+            <div className={styles.pageHeader}>
+              <div
+                className={styles.crumbs}
+                aria-label={tx("Breadcrumb")}
+                title={crumbs.map((c) => tx(c.title)).join(" › ")}
+              >
+                {parents.length > 0 && (
+                  <span className={styles.parentCrumbs}>
+                    {parents.map((c, i) => (
+                      // oxlint-disable-next-line react/no-array-index-key -- crumb labels can repeat; position is the identity
+                      <span key={i} className={styles.crumb}>
+                        <button type="button" className={styles.crumbLink} onClick={() => selectPage(c.key)}>
+                          <span className={styles.crumbLabel}>
+                            <T>{c.title}</T>
+                          </span>
+                        </button>
+                        <Icon name="chevron-right" size={12} className={styles.crumbSep} />
+                      </span>
+                    ))}
+                  </span>
+                )}
+                <span className={clsx(styles.crumbLabel, styles.currentCrumb)} aria-current="page">
+                  <T>{node.title}</T>
                 </span>
+              </div>
+              <div ref={setHeaderSlot} className={styles.headerSlot} />
+              {dirty && (
+                <button type="button" className={styles.reset} onClick={onReset}>
+                  <T>Reset</T>
+                </button>
+              )}
+              {projectScope && !spec?.ownScopeSwitch && <ScopeSwitch pageId={scopeKey} scope={scope} />}
+              <span className={styles.history}>
+                <IconButton
+                  icon="arrow-left"
+                  title="Back"
+                  size="small"
+                  disabled={history.index <= 0}
+                  onClick={() => selectPreviousPage()}
+                />
+                <IconButton
+                  icon="arrow-right"
+                  title="Forward"
+                  size="small"
+                  disabled={history.index >= history.stack.length - 1}
+                  onClick={() => selectNextPage()}
+                />
               </span>
-            ))}
-          </div>
-          {dirty && (
-            <button type="button" className={styles.reset} onClick={onReset}>
-              <T>Reset</T>
-            </button>
-          )}
-          {projectScope && !spec?.ownScopeSwitch && <ScopeSwitch pageId={scopeKey} scope={scope} />}
-          <span className={styles.history}>
-            <IconButton icon="arrow-left" title="Back" size="small" disabled={!history.back} onClick={history.back} />
-            <IconButton
-              icon="arrow-right"
-              title="Forward"
-              size="small"
-              disabled={!history.forward}
-              onClick={history.forward}
-            />
-          </span>
-        </div>
-        {scope === "project" && (
-          <div className={styles.scopeNote}>
-            <Icon name="info" size={14} />
-            <T>Saved to .openidea/settings.toml in this project; overrides the global value.</T>
-          </div>
-        )}
-        {globalNote && (
-          <div className={styles.scopeNote}>
-            <Icon name="info" size={14} />
-            <T>Saved to the global settings: used by new projects and by projects without their own value.</T>
-          </div>
-        )}
-        <div className={styles.pageBody}>
-          <PageErrorBoundary pageId={pageId}>{Body ? <Body /> : <GroupPage node={node} />}</PageErrorBoundary>
-        </div>
+            </div>
+            {scope === "project" && (
+              <div className={styles.scopeNote}>
+                <Icon name="info" size={14} />
+                <T>Saved to .openidea/settings.toml in this project; overrides the global value.</T>
+              </div>
+            )}
+            {globalNote && (
+              <div className={styles.scopeNote}>
+                <Icon name="info" size={14} />
+                <T>Saved to the global settings: used by new projects and by projects without their own value.</T>
+              </div>
+            )}
+            <div className={clsx(styles.pageBody, page?.bleed && styles.pageBodyBleed)}>
+              <PageErrorBoundary pageId={pageId}>{Body ? <Body /> : <GroupPage node={node} />}</PageErrorBoundary>
+            </div>
+          </SettingsHeaderSlotContext.Provider>
+        </SettingsPageFocusContext.Provider>
       </SettingsFormContext.Provider>
     </PageContext.Provider>
   );
@@ -219,8 +283,10 @@ function SettingsDialogInner() {
 /** Page tree + current page; reads the shared settings staging store. */
 export function SettingsLayout() {
   const pages = useSettingsPages((s) => s.pages);
-  const { pageId, query, staged, saving } = useSettingsDialog();
+  const { pageId, query, staged, stagedSecrets, stagedExternal, saving, pagesLoading } = useSettingsDialog();
   const treeRef = useRef<TreeHandle>(null);
+  const phone = useFormFactor((s) => s.formFactor === "phone");
+  const [showPage, setShowPage] = useState(false);
 
   const tree = useMemo(() => buildPageTree(pages.values()), [pages]);
   const filtered = useMemo(() => filterPageTree(tree, query, pageLabels), [tree, query]);
@@ -230,118 +296,181 @@ export function SettingsLayout() {
   const expanded = useMemo(() => new Set(visible.filter((n) => n.children.length).map((n) => n.key)), [visible]);
 
   const current = all.find((n) => n.key === pageId) ?? all.find((n) => n.page);
-  const crumbs = current ? breadcrumb(tree, current.key) : [];
-  const dirtyPages = useMemo(() => new Set(Object.values(staged).map((c) => c.page)), [staged]);
+  const pageTitle = current?.page ? current.title : undefined;
+  const sheetNav = useMemo(
+    () =>
+      phone && showPage && pageTitle
+        ? { back: () => setShowPage(false), backLabel: "Settings", title: tx(pageTitle) }
+        : null,
+    [phone, showPage, pageTitle],
+  );
+  // A list inside a page can temporarily own the same Back button and edge swipe.
+  const [detailNav, setDetailNav] = useState<SheetNav | null>(null);
+  useSheetNav(detailNav ?? sheetNav);
+  const dirtyPages = useMemo(() => {
+    const pages = new Set(Object.values(staged).map((c) => c.page));
+    if (Object.keys(stagedSecrets).length) pages.add(SSH_SETTINGS_PAGE);
+    for (const c of Object.values(stagedExternal)) pages.add(c.page);
+    return pages;
+  }, [staged, stagedSecrets, stagedExternal]);
   const pageDirty = !!current && dirtyPages.has(current.key);
-
-  // Back / forward through pages visited while the dialog is open.
-  const [nav, setNav] = useState<{ stack: string[]; index: number }>({ stack: [], index: -1 });
-  const currentKey = current?.key;
-  if (currentKey && nav.stack[nav.index] !== currentKey) {
-    const stack = [...nav.stack.slice(0, nav.index + 1), currentKey];
-    setNav({ stack, index: stack.length - 1 });
-  }
-  const go = (index: number) => {
-    setNav((n) => ({ ...n, index }));
-    selectPage(nav.stack[index]!);
-  };
-  const history = {
-    back: nav.index > 0 ? () => go(nav.index - 1) : undefined,
-    forward: nav.index < nav.stack.length - 1 ? () => go(nav.index + 1) : undefined,
-  };
 
   const onQuery = (q: string) => {
     setQuery(q);
-    const next = flatten(filterPageTree(tree, q, pageLabels));
+    const filtered = filterPageTree(tree, q, pageLabels);
+    const next = flatten(filtered);
+    // A page named like the query wins over pages that only mention it.
+    const titled = titledPage(filtered, q);
+    const rank = (n: PageNode | undefined) => (n ? (titleRank(n, q) ?? 2) : 2);
+    if (titled && titled.key !== current?.key && rank(titled) < rank(current)) {
+      selectPage(titled.key);
+      return;
+    }
     if (q && current && !next.some((n) => n.key === current.key && n.matched)) {
       const first = firstPage(next);
       if (first) selectPage(first);
     }
   };
 
-  return (
-    <div className={styles.layout}>
-      <div className={styles.sidebar}>
-        <SearchField
-          data-autofocus
-          className={styles.search}
-          value={query}
-          onChange={onQuery}
-          placeholder=""
-          aria-label="Search settings"
-          onKeyDown={(e) => {
-            // IDEA: Esc clears the filter before it closes the dialog; ↑/↓ move through the pages, focus stays here.
-            if (e.key === "Escape" && query) {
-              e.preventDefault();
-              e.stopPropagation();
-              onQuery("");
-            } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !e.altKey && !e.metaKey && !e.ctrlKey) {
-              e.preventDefault();
-              treeRef.current?.moveSelection(e.key === "ArrowDown" ? 1 : -1);
-            }
-          }}
-        />
-        <div className={styles.tree}>
-          <Tree<PageNode>
-            handleRef={treeRef}
-            aria-label="Settings pages"
-            roots={filtered}
-            getKey={(n) => n.key}
-            getLabel={(n) => tx(n.title)}
-            getChildren={(n) => (n.children.length ? n.children : undefined)}
-            isExpandable={(n) => n.children.length > 0}
-            defaultExpanded={current ? ancestorKeys(tree, current.key) : []}
-            expanded={query ? expanded : undefined}
-            selected={current ? new Set([current.key]) : new Set()}
-            onSelectionChange={(_sel, node) => node && selectPage(node.key)}
-            multiSelect={false}
-            speedSearch={false}
-            rowHeight={24}
-            empty={
-              <div className={styles.noMatch}>
-                <T>No matches</T>
-              </div>
-            }
-            renderNode={(n) => (
-              <span
-                className={clsx(
-                  styles.node,
-                  rootKeys.has(n.key) && styles.topLevel,
-                  dirtyPages.has(n.key) && styles.dirty,
-                )}
-              >
-                <SearchLabel text={n.title} />
-              </span>
-            )}
-          />
+  if (pagesLoading) {
+    return (
+      <div className={styles.layout}>
+        <div className={styles.loading}>
+          <Spinner size={16} /> <T>Loading…</T>
         </div>
       </div>
-      <div className={styles.main}>
-        <PageHost
-          node={current}
-          page={current?.page}
-          crumbs={crumbs}
-          dirty={pageDirty && !saving}
-          onReset={() => current && resetPage(current.key)}
-          history={history}
-          key={current?.key ?? groupKey("")}
+    );
+  }
+
+  const navigation = (
+    <>
+      <SearchField
+        data-autofocus
+        className={styles.search}
+        value={query}
+        onChange={onQuery}
+        placeholder=""
+        aria-label="Search settings"
+        onKeyDown={(e) => {
+          // IDEA: Esc clears the filter before it closes the dialog; ↑/↓ move through the pages, focus stays here.
+          if (e.key === "Escape" && query) {
+            e.preventDefault();
+            e.stopPropagation();
+            onQuery("");
+          } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !e.altKey && !e.metaKey && !e.ctrlKey) {
+            e.preventDefault();
+            treeRef.current?.moveSelection(e.key === "ArrowDown" ? 1 : -1);
+          }
+        }}
+      />
+      <div className={styles.tree}>
+        <Tree<PageNode>
+          handleRef={treeRef}
+          aria-label="Settings pages"
+          roots={filtered}
+          getKey={(n) => n.key}
+          getLabel={(n) => tx(n.title)}
+          getChildren={(n) => (n.children.length ? n.children : undefined)}
+          isExpandable={(n) => n.children.length > 0}
+          defaultExpanded={current ? ancestorKeys(tree, current.key) : []}
+          expanded={query ? expanded : undefined}
+          indent={16}
+          selected={current ? new Set([current.key]) : new Set()}
+          onSelectionChange={(_sel, node) => {
+            if (!node) return;
+            selectPage(node.key);
+            if (phone && node.page) setShowPage(true);
+          }}
+          onContextMenu={(node, _selected, event) => {
+            if (!node) return;
+            showContextMenu(event, [
+              { label: tx("Copy Settings Path"), run: () => void executeAction("settings.copyPath", node.key) },
+            ]);
+          }}
+          multiSelect={false}
+          speedSearch={false}
+          empty={
+            <div className={styles.noMatch}>
+              <T>No matches</T>
+            </div>
+          }
+          renderNode={(n) => (
+            <span
+              className={clsx(
+                styles.node,
+                rootKeys.has(n.key) && styles.topLevel,
+                dirtyPages.has(n.key) && styles.dirty,
+              )}
+            >
+              <SearchLabel text={n.title} />
+            </span>
+          )}
         />
       </div>
-    </div>
+    </>
+  );
+  const page = (
+    <PageHost
+      node={current}
+      page={current?.page}
+      tree={tree}
+      dirty={pageDirty && !saving}
+      onReset={() => current && resetPage(current.key)}
+      key={current?.key ?? groupKey("")}
+    />
+  );
+
+  // A phone shows the page list, then one page; the dialog's header leads back to the list.
+  if (phone) {
+    const detail =
+      showPage && current?.page ? (
+        <SheetNavContext.Provider value={setDetailNav}>
+          <div className={styles.phonePage} data-showing-detail={detailNav ? "" : undefined}>
+            {page}
+          </div>
+        </SheetNavContext.Provider>
+      ) : null;
+    return (
+      <PhoneStack detail={detail}>
+        <div className={styles.phoneList}>{navigation}</div>
+      </PhoneStack>
+    );
+  }
+
+  return (
+    <SplitGroup id="settings" orientation="horizontal" storageKey="openidea.settings.layout" className={styles.layout}>
+      <SplitPanel id="navigation" defaultSize="22.5%" minSize="160px" maxSize="40%" className={styles.sidebar}>
+        {navigation}
+      </SplitPanel>
+      <SplitHandle aria-label={tx("Settings pages")} />
+      <SplitPanel id="content" minSize="60%" className={styles.main}>
+        {page}
+      </SplitPanel>
+    </SplitGroup>
   );
 }
 
 /** OK / Cancel / Apply, ordered per platform by the dialog primitive. */
 function useSettingsButtons(): DialogButton[] {
-  const { staged, base, globalBase, saving } = useSettingsDialog();
+  const { staged, stagedSecrets, stagedExternal, base, globalBase, saving } = useSettingsDialog();
   const pending = useMemo(() => pendingChanges({ base, globalBase, staged }).length > 0, [base, globalBase, staged]);
   const ok = async () => {
     if (await applySettings()) closeSettings();
   };
+  // On a phone ✓ applies and closes: no separate Apply.
+  const phone = useFormFactor((s) => s.formFactor === "phone");
   return [
     { label: "OK", role: "default", disabled: saving, onClick: () => void ok() },
     { label: "Cancel", role: "cancel", onClick: closeSettings },
-    { label: "Apply", disabled: !pending || saving, onClick: () => void applySettings() },
+    ...(phone
+      ? []
+      : [
+          {
+            label: "Apply",
+            disabled: (!pending && !Object.keys(stagedSecrets).length && !Object.keys(stagedExternal).length) || saving,
+            onClick: () => void applySettings(),
+          },
+        ]),
   ];
 }
 

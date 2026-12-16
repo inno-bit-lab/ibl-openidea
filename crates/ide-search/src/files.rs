@@ -1,12 +1,15 @@
 //! The files of a search scope, for analyses that read whole files
 //! (Inspect Code, Locate Duplicates, Structural Search).
 
-use crate::engine::{rel_path, roots};
+use crate::engine::{rel_path, roots, walk_files};
 use crate::{FileMask, PathFilter, SearchScope};
 use ide_core::{CancellationToken, IdeResult};
-use ignore::{WalkBuilder, WalkState};
+use ignore::WalkState;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::mpsc;
+
+/// How many files a walker thread buffers before sending them to the collector.
+const BATCH: usize = 256;
 
 /// A file in a scope with its `/`-separated project-relative path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,7 +19,7 @@ pub struct ScopeFile {
 }
 
 /// Lists the files of `scope` under `root` the way Find in Files walks them
-/// (`.gitignore` honoured, hidden files and `.git` skipped), filtered by
+/// (ignored folders and `.git` skipped; ignored and hidden files kept), filtered by
 /// `mask` and `filter`, sorted by relative path. Explicitly listed files are
 /// kept even when they do not exist on disk (unsaved buffers). Returns what was
 /// found so far when cancelled.
@@ -31,58 +34,62 @@ pub fn scope_files(
     let keep = |rel: &str| {
         mask.matches(rel) && pattern.as_ref().is_none_or(|p| p.matches(rel)) && filter.is_none_or(|f| f(rel))
     };
-    let found = Mutex::new(Vec::new());
+    let mut files = Vec::new();
     let mut on_disk = Vec::new();
     for path in roots(root, scope)? {
         if !path.exists() && matches!(scope, SearchScope::Files { .. }) {
             let rel = rel_path(root, &path);
             if keep(&rel) {
-                found.lock().unwrap_or_else(|e| e.into_inner()).push(ScopeFile { path, rel_path: rel });
+                files.push(ScopeFile { path, rel_path: rel });
             }
         } else {
             on_disk.push(path);
         }
     }
-    if let Some((first, rest)) = on_disk.split_first() {
-        let mut walk = WalkBuilder::new(first);
-        for path in rest {
-            walk.add(path);
-        }
-        walk.hidden(true)
-            .ignore(true)
-            .git_ignore(true)
-            .git_global(true)
-            .git_exclude(true)
-            .parents(true)
-            .require_git(false)
-            .follow_links(false)
-            .threads(std::thread::available_parallelism().map_or(4, |n| n.get()).min(12))
-            .filter_entry(|e| e.file_name() != ".git");
-        walk.build_parallel().run(|| {
-            let found = &found;
+    let (tx, rx) = mpsc::channel::<Vec<ScopeFile>>();
+    walk_files(
+        &on_disk,
+        true,
+        &|path| mask.has_directory_exclusions() && mask.excludes_dir(&rel_path(root, path)),
+        || {
             let keep = &keep;
-            Box::new(move |entry| {
+            let mut batch = Batch { tx: tx.clone(), files: Vec::with_capacity(BATCH) };
+            Box::new(move |path| {
                 if cancel.is_cancelled() {
                     return WalkState::Quit;
                 }
-                let Ok(entry) = entry else { return WalkState::Continue };
-                if entry.file_type().is_some_and(|t| t.is_file()) && !ide_vfs::is_archive_file(entry.path()) {
-                    let rel = rel_path(root, entry.path());
-                    if keep(&rel) {
-                        found
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(ScopeFile { path: entry.into_path(), rel_path: rel });
+                let rel = rel_path(root, path);
+                if keep(&rel) {
+                    batch.files.push(ScopeFile { path: path.to_path_buf(), rel_path: rel });
+                    if batch.files.len() >= BATCH && batch.tx.send(std::mem::take(&mut batch.files)).is_err() {
+                        return WalkState::Quit;
                     }
                 }
                 WalkState::Continue
             })
-        });
+        },
+    );
+    drop(tx);
+    for batch in rx {
+        files.extend(batch);
     }
-    let mut files = found.into_inner().unwrap_or_else(|e| e.into_inner());
     files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     files.dedup_by(|a, b| a.path == b.path);
     Ok(files)
+}
+
+/// Per-walker-thread buffer; the remainder is sent when the walker drops the visitor.
+struct Batch {
+    tx: mpsc::Sender<Vec<ScopeFile>>,
+    files: Vec<ScopeFile>,
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if !self.files.is_empty() {
+            let _ = self.tx.send(std::mem::take(&mut self.files));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -107,12 +114,12 @@ mod tests {
     }
 
     #[test]
-    fn project_scope_honours_gitignore_and_masks() {
+    fn project_scope_skips_ignored_folders_and_honours_masks() {
         let dir = tree();
         let none = FileMask::new(&[], &[]).unwrap();
         let cancel = CancellationToken::new();
         let all = scope_files(dir.path(), &SearchScope::Project, &none, None, &cancel).unwrap();
-        assert_eq!(rels(&all), vec!["src/a.rs", "src/c.txt", "src/sub/b.rs"]);
+        assert_eq!(rels(&all), vec![".gitignore", "src/a.rs", "src/c.txt", "src/sub/b.rs"]);
 
         let rs = FileMask::new(&["*.rs".into()], &[]).unwrap();
         let only_rs = scope_files(dir.path(), &SearchScope::Project, &rs, None, &cancel).unwrap();
@@ -120,7 +127,7 @@ mod tests {
 
         let not_sub: PathFilter<'_> = &|rel: &str| !rel.starts_with("src/sub/");
         let filtered = scope_files(dir.path(), &SearchScope::Project, &none, Some(not_sub), &cancel).unwrap();
-        assert_eq!(rels(&filtered), vec!["src/a.rs", "src/c.txt"]);
+        assert_eq!(rels(&filtered), vec![".gitignore", "src/a.rs", "src/c.txt"]);
     }
 
     #[test]

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { setLocale, tx } from "@/platform/i18n";
 import { HighlightedText } from "./HighlightedText";
 import { List, listNavigate } from "./List";
 import { fuzzyMatch, indexRuns } from "./match";
@@ -52,6 +53,55 @@ describe("List", () => {
       />,
     );
 
+  it("renders a table body of numbered rows instead of options", () => {
+    render(
+      <List
+        items={["a", "b"]}
+        getKey={(r) => r}
+        renderItem={(r) => <span role="gridcell">{r}</span>}
+        tableBody={{ headerRows: 1 }}
+      />,
+    );
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.queryByRole("option")).toBeNull();
+    const rows = screen.getAllByRole("row");
+    expect(rows.map((r) => r.getAttribute("aria-rowindex"))).toEqual(["2", "3"]);
+  });
+
+  it("tints rows with their file colour (#9376)", () => {
+    render(
+      <List
+        aria-label="Targets"
+        items={["src/test/FakeGreeter.java", "src/main/FriendlyGreeter.java"]}
+        getKey={(r) => r}
+        renderItem={(r) => <span>{r}</span>}
+        rowTint={(r) => (r.includes("/test/") ? "var(--file-color-green)" : undefined)}
+      />,
+    );
+    const [test, main] = screen.getAllByRole("option");
+    expect(test!.style.getPropertyValue("--row-tint")).toBe("var(--file-color-green)");
+    expect(main!.style.getPropertyValue("--row-tint")).toBe("");
+  });
+
+  it("tells assistive tech which row of a table body is selected", () => {
+    render(
+      <List
+        items={["a", "b"]}
+        getKey={(r) => r}
+        renderItem={(r) => <span role="gridcell">{r}</span>}
+        defaultActiveIndex={0}
+        tableBody={{ headerRows: 1 }}
+      />,
+    );
+    const body = screen.getByRole("rowgroup");
+    const rows = screen.getAllByRole("row");
+    expect(rows.map((r) => r.getAttribute("aria-selected"))).toEqual(["true", "false"]);
+    expect(body).toHaveAttribute("aria-activedescendant", rows[0]!.id);
+    fireEvent.keyDown(body, { key: "ArrowDown" });
+    expect(screen.getAllByRole("row").map((r) => r.getAttribute("aria-selected"))).toEqual(["false", "true"]);
+    expect(body).toHaveAttribute("aria-activedescendant", rows[1]!.id);
+  });
+
   it("renders section headers that are skipped by keyboard navigation", () => {
     const onActivate = vi.fn();
     renderList(onActivate);
@@ -69,10 +119,91 @@ describe("List", () => {
     expect(options()[0]).toHaveAttribute("aria-selected", "true");
   });
 
+  it("keeps a visible hovered row in place and still scrolls to keyboard selections", () => {
+    const rows = Array.from({ length: 40 }, (_, i) => `Item ${i}`);
+    render(<List items={rows} getKey={(r) => r} renderItem={(r) => r} rowHeight={20} hoverSelects />);
+    const list = screen.getByRole("listbox");
+    Object.defineProperty(list, "clientHeight", { value: 200 });
+    Object.defineProperty(list, "scrollHeight", { value: 800 });
+    list.scrollTop = 20;
+    fireEvent.scroll(list);
+    // A browser can move the viewport before delivering the corresponding scroll event.
+    list.scrollTop = 0;
+    const scroll = vi.spyOn(list, "scrollTo");
+    const hovered = screen.getByRole("option", { name: "Item 4" });
+    fireEvent.pointerMove(hovered);
+    expect(hovered).toHaveAttribute("aria-selected", "true");
+    expect(scroll).not.toHaveBeenCalled();
+    fireEvent.keyDown(list, { key: "End" });
+    expect(scroll).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the viewport where the user scrolled it while rows stream in (#9124)", () => {
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => `Item ${i}`);
+    const { rerender } = render(<List items={rows(40)} getKey={(r) => r} renderItem={(r) => r} rowHeight={20} />);
+    const list = screen.getByRole("listbox");
+    Object.defineProperty(list, "clientHeight", { value: 200 });
+    Object.defineProperty(list, "scrollHeight", { value: 800 });
+    rerender(<List items={rows(41)} getKey={(r) => r} renderItem={(r) => r} rowHeight={20} />);
+    list.scrollTop = 300;
+    fireEvent.scroll(list);
+    const scroll = vi.spyOn(list, "scrollTo");
+    rerender(<List items={rows(60)} getKey={(r) => r} renderItem={(r) => r} rowHeight={20} />);
+    rerender(<List items={rows(80)} getKey={(r) => r} renderItem={(r) => r} rowHeight={20} />);
+    expect(scroll).not.toHaveBeenCalled();
+    // Moving the selection still reveals it.
+    fireEvent.keyDown(list, { key: "End" });
+    expect(scroll).toHaveBeenCalled();
+  });
+
   it("highlights matched characters in rows", () => {
     renderList();
     const first = screen.getAllByRole("option")[0]!;
     expect([...first.querySelectorAll("mark")].map((m) => m.textContent)).toEqual(["Ord", "Con"]);
+  });
+
+  it("keeps its English name in English", () => {
+    renderList();
+    expect(screen.getByRole("listbox", { name: "Results" })).toBeInTheDocument();
+  });
+
+  describe("in Italian", () => {
+    beforeAll(async () => {
+      await setLocale("it");
+    });
+    afterAll(async () => {
+      await setLocale("en");
+    });
+
+    it("translates its name", () => {
+      renderList();
+      expect(screen.getByRole("listbox", { name: "Risultati" })).toBeInTheDocument();
+    });
+
+    it("keeps a name the caller already translated, and text that is not in the catalog", () => {
+      render(
+        <>
+          <List<string> aria-label={tx("Results")} items={["a"]} getKey={(s) => s} renderItem={(s) => s} />
+          <List<string> aria-label="README.md" items={["b"]} getKey={(s) => s} renderItem={(s) => s} />
+        </>,
+      );
+      expect(screen.getByRole("listbox", { name: "Risultati" })).toBeInTheDocument();
+      expect(screen.getByRole("listbox", { name: "README.md" })).toBeInTheDocument();
+    });
+  });
+
+  it("keeps the focused list when its items run out, showing the empty state inside it", () => {
+    const row = (r: string) => <span>{r}</span>;
+    const props = { "aria-label": "Results", getKey: (r: string) => r, renderItem: row, empty: <span>Nothing</span> };
+    const { rerender } = render(<List {...props} items={["a"]} />);
+    const list = screen.getByRole("listbox");
+    list.focus();
+    rerender(<List {...props} items={[]} />);
+    expect(screen.getByRole("listbox")).toBe(list);
+    expect(document.activeElement).toBe(list);
+    expect(list.textContent).toBe("Nothing");
+    rerender(<List {...props} items={["b"]} />);
+    expect(screen.getByRole("option").textContent).toBe("b");
   });
 
   it("listNavigate skips sections and clamps at the ends", () => {

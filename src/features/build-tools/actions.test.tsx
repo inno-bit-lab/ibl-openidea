@@ -4,9 +4,11 @@ import { allActions, executeAction, isActionEnabled, registerAction } from "@/pl
 import { getContext, setContext } from "@/platform/context";
 import type { BuildModel, RunConfig } from "@/platform/ipc";
 import { useContributions } from "@/workbench/contributions";
-import { MavenView } from "./BuildToolView";
+import { GradleView, MavenView } from "./BuildToolView";
 import { activate } from "./index";
+import { gradleProjectKey } from "./model";
 import { useBuild } from "./store";
+import styles from "./BuildTools.module.css";
 
 const mavenModel: BuildModel = {
   maven: {
@@ -26,17 +28,21 @@ const mavenModel: BuildModel = {
         dependencies: [],
         profiles: ["ci"],
         javaVersion: 21,
+        sourceEncoding: null,
         command: "/p/mvnw",
         options: [],
         env: {},
       },
     ],
-    profiles: [{ id: "ci", activeByDefault: false }],
+    profiles: [
+      { id: "ci", activeByDefault: false },
+      { id: "dev", activeByDefault: true },
+    ],
     syncedAt: 1,
     stale: true,
     syncError: null,
   },
-  gradle: null,
+  gradle: [],
 };
 
 describe("build tools feature", () => {
@@ -62,7 +68,7 @@ describe("build tools feature", () => {
     expect(getContext()["build.maven"]).toBe(true);
     expect(toolWindows()).not.toContain("gradle");
 
-    act(() => useBuild.setState({ model: { maven: null, gradle: null } }));
+    act(() => useBuild.setState({ model: { maven: null, gradle: [] } }));
     expect(toolWindows()).not.toContain("maven");
     expect(getContext()["build.maven"]).toBe(false);
   });
@@ -77,6 +83,8 @@ describe("build tools feature", () => {
       "maven.addProjects",
       "maven.analyzeDependencies",
       "maven.executeGoal",
+      "maven.generateSources",
+      "maven.importExternal",
       "maven.reload",
       "maven.settings",
       "maven.toggleOffline",
@@ -113,25 +121,126 @@ describe("build tools feature", () => {
       useBuild.setState({
         root: "/p",
         model: mavenModel,
+        settings: {
+          ...useBuild.getState().settings,
+          maven: { ...useBuild.getState().settings.maven, profiles: { ci: true, dev: false } },
+        },
         expanded: { maven: new Set(["mvn:pom.xml", "mvn:pom.xml:lifecycle"]), gradle: new Set() },
       }),
     );
     await executeAction("maven.toggleSkipTests");
     render(<MavenView />);
     expect(screen.getByText("Build files changed since the last reload")).toBeTruthy();
-    const phase = screen.getByText("package");
+    const phase = screen.getByText("test");
+    expect(phase).toHaveClass(styles.skippedGoal!);
+    await act(() => executeAction("maven.toggleSkipTests"));
+    expect(phase).not.toHaveClass(styles.skippedGoal!);
+    await act(() => executeAction("maven.toggleSkipTests"));
+    expect(phase).toHaveClass(styles.skippedGoal!);
     await act(async () => {
       phase.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     });
     off();
     expect(started).toHaveLength(1);
-    const { config, temporary } = started[0] as { config: RunConfig; temporary: boolean };
-    expect(temporary).toBe(true);
+    expect(started[0]).toMatchObject({ temporary: true, mavenGoal: true, select: false });
+    const { config } = started[0] as { config: RunConfig };
     expect(config).toMatchObject({
-      name: "spring-demo [package]",
+      name: "spring-demo [test]",
       command: "/p/mvnw",
-      args: ["package", "-DskipTests"],
+      args: ["test", "-DskipTests", "-Pci,!dev"],
       kind: "maven",
+    });
+  });
+
+  it("does not mark Gradle test tasks as skipped when Maven Skip Tests is on", async () => {
+    const build = {
+      dir: "",
+      projects: [
+        {
+          path: ":",
+          name: "demo",
+          dir: "",
+          buildFile: "build.gradle.kts",
+          tasks: [{ name: "test", group: "verification", description: null }],
+        },
+      ],
+      command: "gradle",
+      env: {},
+      javaVersion: null,
+      syncedAt: null,
+      stale: false,
+      syncError: null,
+    };
+    const key = gradleProjectKey(build, build.projects[0]!);
+    act(() =>
+      useBuild.setState({
+        root: "/p",
+        model: { maven: mavenModel.maven, gradle: [build] },
+        expanded: { maven: new Set(), gradle: new Set([key, `${key}:tasks`, `${key}:tasks:verification`]) },
+      }),
+    );
+    await executeAction("maven.toggleSkipTests");
+    render(<GradleView />);
+    expect(screen.getByText("test")).not.toHaveClass(styles.skippedGoal!);
+  });
+
+  it("toggles Gradle Skip Tests and runs tasks with -x test", async () => {
+    const started: unknown[] = [];
+    const off = registerAction({
+      id: "run.runConfig",
+      title: "Run",
+      hidden: true,
+      run: ({ arg }) => void started.push(arg),
+    });
+    const build = {
+      dir: "",
+      projects: [
+        {
+          path: ":",
+          name: "demo",
+          dir: "",
+          buildFile: "build.gradle.kts",
+          tasks: [{ name: "test", group: "verification", description: null }],
+        },
+      ],
+      command: "/p/gradlew",
+      env: {},
+      javaVersion: null,
+      syncedAt: null,
+      stale: false,
+      syncError: null,
+    };
+    const key = gradleProjectKey(build, build.projects[0]!);
+    act(() =>
+      useBuild.setState({
+        root: "/p",
+        model: { maven: mavenModel.maven, gradle: [build] },
+        expanded: { maven: new Set(), gradle: new Set([key, `${key}:tasks`, `${key}:tasks:verification`]) },
+      }),
+    );
+    await executeAction("gradle.toggleSkipTests");
+    expect(useBuild.getState().settings.gradle).toMatchObject({ skipTests: true });
+    expect(JSON.parse(localStorage.getItem("openidea.buildTools:/p")!).gradle.skipTests).toBe(true);
+    expect(
+      allActions()
+        .find((a) => a.id === "gradle.toggleSkipTests")!
+        .toggled?.(),
+    ).toBe(true);
+    render(<GradleView />);
+    const task = screen.getByText("test");
+    expect(task).toHaveClass(styles.skippedGoal!);
+    await act(async () => {
+      task.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    off();
+    expect(started).toHaveLength(1);
+    const { config } = started[0] as { config: RunConfig };
+    expect(config).toMatchObject({
+      name: "demo [test]",
+      command: "/p/gradlew",
+      args: ["test", "-x", "test"],
+      kind: "gradle",
+      isTest: false,
     });
   });
 });

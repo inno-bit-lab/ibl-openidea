@@ -21,12 +21,12 @@
  * on rejection. If a rejection arrives without the corresponding patch (lost
  * or delayed event), we fetch a snapshot, derive the missing patch by diffing
  * it against `confirmed`, and rebase the same way — local typing survives.
- * Anything unexpected falls back to a hard resync (local content replaced by
- * the snapshot, selections mapped).
+ * Unexpected failures fall back to a snapshot. A draft retains unconfirmed
+ * changes and checks whether the snapshot already contains its in-flight edit.
  */
 import { ChangeSet, Text } from "@codemirror/state";
-import type { TextChange } from "@/platform/ipc";
-import { minimalChange } from "./diff";
+import { isErrorKind, type TextChange } from "@/platform/ipc";
+import { minimalChanges } from "./diff";
 
 export interface SyncTransport {
   edit(baseVersion: number, changes: TextChange[]): Promise<number>;
@@ -35,9 +35,15 @@ export interface SyncTransport {
 
 export interface SyncHost {
   /** Apply a change set (in local-text coordinates) to every view, annotated as remote. */
-  applyRemote(changes: ChangeSet): void;
+  applyRemote(changes: ChangeSet, workspaceEdit?: boolean): void;
+  /** A locally produced batch accepted by the versioned backend. */
+  onLocalCommitted?(baseVersion: number, version: number, changes: ChangeSet): void;
+  /** The local buffer has no pending edits or resync. */
+  onSynced?(): void;
   /** Called after a hard resync discarded local changes the backend never saw. */
   onDiscarded?(reason: unknown): void;
+  /** Keep pending changes for a draft that has no file to recover from. */
+  keepLocalOnResync?(): boolean;
   /** Non-recoverable transport errors (logged by default). */
   onError?(error: unknown): void;
 }
@@ -60,10 +66,6 @@ export const frameScheduler: Scheduler = (fn) => {
   setTimeout(once, 50);
 };
 
-function isOutOfSync(e: unknown): boolean {
-  return typeof e === "object" && e !== null && (e as { kind?: string }).kind === "outOfSync";
-}
-
 export function toTextChanges(cs: ChangeSet): TextChange[] {
   const out: TextChange[] = [];
   cs.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
@@ -73,6 +75,7 @@ export function toTextChanges(cs: ChangeSet): TextChange[] {
 }
 
 interface RemotePatch {
+  workspaceEdit?: boolean;
   baseVersion: number;
   version: number;
   changes: TextChange[];
@@ -88,7 +91,7 @@ export class DocSync {
   localText: Text;
   inflight: ChangeSet | null = null;
   buffer: ChangeSet | null = null;
-  /** Number of edit requests acked (diagnostics / tests). */
+  /** Number of local edit requests acked; `saveAndHandOff` compares it to find edits made during a save. */
   acked = 0;
 
   private inflightBase = 0;
@@ -100,8 +103,12 @@ export class DocSync {
   private resyncing = false;
   private generation = 0;
   private disposed = false;
+  private paused = false;
   private idleWaiters: Array<() => void> = [];
   private graceTimer: ReturnType<typeof setTimeout> | undefined;
+  private draftRetry: { reason: unknown; resend: boolean } | null = null;
+  /** A retry at the same base can race the original request whose reply was lost. */
+  private draftEditUncertain = false;
 
   constructor(
     version: number,
@@ -135,25 +142,83 @@ export class DocSync {
 
   /** Sends buffered changes now if nothing is in flight. */
   flush() {
-    if (this.disposed || this.inflight || !this.buffer || this.resyncing) return;
+    if (this.disposed || this.resyncing || this.paused) return;
+    if (this.draftRetry) {
+      const retry = this.draftRetry;
+      this.draftRetry = null;
+      if (retry.resend && !this.inflightStale) this.send();
+      else void this.hardResync(retry.reason);
+      return;
+    }
+    if (this.inflight || !this.buffer) return;
     this.inflight = this.buffer;
     this.buffer = null;
     this.inflightStale = false;
     this.send();
   }
 
-  /** Resolves once every local change has been acked by the backend. */
+  /** Resolves when the current sync attempt settles, including recoverable failures. */
   whenIdle(): Promise<void> {
     this.flush();
-    if (this.idle || this.disposed) return Promise.resolve();
+    if (this.idle || this.disposed || this.paused) return Promise.resolve();
     return new Promise((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  /** Whether the backend holds the local contents, including edits confirmed by a snapshot. */
+  async flushDraft(): Promise<boolean> {
+    await this.whenIdle();
+    return !this.disposed && this.idle && this.confirmed.eq(this.localText);
+  }
+
+  /** Fence replies from the lost connection while the view keeps accepting edits. */
+  pause() {
+    this.paused = true;
+    this.generation++;
+    clearTimeout(this.graceTimer);
+    this.pendingRemote = [];
+    this.resyncing = false;
+    this.draftRetry = null;
+    this.resolveIdle(true);
+  }
+
+  /** A lost reply plus subsequent revisions can hide whether the edit was already applied. */
+  canResume(snap: { text: string; version: number }, dirty: boolean) {
+    if (snap.text === this.confirmed.toString() || snap.text === this.localText.toString()) return true;
+    if (dirty && snap.version < this.serverVersion) return false;
+    return (
+      !this.inflight ||
+      this.inflightStale ||
+      snap.version <= this.inflightBase + 1 ||
+      this.inflight.apply(this.confirmed).toString() === snap.text
+    );
+  }
+
+  resume(snap: { text: string; version: number }) {
+    if (this.disposed || !this.paused) return;
+    this.paused = false;
+    if (this.inflight && !this.inflightStale) {
+      if (this.inflight.apply(this.confirmed).toString() === snap.text) {
+        this.onAck(snap.version);
+        return;
+      }
+      if (snap.version === this.inflightBase && snap.text === this.confirmed.toString()) {
+        // Race the original request only with the identical batch, never with later typing.
+        this.draftEditUncertain = true;
+        this.send();
+        return;
+      }
+    }
+    this.rebaseLocal(snap);
+    this.flush();
   }
 
   /** A `docPatched` event for this document. */
   remote(patch: RemotePatch) {
     if (this.disposed || patch.version <= this.serverVersion) return;
     this.pendingRemote.push(patch);
+    if (this.paused) return;
     this.drainRemote();
+    this.resolveIdle();
   }
 
   dispose() {
@@ -189,19 +254,27 @@ export class DocSync {
   }
 
   private onAck(version: number) {
+    const baseVersion = this.serverVersion;
+    const committed = this.inflight!;
     this.confirmed = this.inflight!.apply(this.confirmed);
     this.serverVersion = version;
     this.inflight = null;
     this.inflightStale = false;
+    this.draftEditUncertain = false;
     this.rebases = 0;
     this.acked++;
+    this.host.onLocalCommitted?.(baseVersion, version, committed);
     this.drainRemote();
     this.flush();
     this.resolveIdle();
   }
 
   private onReject(error: unknown) {
-    if (!isOutOfSync(error)) {
+    if (this.draftEditUncertain) {
+      void this.hardResync(error);
+      return;
+    }
+    if (!isErrorKind(error, "outOfSync")) {
       this.host.onError?.(error);
       this.hardResync(error);
       return;
@@ -250,16 +323,18 @@ export class DocSync {
     try {
       snap = await this.transport.snapshot();
     } catch (e) {
+      if (gen !== this.generation || this.disposed) return;
       this.host.onError?.(e);
-      this.resyncing = false;
-      this.resolveIdle(true);
+      // Keep the edit going: the backend acks it once it caught up, or rejects it again,
+      // which retries the snapshot (a hard resync after MAX_REBASES).
+      this.resend();
       return;
     }
     if (gen !== this.generation || this.disposed) return;
     if (snap.version > this.serverVersion) {
-      const change = minimalChange(this.confirmed.toString(), snap.text);
+      const changes = minimalChanges(this.confirmed.toString(), snap.text);
       this.pendingRemote = this.pendingRemote.filter((p) => p.version > snap.version);
-      this.applyRemoteNow({ baseVersion: this.serverVersion, version: snap.version, changes: change ? [change] : [] });
+      this.applyRemoteNow({ baseVersion: this.serverVersion, version: snap.version, changes });
       this.drainRemote();
     }
     this.resend();
@@ -298,7 +373,7 @@ export class DocSync {
     }
     if (p.empty) return;
     this.localText = p.apply(this.localText);
-    this.host.applyRemote(p);
+    this.host.applyRemote(p, patch.workspaceEdit);
   }
 
   /** Last resort: adopt the backend text, dropping unacknowledged local changes. */
@@ -306,19 +381,34 @@ export class DocSync {
     const gen = ++this.generation;
     this.resyncing = true;
     clearTimeout(this.graceTimer);
+    const keepDraft = !!(this.inflight || this.buffer) && (this.draftEditUncertain || this.host.keepLocalOnResync?.());
+    if (keepDraft && this.inflight && !isErrorKind(reason, "outOfSync")) this.draftEditUncertain = true;
     let snap: { text: string; version: number };
     try {
       snap = await this.transport.snapshot();
     } catch (e) {
-      if (gen !== this.generation) return;
+      if (gen !== this.generation || this.disposed) return;
       this.host.onError?.(e);
+      if (keepDraft) {
+        this.deferDraftRecovery(reason);
+        return;
+      }
+      // Nothing to adopt: keep the local text as pending changes against `confirmed`, so the
+      // next flush sends them in the coordinates the backend knows.
+      const pending = minimalChanges(this.confirmed.toString(), this.localText.toString());
       this.inflight = null;
-      this.buffer = null;
+      this.buffer = pending.length ? ChangeSet.of(pending, this.confirmed.length) : null;
+      this.inflightStale = false;
+      this.rebases = 0;
       this.resyncing = false;
       this.resolveIdle(true);
       return;
     }
     if (gen !== this.generation || this.disposed) return;
+    if (keepDraft) {
+      this.recoverDraft(snap, reason);
+      return;
+    }
     const hadLocal = !!this.inflight || !!this.buffer;
     const local = this.localText.toString();
     this.inflight = null;
@@ -328,9 +418,9 @@ export class DocSync {
     this.pendingRemote = this.pendingRemote.filter((p) => p.version > snap.version);
     this.confirmed = Text.of(snap.text.split("\n"));
     this.serverVersion = snap.version;
-    const change = minimalChange(local, snap.text);
-    if (change) {
-      const cs = ChangeSet.of([change], local.length);
+    const changes = minimalChanges(local, snap.text);
+    if (changes.length) {
+      const cs = ChangeSet.of(changes, local.length);
       this.localText = this.confirmed;
       this.host.applyRemote(cs);
     }
@@ -341,8 +431,67 @@ export class DocSync {
     this.resolveIdle();
   }
 
+  private recoverDraft(snap: { text: string; version: number }, reason: unknown) {
+    if (snap.version < this.serverVersion) {
+      this.deferDraftRecovery(reason);
+      return;
+    }
+    const before = this.confirmed.toString();
+    if (this.inflight && !this.inflightStale) {
+      if (snap.version === this.inflightBase + 1 && snap.text === this.inflight.apply(this.confirmed).toString()) {
+        // The snapshot confirms this batch. Its reply may have been lost while we buffered another edit.
+        this.resyncing = false;
+        this.onAck(snap.version);
+        return;
+      }
+      if (snap.version === this.inflightBase && snap.text === before) {
+        // Retry at the same base, keeping later edits separate in case the original request still commits.
+        this.deferDraftRecovery(reason, true);
+        return;
+      }
+      if (this.draftEditUncertain && snap.version > this.inflightBase + 1 && snap.text !== this.localText.toString()) {
+        // Later changes can hide the effects of the first edit. Keep it pending until its outcome is known.
+        this.deferDraftRecovery(reason);
+        return;
+      }
+    }
+
+    this.rebaseLocal(snap);
+  }
+
+  private rebaseLocal(snap: { text: string; version: number }) {
+    const local = this.localText.toString();
+    if (this.inflight) this.buffer = this.buffer ? this.inflight.compose(this.buffer) : this.inflight;
+    this.inflight = null;
+    this.inflightStale = false;
+    this.draftEditUncertain = false;
+    this.rebases = 0;
+    if (snap.text === local) {
+      this.buffer = null;
+      this.confirmed = this.localText;
+      this.serverVersion = snap.version;
+    } else {
+      this.applyRemoteNow({
+        baseVersion: this.serverVersion,
+        version: snap.version,
+        changes: minimalChanges(this.confirmed.toString(), snap.text),
+      });
+    }
+    this.drainRemote();
+    if (this.buffer?.empty) this.buffer = null;
+    this.resyncing = false;
+    this.resolveIdle(true);
+  }
+
+  private deferDraftRecovery(reason: unknown, resend = false) {
+    this.draftRetry = { reason, resend };
+    this.resyncing = false;
+    this.resolveIdle(true);
+  }
+
   private resolveIdle(force = false) {
     if (!force && !this.idle) return;
+    if (this.idle && !this.disposed) this.host.onSynced?.();
     const waiters = this.idleWaiters;
     this.idleWaiters = [];
     waiters.forEach((w) => w());

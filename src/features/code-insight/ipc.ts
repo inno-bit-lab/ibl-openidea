@@ -1,6 +1,9 @@
 /** IPC helpers shared by the code-insight views. */
+import { openCodeLocation } from "@/editor/api";
 import type { EditorView } from "@codemirror/view";
-import { activeEditor, editorsFor } from "@/editor/api";
+import { activeEditor, editorsFor, whenSynced } from "@/editor/api";
+import { showHint } from "@/editor/lsp/hint";
+import { docOf } from "@/editor/lsp/lsp";
 import { isVirtualUri, virtualDocument } from "@/platform/virtualDocs";
 import { executeAction } from "@/platform/actions";
 import { IpcError, call, commands, isCancelled, isTauri, unavailableText } from "@/platform/ipc";
@@ -21,9 +24,15 @@ export async function lspRequest<T>(run: () => Promise<Result<T>>): Promise<T> {
 
 export const isUnavailable = (e: unknown) => e instanceof IpcError && e.kind === "unavailable";
 
-/** Small hint at the caret (via editor/lsp), or a notification without an editor. */
-export function hint(text: string, tone: "info" | "warning" | "error" = "info") {
-  if (activeEditor()) void executeAction("editor.showHint", { text, tone });
+/** Hint at the caret of `view` (a diff pane) or the active editor, else a notification; `data`: its `data-*` attributes. */
+export function hint(
+  text: string,
+  tone: "info" | "warning" | "error" = "info",
+  data?: Record<string, string>,
+  view?: EditorView | null,
+) {
+  if (view) showHint(view, text, { tone, data });
+  else if (activeEditor()) void executeAction("editor.showHint", { text, tone, data });
   else
     notifications().notify({
       group: "lsp",
@@ -58,17 +67,21 @@ export function caretContext(): CaretContext | null {
     const view = ed && ed.ctx.doc === cursor.doc ? ed.view : null;
     return { ...cursor, word: view ? wordAt(view, cursor.offset) : null, view };
   }
-  if (!ed) return null;
-  const head = ed.view.state.selection.main.head;
-  const line = ed.view.state.doc.lineAt(head);
-  return {
-    doc: ed.ctx.doc,
-    path: ed.ctx.path,
-    line: line.number - 1,
-    col: head - line.from,
-    word: wordAt(ed.view, head),
-    view: ed.view,
-  };
+  return ed ? viewContext(ed.view) : null;
+}
+
+/** The context of a given editor (a diff's focused pane), from its own caret. */
+export function viewContext(view: EditorView): CaretContext | null {
+  const doc = docOf(view);
+  if (!doc) return null;
+  const head = view.state.selection.main.head;
+  const line = view.state.doc.lineAt(head);
+  return { doc: doc.doc, path: doc.path, line: line.number - 1, col: head - line.from, word: wordAt(view, head), view };
+}
+
+/** Language servers answer from the backend's copy: the caret's position is only valid there once the editor's edits reached it. */
+export function caretSynced(c: CaretContext): Promise<void> {
+  return c.view ? whenSynced(c.view) : Promise.resolve();
 }
 
 function wordAt(view: EditorView, offset: number): string | null {
@@ -77,12 +90,17 @@ function wordAt(view: EditorView, offset: number): string | null {
 }
 
 /** Screen point below the caret of the active editor. */
-export function caretPoint(): { x: number; y: number } {
-  const ed = activeEditor();
-  if (ed) {
-    const c = ed.view.coordsAtPos(ed.view.state.selection.main.head);
+export function caretPoint(preferVisible = false, view = activeEditor()?.view): { x: number; y: number } {
+  if (view) {
+    const c = view.coordsAtPos(view.state.selection.main.head);
+    if (preferVisible) {
+      const visible = view.scrollDOM.getBoundingClientRect();
+      if (c && c.left >= visible.left && c.left <= visible.right && c.bottom >= visible.top && c.top <= visible.bottom)
+        return { x: c.left, y: c.bottom };
+      return { x: visible.left + visible.width / 3, y: visible.top + visible.height / 2 };
+    }
     if (c) return { x: c.left, y: c.bottom };
-    const r = ed.view.dom.getBoundingClientRect();
+    const r = view.dom.getBoundingClientRect();
     return { x: r.left + 40, y: r.top + 40 };
   }
   return { x: window.innerWidth / 2 - 200, y: window.innerHeight / 3 };
@@ -109,18 +127,7 @@ export async function previewText(path: string): Promise<string> {
   return lines.join("\n");
 }
 
-export async function readManyFileLines(
-  paths: readonly string[],
-  concurrency = 4,
-): Promise<Map<string, string[] | null>> {
-  const out = new Map<string, string[] | null>();
-  const queue = [...new Set(paths)];
-  const worker = async () => {
-    for (let p = queue.shift(); p !== undefined; p = queue.shift()) out.set(p, await readFileLines(p));
-  };
-  await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker));
-  return out;
-}
+export { readManyFileLines } from "@/editor/lsp/files";
 
 /**
  * Runs `fn` with a backend document id for `path`, holding a reference only
@@ -129,7 +136,8 @@ export async function readManyFileLines(
 export async function withDocument<T>(path: string, fn: (doc: number) => Promise<T>): Promise<T> {
   const open = editorsFor(path)[0];
   if (open) return fn(open.ctx.doc);
-  const info = await lspRequest(() => commands.docOpen(path));
+  // Library types (`jdt://…`) are documents the language server provides, not files on disk.
+  const info = await lspRequest(() => (isVirtualUri(path) ? commands.docOpenVirtual(path) : commands.docOpen(path)));
   try {
     return await fn(info.id);
   } finally {
@@ -138,5 +146,5 @@ export async function withDocument<T>(path: string, fn: (doc: number) => Promise
 }
 
 export function openLocation(path: string, line: number, col: number): Promise<void> {
-  return maybeEditorService()?.openFile(path, { selection: { line, col }, focus: true }) ?? Promise.resolve();
+  return openCodeLocation(path, { line, col });
 }

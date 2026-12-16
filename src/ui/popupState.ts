@@ -9,6 +9,8 @@ import { setContext } from "@/platform/context";
 interface Layer {
   id: number;
   el: () => HTMLElement | null;
+  dismiss?: () => void;
+  back?: () => void;
 }
 
 const layers: Layer[] = [];
@@ -20,18 +22,21 @@ function publish() {
 }
 
 export interface LayerHandle {
+  readonly id: number;
   isTop(): boolean;
   /** True when `target` lies inside this layer or any layer stacked above it. */
   containsFromHere(target: Node): boolean;
   release(): void;
 }
 
-export function openLayer(el: () => HTMLElement | null): LayerHandle {
-  const layer = { id: ++seq, el };
+/** `dismiss` closes the layer when a modal dialog opens over it (see `dismissPopups`). */
+export function openLayer(el: () => HTMLElement | null, dismiss?: () => void, back?: () => void): LayerHandle {
+  const layer: Layer = { id: ++seq, el, dismiss, back };
   layers.push(layer);
   publish();
   let released = false;
   return {
+    id: layer.id,
     isTop: () => layers[layers.length - 1]?.id === layer.id,
     containsFromHere(target) {
       const idx = layers.findIndex((l) => l.id === layer.id);
@@ -46,6 +51,14 @@ export function openLayer(el: () => HTMLElement | null): LayerHandle {
       publish();
     },
   };
+}
+
+/**
+ * Closes the popups open when a modal dialog opens, except `keep` (popups the dialog is rendered
+ * inside): popups stack above dialogs, so one left open would cover it. IDEA cancels them too.
+ */
+export function dismissPopups(keep: ReadonlySet<number>): void {
+  for (const layer of layers.slice()) if (layer.dismiss && !keep.has(layer.id)) layer.dismiss();
 }
 
 /** Marks a keyboard-owning UI without a DOM layer (e.g. inline speed search). */
@@ -65,23 +78,41 @@ export function acquirePopup(): () => void {
  * Calls `fn` when the app window is deactivated (IDEA cancels popups then).
  * Focus moving into one of our own frames also blurs the window: ignored.
  */
-export function onWindowDeactivate(fn: () => void): () => void {
+export function onWindowDeactivate(fn: () => void, target: Window = window): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const onBlur = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      if (!document.hasFocus()) fn();
+      if (!target.document.hasFocus()) fn();
     }, 0);
   };
-  window.addEventListener("blur", onBlur);
+  target.addEventListener("blur", onBlur);
   return () => {
     clearTimeout(timer);
-    window.removeEventListener("blur", onBlur);
+    target.removeEventListener("blur", onBlur);
   };
 }
 
 export function isPopupOpen(): boolean {
   return layers.length + anonymous > 0;
+}
+
+/** Only the foremost layer may follow a swipe. */
+export function topPopupElement(): HTMLElement | null {
+  return layers.at(-1)?.el() ?? null;
+}
+
+/** Android Back belongs to the top layer before the mobile workbench. */
+export function backFromPopup(): boolean {
+  if (!isPopupOpen()) return false;
+  const back = layers.at(-1)?.back;
+  if (back) back();
+  else {
+    (document.activeElement ?? document.body).dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  }
+  return true;
 }
 
 export const FOCUSABLE =

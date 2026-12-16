@@ -2,6 +2,53 @@ use super::*;
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, duplex};
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_reader_can_receive_a_frame_that_outlasts_the_write_timeout() {
+    use tokio::io::AsyncReadExt;
+
+    const CHUNK: usize = 64 * 1024;
+    let (mut client, server) = duplex(CHUNK);
+    let (reader, writer) = tokio::io::split(server);
+    let peer = Peer::connect_bounded(reader, writer, Arc::new(NoopHandler), Duration::from_secs(1));
+    let payload = "x".repeat(8 * CHUNK);
+    peer.notify("event", &payload).unwrap();
+
+    let mut received = vec![0; payload.len()];
+    for chunk in received.chunks_mut(CHUNK) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.read_exact(chunk).await.unwrap();
+    }
+    let mut stream = BufReader::new(received.as_slice().chain(client));
+    let body = framing::read_message(&mut stream).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["params"], payload);
+    peer.flush().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_blocked_writer_disconnects_even_while_input_is_open() {
+    let (_client, server) = duplex(1);
+    let (reader, writer) = tokio::io::split(server);
+    let timeout = Duration::from_secs(1);
+    let peer = Peer::connect_bounded(reader, writer, Arc::new(NoopHandler), timeout);
+    let start = tokio::time::Instant::now();
+    peer.notify("event", ()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), peer.closed()).await.unwrap();
+    assert!(start.elapsed() >= timeout);
+    assert!(peer.flush().await.is_err());
+}
+
+#[tokio::test]
+async fn a_full_queue_disconnects_without_blocking_the_event_producer() {
+    let (_client, server) = duplex(1);
+    let (reader, writer) = tokio::io::split(server);
+    let peer = Peer::connect_bounded(reader, writer, Arc::new(NoopHandler), Duration::from_secs(60));
+    for _ in 0..WRITE_SLOTS {
+        peer.notify("event", ()).unwrap();
+    }
+    assert!(matches!(peer.notify("event", ()), Err(RpcError::Closed)));
+    tokio::time::timeout(Duration::from_secs(2), peer.closed()).await.unwrap();
+}
+
 mod framing_tests {
     use super::framing::*;
     use tokio::io::BufReader;
@@ -67,6 +114,21 @@ mod framing_tests {
         assert_eq!(noise.len(), 3, "{noise:?}");
         assert_eq!(noise[0], "OpenJDK 64-Bit Server VM warning: Sharing is only supported");
         assert_eq!(noise[2], "Picked up JAVA_TOOL_OPTIONS: -Dx");
+    }
+
+    #[tokio::test]
+    async fn utf16_output_of_wsl_exe_before_a_message_does_not_swallow_it() {
+        // `wsl.exe` reports its own errors as UTF-16LE with a BOM; the real server only starts
+        // after it, so the first message must still be read whole.
+        let notice = "The Windows Subsystem for Linux instance has terminated.";
+        let mut input: Vec<u8> = [0xff, 0xfe].into();
+        input.extend(format!("{notice}\r\n").encode_utf16().flat_map(u16::to_le_bytes));
+        input.extend(b"Content-Length: 2\r\n\r\n{}");
+        let (msgs, noise) = read_with_noise(&input).await;
+        assert_eq!(msgs.unwrap(), vec![b"{}".to_vec()]);
+        // The text is kept for the error shown to the user, whatever the BOM decodes to.
+        let ascii: String = noise.concat().chars().filter(char::is_ascii).filter(|c| *c != '\0').collect();
+        assert_eq!(ascii.trim(), notice);
     }
 
     #[tokio::test]
@@ -252,6 +314,34 @@ async fn server_to_client_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn after_response_messages_follow_the_response() {
+    #[derive(Default)]
+    struct Client(std::sync::OnceLock<Peer>);
+    impl Handler for Client {
+        fn on_notification(&self, _: &str, _: Value) {}
+        fn on_request(&self, _: &str, _: Value) -> Result<Value, (i64, String)> {
+            Ok(json!("answer"))
+        }
+        fn after_response(&self, method: &str) {
+            self.0.get().unwrap().notify("after", method).unwrap();
+        }
+    }
+    let client = Arc::new(Client::default());
+    let (client_io, server_io) = duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    assert!(client.0.set(Peer::connect(cr, cw, client.clone())).is_ok());
+    let (sr, mut sw) = tokio::io::split(server_io);
+    let request = br#"{"jsonrpc":"2.0","id":1,"method":"workspace/configuration","params":{}}"#;
+    framing::write_message(&mut sw, request).await.unwrap();
+    let mut reader = tokio::io::BufReader::new(sr);
+    let mut next = async || -> Value {
+        serde_json::from_slice(&framing::read_message(&mut reader).await.unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(next().await, json!({ "jsonrpc": "2.0", "id": 1, "result": "answer" }));
+    assert_eq!(next().await, json!({ "jsonrpc": "2.0", "method": "after", "params": "workspace/configuration" }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn requests_start_after_the_notifications_before_them() {
     // `seen` answers with the notifications handled so far; handling one is slow.
     struct Server(Recorder);
@@ -413,6 +503,65 @@ async fn kill_terminates_process() {
     tokio::time::timeout(Duration::from_secs(5), peer.closed()).await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exited_resolves_once_the_killed_process_is_reaped() {
+    let peer =
+        Peer::spawn("sleep", &["30".into()], &std::env::temp_dir(), &[], Arc::new(NoopHandler), Box::new(|_| {}))
+            .unwrap();
+    let pid = peer.pid().unwrap().to_string();
+    let exited = tokio::time::timeout(Duration::from_millis(200), peer.exited()).await;
+    assert!(exited.is_err(), "running until killed");
+    peer.kill();
+    tokio::time::timeout(Duration::from_secs(5), peer.exited()).await.unwrap();
+    let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap().success();
+    assert!(!alive, "reaped, not even a zombie");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exited_resolves_at_once_without_a_process() {
+    let (client, _server) = pair(Arc::new(NoopHandler), Arc::new(Recorder::default()));
+    tokio::time::timeout(Duration::from_secs(1), client.exited()).await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn exited_waits_for_a_windows_descendant_to_release_its_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("hold.ps1"),
+        "$f=[IO.File]::Open('locked.txt','Create','ReadWrite','None'); [IO.File]::WriteAllText('ready.txt','ready'); Start-Sleep 30",
+    )
+    .unwrap();
+    let peer = Peer::spawn(
+        "cmd",
+        &[
+            "/D".into(),
+            "/C".into(),
+            "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File hold.ps1".into(),
+        ],
+        tmp.path(),
+        &[],
+        Arc::new(NoopHandler),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !tmp.path().join("ready.txt").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let open = || std::fs::OpenOptions::new().read(true).share_mode(0).open(tmp.path().join("locked.txt"));
+    assert_eq!(open().unwrap_err().raw_os_error(), Some(32));
+    assert!(tokio::time::timeout(Duration::from_millis(200), peer.exited()).await.is_err());
+    peer.kill();
+    tokio::time::timeout(Duration::from_secs(5), peer.exited()).await.unwrap();
+    drop(open().expect("exited must wait for the descendant's file handle to close"));
+}
+
 /// A launcher that prints in the system code page and exits before speaking the
 /// protocol: `jdtls.bat` on a Chinese Windows when its Python step fails, then
 /// `pause` prints `请按任意键继续. . .` in GBK on stdout.
@@ -438,4 +587,73 @@ async fn output_before_the_handshake_is_reported_not_dropped() {
     let lines = lines.lock().clone();
     assert!(lines.iter().any(|l| l == "python: not found"), "{lines:?}");
     assert!(lines.iter().any(|l| l.ends_with(". . .") && l.len() > 6), "{lines:?}");
+}
+
+#[tokio::test]
+async fn process_exited_returns_some_ok_none_for_peer_without_process() {
+    let (a, b) = tokio::io::duplex(1024);
+    let peer = Peer::connect(a, b, Arc::new(NoopHandler));
+    assert!(peer.pid().is_none());
+    assert_eq!(peer.process_exited().await.unwrap().unwrap(), None);
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_process_signals_process_exited_on_windows() {
+    let peer = Peer::spawn(
+        "cmd.exe",
+        &["/C".into(), "exit 3".into()],
+        &std::env::temp_dir(),
+        &[],
+        Arc::new(NoopHandler),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    assert!(peer.pid().is_some());
+    let exited = tokio::time::timeout(Duration::from_secs(5), peer.process_exited()).await.unwrap();
+    assert_eq!(exited.unwrap().unwrap(), Some(3));
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_kill_signals_process_exited_on_windows() {
+    let peer = Peer::spawn_contained(
+        "cmd.exe",
+        &["/C".into(), "pause".into()],
+        &std::env::temp_dir(),
+        &[],
+        Arc::new(NoopHandler),
+        Box::new(|_| {}),
+        Framing::Lines,
+    )
+    .unwrap();
+    peer.kill();
+    let exited = tokio::time::timeout(Duration::from_secs(5), peer.process_exited()).await.unwrap();
+    assert!(matches!(exited, Some(Ok(_))), "kill must signal process_exited: {exited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incoming_messages_are_normalized_before_dispatch() {
+    struct Server;
+    impl Handler for Server {
+        fn on_notification(&self, _: &str, _: Value) {}
+        fn on_request(&self, _: &str, params: Value) -> Result<Value, (i64, String)> {
+            Ok(params)
+        }
+    }
+    struct Client;
+    impl Handler for Client {
+        fn on_notification(&self, _: &str, _: Value) {}
+        fn on_request(&self, _: &str, _: Value) -> Result<Value, (i64, String)> {
+            Err((codes::METHOD_NOT_FOUND, "no".into()))
+        }
+        fn normalize_incoming(&self, message: &mut Value) {
+            if let Some(result) = message.get_mut("result") {
+                *result = json!("normalized");
+            }
+        }
+    }
+    let (client, _server) = pair(Arc::new(Client), Arc::new(Server));
+    let v: Value = client.request("echo", "raw", None).await.unwrap();
+    assert_eq!(v, json!("normalized"));
 }

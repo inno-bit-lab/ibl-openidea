@@ -1,47 +1,14 @@
 .text {
   white-space: pre;
 }
-/* Lezer classHighlighter tokens of result lines (same colours as Search Everywhere's text hits). */
-.code :global(.tok-keyword),
-.code :global(.tok-modifier),
-.code :global(.tok-controlKeyword),
-.code :global(.tok-operatorKeyword) {
-  color: var(--syn-keyword);
-}
-.code :global(.tok-string),
-.code :global(.tok-string2) {
-  color: var(--syn-string);
-}
-.code :global(.tok-number),
-.code :global(.tok-bool),
-.code :global(.tok-atom) {
-  color: var(--syn-number);
-}
-.code :global(.tok-typeName),
-.code :global(.tok-className),
-.code :global(.tok-namespace) {
-  color: var(--syn-type);
-}
-.code :global(.tok-comment) {
-  color: var(--syn-comment);
-}
-.code :global(.tok-meta),
-.code :global(.tok-macroName) {
-  color: var(--syn-annotation);
-}
-.code :global(.tok-propertyName) {
-  color: var(--syn-property);
-}
-.code :global(.tok-variableName.tok-definition) {
-  color: var(--syn-function);
-}
 .match {
-  background: var(--accent-soft);
-  color: var(--fg-strong);
+  background: var(--bg-search-match);
+  color: var(--fg-search-match, inherit);
   border-radius: 2px;
 }
-.matchActive {
-  background: color-mix(in srgb, var(--accent) 30%, transparent);
+/* IDEA paints a hit in one colour over the syntax colours, selected row or not. */
+.match :global([class*="tok-"]) {
+  color: inherit;
 }
 .removed {
   color: var(--fg-subtle);
@@ -59,16 +26,36 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background: var(--bg-app);
-  font-family: var(--font-mono);
+  background: var(--bg-editor, var(--bg-app));
+  font-family: var(--openidea-editor-font, var(--font-mono));
   font-weight: var(--fw-code);
-  font-size: var(--fs-ui);
-  line-height: 19px;
-  color: var(--fg);
+  font-size: var(--openidea-editor-font-size, var(--fs-code));
+  line-height: var(--openidea-editor-line-height, var(--lh-code));
+  color: var(--fg-editor, var(--fg));
 }
 .previewEditor {
   position: absolute;
   inset: 0;
+}
+/* ⌘F in the preview: the editor's find bar above the file, in the UI's font. */
+.previewFinding {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.previewFinding > .previewEditor {
+  position: relative;
+  inset: auto;
+  flex: 1;
+  min-height: 0;
+}
+.previewFind {
+  flex: none;
+  font-family: var(--font-ui);
+  font-size: var(--fs-ui);
+  font-weight: normal;
+  line-height: normal;
+  color: var(--fg);
 }
 .previewHidden {
   visibility: hidden;
@@ -79,8 +66,11 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  /* A message, not code: the UI's colours, as before. */
+  background: var(--bg-app);
   color: var(--fg-faint);
   font-family: var(--font-ui);
+  font-size: var(--fs-ui);
 }
 .pre {
   margin: 0;
@@ -92,9 +82,6 @@
   display: flex;
   white-space: pre;
 }
-.currentLine {
-  background: var(--bg-current-line);
-}
 .gutter {
   flex: none;
   position: sticky;
@@ -102,13 +89,9 @@
   width: 48px;
   padding-right: 12px;
   text-align: right;
-  color: var(--fg-gutter);
+  color: var(--fg-line-number, var(--fg-gutter));
   background: inherit;
-  background-color: var(--bg-app);
-}
-.currentLine .gutter {
-  color: var(--fg-muted);
-  background-color: var(--bg-current-line);
+  background-color: var(--bg-editor-gutter, var(--bg-editor, var(--bg-app)));
 }
 .code {
   padding-right: 16px;
@@ -119,9 +102,11 @@
 .lineAdded {
   background: color-mix(in srgb, var(--success) 16%, transparent);
 }
-.lineDeleted .gutter,
+.lineDeleted .gutter {
+  background-color: color-mix(in srgb, var(--danger) 14%, var(--bg-editor-gutter, var(--bg-editor, var(--bg-app))));
+}
 .lineAdded .gutter {
-  background-color: transparent;
+  background-color: color-mix(in srgb, var(--success) 16%, var(--bg-editor-gutter, var(--bg-editor, var(--bg-app))));
 }
 .sign {
   flex: none;

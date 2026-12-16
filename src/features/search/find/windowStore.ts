@@ -8,7 +8,7 @@ import type { FindResultsSource } from "@/workbench/contributions";
 import type { MenuItem } from "@/ui";
 import { loadJson, saveJson } from "../common/open";
 import { maybeToolWindowService } from "../common/services";
-import { cancelRequest, streamSearch } from "../common/textSearch";
+import { cancelRequest, streamSearch } from "@/platform/textSearch";
 import { FindSession, IDLE, countFileMatches, type FindDeps, type FindState } from "./session";
 
 export interface FindTab {
@@ -34,7 +34,7 @@ export const useFindWindow = create<FindWindowState>(() => ({ tabs: [], active: 
 
 export function ipcFindDeps(): FindDeps {
   return {
-    validate: (q) => call(commands.searchValidate(q)).then(() => undefined),
+    validate: (q) => call(commands.searchValidate(q, null)).then(() => undefined),
     start: streamSearch,
     cancel: cancelRequest,
     nextRequestId,
@@ -49,29 +49,41 @@ function patchTab(id: number, patch: Partial<FindTab>) {
   useFindWindow.setState((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? { ...t, ...patch } : t)) }));
 }
 
+export interface OpenInFindWindowOptions {
+  replacement?: string | null;
+  preserveCase?: boolean;
+  /** IDEA's "Open results in new tab": keep the active tab instead of replacing it. */
+  newTab?: boolean;
+  deps?: FindDeps;
+}
+
 export function openInFindWindow(
   query: SearchQuery,
   title: string,
-  replacement: string | null = null,
-  deps = ipcFindDeps(),
-  preserveCase = false,
+  { replacement = null, preserveCase = false, newTab = false, deps = ipcFindDeps() }: OpenInFindWindowOptions = {},
 ) {
   const id = nextTab++;
   const session = new FindSession(deps, (state) => patchTab(id, { state }));
   sessions.set(id, session);
   useFindWindow.setState((s) => {
     const tab: FindTab = { id, title, query, replacement, preserveCase, state: IDLE };
-    const reused = s.tabs.find((t) => t.id === s.active && !t.pinned);
+    const reused = newTab ? undefined : s.tabs.find((t) => t.id === s.active && !t.pinned);
     if (reused) {
       sessions.get(reused.id)?.dispose();
       sessions.delete(reused.id);
     }
     let tabs = reused ? s.tabs.map((t) => (t === reused ? tab : t)) : [...s.tabs, tab];
     while (tabs.length > MAX_TABS) {
-      const old = tabs[0]!;
+      // A pinned first tab stays while an unpinned one can go: the earliest search (ids grow; a
+      // reused tab keeps its place), the selected one only when it is the last unpinned.
+      const earliest = (list: FindTab[]) =>
+        list.reduce<FindTab | undefined>((a, t) => (a && a.id < t.id ? a : t), undefined);
+      const unpinned = tabs[0]!.pinned ? tabs.filter((t) => !t.pinned && t.id !== id) : [];
+      const spare = earliest(unpinned.filter((t) => t.id !== s.active)) ?? earliest(unpinned);
+      const old = spare ?? tabs[0]!;
       sessions.get(old.id)?.dispose();
       sessions.delete(old.id);
-      tabs = tabs.slice(1);
+      tabs = tabs.filter((t) => t !== old);
     }
     return { tabs, active: id };
   });
@@ -82,15 +94,17 @@ export function openInFindWindow(
 
 /** Use the normal Find session/tab lifecycle for live editor results. */
 export function openEditorResults(source: FindResultsSource) {
-  const id = openInFindWindow(source.query, source.title, null, {
-    validate: async () => {},
-    nextRequestId,
-    cancel: () => {},
-    start: async (_request, _query, onFile) => {
-      const file = source.read();
-      const matches = countFileMatches(file);
-      if (matches) onFile(file);
-      return { files: matches ? 1 : 0, matches, limitHit: false, cancelled: false, elapsedMs: 0 };
+  const id = openInFindWindow(source.query, source.title, {
+    deps: {
+      validate: async () => {},
+      nextRequestId,
+      cancel: () => {},
+      start: async (_request, _query, onFile) => {
+        const file = source.read();
+        const matches = countFileMatches(file);
+        if (matches) onFile(file);
+        return { files: matches ? 1 : 0, matches, limitHit: false, cancelled: false, elapsedMs: 0 };
+      },
     },
   });
   patchTab(id, { editorResults: true });
@@ -126,6 +140,8 @@ export function closeFindTab(id: number) {
     const active = s.active === id ? (tabs[Math.min(i, tabs.length - 1)]?.id ?? null) : s.active;
     return { tabs, active };
   });
+  // As in IDEA, the tool window and its stripe button go away with its last tab.
+  if (!useFindWindow.getState().tabs.length) maybeToolWindowService()?.hide("find", { removeFromStripe: true });
 }
 
 export function disposeFindWindow() {

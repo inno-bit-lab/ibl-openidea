@@ -19,8 +19,17 @@ pub(super) const BASE_ARGS: &[&str] = &[
     "--include-partial-messages",
     "--thinking-display",
     "summarized",
-    "--allow-dangerously-skip-permissions",
+    ALLOW_BYPASS,
 ];
+
+/// Offers the bypass permission mode. Claude Code refuses it as root (see [`refuses_root`]).
+pub(super) const ALLOW_BYPASS: &str = "--allow-dangerously-skip-permissions";
+
+/// Claude Code's output when it exits because it was asked to allow bypassing permissions as root
+/// (a container's or server's root user), unless `IS_SANDBOX=1` says it runs in a sandbox.
+pub(super) fn refuses_root<'a>(output: impl IntoIterator<Item = &'a String>) -> bool {
+    output.into_iter().any(|l| l.contains("cannot be used with root/sudo privileges"))
+}
 
 /// How a session's process starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +107,11 @@ impl Cli for Process {
         use std::process::Stdio;
         let mut cmd = tokio::process::Command::new(&l.program);
         ide_core::process::prepare(cmd.as_std_mut());
+        // Fork (Windows): a suspended start assigned to a job object that owns the whole tree.
         ProcessTree::contain(cmd.as_std_mut());
+        // Upstream: `claude` may be a wrapper (`claude.cmd` → node): stopping it stops what it
+        // started. Its own process group on Unix (where `ProcessTree` is a no-op); a no-op on Windows.
+        ide_core::process::own_group(cmd.as_std_mut());
         cmd.args(&l.args)
             .current_dir(&l.cwd)
             .envs(ide_core::process::shell_env())
@@ -133,6 +146,11 @@ impl Cli for Process {
                     if let Err(error) = tokio::task::spawn_blocking(move || tree.kill()).await {
                         tracing::warn!(%error, "Claude process-tree teardown task failed");
                     }
+                    // Upstream's process-group kill covers Unix; on Windows the job above ended the tree.
+                    #[cfg(unix)]
+                    if let Some(pid) = child.id() {
+                        let _ = tokio::task::spawn_blocking(move || ide_core::process::kill_tree_of(pid)).await;
+                    }
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                 }
@@ -143,13 +161,56 @@ impl Cli for Process {
     }
 }
 
-/// Claude Code's configuration directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`).
-pub(super) fn config_dir(env: &[(String, String)]) -> Option<PathBuf> {
+/// Starts a program on another machine.
+pub(crate) type StartRemote = Arc<dyn Fn(crate::machines::RemoteLaunch) -> crate::machines::RemoteIo + Send + Sync>;
+
+/// `claude` on another machine. Files this side wrote for it go along (`--mcp-config`, which holds
+/// MCP credentials) or are left out (`--add-dir` folders that are only here).
+pub(super) struct Remote(pub StartRemote);
+
+impl Cli for Remote {
+    fn launch(&self, l: &Launch, _on_stderr: OnStderr) -> std::io::Result<CliIo> {
+        let mut args = Vec::with_capacity(l.args.len());
+        let mut files = Vec::new();
+        let mut it = l.args.iter();
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--add-dir" => {
+                    it.next();
+                }
+                "--mcp-config" => {
+                    let Some(value) = it.next() else { continue };
+                    let value = if Path::new(value).is_file() {
+                        let name = format!("mcp-{}.json", files.len());
+                        files.push((name.clone(), std::fs::read_to_string(value)?));
+                        crate::machines::RemoteLaunch::file_arg(&name)
+                    } else {
+                        value.clone()
+                    };
+                    args.extend(["--mcp-config".to_owned(), value]);
+                }
+                _ => args.push(arg.clone()),
+            }
+        }
+        let io = (self.0)(crate::machines::RemoteLaunch {
+            program: l.program.clone(),
+            args,
+            env: l.env.clone(),
+            cwd: l.cwd.to_string_lossy().into_owned(),
+            files,
+        });
+        Ok(CliIo { stdin: io.stdin, stdout: io.stdout, kill: io.kill })
+    }
+}
+
+/// Claude Code's configuration directory (`CLAUDE_CONFIG_DIR`, else `~/.claude`); an empty value counts as
+/// unset, and a leading `~` is the user's home.
+pub(crate) fn config_dir(env: &[(String, String)]) -> Option<PathBuf> {
     let set = env
         .iter()
-        .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
-        .map(|(_, v)| PathBuf::from(v))
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from));
+        .find(|(k, v)| k == "CLAUDE_CONFIG_DIR" && !v.is_empty())
+        .map(|(_, v)| PathBuf::from(crate::provider::expand_home(v)))
+        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
     set.or_else(|| {
         std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| Path::new(&h).join(".claude"))
     })
@@ -272,5 +333,20 @@ mod tests {
         let removed = std::fs::remove_dir_all(owned.0.path());
         eprintln!("PROCESS_TREE_T4 eof={eof} grandchild_gone={gone} cwd_removable={removed:?}");
         assert!(eof && gone && removed.is_ok(), "native Claude left its descendant or locked cwd");
+    }
+
+    #[test]
+    fn an_empty_config_dir_is_unset() {
+        let dir = config_dir(&[("CLAUDE_CONFIG_DIR".into(), String::new())]);
+        assert!(dir.is_some_and(|d| d.is_absolute()));
+        let set = config_dir(&[("CLAUDE_CONFIG_DIR".into(), "/home/me/.claude-work".into())]);
+        assert_eq!(set, Some(PathBuf::from("/home/me/.claude-work")));
+    }
+
+    #[test]
+    fn a_config_dir_under_the_home_folder_can_start_with_a_tilde() {
+        let home = crate::home_dir().unwrap();
+        let dir = config_dir(&[("CLAUDE_CONFIG_DIR".into(), "~/.claude-work".into())]);
+        assert_eq!(dir, Some(home.join(".claude-work")));
     }
 }

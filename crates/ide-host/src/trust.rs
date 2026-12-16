@@ -1,4 +1,5 @@
 //! User-owned project execution decisions. Project settings never grant trust.
+use crate::catalogue::TrustClass;
 use ide_core::{IdeError, IdeResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,50 @@ pub struct TrustDecisions {
 pub struct TrustStore {
     file: PathBuf,
     state: Mutex<IdeResult<TrustDecisions>>,
+    /// Folders trusted for this process only, by the client that started it ([`TRUSTED_ROOT_ENV`]).
+    inherited: Mutex<Vec<PathBuf>>,
+    remote_file: PathBuf,
+    remote: Mutex<IdeResult<RemoteDecisions>>,
 }
+
+/// This machine's decisions about remote projects, by location (see [`TrustStore::remote_decision`]).
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct RemoteDecisions {
+    trusted: Vec<String>,
+    restricted: Vec<String>,
+    /// Folders trusted with everything under them (Trust Folder), per target.
+    #[serde(default)]
+    locations: Vec<RemoteLocation>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemoteLocation {
+    target: String,
+    folder: String,
+}
+
+/// The key of a remote project's decisions: `[<target>,"<root>"]`, as `serde_json` writes the
+/// `(target, root)` tuple (the format of earlier versions). `target` is the target's JSON.
+pub fn remote_key(target: &str, root: &str) -> String {
+    format!("[{target},{}]", serde_json::to_string(root).unwrap_or_default())
+}
+
+/// The folder Trust Folder trusts for remote project `root`: its parent (`/`-separated).
+fn remote_parent(root: &str) -> Option<&str> {
+    let root = root.trim_end_matches('/');
+    let (parent, _) = root.rsplit_once('/')?;
+    Some(if parent.is_empty() { "/" } else { parent })
+}
+
+fn remote_under(root: &str, folder: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    let folder = folder.trim_end_matches('/');
+    root == folder || root.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Set by the desktop when it starts the server in a dev container of a folder the user trusts
+/// there: the project folder in the container, trusted without asking again. Never persisted.
+pub const TRUSTED_ROOT_ENV: &str = "OPENIDEA_TRUSTED_ROOT";
 
 impl TrustStore {
     pub fn load(config: &Path, data: &Path) -> Self {
@@ -34,18 +78,126 @@ impl TrustStore {
             }
             Err(e) => Err(e.into()),
         };
-        Self { file, state: Mutex::new(state) }
+        let remote_file = data.join("remote-project-trust.json");
+        let remote = match std::fs::read(&remote_file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| IdeError::invalid(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RemoteDecisions::default()),
+            Err(e) => Err(e.into()),
+        };
+        Self { file, state: Mutex::new(state), inherited: Mutex::default(), remote_file, remote: Mutex::new(remote) }
+    }
+
+    /// The decision made on this machine for the remote project `root` of `target` (the
+    /// target's JSON; `None`: none yet). Commands a remote window runs here follow it, not the
+    /// server's own trust. A project under a trusted folder of the same target is trusted.
+    pub fn remote_decision(&self, target: &str, root: &str) -> IdeResult<Option<bool>> {
+        let remote = self.remote.lock().clone()?;
+        let location = remote_key(target, root);
+        Ok(if remote.restricted.contains(&location) {
+            Some(false)
+        } else if remote.trusted.contains(&location)
+            || remote.locations.iter().any(|l| l.target == target && remote_under(root, &l.folder))
+        {
+            Some(true)
+        } else {
+            None
+        })
+    }
+
+    /// Records the decision for remote project `root` of `target`; `folder` also trusts its
+    /// parent folder (Trust Folder).
+    pub fn decide_remote(&self, target: &str, root: &str, trusted: bool, folder: bool) -> IdeResult<()> {
+        let location = remote_key(target, root);
+        let mut state = self.remote.lock();
+        let mut next = state.clone()?;
+        next.trusted.retain(|l| *l != location);
+        next.restricted.retain(|l| *l != location);
+        if trusted { &mut next.trusted } else { &mut next.restricted }.push(location);
+        if trusted
+            && folder
+            && let Some(parent) = remote_parent(root)
+        {
+            let parent = RemoteLocation { target: target.to_owned(), folder: parent.to_owned() };
+            if !next.locations.contains(&parent) {
+                next.locations.push(parent);
+            }
+        }
+        persist(&self.remote_file, &next)?;
+        *state = Ok(next);
+        Ok(())
+    }
+
+    /// Forgets trusted folder `folder` of `target` (Remove Trusted Location in a remote window).
+    pub fn remove_remote_location(&self, target: &str, folder: &str) -> IdeResult<()> {
+        let mut state = self.remote.lock();
+        let mut next = state.clone()?;
+        let folder = folder.trim_end_matches('/');
+        next.locations.retain(|l| l.target != target || l.folder.trim_end_matches('/') != folder);
+        persist(&self.remote_file, &next)?;
+        *state = Ok(next);
+        Ok(())
     }
 
     pub fn decisions(&self) -> IdeResult<TrustDecisions> {
         self.state.lock().clone()
     }
 
+    /// Re-reads persisted `project-trust.json` from disk so trust revocations made by another
+    /// OpenIDEA process (e.g. desktop revoking trust while `--scheduler` or `--daemon` runs)
+    /// take effect immediately before scheduled execution.
+    pub fn reload(&self) -> IdeResult<()> {
+        // Fork (trust): read under the lock, as `decide` persists under it, so a decision taken
+        // at the same moment is never replaced by the file's older content.
+        let mut state = self.state.lock();
+        let loaded = match std::fs::read(&self.file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| IdeError::invalid(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TrustDecisions::default()),
+            Err(e) => Err(e.into()),
+        };
+        let res = loaded.as_ref().map(|_| ()).map_err(Clone::clone);
+        *state = loaded;
+        res
+    }
+
     pub fn trusted(&self, path: &Path) -> IdeResult<bool> {
         let root = dunce::canonicalize(path)?;
         let decisions = self.decisions()?;
         Ok(!decisions.restricted.contains(&root)
-            && (decisions.projects.contains(&root) || decisions.locations.iter().any(|p| root.starts_with(p))))
+            && (decisions.projects.contains(&root)
+                || decisions.locations.iter().any(|p| root.starts_with(p))
+                || self.inherited.lock().contains(&root)))
+    }
+
+    pub fn window_trusted(&self, root: &Path) -> IdeResult<bool> {
+        if !self.trusted(root)? {
+            return Ok(false);
+        }
+        // Fork (trust): a container workspace too is trusted only with all its existing members
+        // (upstream skipped them), so revoking a member restricts the container's window. A member
+        // inside the container's own folder is part of the tree the user trusted, unless it was
+        // restricted on its own; a member elsewhere needs its own trust.
+        if let Some(workspace) = ide_workspace::workspace::Workspace::load(root)? {
+            let container = dunce::canonicalize(root)?;
+            let restricted = self.decisions()?.restricted;
+            for member in workspace.projects.iter().filter(|p| *p != root && p.exists()) {
+                let inside =
+                    dunce::canonicalize(member).is_ok_and(|m| m.starts_with(&container) && !restricted.contains(&m));
+                if !inside && !self.trusted(member)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Trusts `path` for this process without recording a decision (see [`TRUSTED_ROOT_ENV`]).
+    pub fn inherit(&self, path: &Path) -> IdeResult<()> {
+        let root = dunce::canonicalize(path)?;
+        let mut inherited = self.inherited.lock();
+        if !inherited.contains(&root) {
+            inherited.push(root);
+        }
+        Ok(())
     }
 
     pub fn decide(&self, path: &Path, trusted: bool, folder: bool) -> IdeResult<()> {
@@ -74,6 +226,21 @@ impl TrustStore {
         Ok(())
     }
 
+    pub fn add_location(&self, path: &Path) -> IdeResult<()> {
+        let root = dunce::canonicalize(path)?;
+        if !root.is_dir() {
+            return Err(IdeError::invalid("trusted location must be an existing directory"));
+        }
+        let mut state = self.state.lock();
+        let mut next = state.clone()?;
+        if !next.locations.contains(&root) {
+            next.locations.push(root);
+            persist(&self.file, &next)?;
+            *state = Ok(next);
+        }
+        Ok(())
+    }
+
     pub fn remove_location(&self, path: &Path) -> IdeResult<()> {
         let mut state = self.state.lock();
         let mut next = state.clone()?;
@@ -84,13 +251,100 @@ impl TrustStore {
     }
 }
 
-fn persist(file: &Path, state: &TrustDecisions) -> IdeResult<()> {
+fn persist<T: Serialize>(file: &Path, state: &T) -> IdeResult<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| IdeError::internal(e.to_string()))?;
     ide_vfs::write_atomic(file, &bytes)?;
     Ok(())
+}
+
+type McpServers = std::collections::BTreeMap<String, ide_core::settings::AgentMcpServer>;
+
+/// Workspace MCP servers (a project's `agents.mcpServers`) the user turned on in Settings, by a
+/// fingerprint of the project and the server's definition. Agents start a workspace server only
+/// while its definition is one the user turned on, so a server added or changed in the project's
+/// file stays off until then.
+pub struct McpServerApprovals {
+    file: PathBuf,
+    approved: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl McpServerApprovals {
+    pub fn load(data: &Path) -> Self {
+        let file = data.join("mcp-server-approvals.json");
+        let approved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { file, approved: Mutex::new(approved) }
+    }
+
+    fn fingerprint(root: &Path, name: &str, server: &ide_core::settings::AgentMcpServer) -> String {
+        // Turning a server off and on again doesn't change what it runs.
+        let server = ide_core::settings::AgentMcpServer { enabled: true, ..server.clone() };
+        let bytes = serde_json::to_vec(&(root, name, server)).expect("MCP server serializes");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+
+    pub fn approved(&self, root: &Path, name: &str, server: &ide_core::settings::AgentMcpServer) -> bool {
+        self.approved.lock().contains(&Self::fingerprint(root, name, server))
+    }
+
+    pub fn approve(&self, root: &Path, name: &str, server: &ide_core::settings::AgentMcpServer) -> IdeResult<()> {
+        let fingerprint = Self::fingerprint(root, name, server);
+        let mut approved = self.approved.lock();
+        if approved.contains(&fingerprint) {
+            return Ok(());
+        }
+        let mut next = approved.clone();
+        next.insert(fingerprint);
+        if let Some(parent) = self.file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| IdeError::internal(e.to_string()))?;
+        ide_vfs::write_atomic(&self.file, &bytes)?;
+        *approved = next;
+        Ok(())
+    }
+
+    /// `workspace` with the servers the user hasn't turned on switched off.
+    pub fn apply(&self, root: &Path, mut workspace: McpServers) -> McpServers {
+        for (name, server) in &mut workspace {
+            server.enabled &= self.approved(root, name, server);
+        }
+        workspace
+    }
+}
+
+/// Agent plugin capability approvals ([`ide_agent::plugins::capability_approval_key`]) the user
+/// granted on this machine. Kept out of settings: enablement lives in each harness's own
+/// configuration, and approving what a plugin runs is a per-machine decision.
+pub struct PluginCapabilityApprovals {
+    file: PathBuf,
+    approved: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl PluginCapabilityApprovals {
+    pub fn load(data: &Path) -> Self {
+        let file = data.join("agent-plugin-approvals.json");
+        let approved = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { file, approved: Mutex::new(approved) }
+    }
+
+    pub fn snapshot(&self) -> std::collections::BTreeSet<String> {
+        self.approved.lock().clone()
+    }
+
+    pub fn approve(&self, key: String) -> IdeResult<()> {
+        let mut approved = self.approved.lock();
+        if approved.contains(&key) {
+            return Ok(());
+        }
+        let mut next = approved.clone();
+        next.insert(key);
+        persist(&self.file, &next)?;
+        *approved = next;
+        Ok(())
+    }
 }
 
 impl crate::Host {
@@ -100,26 +354,114 @@ impl crate::Host {
     }
 
     pub async fn refresh_project_trust(&self) -> IdeResult<()> {
+        // A background project that is being opened read the trust before this decision and
+        // is not among the projects yet: once its open is over, the loop below corrects it.
+        Self::in_place(|| self.mcp_background.wait_for_open());
+        // Fork (trust): agent managers kept for automations are in no window (see
+        // `AutomationService::apply_trust_to_headless_agents`).
+        self.automations.apply_trust_to_headless_agents(self);
         for project in self.projects().into_iter().filter(|p| !p.light) {
-            let trusted = self.trust.trusted(&project.root).unwrap_or(false);
-            let previous = project.trusted.swap(trusted, std::sync::atomic::Ordering::AcqRel);
-            if previous == trusted {
+            crate::pause::point(&project.root, "refresh:apply").await;
+            // Fork (trust races): the decision is applied under the project's trust gate, so a
+            // close or a later decision cannot interleave with it; the slow tail runs after.
+            let (mut changed, revocation, trusted, roots, grant) = {
+                let mut gate = project.trust_gate.lock();
+                if gate.closed {
+                    continue;
+                }
+                let trusted = self.trust.window_trusted(&project.root).unwrap_or(false);
+                let roots = project.content_roots();
+                let previous = project.trusted.swap(trusted, std::sync::atomic::Ordering::SeqCst);
+                if previous == trusted {
+                    (false, None, trusted, roots, None)
+                } else if trusted {
+                    // The grant finishes below: execution opens after the project environment.
+                    gate.changes += 1;
+                    (true, None, trusted, roots, Some(gate.changes))
+                } else {
+                    gate.changes += 1;
+                    // Fork: `DEVELOPER_DIR` (the repository can name it, and `/usr/bin/git`
+                    // follows it) is cleared before the gate opens, not at the end of the tail
+                    // (a settings read). The Android SDK is cleared in the tail, as upstream.
+                    crate::xcode_env::apply(&project);
+                    if let Some(plugins) = self.plugin_host() {
+                        plugins.withdraw_project_run_targets(&project.root);
+                    }
+                    project.lsp.set_execution_allowed(false);
+                    let r = project.agents.revoke();
+                    project.repos();
+                    self.environment.project_closed();
+                    self.environment.direnv_closed(&project.root);
+                    crate::github_auth::clear_project_env(&project);
+                    (true, Some(r), trusted, roots, None)
+                }
+            };
+            if let Some(change) = grant {
+                // Upstream: before anything runs `git` (a `/usr/bin` shim that follows
+                // `DEVELOPER_DIR`), so set before execution is allowed. Fork: outside the trust
+                // gate, as `android_env::apply` may walk the project for Gradle builds and read
+                // them, and a close on the UI thread waits for the gate. A close or a later
+                // decision in the meantime wins: they take the gate, and `apply` reads the trust
+                // afresh under its own per-folder lock (a revocation's tail clears it again).
+                Self::in_place(|| {
+                    crate::xcode_env::apply(&project);
+                    crate::android_env::apply(&project);
+                });
+                crate::pause::point(&project.root, "refresh:grant-environment").await;
+                let gate = project.trust_gate.lock();
+                if gate.closed || gate.changes != change {
+                    // Closed, or revoked (and maybe granted again) since: that decision's own
+                    // refresh does the rest.
+                    changed = false;
+                } else {
+                    project.repos();
+                    if let Some(cmd) = self.environment.project_opened(&project.root, &project.sink) {
+                        self.environment.spawn_post_start(cmd, project.root.clone(), project.sink.clone());
+                    }
+                    self.environment.direnv_opened(&project.root, &project.sink);
+                    {
+                        let p = project.clone();
+                        self.runtime.spawn_blocking(move || {
+                            crate::github_auth::apply_to_project(&p);
+                        });
+                    }
+                    project.lsp.set_execution_allowed(true);
+                    project.agents.set_execution_allowed(true);
+                }
+            }
+            // Upstream: notify workspace windows when an attached-only member's trust changes, even
+            // if the container window's own `window_trusted` boolean did not flip.
+            if let Ok(Some(workspace)) = Self::in_place(|| ide_workspace::workspace::Workspace::load(&project.root)) {
+                let mut known = project.member_trust.write();
+                let current_members: std::collections::BTreeSet<PathBuf> =
+                    workspace.projects.into_iter().filter(|m| m != &project.root).collect();
+                known.retain(|k, _| current_members.contains(k));
+                for member in current_members {
+                    let member_trusted = self.trust.trusted(&member).unwrap_or(false);
+                    if known.insert(member.clone(), member_trusted) != Some(member_trusted) {
+                        project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged {
+                            root: member.into(),
+                            trusted: member_trusted,
+                        });
+                    }
+                }
+            }
+            if !changed {
                 continue;
             }
-            if !trusted {
-                project.lsp.set_execution_allowed(false);
-                project.agents.set_execution_allowed(false);
-            }
-            project.repos();
-            if trusted {
-                if let Some(cmd) = self.environment.project_opened(&project.root, &project.sink) {
-                    self.environment.spawn_post_start(cmd, project.root.clone(), project.sink.clone());
+            // Fork (trust races): the revoked agents and the project's processes stop first, as in
+            // v0.3.2; upstream's content-root refresh below (Maven POM reads) comes after.
+            if let Some(r) = revocation {
+                crate::pause::point(&project.root, "refresh:after-gate").await;
+                r.finish();
+                // Fork: the project's own plugins unload on every revocation path (phone, server,
+                // Settings), not only on the desktop's trust commands.
+                if let Some(plugins) = self.plugin_host() {
+                    Self::in_place(|| plugins.restrict_project(&project.root));
                 }
-                project.lsp.set_execution_allowed(true);
-                project.agents.set_execution_allowed(true);
-            } else {
-                self.environment.project_closed();
-                project.agents.shutdown();
+                project.flutter.stop();
+                project.devtools.stop();
+                project.widget_preview.stop();
                 self.processes.kill_project(&project.root);
                 project.notebooks.restrict().await;
                 let windows: Vec<_> = self
@@ -130,175 +472,101 @@ impl crate::Host {
                     .map(|(window, _)| window.clone())
                     .collect();
                 for window in windows {
+                    self.mcp_requests.withdraw(&window);
                     let requests = self.project_requests.write().remove(&window).unwrap_or_default();
                     for request in requests {
                         self.cancel_request(request);
                     }
-                    for session in self.debugger.sessions(Some(&window)) {
-                        let _ = self.debugger.stop(session.id).await;
-                    }
+                    self.debugger.stop_key(&window).await;
                 }
             }
+            // Maven reactor modules outside the project are content roots of a trusted project only.
+            if project.content_roots() != roots {
+                project.refresh_index_scope();
+                let p = project.clone();
+                tokio::task::spawn_blocking(move || p.refresh_repositories());
+                project.sink.emit(ide_core::IdeEvent::ProjectRootsChanged { root: project.root.clone().into() });
+            } else if !project.vcs_providers.is_empty() {
+                // Non-Git working copies are found in a trusted project only: they show up (or go) now.
+                let p = project.clone();
+                tokio::task::spawn_blocking(move || p.refresh_backends());
+            }
+            if let Some(bridge) = &project.kotlin_bridge {
+                bridge.schedule();
+            }
+            if let Some(phpstan) = &project.phpstan {
+                phpstan.interrupt();
+            }
+            if let Some(swiftlint) = &project.swiftlint {
+                let docs = project.documents.open_documents();
+                swiftlint.trust_changed(trusted, docs.into_iter().filter_map(|d| project.documents.snapshot(d).ok()));
+            }
+            if let Some(watch) = &project.tsc_watch {
+                watch.apply(&self.runtime);
+            }
+            if !trusted {
+                // Upstream: cleared before anything runs `git` again (set under the gate on a grant).
+                crate::xcode_env::apply(&project);
+                crate::android_env::apply(&project);
+            }
+            // Restricted Mode decides which mailmaps the Log and the Git metadata watch follow.
+            let repos = project.repos();
+            if let Some(watch) = &project.git_metadata {
+                watch.set_repos(repos.all(), &project.root);
+            }
+            for repo in repos.all() {
+                project.sink.emit(ide_core::IdeEvent::MailmapChanged { root: repo.root().to_path_buf().into() });
+            }
+            if trusted {
+                project.lsp.prewarm_java_configuration();
+            }
             project.lsp.reconfigure().await;
+            crate::ops::sdk::container_python::ensure(self, &project);
             project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged { root: project.root.clone().into(), trusted });
         }
+        // Trust decides which projects are served without a window. The step waits for a
+        // background open under way and reads files: not on an async worker.
+        Self::in_place(|| self.apply_background_policy());
         Ok(())
     }
 }
 
-/// Commands which only inspect/edit source or operate user-owned application state.
-/// New execution commands are denied until deliberately classified here.
-pub fn restricted_command_allowed(cmd: &str) -> bool {
-    if [
-        "fs_",
-        "doc_",
-        "syntax_",
-        "search_",
-        "nav_",
-        "history_",
-        "spell_",
-        "analysis_",
-        "structural_",
-        "refactor_",
-        "bytes_",
-        "window_",
-        "window_group_",
-        "term_",
-        "settings_",
-        "project_trust_",
-        "ssh_",
-        "git_credential",
-    ]
-    .iter()
-    .any(|p| cmd.starts_with(p))
-    {
-        return true;
-    }
-    matches!(
-        cmd,
-        "app_info"
-            | "app_metrics"
-            | "app_quit"
-            | "app_cancel_quit"
-            | "app_restart"
-            | "languages"
-            | "menu_refresh"
-            | "menu_model"
-            | "menu_configure"
-            | "menu_set_disabled"
-            | "lsp_servers"
-            | "lsp_resend_diagnostics"
-            | "recent_projects"
-            | "remove_recent_project"
-            | "open_project"
-            | "close_project"
-            | "project_current"
-            | "project_roots"
-            | "index_status"
-            | "jvm_file_presentations"
-            | "deploy_coverage"
-            | "find_files"
-            | "find_symbols"
-            | "mark_recent"
-            | "remove_recent"
-            | "recent_files"
-            | "web_goto"
-            | "path_completions"
-            | "web_unresolved_references"
-            | "project_rename"
-            | "light_edit_open"
-            | "workspace_create"
-            | "workspace_update"
-            | "workspace_attach"
-            | "cancel_request"
-            | "cancel_task"
-            | "log_frontend"
-            | "env_reload"
-            | "remote_invoke"
-            | "remote_current"
-            | "remote_disconnect"
-            | "remote_connect"
-            | "remote_list"
-            | "remote_open"
-            | "remote_of"
-            | "web_browsers"
-            | "web_url"
-            | "web_open"
-            | "debug_attachable_processes"
-            | "agent_subscribe"
-            | "agent_entries"
-            | "agent_commands"
-            | "agent_unqueue"
-            | "agent_cancel"
-            | "agent_archive"
-            | "agent_unarchive"
-            | "agent_registry_list"
-            | "agent_registry_install"
-            | "agent_registry_remove"
-            | "coverage_import"
-            | "system_font_families"
-            | "plugin_subscribe"
-            | "plugin_list"
-            | "plugin_set_active_file"
-            | "plugin_set_theme"
-            | "plugin_set_theme_frame"
-            | "plugin_catalog"
-            | "notebook_open"
-            | "notebook_get"
-            | "notebook_edit"
-            | "notebook_save"
-            | "notebook_undo"
-            | "notebook_redo"
-            | "notebook_reload"
-            | "notebook_close"
-            | "notebook_interrupt"
-            | "run_stop"
-            | "run_list"
-            | "debug_stop"
-            | "debug_sessions"
-            | "vcs_clone"
-            | "vcs_init"
-            | "vcs_status"
-            | "vcs_roots"
-            | "vcs_branch_info"
-            | "vcs_line_hunks"
-            | "vcs_file_at"
-            | "vcs_blame"
-            | "vcs_log"
-            | "vcs_commit_files"
-            | "vcs_commits_changes"
-            | "vcs_branches"
-            | "vcs_stashes"
-            | "vcs_conflict_versions"
-            | "vcs_diff_text"
-            | "vcs_diff_hunks"
-            | "vcs_detected_git"
-            | "vcs_config_get"
-            | "vcs_tags"
-            | "vcs_remotes"
-            | "vcs_worktrees"
-            | "vcs_diff_with_worktree"
-            | "vcs_diff_revisions"
-            | "vcs_merge_base"
-            | "vcs_shelves"
-            | "vcs_shelf_patch"
-            | "vcs_changelists_load"
-    ) || cmd.starts_with("plugin:")
-        || fork_restricted_command_allowed(cmd)
-}
+// Fork command classification (2026-10-31-sync-v0.3.1-mt6-trust.md, section 3.2). Since upstream
+// v0.1.48 (#3598) the Restricted Mode tables that lived here (`restricted_command_allowed`) are
+// gone: every command declares its trust class on its implementation (`#[command(trust = …)]`).
+// The fork's commands declare theirs in `ops/agent.rs`; `fork_classification` below pins them:
+// - `agent_providers`: `always` (deliberately overrides upstream's `trusted`: it reads the
+//   user's agent profile only, and answers on the Welcome screen);
+// - `agent_set_args`: `always` (writes the user's profile, never the project);
+// - `agent_complete`: `trusted` (runs an agent).
+// Show Ignored Files uses upstream's `vcs_ignored_files` (`always`) since stage 2; the fork's
+// `vcs_ignored` is gone (owner, 2026-12-14).
+#[cfg(test)]
+mod fork_classification {
+    use crate::catalogue::TrustClass;
 
-// Fork command classification: 2026-10-31-sync-v0.3.1-mt6-trust.md, section 3.2.
-// agent_providers deliberately overrides upstream: it reads the user's profile only.
-fn fork_restricted_command_allowed(cmd: &str) -> bool {
-    matches!(cmd, "agent_providers" | "agent_set_args" | "vcs_ignored")
+    #[test]
+    fn fork_commands_keep_their_restricted_mode_classification() {
+        let d = crate::rpc::Dispatcher::standard();
+        assert_eq!(d.trust("vcs_ignored"), None, "the fork's Show Ignored Files command is removed");
+        for cmd in ["agent_providers", "agent_set_args", "vcs_ignored_files"] {
+            assert_eq!(d.trust(cmd), Some(TrustClass::Always), "{cmd}");
+        }
+        assert_eq!(d.trust("agent_complete"), Some(TrustClass::Trusted));
+    }
 }
 
 impl crate::Host {
-    pub fn authorize_command(&self, window: &str, command: &str) -> IdeResult<()> {
-        if restricted_command_allowed(command) {
+    /// Whether `window` may run a command of class `trust`.
+    pub fn authorize(&self, window: &str, trust: TrustClass) -> IdeResult<()> {
+        if trust == TrustClass::Always {
             return Ok(());
         }
-        self.project(window)?.require_trust()
+        match self.project(window) {
+            Ok(project) => project.require_trust(),
+            Err(_) if trust == TrustClass::OutsideRestricted => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -315,5 +583,379 @@ impl TrustStore {
         let trusted = self.trusted(&root)?;
         let state = self.decisions()?;
         Ok(TrustStatus { decided: trusted || state.restricted.contains(&root), root: root.into(), trusted })
+    }
+}
+
+#[cfg(test)]
+mod races {
+    use super::*;
+    use crate::{Host, HostConfig};
+    use ide_core::NullSink;
+    use std::sync::Arc;
+
+    fn test_host(base: &Path) -> Arc<Host> {
+        Arc::new(Host::new(HostConfig {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+            local_data_dir: base.join("data"),
+            languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
+            syntax: Arc::default(),
+            sink_for: Box::new(|_| Arc::new(NullSink)),
+            owner: |w| w,
+            runtime: tokio::runtime::Handle::current(),
+            project_environment: false,
+        }))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grant_racing_close_leaves_the_closed_project_without_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+        assert!(!project.is_trusted());
+        assert!(project.agents.admit().is_err());
+
+        // Intercept grant at refresh:apply
+        let arm = crate::pause::arm(&root, "refresh:apply");
+        let host_clone = host.clone();
+        let root_clone = root.clone();
+        let grant_task = tokio::spawn(async move { host_clone.set_project_trust(&root_clone, true, false).await });
+        arm.wait_reached().await;
+
+        // Close project while grant is paused before gate
+        host.close_project("main");
+        assert!(project.trust_gate.lock().closed);
+
+        // Release grant: must observe closed gate and skip re-opening admission
+        arm.release();
+        grant_task.await.unwrap().unwrap();
+
+        assert!(project.trust_gate.lock().closed);
+        assert!(project.agents.admit().is_err(), "closed project must NOT have admission granted");
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grant_racing_revoke_ends_in_the_last_decision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+
+        // 1. Grant G starts and pauses at refresh:apply
+        let arm = crate::pause::arm(&root, "refresh:apply");
+        let host_g = host.clone();
+        let root_g = root.clone();
+        let grant_task = tokio::spawn(async move { host_g.set_project_trust(&root_g, true, false).await });
+        arm.wait_reached().await;
+
+        // 2. While G is paused, Revoke R is submitted and sets decision to false
+        let host_r = host.clone();
+        let root_r = root.clone();
+        let revoke_task = tokio::spawn(async move { host_r.set_project_trust(&root_r, false, false).await });
+
+        // 3. Release G
+        arm.release();
+        grant_task.await.unwrap().unwrap();
+        revoke_task.await.unwrap().unwrap();
+
+        // The final state must match the last decision (false / restricted)
+        assert!(!project.is_trusted(), "project must end in revoked state");
+        assert!(project.agents.admit().is_err(), "admission must be restricted");
+        host.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_revoke_tail_keeps_a_later_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+
+        // Initially trusted
+        host.set_project_trust(&root, true, false).await.unwrap();
+        assert!(project.is_trusted());
+        assert!(project.agents.admit().is_ok());
+
+        // 1. Revoke R starts, completes critical section under gate, pauses at refresh:after-gate
+        let arm = crate::pause::arm(&root, "refresh:after-gate");
+        let host_r = host.clone();
+        let root_r = root.clone();
+        let revoke_task = tokio::spawn(async move { host_r.set_project_trust(&root_r, false, false).await });
+        arm.wait_reached().await;
+
+        // 2. While R's tail is held, Grant G runs and completes
+        host.set_project_trust(&root, true, false).await.unwrap();
+        assert!(project.is_trusted());
+        let g_epoch = project.agents.admit().unwrap();
+        assert!(!g_epoch.is_cancelled(), "Grant G epoch must be alive");
+
+        // 3. Now release R's after-gate tail
+        arm.release();
+        revoke_task.await.unwrap().unwrap();
+
+        // 4. Assert: stale R tail finishing must NOT cancel G's admission
+        assert!(project.is_trusted(), "project must remain trusted");
+        assert!(!g_epoch.is_cancelled(), "Grant G epoch must NOT be cancelled by stale R finish");
+        assert!(project.agents.admit().is_ok(), "admission must remain valid");
+        host.shutdown().await;
+    }
+
+    /// A revocation stops the captured agents and the project's processes before upstream's
+    /// slow content-root refresh (Maven POM reads), not after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation_kills_before_the_content_root_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("aggregator");
+        let service = base.join("service-a");
+        std::fs::create_dir_all(root.join("core")).unwrap();
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            "<project><artifactId>aggregator</artifactId><packaging>pom</packaging>\
+             <modules><module>core</module><module>../service-a</module></modules></project>",
+        )
+        .unwrap();
+        std::fs::write(root.join("core/pom.xml"), "<project><artifactId>core</artifactId></project>").unwrap();
+        std::fs::write(service.join("pom.xml"), "<project><artifactId>service-a</artifactId></project>").unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+        host.set_project_trust(&root, true, false).await.unwrap();
+        // The reactor module beside the project is a content root of the trusted project only.
+        assert_eq!(project.lsp.jdtls_import_roots(), vec![service.clone()]);
+
+        let arm = crate::pause::arm(&root, "refresh:after-gate");
+        let revoke = tokio::spawn({
+            let (host, root) = (host.clone(), root.clone());
+            async move { host.set_project_trust(&root, false, false).await }
+        });
+        arm.wait_reached().await;
+        // The kill comes right after this point: nothing of the refresh may have run yet.
+        let refreshed_first = project.lsp.jdtls_import_roots().is_empty();
+        arm.release();
+        revoke.await.unwrap().unwrap();
+        assert!(!refreshed_first, "the content-root refresh ran before the revoked agents were stopped");
+        // Upstream's refresh still runs, after the kill.
+        assert!(project.lsp.jdtls_import_roots().is_empty());
+        assert!(project.content_roots().is_empty());
+        host.shutdown().await;
+    }
+
+    /// A grant sets the project environment (Gradle build reads) outside the trust gate: a close
+    /// meanwhile doesn't wait for it, and the grant then opens no execution in the closed project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_during_a_grants_environment_setup_does_not_wait_and_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+        let arm = crate::pause::arm(&root, "refresh:grant-environment");
+        let (host_g, root_g) = (host.clone(), root.clone());
+        let grant = tokio::spawn(async move { host_g.set_project_trust(&root_g, true, false).await });
+        arm.wait_reached().await;
+        // The gate is free while the environment is set up.
+        assert!(project.trust_gate.try_lock().is_some(), "the grant must not hold the trust gate here");
+        assert!(project.agents.admit().is_err(), "execution opens only after the environment");
+        host.close_project("main");
+        arm.release();
+        grant.await.unwrap().unwrap();
+        assert!(project.agents.admit().is_err(), "a closed project must not get admission");
+        host.shutdown().await;
+    }
+
+    /// A revocation between a grant's environment setup and its end wins.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation_during_a_grants_environment_setup_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+        let arm = crate::pause::arm(&root, "refresh:grant-environment");
+        let (host_g, root_g) = (host.clone(), root.clone());
+        let grant = tokio::spawn(async move { host_g.set_project_trust(&root_g, true, false).await });
+        arm.wait_reached().await;
+        host.set_project_trust(&root, false, false).await.unwrap();
+        arm.release();
+        grant.await.unwrap().unwrap();
+        assert!(!project.is_trusted());
+        assert!(project.agents.admit().is_err(), "the stale grant must not reopen admission");
+        // A later grant still opens it.
+        host.set_project_trust(&root, true, false).await.unwrap();
+        assert!(project.agents.admit().is_ok());
+        host.shutdown().await;
+    }
+
+    /// A window closing while an automation runs keeps its agents headlessly (upstream): the
+    /// project's trust gate is closed then, yet a later revocation must still stop them, and a
+    /// grant reopen them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation_reaches_agents_kept_for_automations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        host.set_project_trust(&root, true, false).await.unwrap();
+        let project = host.open_project("main", &root).unwrap();
+        let agents = project.agents.clone();
+        assert!(agents.admit().is_ok());
+        // As `begin_close` when `retain_on_window_close` keeps the manager.
+        project.trust_gate.lock().closed = true;
+        host.automations.keep_headless(&host, &root, &agents);
+        assert!(agents.admit().is_ok(), "a trusted project's kept agents keep running");
+
+        host.set_project_trust(&root, false, false).await.unwrap();
+        assert!(agents.admit().is_err(), "the revocation must reach the agents kept for automations");
+        host.set_project_trust(&root, true, false).await.unwrap();
+        assert!(agents.admit().is_ok(), "a grant reopens them");
+        host.shutdown().await;
+    }
+
+    /// A revocation decided while the window closes, after its gate closed and before its agents
+    /// are kept, is applied when they are kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agents_kept_after_a_missed_revocation_start_restricted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        host.set_project_trust(&root, true, false).await.unwrap();
+        let project = host.open_project("main", &root).unwrap();
+        let agents = project.agents.clone();
+        project.trust_gate.lock().closed = true;
+        host.set_project_trust(&root, false, false).await.unwrap();
+        assert!(agents.admit().is_ok(), "the closed gate skipped the revocation");
+        host.automations.keep_headless(&host, &root, &agents);
+        assert!(agents.admit().is_err(), "keeping them must apply the revocation");
+        host.shutdown().await;
+    }
+
+    /// A `--scheduler` worker has no window and learns decisions from the trust file: its tick
+    /// applies them to the headless managers before anything else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scheduler_tick_applies_revocations_it_did_not_decide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        host.set_project_trust(&root, true, false).await.unwrap();
+        let agents = host.automations.resolve_project_agents(&host, &root).unwrap();
+        assert!(agents.admit().is_ok());
+        // Decided elsewhere: no `refresh_project_trust` in this process.
+        host.trust.decide(&root, false, false).unwrap();
+        assert!(agents.admit().is_ok());
+        host.automations.clone().tick_once(&host).await;
+        assert!(agents.admit().is_err(), "the tick must apply the revocation");
+        host.shutdown().await;
+    }
+
+    /// Fork (trust): a container workspace is trusted only with every member, and New Workspace
+    /// takes trusted projects only, as Attach does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn container_workspaces_need_every_member_trusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let (a, b, ws) = (base.join("a"), base.join("b"), base.join("ws"));
+        for dir in [&a, &b, &ws] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let host = test_host(&base);
+        host.set_project_trust(&a, true, false).await.unwrap();
+        let refused =
+            crate::ops::project::workspace_create(&host, base.join("new"), "New".into(), vec![a.clone(), b.clone()])
+                .await;
+        assert!(refused.is_err(), "an untrusted member must be refused");
+        ide_workspace::workspace::Workspace::save(&ws, "Ws", vec![a.clone(), b.clone()], true).unwrap();
+        host.set_project_trust(&ws, true, false).await.unwrap();
+        assert!(!host.trust.window_trusted(&ws).unwrap(), "a container with an untrusted member is restricted");
+        host.set_project_trust(&b, true, false).await.unwrap();
+        assert!(host.trust.window_trusted(&ws).unwrap());
+        crate::ops::project::workspace_create(&host, base.join("new"), "New".into(), vec![a, b]).await.unwrap();
+
+        // Members inside the container's folder come with the container's trust, unless one was
+        // restricted on its own.
+        let (outer, inner) = (base.join("outer"), base.join("outer/inner"));
+        std::fs::create_dir_all(&inner).unwrap();
+        ide_workspace::workspace::Workspace::save(&outer, "Outer", vec![inner.clone()], true).unwrap();
+        assert!(!host.trust.window_trusted(&outer).unwrap(), "an untrusted container stays restricted");
+        host.set_project_trust(&outer, true, false).await.unwrap();
+        assert!(host.trust.window_trusted(&outer).unwrap(), "a member inside the trusted container is covered");
+        host.set_project_trust(&inner, false, false).await.unwrap();
+        assert!(!host.trust.window_trusted(&outer).unwrap(), "a member restricted on its own restricts the window");
+        host.shutdown().await;
+    }
+
+    /// The managers automations build for a project with no window follow its trust.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn headless_automation_agents_follow_the_project_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        let agents = host.automations.resolve_project_agents(&host, &root).unwrap();
+        assert!(agents.admit().is_err(), "an untrusted project's headless agents must not start admitted");
+        host.set_project_trust(&root, true, false).await.unwrap();
+        assert!(agents.admit().is_ok());
+        let again = host.automations.resolve_project_agents(&host, &root).unwrap();
+        assert!(Arc::ptr_eq(&agents, &again));
+        host.set_project_trust(&root, false, false).await.unwrap();
+        assert!(agents.admit().is_err(), "the revocation must reach headless agents");
+        host.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn remote_project_decisions_are_kept_on_this_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let load = || super::TrustStore::load(&tmp.path().join("config"), &tmp.path().join("data"));
+        let store = load();
+        let target = r#"{"kind":"ssh","config":"box"}"#;
+        assert_eq!(store.remote_decision(target, "/srv/app").unwrap(), None);
+        store.decide_remote(target, "/srv/app", true, false).unwrap();
+        assert_eq!(store.remote_decision(target, "/srv/app").unwrap(), Some(true));
+        assert_eq!(store.remote_decision(target, "/srv/other").unwrap(), None);
+        store.decide_remote(target, "/srv/app", false, false).unwrap();
+        assert_eq!(load().remote_decision(target, "/srv/app").unwrap(), Some(false));
+    }
+
+    #[test]
+    fn trusting_a_remote_folder_trusts_the_projects_under_it_on_that_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let load = || super::TrustStore::load(&tmp.path().join("config"), &tmp.path().join("data"));
+        let store = load();
+        let target = r#"{"kind":"ssh","config":"box"}"#;
+        let other = r#"{"kind":"ssh","config":"other"}"#;
+        store.decide_remote(target, "/srv/work/app", true, true).unwrap();
+        let store = load();
+        assert_eq!(store.remote_decision(target, "/srv/work/api").unwrap(), Some(true));
+        assert_eq!(store.remote_decision(target, "/srv/work/a/b").unwrap(), Some(true));
+        assert_eq!(store.remote_decision(target, "/srv/workshop").unwrap(), None);
+        assert_eq!(store.remote_decision(other, "/srv/work/api").unwrap(), None);
+        // An explicit Don't Trust of a project under it still wins.
+        store.decide_remote(target, "/srv/work/api", false, false).unwrap();
+        assert_eq!(store.remote_decision(target, "/srv/work/api").unwrap(), Some(false));
+        store.remove_remote_location(target, "/srv/work/").unwrap();
+        assert_eq!(load().remote_decision(target, "/srv/work/lib").unwrap(), None);
+        assert_eq!(load().remote_decision(target, "/srv/work/app").unwrap(), Some(true));
+        store.decide_remote(target, "/app", true, true).unwrap();
+        assert_eq!(store.remote_decision(target, "/anything").unwrap(), Some(true));
     }
 }

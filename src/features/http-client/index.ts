@@ -8,26 +8,67 @@
 import { activeEditor, registerEditorContribution, registerLanguageMode } from "@/editor/api";
 import { executeAction, getAction, registerActions } from "@/platform/actions";
 import { call, commands, emitLocalIdeEvent, IpcError, isTauri } from "@/platform/ipc";
-import { ipcPath } from "@/platform/paths";
 import { useProject } from "@/platform/project";
+import { scratchesDir } from "@/platform/scratchesDir";
 import {
   editorService,
   notifications,
   registerMenuGroup,
   registerServiceView,
+  registerToolWindow,
   showServiceView,
+  toolWindowService,
 } from "@/workbench/contributions";
-import { HTTP_LANGUAGE, httpEditorExtension, refreshRequests, requestAtCaret } from "./editor";
+import { registerFileNavigation } from "./fileNavigation";
+import { registerUrlNavigation } from "./urlNavigation";
+import { registerVariableNavigation } from "./variableNavigation";
+import {
+  HTTP_LANGUAGE,
+  copyAsCurlMenuItems,
+  copyAtCaret as copyHttpAtCaret,
+  httpEditorExtension,
+  runAtCaret as runHttpAtCaret,
+} from "./editor";
 import { HttpClientHeaderActions, HttpClientView } from "./HttpClientView";
 import { httpLanguageDescription } from "./language";
-import { SERVICE_VIEW, resetHttpClient, runAll, runRequest } from "./store";
+import { SERVICE_VIEW, openEnvironmentFile, resetHttpClient, runAll } from "./store";
 import {
   GENERATE_CONTROLLER_REQUESTS,
   GENERATE_REQUEST,
+  COPY_URL,
+  copyUrlAtCaret,
+  MODULE_ENDPOINTS,
+  URL_ACTIONS,
+  urlActionsAtCaret,
+  springTarget,
   generateAtCaret,
   menuGroupItems,
   springEditorExtension,
 } from "./spring/editor";
+import { endpointEditorExtension, OPEN_ENDPOINT, openEndpoint } from "./endpoints";
+import {
+  ENDPOINTS_WINDOW,
+  EndpointsHeaderActions,
+  EndpointsView,
+  resetEndpointsView,
+  showModuleEndpoints,
+  useEndpointsHeaderMenu,
+} from "./endpointsWindow/EndpointsView";
+import { moduleDir } from "./endpointsWindow/model";
+import { installEndpointsStore, refreshEndpoints } from "./endpointsWindow/store";
+import type { EndpointEntry } from "@/workbench/contributions";
+import { registerAspnetEndpointProvider } from "./aspnet/routeIndex";
+import { registerPhpEndpointProvider } from "./php/routeIndex";
+import { registerPythonEndpointProvider } from "./python/routeIndex";
+import { registerSpringEndpointProvider } from "./spring/routeIndex";
+import {
+  feignEditorExtension,
+  feignMenuItems,
+  FIND_FEIGN_CLIENTS,
+  GO_TO_FEIGN_ENDPOINT,
+  navigateFeign,
+  registerFeignNavigation,
+} from "./spring/feignNavigation";
 
 const SPRING_WHEN = "editorLangId == java || editorLangId == kotlin";
 
@@ -52,16 +93,22 @@ function filePath(path: string, virtual?: boolean): string | null {
 async function runAtCaret() {
   const e = activeHttpEditor();
   if (!e) return;
-  await refreshRequests(e.view);
-  const r = requestAtCaret(e.view);
-  if (!r) {
-    notifications().notify({ level: "info", title: "No HTTP request at the caret", key: "http-run" });
-    return;
-  }
-  await runRequest(filePath(e.ctx.path, e.ctx.virtual), e.view.state.doc.toString(), r.index);
+  await runHttpAtCaret(e.view, filePath(e.ctx.path, e.ctx.virtual));
 }
 
 /** New › HTTP Request in `directory`: the name prompt of the file templates (features/templates), with the example body. */
+async function copyAtCaret() {
+  const e = activeHttpEditor();
+  if (!e) return;
+  await copyHttpAtCaret(e.view, filePath(e.ctx.path, e.ctx.virtual));
+}
+
+function addEnvironment(isPrivate: boolean) {
+  const e = activeHttpEditor();
+  const path = e && filePath(e.ctx.path, e.ctx.virtual);
+  if (path) void openEnvironmentFile(path, isPrivate);
+}
+
 function newRequestArg(directory: string) {
   return {
     directory,
@@ -84,13 +131,13 @@ function directoryArg(arg: unknown): string | null {
 /** New HTTP Request: `requests[_n].http` in `directory`, else a scratch, with an example request. */
 async function newRequest(directory?: string) {
   try {
-    const { appDataDir } = await import("@tauri-apps/api/path");
-    // `appDataDir()` is native (`C:\…`): the UI holds paths `/`-separated.
-    const dir = directory ?? `${ipcPath(await appDataDir()).replace(/\/+$/, "")}/scratches`;
-    try {
-      await call(commands.fsCreateDir(dir));
-    } catch (e) {
-      if (!(e instanceof IpcError && e.kind === "alreadyExists")) throw e;
+    const dir = directory ?? (await scratchesDir());
+    if (directory) {
+      try {
+        await call(commands.fsCreateDir(dir));
+      } catch (e) {
+        if (!(e instanceof IpcError && e.kind === "alreadyExists")) throw e;
+      }
     }
     const names = new Set((await call(commands.fsReadDir(dir))).map((e) => e.name.toLowerCase()));
     let name = "requests.http";
@@ -112,13 +159,46 @@ async function newRequest(directory?: string) {
 
 export function activate(): () => void {
   const disposers = [
+    installEndpointsStore(resetEndpointsView),
+    registerToolWindow({
+      id: ENDPOINTS_WINDOW,
+      title: "Endpoints",
+      icon: "toolwindow-endpoints",
+      anchor: "right",
+      order: 45,
+      stripe: "shown",
+      component: EndpointsView,
+      headerActions: EndpointsHeaderActions,
+      headerMenu: useEndpointsHeaderMenu,
+    }),
+    registerSpringEndpointProvider(),
+    registerPythonEndpointProvider(),
+    registerPhpEndpointProvider(),
+    registerAspnetEndpointProvider(),
+    registerFeignNavigation(),
+    registerVariableNavigation(),
+    registerUrlNavigation(),
+    registerFileNavigation(),
     useProject.subscribe((s, prev) => {
       if (s.project?.root !== prev.project?.root) resetHttpClient();
     }),
     registerLanguageMode(httpLanguageDescription),
     registerEditorContribution({ id: "http.requests", order: 56, extensions: httpEditorExtension }),
+    registerEditorContribution({ id: "http.endpoints", order: 58, extensions: endpointEditorExtension }),
     registerEditorContribution({ id: "http.spring", order: 57, extensions: springEditorExtension }),
-    registerMenuGroup({ id: "http.spring", menus: ["editor"], order: 40, items: (_menu, ctx) => menuGroupItems(ctx) }),
+    registerEditorContribution({ id: "http.feign", order: 59, extensions: feignEditorExtension }),
+    registerMenuGroup({
+      id: "http.spring",
+      menus: ["editor"],
+      order: 40,
+      items: (_menu, ctx) => [...menuGroupItems(ctx), ...feignMenuItems(ctx)],
+    }),
+    registerMenuGroup({
+      id: "http.copyAsCurl",
+      menus: ["copyPasteSpecial"],
+      order: 20,
+      items: (_menu, ctx) => copyAsCurlMenuItems(ctx),
+    }),
     registerServiceView({
       id: SERVICE_VIEW,
       title: "HTTP Client",
@@ -137,12 +217,66 @@ export function activate(): () => void {
     }),
     registerActions([
       {
+        id: GO_TO_FEIGN_ENDPOINT,
+        title: "Go to Feign Endpoint",
+        category: "Navigate",
+        icon: "arrow-right",
+        keywords: ["spring", "feign", "microservice", "endpoint"],
+        when: SPRING_WHEN,
+        run: ({ arg }) => navigateFeign("endpoint", arg),
+      },
+      {
+        id: FIND_FEIGN_CLIENTS,
+        title: "Find Feign Clients",
+        category: "Navigate",
+        icon: "search",
+        keywords: ["spring", "feign", "client", "endpoint", "caller"],
+        when: SPRING_WHEN,
+        run: ({ arg }) => navigateFeign("clients", arg),
+      },
+      {
+        id: OPEN_ENDPOINT,
+        title: "Open in HTTP Client",
+        category: "Tools",
+        icon: "file-http",
+        run: async ({ arg }) => {
+          if (arg) await openEndpoint(arg as EndpointEntry);
+        },
+      },
+      {
         id: "http.runRequest",
         title: "Run HTTP Request at Caret",
         category: "Tools",
         icon: "run",
         when: "editorTextFocus && editorLangId == http",
         run: () => runAtCaret(),
+      },
+      {
+        id: "http.copyAsCurl",
+        title: "Convert to cURL and Copy",
+        category: "Tools",
+        icon: "copy",
+        keywords: ["curl", "http client", "copy"],
+        when: "editorLangId == http",
+        run: () => copyAtCaret(),
+      },
+      {
+        id: "http.addPublicEnvironment",
+        title: "Add Environment to Public File",
+        description: "Opens http-client.env.json for this request file, creating it if missing",
+        category: "Tools",
+        keywords: ["http client", "environment", "env.json"],
+        when: "editorLangId == http",
+        run: () => addEnvironment(false),
+      },
+      {
+        id: "http.addPrivateEnvironment",
+        title: "Add Environment to Private File",
+        description: "Opens http-client.private.env.json for this request file, creating it if missing",
+        category: "Tools",
+        keywords: ["http client", "environment", "env.json", "secrets"],
+        when: "editorLangId == http",
+        run: () => addEnvironment(true),
       },
       {
         id: "http.runAll",
@@ -154,6 +288,23 @@ export function activate(): () => void {
           const e = activeHttpEditor();
           if (e) await runAll(filePath(e.ctx.path, e.ctx.virtual), e.view.state.doc.toString());
         },
+      },
+      {
+        id: "endpoints.show",
+        title: "Endpoints",
+        category: "Tools",
+        icon: "toolwindow-endpoints",
+        keywords: ["routes", "rest", "url", "api"],
+        when: "projectOpen",
+        run: () => toolWindowService().show(ENDPOINTS_WINDOW, true),
+      },
+      {
+        id: "endpoints.refresh",
+        title: "Refresh Endpoints",
+        category: "Tools",
+        icon: "refresh",
+        when: "projectOpen",
+        run: () => refreshEndpoints(),
       },
       {
         id: "http.newRequest",
@@ -177,7 +328,7 @@ export function activate(): () => void {
         icon: "file-http",
         keywords: ["spring", "request mapping", "rest", "endpoint", "http client"],
         when: SPRING_WHEN,
-        run: () => generateAtCaret("endpoint"),
+        run: ({ arg }) => generateAtCaret("endpoint", arg),
       },
       {
         id: GENERATE_CONTROLLER_REQUESTS,
@@ -186,7 +337,39 @@ export function activate(): () => void {
         icon: "file-http",
         keywords: ["spring", "request mapping", "rest", "endpoints", "http client"],
         when: SPRING_WHEN,
-        run: () => generateAtCaret("controller"),
+        run: ({ arg }) => generateAtCaret("controller", arg),
+      },
+      {
+        id: URL_ACTIONS,
+        title: "Actions for URL",
+        category: "Tools",
+        icon: "web",
+        keywords: ["spring", "request mapping", "url", "copy"],
+        when: SPRING_WHEN,
+        run: () => urlActionsAtCaret(),
+      },
+      {
+        id: COPY_URL,
+        title: "Copy Full URL",
+        category: "Tools",
+        icon: "copy",
+        keywords: ["spring", "request mapping", "url", "endpoint"],
+        when: SPRING_WHEN,
+        run: ({ arg }) => copyUrlAtCaret(arg),
+      },
+      {
+        id: MODULE_ENDPOINTS,
+        title: "Show All Endpoints of Module",
+        category: "Tools",
+        icon: "toolwindow-endpoints",
+        keywords: ["spring", "routes", "rest", "url"],
+        when: SPRING_WHEN,
+        run: ({ arg }) => {
+          const target = springTarget(arg);
+          if (!target) return;
+          showModuleEndpoints(moduleDir(target.sourcePath, useProject.getState().project));
+          toolWindowService().show(ENDPOINTS_WINDOW, true);
+        },
       },
       {
         id: "http.showToolWindow",

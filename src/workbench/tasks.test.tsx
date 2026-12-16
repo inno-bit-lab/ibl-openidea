@@ -1,15 +1,23 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { useRemote } from "@/platform/remote";
 
-const cancelTaskCommand = vi.fn(async (_id: number) => true);
+const cancelTaskCommand = vi.hoisted(() => vi.fn(async (_id: number) => true));
+const indexSetPaused = vi.hoisted(() => vi.fn(async () => ({ status: "ok", data: null })));
+const activeTasksCommand = vi.hoisted(() => vi.fn(async () => [] as unknown[]));
+const isTauriMock = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/platform/ipc", async (orig) => {
   const actual = await orig<typeof import("@/platform/ipc")>();
-  return { ...actual, commands: { ...actual.commands, cancelTask: cancelTaskCommand } };
+  return {
+    ...actual,
+    isTauri: isTauriMock,
+    commands: { ...actual.commands, indexSetPaused, cancelTask: cancelTaskCommand, activeTasks: activeTasksCommand },
+  };
 });
 
 const { emitLocalIdeEvent, isCancelled } = await import("@/platform/ipc");
 const { cancelTask, installTaskEvents, queueTask, setIndexing, upsertTask, useTasks } = await import("./tasks");
-const { TaskStatus } = await import("./StatusBar");
+const { BackgroundTasksHost, TaskStatus } = await import("./StatusBar");
 
 const task = (id: string) => useTasks.getState().tasks.find((t) => t.id === id);
 
@@ -21,6 +29,9 @@ function deferred() {
 
 afterEach(() => {
   useTasks.setState({ tasks: [], indexing: null });
+  useRemote.setState({ session: null, lost: null });
+  isTauriMock.mockReturnValue(false);
+  activeTasksCommand.mockResolvedValue([]);
   vi.useRealTimers();
   vi.clearAllMocks();
 });
@@ -77,7 +88,73 @@ describe("task queues", () => {
   });
 });
 
+describe("remote task lifetime", () => {
+  it.each(["disconnect", "replace"])("clears server tasks on %s", (transition) => {
+    vi.useFakeTimers();
+    const session = {
+      host: "Ubuntu",
+      root: "/project",
+      os: "linux",
+      target: { kind: "wsl" as const, distro: "Ubuntu" },
+      commands: [],
+    };
+    useRemote.setState({ session });
+    const uninstall = installTaskEvents();
+    try {
+      const backendTask = {
+        type: "task" as const,
+        title: "Find References",
+        message: null,
+        fraction: null,
+        done: false,
+        cancellable: false,
+      };
+      upsertTask({ ...backendTask, id: "client-task" });
+      emitLocalIdeEvent({ ...backendTask, id: 1 });
+      vi.advanceTimersByTime(500);
+      expect(useTasks.getState().tasks.map((t) => t.id)).toEqual(["client-task", 1]);
+      emitLocalIdeEvent({ ...backendTask, id: 2 });
+      setIndexing(true, 1, 1);
+
+      useRemote.setState(transition === "disconnect" ? { lost: session.host } : { session: { ...session } });
+      vi.advanceTimersByTime(500);
+      expect(useTasks.getState().tasks.map((t) => t.id)).toEqual(["client-task"]);
+      expect(useTasks.getState().indexing).toBeNull();
+
+      useRemote.setState({ session: { ...session }, lost: null });
+      emitLocalIdeEvent({ ...backendTask, id: 1, title: "New backend task" });
+      vi.advanceTimersByTime(500);
+      expect(useTasks.getState().tasks.map((t) => t.id)).toEqual(["client-task", 1]);
+    } finally {
+      uninstall();
+    }
+  });
+});
+
 describe("cancelling", () => {
+  it.each([false, true])("keeps a replacement task when the old completion arrives (delayed: %s)", (delayed) => {
+    vi.useFakeTimers();
+    const uninstall = installTaskEvents();
+    const base = {
+      type: "task" as const,
+      title: "Finding references",
+      message: null,
+      fraction: null,
+      cancellable: false,
+    };
+    emitLocalIdeEvent({ ...base, id: 51, done: false });
+    if (delayed) vi.advanceTimersByTime(600);
+    emitLocalIdeEvent({ ...base, id: 52, done: false });
+    emitLocalIdeEvent({ ...base, id: 51, done: true });
+    vi.advanceTimersByTime(600);
+    expect(useTasks.getState().tasks.map((t) => t.id)).toEqual([52]);
+    emitLocalIdeEvent({ ...base, id: 52, done: true });
+    emitLocalIdeEvent({ ...base, id: 52, done: true });
+    vi.advanceTimersByTime(600);
+    expect(useTasks.getState().tasks).toEqual([]);
+    uninstall();
+  });
+
   it("shows Cancelling… until the task ends, then removes it without the finished bar", () => {
     vi.useFakeTimers();
     const cancel = vi.fn();
@@ -103,7 +180,12 @@ describe("cancelling", () => {
       done: false,
       uncancellable: "This step can't be cancelled",
     });
-    render(<TaskStatus />);
+    render(
+      <>
+        <TaskStatus />
+        <BackgroundTasksHost />
+      </>,
+    );
     fireEvent.click(screen.getByRole("button", { name: /Background tasks/ }));
     fireEvent.click(screen.getByRole("button", { name: "Cancel Downloading JDK 25" }));
     expect(cancel).toHaveBeenCalledOnce();
@@ -113,10 +195,114 @@ describe("cancelling", () => {
     expect(off.parentElement).toHaveAttribute("data-tooltip", "This step can't be cancelled");
   });
 
+  it("cancelling the last task from the popup closes it", () => {
+    const cancel = vi.fn(() => upsertTask({ id: "dl", title: "Installing", message: null, fraction: 1, done: true }));
+    upsertTask({ id: "dl", title: "Installing", message: null, fraction: null, done: false, cancel });
+    render(
+      <>
+        <TaskStatus />
+        <BackgroundTasksHost />
+      </>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Background tasks/ }));
+    expect(screen.getByRole("dialog", { name: "Background tasks" })).toBeVisible();
+    act(() => fireEvent.click(screen.getByRole("button", { name: "Cancel Installing" })));
+    expect(useTasks.getState().tasks).toEqual([]);
+    expect(screen.queryByRole("dialog", { name: "Background tasks" })).toBeNull();
+    expect(screen.queryByText("No background tasks")).toBeNull();
+  });
+
   it("indexing says why it can't be stopped", () => {
     setIndexing(true, 10, 20);
     expect(task("indexing")).toMatchObject({ uncancellable: expect.any(String) });
     expect(task("indexing")?.cancel).toBeUndefined();
+  });
+
+  it("merges backend Indexing task events with indexState into a single Background Tasks row", () => {
+    vi.useFakeTimers();
+    const uninstall = installTaskEvents();
+    try {
+      emitLocalIdeEvent({ type: "indexState", indexing: true, files: 1000, symbols: 5000 });
+      emitLocalIdeEvent({
+        type: "task",
+        id: 77,
+        title: "Indexing",
+        message: "Scanning files…",
+        fraction: null,
+        done: false,
+        cancellable: false,
+      });
+      vi.advanceTimersByTime(600);
+      expect(useTasks.getState().tasks).toHaveLength(1);
+      expect(task("indexing")).toMatchObject({
+        title: "Indexing",
+        message: "Scanning files…",
+        uncancellable: "Code insight needs the index; it can't be stopped",
+      });
+
+      emitLocalIdeEvent({
+        type: "task",
+        id: 77,
+        title: "Indexing",
+        message: "50 / 100 files",
+        fraction: 0.5,
+        done: false,
+        cancellable: false,
+      });
+      emitLocalIdeEvent({ type: "indexState", indexing: true, files: 1050, symbols: 5200 });
+      expect(useTasks.getState().tasks).toHaveLength(1);
+      expect(task("indexing")).toMatchObject({
+        message: "50 / 100 files",
+        fraction: 0.5,
+      });
+
+      emitLocalIdeEvent({
+        type: "task",
+        id: 77,
+        title: "Indexing",
+        message: null,
+        fraction: 1,
+        done: true,
+        cancellable: false,
+      });
+      emitLocalIdeEvent({ type: "indexState", indexing: false, files: 1050, symbols: 5200 });
+      expect(useTasks.getState().indexing).toBeNull();
+      vi.advanceTimersByTime(600);
+      expect(useTasks.getState().tasks).toEqual([]);
+    } finally {
+      uninstall();
+    }
+  });
+
+  it.each([false, true])("removes a cancelled language server Indexing task (concurrent index: %s)", (concurrent) => {
+    vi.useFakeTimers();
+    const uninstall = installTaskEvents();
+    try {
+      if (concurrent) {
+        emitLocalIdeEvent({ type: "indexState", indexing: true, files: 10, symbols: 20 });
+        emitLocalIdeEvent({
+          type: "task",
+          id: 79,
+          title: "Indexing",
+          message: "Scanning files…",
+          fraction: 0.5,
+          done: false,
+          cancellable: false,
+        });
+      }
+      const base = { type: "task" as const, id: 78, title: "Indexing", message: null, fraction: 1 };
+      emitLocalIdeEvent({ ...base, done: false, cancellable: true });
+      vi.advanceTimersByTime(600);
+      cancelTask(78);
+      expect(cancelTaskCommand).toHaveBeenCalledWith(78);
+      emitLocalIdeEvent({ ...base, done: false, cancellable: false });
+      emitLocalIdeEvent({ ...base, done: true, cancellable: false });
+      expect(useTasks.getState().tasks.map((t) => t.id)).toEqual(concurrent ? ["indexing"] : []);
+      if (concurrent)
+        expect(task("indexing")).toMatchObject({ message: "Scanning files…", fraction: 0.5, done: false });
+    } finally {
+      uninstall();
+    }
   });
 
   it("backend tasks: cancellable ones cancel through cancel_task, the others say they can't", () => {
@@ -136,4 +322,79 @@ describe("cancelling", () => {
     });
     uninstall();
   });
+
+  it("loads active host tasks on mount so newly opened windows show running background clones", async () => {
+    isTauriMock.mockReturnValue(true);
+    activeTasksCommand.mockResolvedValueOnce([
+      { id: 99, title: "Checking out", message: "weather: A trunk", fraction: null, cancellable: true },
+    ]);
+    const uninstall = installTaskEvents();
+    await vi.waitFor(() =>
+      expect(useTasks.getState().tasks.find((t) => t.id === 99)).toMatchObject({
+        title: "Checking out",
+        message: "weather: A trunk",
+      }),
+    );
+    cancelTask(99);
+    expect(cancelTaskCommand).toHaveBeenCalledWith(99);
+    uninstall();
+  });
+});
+
+it("shows progress and uncancellable tasks through an action without the status bar", async () => {
+  const { registerShellActions } = await import("./shellActions");
+  const { executeAction } = await import("@/platform/actions");
+  const dispose = registerShellActions();
+  try {
+    upsertTask({ id: "scan", title: "Scanning", message: "Reading files", fraction: 0.25, done: false });
+    render(<BackgroundTasksHost />);
+    await act(() => executeAction("view.backgroundTasks"));
+    expect(screen.getByRole("dialog", { name: "Background tasks" })).toHaveTextContent("25%");
+    expect(screen.getByText("Reading files")).toBeVisible();
+    fireEvent.keyDown(document, { key: "Escape" });
+  } finally {
+    dispose();
+  }
+});
+
+it("pauses and resumes the same project scan from its progress row", async () => {
+  const { registerShellActions } = await import("./shellActions");
+  const { executeAction } = await import("@/platform/actions");
+  const dispose = registerShellActions();
+  const uninstall = installTaskEvents();
+  try {
+    setIndexing(true, 10, 20, { id: 77, paused: false });
+    const progress = {
+      type: "task" as const,
+      id: 77,
+      title: "Indexing",
+      message: "10 / 50 files",
+      fraction: 0.2,
+      done: false,
+      cancellable: false,
+    };
+    emitLocalIdeEvent(progress);
+    render(<BackgroundTasksHost />);
+    await act(() => executeAction("view.backgroundTasks"));
+    fireEvent.click(screen.getByRole("button", { name: "Pause Indexing" }));
+    expect(indexSetPaused).toHaveBeenCalledWith(77, true);
+    act(() => {
+      emitLocalIdeEvent({
+        type: "indexState",
+        indexing: true,
+        files: 10,
+        symbols: 20,
+        scan: { id: 77, paused: true },
+      });
+      emitLocalIdeEvent(progress);
+    });
+    expect(screen.getByText("Indexing Paused")).toBeVisible();
+    expect(screen.getByText("20%")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Resume Indexing" }));
+    expect(indexSetPaused).toHaveBeenCalledWith(77, false);
+    fireEvent.keyDown(document, { key: "Escape" });
+  } finally {
+    uninstall();
+    dispose();
+  }
 });

@@ -3,8 +3,12 @@
  * persisted across sessions.
  */
 import { create } from "zustand";
+import { useContext } from "react";
+import { LogOptionsContext } from "./logContext";
 
-export type LogSort = "date" | "topo";
+export type LogSort = "date" | "topo" | "standard";
+
+export type DiffLocation = "editor" | "right" | "bottom";
 
 export interface LogOptions {
   sort: LogSort;
@@ -19,15 +23,37 @@ export interface LogOptions {
   showAuthor: boolean;
   showDate: boolean;
   showHash: boolean;
+  showSignature: boolean;
+  showGitHubChecks: boolean;
+  /** The row naming the columns, where they are resized and reordered. */
+  showColumnHeaders: boolean;
+  /** Draw a 1px divider on each column's left edge (off by default, like IDEA). */
+  showColumnDividers: boolean;
   highlightMine: boolean;
   highlightMerges: boolean;
   highlightCurrentBranch: boolean;
   /** The Branches pane on the left of the log. */
   showBranches: boolean;
+  /** Single-clicking a branch in the Branches pane updates the log's branch filter. */
+  branchClickFilters: boolean;
   /** Changed files grouped by directory (else a flat list). */
   groupByDirectory: boolean;
-  /** Selecting a changed file shows its diff in the editor's preview tab. */
+  /** Selecting a changed file updates the embedded preview or an open editor preview. */
   diffPreview: boolean;
+  /** Changed files show how many lines the commit added and deleted. */
+  showLineStats: boolean;
+  showDetails: boolean;
+  showRepository: boolean;
+  /** IDEA's Root Names (`SHOW_ROOT_NAMES`): the Repository column names each repository next to its colour stripe. */
+  showRootNames: boolean;
+  showOnlyAffected: boolean;
+  changesFromParents: boolean;
+  diffLocation: DiffLocation;
+  /** File history keeps its own location (IDEA's FileHistoryUiProperties): its file's diff beside the revisions. */
+  historyDiffLocation: DiffLocation;
+  columnOrder: string[];
+  columnWidths: Record<string, number>;
+  linearizeMerges: boolean;
 }
 
 /** IDEA's defaults. */
@@ -44,16 +70,52 @@ export const DEFAULT_LOG_OPTIONS: LogOptions = {
   showAuthor: true,
   showDate: true,
   showHash: false,
+  showSignature: false,
+  showGitHubChecks: false,
+  showColumnHeaders: false,
+  showColumnDividers: false,
   highlightMine: true,
   highlightMerges: true,
   highlightCurrentBranch: true,
   showBranches: true,
+  branchClickFilters: false,
   groupByDirectory: true,
   diffPreview: true,
+  showLineStats: false,
+  showDetails: true,
+  showRepository: true,
+  showRootNames: false,
+  showOnlyAffected: false,
+  changesFromParents: false,
+  diffLocation: "editor",
+  historyDiffLocation: "right",
+  columnOrder: ["author", "date", "hash"],
+  columnWidths: {},
+  linearizeMerges: false,
 };
 
 /** Options that change which commits the backend returns (a reload is needed). */
 export const QUERY_OPTIONS: ReadonlyArray<keyof LogOptions> = ["sort", "firstParent", "noMerges"];
+
+const APPLICATION_LOG_OPTION_KEYS = [
+  "compactRefs",
+  "tagNames",
+  "commitTimestamp",
+  "refsOnLeft",
+  "showAuthor",
+  "showDate",
+  "showHash",
+  "showSignature",
+  "showGitHubChecks",
+  "branchClickFilters",
+  "diffPreview",
+  "changesFromParents",
+  "diffLocation",
+  "historyDiffLocation",
+  "columnOrder",
+] as const satisfies readonly (keyof LogOptions)[];
+
+export type ApplicationLogOptions = Pick<LogOptions, (typeof APPLICATION_LOG_OPTION_KEYS)[number]>;
 
 const KEY = "openidea.vcs.logOptions";
 
@@ -61,30 +123,67 @@ export function parseLogOptions(raw: unknown): LogOptions {
   const o = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const out = { ...DEFAULT_LOG_OPTIONS };
   for (const k of Object.keys(out) as Array<keyof LogOptions>) {
-    if (k === "sort") out.sort = o.sort === "topo" ? "topo" : o.sort === "date" ? "date" : DEFAULT_LOG_OPTIONS.sort;
+    if (k === "sort")
+      out.sort = o.sort === "standard" || o.sort === "topo" || o.sort === "date" ? o.sort : DEFAULT_LOG_OPTIONS.sort;
+    else if (k === "diffLocation" || k === "historyDiffLocation") {
+      const v = o[k];
+      out[k] = v === "editor" || v === "right" || v === "bottom" ? v : DEFAULT_LOG_OPTIONS[k];
+    } else if (k === "columnOrder")
+      out.columnOrder = Array.isArray(o.columnOrder)
+        ? [...new Set(o.columnOrder.filter((v): v is string => typeof v === "string"))]
+        : [...DEFAULT_LOG_OPTIONS.columnOrder];
+    else if (k === "columnWidths" && o.columnWidths && typeof o.columnWidths === "object")
+      out.columnWidths = Object.fromEntries(
+        Object.entries(o.columnWidths).filter(
+          (entry): entry is [string, number] =>
+            typeof entry[1] === "number" && Number.isFinite(entry[1]) && entry[1] >= 40 && entry[1] <= 800,
+        ),
+      );
     else if (typeof o[k] === "boolean") (out as Record<string, unknown>)[k] = o[k];
   }
   return out;
 }
 
-function load(): LogOptions {
+function pickApplicationOptions(options: LogOptions): ApplicationLogOptions {
+  return Object.fromEntries(APPLICATION_LOG_OPTION_KEYS.map((key) => [key, options[key]])) as ApplicationLogOptions;
+}
+
+function loadApplicationOptions(): ApplicationLogOptions {
   try {
     const raw = localStorage.getItem(KEY);
-    return parseLogOptions(raw ? JSON.parse(raw) : null);
+    return pickApplicationOptions(parseLogOptions(raw ? JSON.parse(raw) : null));
   } catch {
-    return { ...DEFAULT_LOG_OPTIONS };
+    return pickApplicationOptions(DEFAULT_LOG_OPTIONS);
   }
 }
 
-export const useLogOptions = create<LogOptions>(() => load());
+export const rootLogOptions = create<LogOptions>(() => ({ ...DEFAULT_LOG_OPTIONS, ...loadApplicationOptions() }));
+export const useLogOptions = Object.assign(function useScopedLogOptions<T = LogOptions>(
+  selector?: (state: LogOptions) => T,
+): T {
+  const scoped = useContext(LogOptionsContext);
+  return rootLogOptions((state) => (selector ? selector(scoped ?? state) : ((scoped ?? state) as T)));
+}, rootLogOptions);
+
+export function applicationLogOptions(options: LogOptions = rootLogOptions.getState()): ApplicationLogOptions {
+  return pickApplicationOptions(options);
+}
+
+export function withApplicationLogOptions(options: Partial<LogOptions>): LogOptions {
+  return { ...DEFAULT_LOG_OPTIONS, ...options, ...applicationLogOptions() };
+}
+
+export function setActiveLogOptions(options: Partial<LogOptions>): void {
+  rootLogOptions.setState(withApplicationLogOptions(options));
+}
 
 // Settings › Version Control › Log edits them from the Settings window too.
 if (typeof window !== "undefined")
   window.addEventListener("storage", (e) => {
-    if (e.key === KEY) useLogOptions.setState(load());
+    if (e.key === KEY) rootLogOptions.setState((state) => ({ ...state, ...loadApplicationOptions() }));
   });
 
-export const logOptions = () => useLogOptions.getState();
+export const logOptions = () => rootLogOptions.getState();
 
 export type RefKind = "head" | "local" | "remote" | "tag";
 
@@ -133,13 +232,14 @@ export function refLabels(
   return out;
 }
 
-/** Updates options and persists them; returns whether the log has to be reloaded. */
+/** Updates options and persists application-level properties; returns whether the log has to be reloaded. */
 export function setLogOptions(patch: Partial<LogOptions>): boolean {
-  const before = useLogOptions.getState();
-  useLogOptions.setState(patch);
-  const after = useLogOptions.getState();
+  const before = rootLogOptions.getState();
+  const after = { ...before, ...patch };
+  rootLogOptions.setState(after);
   try {
-    localStorage.setItem(KEY, JSON.stringify(after));
+    // Per-tab properties are saved in the log session, not in the application store.
+    localStorage.setItem(KEY, JSON.stringify(applicationLogOptions(after)));
   } catch {
     // Storage unavailable: the options last for this session.
   }

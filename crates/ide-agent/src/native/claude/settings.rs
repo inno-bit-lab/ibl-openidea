@@ -1,4 +1,4 @@
-//! A session's settings as ACP config options: model, permission mode and effort, from
+//! A session's settings as ACP config options: model, permission mode, effort and ultracode, from
 //! what Claude Code reports in its `initialize` and `get_settings` responses.
 
 use serde_json::{Value, json};
@@ -13,6 +13,15 @@ pub(super) struct Model {
     pub auto_mode: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Ultracode {
+    /// Claude Code offers ultracode for this session (dynamic workflows are on, the model
+    /// supports it); the option is listed only then.
+    pub available: bool,
+    /// Whether it is in effect.
+    pub on: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct Settings {
     pub models: Vec<Model>,
@@ -21,13 +30,18 @@ pub(super) struct Settings {
     /// `default`, or an effort level.
     pub effort: String,
     pub mode: String,
+    /// `None` on a Claude Code that doesn't report ultracode.
+    pub ultracode: Option<Ultracode>,
     /// ACP `availableCommands`.
     pub commands: Vec<Value>,
+    /// Started without `--allow-dangerously-skip-permissions` (as root), so no bypass mode.
+    pub no_bypass: bool,
 }
 
 pub(super) const MODEL: &str = "model";
 pub(super) const MODE: &str = "mode";
 pub(super) const EFFORT: &str = "effort";
+pub(super) const ULTRACODE: &str = "ultracode";
 
 const MODES: [(&str, &str, &str); 5] = [
     ("default", "Default", "Ask before edits and commands"),
@@ -48,10 +62,17 @@ impl Settings {
             .filter_map(|m| {
                 let s = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_owned);
                 let value = s("value")?;
+                let resolved = s("resolvedModel");
+                // The default entry follows the account's default model, so "Default
+                // (recommended)" hides what actually runs: name the model it resolves to.
+                let name = match (value.as_str(), resolved.as_deref()) {
+                    ("default", Some(r)) if !r.is_empty() => format!("Default ({r})"),
+                    _ => s("displayName").unwrap_or_else(|| value.clone()),
+                };
                 Some(Model {
-                    name: s("displayName").unwrap_or_else(|| value.clone()),
+                    name,
                     description: s("description"),
-                    resolved: s("resolvedModel"),
+                    resolved,
                     efforts: if m.get("supportsEffort").and_then(Value::as_bool) == Some(true) {
                         m.get("supportedEffortLevels")
                             .and_then(Value::as_array)
@@ -74,7 +95,16 @@ impl Settings {
             model: String::new(),
             effort: settings.pointer("/applied/effort").and_then(Value::as_str).unwrap_or("default").to_owned(),
             mode: init.get("current_permission_mode").and_then(Value::as_str).unwrap_or("default").to_owned(),
+            ultracode: settings.pointer("/applied/ultracode").and_then(Value::as_bool).map(|on| Ultracode {
+                available: settings
+                    .pointer("/applied/ultracodeAvailable")
+                    .and_then(Value::as_bool)
+                    // Before the CLI reported availability, any session could turn it on.
+                    .unwrap_or(true),
+                on,
+            }),
             commands: commands(init.get("commands"), &[]),
+            no_bypass: false,
         };
         out.model = out.model_value(configured, applied);
         out
@@ -113,7 +143,12 @@ impl Settings {
 
     pub fn modes(&self) -> Vec<&'static str> {
         let auto = self.current_model().is_some_and(|m| m.auto_mode);
-        MODES.iter().map(|m| m.0).filter(|m| *m != "auto" || auto).collect()
+        MODES
+            .iter()
+            .map(|m| m.0)
+            .filter(|m| *m != "auto" || auto)
+            .filter(|m| *m != "bypassPermissions" || !self.no_bypass)
+            .collect()
     }
 
     pub fn options(&self) -> Value {
@@ -132,20 +167,43 @@ impl Settings {
                 }).collect::<Vec<_>>(),
             }));
         }
-        let efforts = self.current_model().map(|m| m.efforts.as_slice()).unwrap_or_default();
-        if !efforts.is_empty() {
-            let mut values = vec![json!({ "value": "default", "name": "Default" })];
-            values.extend(efforts.iter().map(|e| json!({ "value": e, "name": capitalize(e) })));
-            let current = if efforts.contains(&self.effort) { self.effort.as_str() } else { "default" };
-            out.push(json!({
-                "id": EFFORT, "name": "Effort", "category": "thought_level", "type": "select",
-                "currentValue": current, "options": values,
-            }));
+        if let Some(effort) = self.current_model().and_then(|m| effort_option(m, &self.effort)) {
+            out.push(effort);
         }
+        out.extend(self.ultracode_option());
         Value::Array(out)
     }
 
+    /// The ultracode switch, when Claude Code offers it for this session.
+    fn ultracode_option(&self) -> Option<Value> {
+        self.ultracode.as_ref().filter(|u| u.available).map(|u| {
+            json!({
+                "id": ULTRACODE, "name": "Ultracode", "category": "model_config", "type": "boolean",
+                "description": "Run a dynamic workflow on every task, at any effort level",
+                "currentValue": u.on,
+            })
+        })
+    }
+
+    /// Each model's settings by model value: its effort option (absent: it has no effort
+    /// levels), then the ultracode switch when offered. What a new task offers once that
+    /// model is picked, before any session has run it.
+    pub fn settings_by_model(&self) -> Vec<(String, Vec<Value>)> {
+        let ultracode = self.ultracode_option();
+        self.models
+            .iter()
+            .map(|m| {
+                let mut options = effort_option(m, &self.effort).into_iter().collect::<Vec<_>>();
+                options.extend(ultracode.clone());
+                (m.value.clone(), options)
+            })
+            .collect()
+    }
+
     pub fn valid(&self, option: &str, value: &str) -> bool {
+        if option == ULTRACODE {
+            return self.ultracode.as_ref().is_some_and(|u| u.available && matches!(value, "true" | "false"));
+        }
         self.options()
             .as_array()
             .into_iter()
@@ -154,6 +212,20 @@ impl Settings {
             .and_then(|o| o["options"].as_array())
             .is_some_and(|vs| vs.iter().any(|v| v["value"] == value))
     }
+}
+
+/// `model`'s effort option, with `effort` selected when the model offers it; `None` without efforts.
+fn effort_option(model: &Model, effort: &str) -> Option<Value> {
+    if model.efforts.is_empty() {
+        return None;
+    }
+    let mut values = vec![json!({ "value": "default", "name": "Default" })];
+    values.extend(model.efforts.iter().map(|e| json!({ "value": e, "name": capitalize(e) })));
+    let current = if model.efforts.iter().any(|e| e == effort) { effort } else { "default" };
+    Some(json!({
+        "id": EFFORT, "name": "Effort", "category": "thought_level", "type": "select",
+        "currentValue": current, "options": values,
+    }))
 }
 
 /// Slash commands as ACP `availableCommands`, without those that need Claude Code's terminal.
@@ -218,6 +290,19 @@ mod tests {
     }
 
     #[test]
+    fn the_default_entry_is_named_by_the_model_it_runs() {
+        let s = Settings::from_cli(&init(), &json!({"applied": {"model": "claude-sonnet-5-5"}}));
+        let names: Vec<_> = s.models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Default (claude-sonnet-5-5)", "Opus", "Haiku 4.5"]);
+        // Without a resolved model, the agent's own name stands.
+        let s = Settings::from_cli(
+            &json!({"models": [{"value": "default", "displayName": "Default (recommended)"}]}),
+            &json!({}),
+        );
+        assert_eq!(s.models[0].name, "Default (recommended)");
+    }
+
+    #[test]
     fn options_follow_the_model() {
         let mut s = Settings::from_cli(&init(), &json!({"applied": {"model": "claude-sonnet-5-5", "effort": "high"}}));
         let o = s.options();
@@ -230,5 +315,61 @@ mod tests {
         assert_eq!(s.options().as_array().unwrap().len(), 2, "no effort option without levels");
         let cmds = commands(init().get("commands"), &["doctor".into()]);
         assert_eq!(cmds, vec![json!({"name": "review", "description": "Review", "input": {"hint": "[pr]"}})]);
+    }
+
+    #[test]
+    fn every_model_offers_its_own_efforts() {
+        let s = Settings::from_cli(&init(), &json!({"applied": {"model": "claude-sonnet-5-5", "effort": "high"}}));
+        let settings = s.settings_by_model();
+        let values = |model: &str| {
+            let (_, options) = settings.iter().find(|(m, _)| m == model).unwrap();
+            let effort = options.iter().find(|o| o["id"] == EFFORT).unwrap();
+            let values: Vec<_> = effort["options"].as_array().unwrap().iter().map(|v| v["value"].clone()).collect();
+            (values, effort["currentValue"].clone())
+        };
+        assert_eq!(values("default"), (vec![json!("default"), json!("low"), json!("high")], json!("high")));
+        // The configured effort only where the model offers it.
+        assert_eq!(values("opus"), (vec![json!("default"), json!("low"), json!("max")], json!("default")));
+        assert!(
+            settings.iter().find(|(m, _)| m == "claude-haiku-4-5").unwrap().1.is_empty(),
+            "no effort option without levels"
+        );
+    }
+
+    #[test]
+    fn ultracode_is_a_switch_only_while_claude_code_offers_it() {
+        let applied = |on: bool, available: bool| json!({ "applied": { "model": "claude-sonnet-5-5", "ultracode": on, "ultracodeAvailable": available } });
+        let ids = |s: &Settings| s.options().as_array().unwrap().iter().map(|o| o["id"].clone()).collect::<Vec<_>>();
+        let s = Settings::from_cli(&init(), &applied(false, true));
+        assert_eq!(ids(&s), [json!("mode"), json!("model"), json!("effort"), json!("ultracode")]);
+        let options = s.options();
+        let switch = &options.as_array().unwrap()[3];
+        assert_eq!(
+            (switch["type"].as_str(), switch["category"].as_str(), switch["currentValue"].as_bool()),
+            (Some("boolean"), Some("model_config"), Some(false))
+        );
+        assert!(s.valid("ultracode", "true") && s.valid("ultracode", "false") && !s.valid("ultracode", "on"));
+        // Each model a new task can pick offers the switch too.
+        let offered = |s: &Settings, model: &str| {
+            s.settings_by_model().iter().find(|(m, _)| m == model).unwrap().1.iter().any(|o| o["id"] == ULTRACODE)
+        };
+        assert!(offered(&s, "opus") && offered(&s, "claude-haiku-4-5"));
+
+        let s = Settings::from_cli(&init(), &applied(true, true));
+        assert_eq!(s.options().as_array().unwrap()[3]["currentValue"], true);
+
+        // Not available for this session: no switch, and the choice is refused.
+        let s = Settings::from_cli(&init(), &applied(false, false));
+        assert_eq!(ids(&s), [json!("mode"), json!("model"), json!("effort")]);
+        assert!(!s.valid("ultracode", "true") && !offered(&s, "opus"));
+
+        // A Claude Code that predates the availability field can turn it on.
+        let s =
+            Settings::from_cli(&init(), &json!({ "applied": { "model": "claude-sonnet-5-5", "ultracode": false } }));
+        assert!(s.valid("ultracode", "true"));
+        // A Claude Code that doesn't report ultracode at all.
+        let s = Settings::from_cli(&init(), &json!({ "applied": { "model": "claude-sonnet-5-5" } }));
+        assert_eq!(ids(&s), [json!("mode"), json!("model"), json!("effort")]);
+        assert!(!s.valid("ultracode", "true"));
     }
 }

@@ -3,35 +3,58 @@
  * type hierarchies, and language server status. Editor-side LSP features live
  * in `editor/lsp`; the two talk only through actions.
  */
+import { alsoInDiff } from "@/editor/lsp/lsp";
 import { registerActions } from "@/platform/actions";
 import { useProject } from "@/platform/project";
 import {
-  registerEditorBanner,
+  registerAgentContextSource,
+  registerMenuGroup,
   registerOverlay,
   registerStatusItem,
   registerToolWindow,
 } from "@/workbench/contributions";
-import { clearProblems, installProblemsEvents, useProblems } from "./problemsStore";
+import { getContext } from "@/platform/context";
+import { formatMessage, tx } from "@/platform/i18n";
+import { basename } from "@/platform/project";
+import { showContextMenu } from "@/ui/Menu";
+import { clearProblems, installProblemsEvents, problemsReport, useProblems } from "./problemsStore";
 import { installProblemDecorations } from "./decorations";
-import { ProblemsHeaderActions, ProblemsTabs, ProblemsView, useProblemsHeaderMenu } from "./ProblemsView";
-import { UsagesTabs, UsagesView, useUsagesHeaderMenu } from "./UsagesView";
+import { ProblemsTabs, ProblemsView, useProblemsHeaderMenu } from "./ProblemsView";
+import { UsagesTabs, UsagesView, canExportUsages, exportUsagesToTextFile, useUsagesHeaderMenu } from "./UsagesView";
 import { UsagesPopup } from "./UsagesPopup";
-import { findUsages, rerunActiveUsages, resetUsages, showUsageResults, showUsagesPopup } from "./usages";
+import {
+  findUsages,
+  recentUsageSearches,
+  rerunActiveUsages,
+  rerunRecentUsages,
+  resetUsages,
+  showUsageResults,
+  showUsagesPopup,
+} from "./usages";
+import { viewContext, type CaretContext } from "./ipc";
 import { HierarchyTabs, HierarchyView } from "./HierarchyView";
+import { showBytecode } from "./bytecode";
 import { resetHierarchy, showHierarchy } from "./hierarchy";
-import { installServerEvents } from "./servers";
-import { goConstraintExcluded } from "./goConstraints";
+import { installServerEvents, linterCovers } from "./servers";
 import { ServerStatus } from "./ServerStatus";
+import { reportProblems } from "./problemsReport";
+import { installWorkspaceEditUndo } from "./workspaceUndo";
 
-const EDITOR_WHEN = "textEditorActive && (editorFocus || popupOpen || !toolWindowFocus)";
+const EDITOR_WHEN = "textEditorActive && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus";
+
+/** Recent Find Usages: IDEA's list of the last searches; the chosen one runs again in the tool window. */
+function showRecentUsages() {
+  const items = recentUsageSearches().map((search) => ({
+    label: search.symbol ? formatMessage(tx("Usages of '{symbol}'"), { symbol: search.symbol }) : tx("Usages"),
+    verbatim: true,
+    shortcut: `${basename(search.path)}:${search.line + 1}`,
+    run: () => void rerunRecentUsages(search),
+  }));
+  showContextMenu("center", items, { title: "Recent Find Usages" });
+}
 
 function useErrorBadge(): number | null {
-  return useProblems((s) => {
-    let n = 0;
-    for (const sources of s.map.values())
-      for (const items of sources.values()) for (const d of items) if (d.severity === "error") n++;
-    return n || null;
-  });
+  return useProblems((s) => s.counts.error || null);
 }
 
 export function activate(): () => void {
@@ -47,19 +70,38 @@ export function activate(): () => void {
   });
   const disposers = [
     unsubProject,
-    registerEditorBanner({
-      id: "go.buildConstraints",
-      useBanner: (path) => {
-        const excluded = useProblems(
-          (s) =>
-            path.endsWith(".go") && (s.map.get(path)?.get("gopls") ?? []).some((d) => goConstraintExcluded(d.message)),
-        );
-        return excluded ? { text: "This Go file is excluded by the current build constraints." } : null;
+    installProblemsEvents(),
+    registerAgentContextSource({
+      id: "problems",
+      title: "Problems",
+      description: "The project's errors and warnings",
+      icon: "problems",
+      resolve: async () => {
+        const root = useProject.getState().project?.root;
+        const text = root ? problemsReport(useProblems.getState().map, root) : null;
+        return text ? { kind: "block", info: "problems", text } : null;
       },
     }),
-    installProblemsEvents(),
+    reportProblems(),
     installProblemDecorations(),
     installServerEvents(),
+    // WebStorm's editor popup offers Fix ESLint / Stylelint Problems wherever that linter lints the file.
+    registerMenuGroup({
+      id: "codeInsight.eslint",
+      menus: ["editor"],
+      order: 40,
+      items: (_menu, { paths }) => {
+        if (paths.length !== 1) return [];
+        const language = getContext().editorLangId as string | null;
+        return [
+          ["eslint", "code.fixEslintProblems"],
+          ["stylelint", "code.fixStylelintProblems"],
+        ]
+          .filter(([server]) => linterCovers(server!, paths[0]!, language))
+          .map(([, action]) => ({ kind: "action" as const, action: action! }));
+      },
+    }),
+    installWorkspaceEditUndo(),
     registerToolWindow({
       id: "problems",
       title: "Problems",
@@ -68,7 +110,6 @@ export function activate(): () => void {
       order: 30,
       component: ProblemsView,
       headerContent: ProblemsTabs,
-      headerActions: ProblemsHeaderActions,
       headerMenu: useProblemsHeaderMenu,
       useBadge: useErrorBadge,
     }),
@@ -78,6 +119,7 @@ export function activate(): () => void {
       icon: "toolwindow-usages",
       anchor: "bottom",
       stripe: "onUse",
+      sessionContent: true,
       order: 35,
       component: UsagesView,
       headerContent: UsagesTabs,
@@ -96,19 +138,40 @@ export function activate(): () => void {
     registerStatusItem({
       id: "code-insight.servers",
       align: "right",
-      priority: 5,
+      // IDEA: after Position, before LineSeparator.
+      priority: 25,
       component: ServerStatus,
       title: "Language Services",
     }),
     registerOverlay({ id: "code-insight.usagesPopup", component: UsagesPopup }),
     registerActions([
-      { id: "find.usages", title: "Find Usages", category: "Find", when: EDITOR_WHEN, run: () => findUsages() },
+      alsoInDiff(
+        {
+          id: "find.usages",
+          title: "Find Usages",
+          category: "Find",
+          when: EDITOR_WHEN,
+          run: ({ arg }: { arg?: unknown }) => findUsages(arg as CaretContext | undefined),
+        },
+        (view) => findUsages(viewContext(view)),
+      ),
+      alsoInDiff(
+        {
+          id: "find.showUsages",
+          title: "Show Usages",
+          category: "Find",
+          when: `${EDITOR_WHEN} || usagesWidenable`,
+          run: () => showUsagesPopup(),
+        },
+        (view) => showUsagesPopup(viewContext(view)),
+      ),
       {
-        id: "find.showUsages",
-        title: "Show Usages",
+        id: "find.recentUsages",
+        title: "Recent Find Usages",
         category: "Find",
-        when: EDITOR_WHEN,
-        run: () => showUsagesPopup(),
+        when: "projectOpen",
+        enabled: () => recentUsageSearches().length > 0,
+        run: showRecentUsages,
       },
       {
         // ⌘R in the Find Usages tool window, as in IDEA.
@@ -118,6 +181,18 @@ export function activate(): () => void {
         icon: "rerun",
         when: "projectOpen && activeToolWindow == 'usages'",
         run: rerunActiveUsages,
+      },
+      {
+        // IDEA's ExportToTextFile in the Find tool window.
+        id: "usages.exportToTextFile",
+        title: "Export to Text File…",
+        description: "Save the Find Usages results as a text file",
+        category: "Find",
+        icon: "export",
+        when: "projectOpen && activeToolWindow == 'usages'",
+        keywords: ["usages", "results", "save", "report", "txt"],
+        enabled: canExportUsages,
+        run: exportUsagesToTextFile,
       },
       {
         id: "find.showUsageResults",
@@ -141,6 +216,22 @@ export function activate(): () => void {
         category: "Navigate",
         when: EDITOR_WHEN,
         run: () => showHierarchy("type"),
+      },
+      {
+        id: "navigate.methodHierarchy",
+        title: "Method Hierarchy",
+        category: "Navigate",
+        when: EDITOR_WHEN,
+        run: () => showHierarchy("method"),
+      },
+      {
+        id: "view.showBytecode",
+        title: "Show Bytecode",
+        description: "Shows the javap output of the compiled class at the caret",
+        category: "View",
+        when: `${EDITOR_WHEN} && editorLangId == java`,
+        keywords: ["javap", "class file", "disassemble"],
+        run: () => showBytecode(),
       },
     ]),
   ];

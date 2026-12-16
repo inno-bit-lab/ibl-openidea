@@ -1,23 +1,62 @@
 /** Main menu for the frameless title bar, with hamburger and persistent title modes. */
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import clsx from "clsx";
+import { useContextKeys } from "@/platform/context";
 import { useProject } from "@/platform/project";
 import { lookup, t, useI18n } from "@/platform/i18n";
 import { commands, type MenuNode } from "@/platform/ipc";
 import { usePlatform } from "@/platform/platformInfo";
-import { Icon, MenuList, Popup, type MenuItem } from "@/ui";
+import { keyboardDispatchSuspended, letterOf } from "@/platform/keymap";
+import { isImeKey } from "@/platform/ime";
+import { hiddenMenuEntries, useWorkflowSettings } from "@/platform/workflowSettings";
+import { useOtherVcsRoots } from "@/platform/gitEnabled";
+import { Icon, MenuList, Popup, mnemonicIndex, type MenuItem } from "@/ui";
+import { useChromeIconSize } from "@/ui/density";
 import menuStyles from "@/ui/Menu.module.css";
-import { isDistractionFree } from "./distractionFree";
+import { javaFileNameOf, menuLabelParams } from "./menuLabels";
 import styles from "./TitleBar.module.css";
 
 function label(id: string, fallback: string): string {
   const key = `menu.${id}`;
   if (lookup(key) === undefined) return fallback;
-  return t(key, { os: usePlatform.getState().os, distractionFree: isDistractionFree() ? "on" : "off" });
+  return t(key, menuLabelParams(usePlatform.getState().os));
 }
 
 type Submenu = Extract<MenuNode, { kind: "submenu" }>;
 const isSubmenu = (n: MenuNode): n is Submenu => n.kind === "submenu";
+
+const MNEMONICS: Record<string, string> = {
+  file: "F",
+  edit: "E",
+  view: "V",
+  navigate: "N",
+  code: "C",
+  refactor: "R",
+  build: "B",
+  run: "U",
+  git: "S",
+  tools: "T",
+  window: "W",
+  help: "H",
+};
+
+function titleLabel(text: string, letter: string | undefined) {
+  if (!letter) return text;
+  const index = mnemonicIndex(text, letter);
+  if (index < 0)
+    return (
+      <span>
+        {text}(<u>{letter}</u>)
+      </span>
+    );
+  return (
+    <span>
+      {text.slice(0, index)}
+      <u>{text[index]}</u>
+      {text.slice(index + 1)}
+    </span>
+  );
+}
 
 export function menuItems(nodes: MenuNode[]): MenuItem[] {
   return nodes.map((n): MenuItem => {
@@ -25,11 +64,27 @@ export function menuItems(nodes: MenuNode[]): MenuItem[] {
       case "separator":
         return { kind: "separator" };
       case "placeholder":
+        if (n.id === "recent.local" || n.id.startsWith("recent.section:")) {
+          return { kind: "header", label: label(n.id, n.label), verbatim: n.id.startsWith("recent.section:") };
+        }
         return { id: n.id, label: label(n.id, n.label), disabled: true };
       case "submenu":
-        return { id: n.id, label: label(n.id, n.label), submenu: menuItems(n.children) };
+        return {
+          id: n.id,
+          label: n.current == null ? label(n.id, n.label) : n.label,
+          verbatim: n.current != null,
+          current: n.current ?? undefined,
+          icon: n.current ? "check" : undefined,
+          submenu: menuItems(n.children),
+        };
       case "action":
-        return { kind: "action", action: n.id, arg: n.arg ?? undefined, label: n.arg ? n.label : label(n.id, n.label) };
+        return {
+          kind: "action",
+          action: n.id,
+          arg: n.arg ?? undefined,
+          label: n.arg ? n.label : label(n.id, n.label),
+          ...(n.checked != null && { checked: n.checked }),
+        };
     }
   });
 }
@@ -65,50 +120,96 @@ export function onLoneAlt(target: Window, onAlt: () => void): () => void {
   };
 }
 
+/** `nodes` without the entries `hidden` names (the backend may not have the latest list yet). */
+function withoutHidden(nodes: MenuNode[], hidden: readonly string[]): MenuNode[] {
+  if (!hidden.length) return nodes;
+  return nodes.flatMap((n): MenuNode[] => {
+    if ((n.kind === "submenu" || n.kind === "action") && hidden.includes(n.id)) return [];
+    return n.kind === "submenu" ? [{ ...n, children: withoutHidden(n.children, hidden) }] : [n];
+  });
+}
+
 async function loadMenus(): Promise<Submenu[]> {
   const model: MenuNode[] = await commands.menuModel().catch(() => []);
-  return model.filter(isSubmenu);
+  return withoutHidden(model, hiddenMenuEntries(undefined, useOtherVcsRoots.getState().present)).filter(isSubmenu);
 }
 
-type MainMenuProps = { onExpandedChange?: (expanded: boolean) => void };
+/** The right edges include the gaps between titles. Only reserve the chevron when needed. */
+export function visibleMenuCount(ends: number[], available: number, overflow: number): number {
+  let count = ends.length;
+  if (count && ends[count - 1]! > available) {
+    while (count > 1 && ends[count - 1]! + overflow > available) count--;
+  }
+  return count;
+}
 
-export function MainMenu(props: MainMenuProps) {
+type MainMenuProps = {
+  onExpandedChange?: (expanded: boolean) => void;
+  /** The menu's own row below the title bar ("Separate toolbar"): the titles always show. */
+  row?: boolean;
+};
+
+export function MainMenu({ row = false, ...props }: MainMenuProps) {
   const merged = useProject((s) => s.settings?.appearance?.mainMenuStyle === "merged");
-  return <MainMenuBar key={String(merged)} merged={merged} {...props} />;
+  return <MainMenuBar key={`${merged}:${row}`} merged={merged} row={row} {...props} />;
 }
 
-function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boolean }) {
+function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged: boolean; row: boolean }) {
   useI18n((s) => s.locale);
+  useContextKeys((s) => javaFileNameOf(s.editorPath));
+  const gitEnabled = useWorkflowSettings((w) => w.vcs.git.enabled);
+  const otherVcs = useOtherVcsRoots((s) => s.present);
+  const iconSize = useChromeIconSize();
+  const supportsMnemonics = usePlatform((s) => s.os === "windows" || s.os === "linux");
+  const mnemonicsEnabled = useProject((s) => s.settings?.appearance?.menuMnemonics !== false);
+  const mnemonics = supportsMnemonics && mnemonicsEnabled;
+  const [altHeld, setAltHeld] = useState(false);
   const [menus, setMenus] = useState<Submenu[]>([]);
   const [expanded, setExpanded] = useState(false);
-  const [open, setOpen] = useState<number | null>(null);
+  const [open, setOpen] = useState<number | "overflow" | null>(null);
   const [focused, setFocused] = useState(0);
   const [bar, setBar] = useState<HTMLDivElement | null>(null);
+  /** Each open menu is named by its title button: the label is already translated. */
+  const titleId = useId();
   const slot = useRef<HTMLDivElement>(null);
   const measure = useRef<HTMLDivElement>(null);
   const hamburger = useRef<HTMLButtonElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
-  // Focus is on the titles or a menu opened from them (portals included: React focus events bubble through them).
-  const focusInside = useRef(false);
-  // The titles collapsed while they held focus; it is moved once the hamburger is shown.
-  const strandedFocus = useRef(false);
-  const [fits, setFits] = useState(false);
+  const [visible, setVisible] = useState(1);
   const pressedTitle = useRef(false);
-  const persistent = merged && fits;
-  const showTitles = persistent || (!merged && expanded);
+  const refocusTitle = useRef(false);
+  const persistent = merged || row;
+  const count = merged ? Math.min(visible, menus.length) : menus.length;
+  const overflow = count < menus.length;
+  const entries: (Submenu | null)[] = menus.slice(0, count);
+  if (overflow) entries.push(null);
+  const openTitle = open === null ? null : open === "overflow" ? count : Math.min(open, count);
+  const openMenu = typeof open === "number" ? menus[open] : undefined;
+  // Fork: the open menu has its own title button (a visible title, or the overflow chevron).
+  const titledMenu = open === "overflow" || (typeof open === "number" && open < count);
+
+  const rememberFocus = (target: EventTarget | null) => {
+    if (
+      target instanceof HTMLElement &&
+      target !== document.body &&
+      target !== hamburger.current &&
+      !bar?.contains(target) &&
+      !target.closest('[role="menu"]')
+    )
+      previousFocus.current = target;
+  };
 
   useEffect(() => {
     let disposed = false;
-    if (merged)
-      void loadMenus().then((top) => {
-        if (!disposed) setMenus(top);
-      });
+    void loadMenus().then((top) => {
+      if (!disposed) setMenus(top);
+    });
     return () => {
       disposed = true;
     };
-  }, [merged]);
+  }, [merged, row, gitEnabled, otherVcs]);
   useEffect(() => {
-    if (!merged || open === null) return;
+    if (open === null) return;
     let disposed = false;
     void loadMenus().then((top) => {
       if (!disposed && top.length) setMenus(top);
@@ -116,46 +217,61 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
     return () => {
       disposed = true;
     };
-  }, [merged, open]);
+  }, [merged, row, open]);
   useEffect(() => {
     onExpandedChange?.(!merged && expanded);
     return () => onExpandedChange?.(false);
   }, [merged, expanded, onExpandedChange]);
 
-  // The invisible copy keeps the natural flex basis even while the slot shrinks.
-  // Measuring the allocated slot includes all neighbouring toolbar/caption controls.
+  // Only the space above each drag spacer's minimum is available to the menu.
   useLayoutEffect(() => {
-    if (!merged || !slot.current || !measure.current) return;
+    const container = slot.current;
+    const copy = measure.current;
+    if (!merged || !container || !copy || !menus.length) return;
+    const spacers = () => container.parentElement?.querySelectorAll<HTMLElement>("[data-toolbar-spacer]") ?? [];
     const update = () => {
-      const next = menus.length > 0 && slot.current!.clientWidth >= measure.current!.scrollWidth;
-      strandedFocus.current = !next && focusInside.current;
-      setFits(next);
-      // Each presentation's menu closes with it, and must not reopen when it returns.
-      if (next) setExpanded(false);
-      else setOpen(null);
+      let available = container.getBoundingClientRect().width;
+      for (const spacer of spacers()) {
+        available += spacer.getBoundingClientRect().width - (parseFloat(getComputedStyle(spacer).minWidth) || 0);
+      }
+      const boxes = Array.from(copy.children, (child) => child.getBoundingClientRect());
+      const chevron = boxes.pop()!;
+      const ends = boxes.map((box) => box.right - boxes[0]!.left);
+      const next = visibleMenuCount(ends, available, chevron.right - boxes[boxes.length - 1]!.right);
+      if (next !== visible) {
+        refocusTitle.current =
+          container.contains(document.activeElement) || !!container.querySelector('[aria-expanded="true"]');
+        setVisible(next);
+        setFocused((i) => Math.min(i, next, menus.length - 1));
+        setOpen(null);
+      }
     };
     const observer = new ResizeObserver(update);
-    observer.observe(slot.current);
-    observer.observe(measure.current);
+    observer.observe(container);
+    observer.observe(copy);
+    for (const spacer of spacers()) observer.observe(spacer);
+    if (container.parentElement) observer.observe(container.parentElement);
     update();
     return () => observer.disconnect();
-  }, [merged, menus]);
-  // The collapsed titles took the focus with them: hand it to where Escape on the titles would
-  // have returned it, else to the hamburger. Focus already on another control stays there.
+  }, [merged, menus, visible]);
+
   useLayoutEffect(() => {
-    if (fits || !strandedFocus.current) return;
-    strandedFocus.current = false;
-    const active = document.activeElement;
-    if (active && active !== document.body && active.isConnected) return;
-    const earlier = previousFocus.current;
-    (earlier?.isConnected && !slot.current?.contains(earlier) ? earlier : hamburger.current)?.focus({
-      preventScroll: true,
-    });
-  }, [fits]);
+    if (refocusTitle.current) {
+      refocusTitle.current = false;
+      (bar?.children[focused] as HTMLElement | undefined)?.focus();
+    }
+  }, [bar, focused, visible]);
 
   const close = () => {
     setOpen(null);
     setExpanded(false);
+  };
+  // MenuList runs the action synchronously after onDone, before Popup unmounts.
+  const closeForAction = () => {
+    const target = previousFocus.current;
+    previousFocus.current = null;
+    close();
+    if (target?.isConnected) target.focus({ preventScroll: true });
   };
   const expand = async () => {
     const top = await loadMenus();
@@ -170,7 +286,7 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
   };
   const onMenuClose = (reason?: string) => {
     if (reason !== "outside") {
-      if (reason === "escape" && persistent) focusTitle(open ?? focused);
+      if (reason === "escape" && persistent) focusTitle(openTitle ?? focused);
       return close();
     }
     setTimeout(() => {
@@ -178,30 +294,83 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
       else close();
     });
   };
-  useEffect(() =>
-    onLoneAlt(window, () => {
-      if (open !== null || expanded) {
-        close();
-        if (persistent) focusTitle(focused);
-      } else if (persistent) {
-        if (bar?.contains(document.activeElement)) previousFocus.current?.focus();
-        else {
-          previousFocus.current = document.activeElement as HTMLElement;
-          focusTitle(0);
-        }
-      } else void expand();
-    }),
-  );
+  // IDEA `ide.windows.main.menu.focus.on.alt`: when off, a lone Alt press does
+  // nothing instead of opening or focusing the menu.
+  const altMenu = useProject((s) => s.settings?.appearance?.mainMenuAlt !== false);
+  const onLoneAltPress = useEffectEvent(() => {
+    if (open !== null || expanded) {
+      close();
+      if (persistent) focusTitle(focused);
+    } else if (persistent) {
+      if (bar?.contains(document.activeElement)) previousFocus.current?.focus();
+      else {
+        rememberFocus(document.activeElement);
+        focusTitle(0);
+      }
+    } else {
+      rememberFocus(document.activeElement);
+      void expand();
+    }
+  });
+  useEffect(() => {
+    if (!altMenu) return;
+    return onLoneAlt(window, () => onLoneAltPress());
+  }, [altMenu]);
+  const onMnemonic = useEffectEvent((e: globalThis.KeyboardEvent) => {
+    if (
+      !mnemonics ||
+      e.defaultPrevented ||
+      keyboardDispatchSuspended() ||
+      isImeKey(e) ||
+      !e.altKey ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.shiftKey ||
+      e.getModifierState("AltGraph") ||
+      (useContextKeys.getState().popupOpen && open === null && !expanded)
+    )
+      return;
+    const char = letterOf(e);
+    const index = menus.findIndex((m) => MNEMONICS[m.id] === char);
+    if (index < 0) return;
+    e.preventDefault();
+    rememberFocus(document.activeElement);
+    setFocused(Math.min(index, count));
+    setExpanded(!persistent);
+    setOpen(index);
+  });
+  useEffect(() => {
+    if (!supportsMnemonics) return;
+    const held = (e: globalThis.KeyboardEvent) =>
+      setAltHeld(e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.getModifierState("AltGraph"));
+    const clear = () => setAltHeld(false);
+    const down = (e: globalThis.KeyboardEvent) => onMnemonic(e);
+    // The keymap and focused control get first refusal, including chord prefixes.
+    window.addEventListener("keydown", down);
+    window.addEventListener("keydown", held, true);
+    window.addEventListener("keyup", held, true);
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keydown", held, true);
+      window.removeEventListener("keyup", held, true);
+      window.removeEventListener("blur", clear);
+    };
+  }, [supportsMnemonics]);
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
       if (!menus.length) return;
       e.preventDefault();
-      const next = ((open ?? focused) + (e.key === "ArrowRight" ? 1 : -1) + menus.length) % menus.length;
-      if (open !== null) setOpen(next);
+      // A hidden menu opened directly by mnemonic still cycles through the full model.
+      const direct = typeof open === "number" && open >= count;
+      const size = direct ? menus.length : entries.length;
+      const current = direct ? open : (openTitle ?? focused);
+      const next = (current + (e.key === "ArrowRight" ? 1 : -1) + size) % size;
+      if (open !== null) setOpen(!direct && next === count ? "overflow" : next);
       else focusTitle(next);
     } else if (e.key === "ArrowDown" && open === null) {
       e.preventDefault();
-      setOpen(focused);
+      setOpen(overflow && focused === count ? "overflow" : focused);
     } else if (e.key === "Escape" && open === null) {
       close();
       previousFocus.current?.focus();
@@ -217,26 +386,44 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
       title={t("menu.mainMenu")}
       aria-haspopup="menu"
       aria-expanded={expanded}
+      onFocus={(event) => rememberFocus(event.relatedTarget)}
       onClick={() => {
         if (expanded) close();
-        else void expand();
+        else {
+          rememberFocus(document.activeElement);
+          void expand();
+        }
       }}
     >
-      <Icon name="main-menu" size={16} />
+      <Icon name="main-menu" size={iconSize} />
     </button>
   );
+  const more = t("menu.mainMenu");
   const titles = (
-    <div ref={setBar} role="menubar" className={styles.menuBar} onKeyDown={onKeyDown}>
-      {menus.map((m, i) => (
+    <div
+      ref={setBar}
+      role="menubar"
+      className={styles.menuBar}
+      data-mnemonics={(mnemonics && altHeld) || undefined}
+      onKeyDown={onKeyDown}
+    >
+      {entries.map((m, i) => (
         <button
-          key={m.id}
+          key={m?.id ?? "overflow"}
+          id={`${titleId}-${i}`}
           type="button"
           role="menuitem"
           tabIndex={focused === i ? 0 : -1}
           aria-haspopup="menu"
-          aria-expanded={open === i}
-          className={clsx(styles.menuTitle, open === i && styles.menuTitleOpen)}
-          onFocus={() => setFocused(i)}
+          aria-expanded={openTitle === i}
+          aria-label={m ? label(m.id, m.label) : more}
+          title={m ? undefined : more}
+          aria-keyshortcuts={m && mnemonics && MNEMONICS[m.id] ? `Alt+${MNEMONICS[m.id]}` : undefined}
+          className={clsx(styles.menuTitle, !m && styles.menuOverflow, openTitle === i && styles.menuTitleOpen)}
+          onFocus={(event) => {
+            rememberFocus(event.relatedTarget);
+            setFocused(i);
+          }}
           onPointerDown={() => {
             pressedTitle.current = true;
             setTimeout(() => {
@@ -244,21 +431,28 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
             });
           }}
           onPointerEnter={() => {
-            if (open !== null) setOpen(i);
+            if (open !== null) setOpen(m ? i : "overflow");
+          }}
+          onMouseEnter={() => {
+            if (open !== null) setOpen(m ? i : "overflow");
           }}
           onClick={() => {
-            if (open === i) close();
-            else setOpen(i);
+            rememberFocus(document.activeElement);
+            if (openTitle === i) close();
+            else setOpen(m ? i : "overflow");
           }}
         >
-          {label(m.id, m.label)}
+          {m ? (
+            titleLabel(label(m.id, m.label), mnemonics ? MNEMONICS[m.id] : undefined)
+          ) : (
+            <Icon name="chevron-right" size={iconSize} />
+          )}
         </button>
       ))}
-      {open !== null && menus[open] && bar?.children[open] && (
+      {openTitle !== null && bar?.children[openTitle] && (
         <Popup
-          key={menus[open].id}
           open
-          anchor={bar.children[open]}
+          anchor={bar.children[openTitle]}
           placement="bottom-start"
           offset={2}
           role="presentation"
@@ -267,48 +461,39 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
           onClose={onMenuClose}
           className={menuStyles.popup}
         >
+          {/* Fork: named by its title button (aria-labelledby), so MenuList's tx() never
+              translates the already translated title twice (Italian "Build" is not "Compila").
+              A menu hidden in the overflow but opened by its mnemonic has no title button: it is
+              named by a hidden element holding its translated title instead. */}
+          {!titledMenu && (
+            <span id={`${titleId}-name`} hidden>
+              {openMenu ? label(openMenu.id, openMenu.label) : more}
+            </span>
+          )}
           <MenuList
-            items={menuItems(menus[open].children)}
-            onDone={close}
-            aria-label={label(menus[open].id, menus[open].label)}
+            key={openMenu?.id ?? "overflow"}
+            items={menuItems(openMenu?.children ?? menus.slice(count))}
+            onDone={closeForAction}
+            aria-labelledby={titledMenu ? `${titleId}-${openTitle}` : `${titleId}-name`}
           />
         </Popup>
       )}
     </div>
   );
-  if (!merged) return showTitles ? titles : button;
+  if (!merged) return row || expanded ? titles : button;
   return (
-    <div
-      ref={slot}
-      className={styles.mainMenuSlot}
-      onFocus={() => {
-        focusInside.current = true;
-      }}
-      onBlur={() => {
-        focusInside.current = false;
-      }}
-    >
+    <div ref={slot} className={clsx(styles.mainMenuSlot, count === 1 && styles.menuMinimum)}>
       <div ref={measure} className={clsx(styles.menuBar, styles.menuMeasure)} aria-hidden="true" inert>
         {menus.map((m) => (
           <span key={m.id} className={styles.menuTitle}>
-            {label(m.id, m.label)}
+            {titleLabel(label(m.id, m.label), mnemonics ? MNEMONICS[m.id] : undefined)}
           </span>
         ))}
+        <span className={clsx(styles.menuTitle, styles.menuOverflow)}>
+          <Icon name="chevron-right" size={iconSize} />
+        </span>
       </div>
-      <div className={styles.menuPresentation}>{showTitles ? titles : button}</div>
-      {!showTitles && expanded && (
-        <Popup
-          open
-          anchor={hamburger}
-          onClose={close}
-          placement="bottom-start"
-          role="presentation"
-          autoFocus={false}
-          className={menuStyles.popup}
-        >
-          <MenuList items={menuItems(menus)} onDone={close} aria-label={t("menu.mainMenu")} />
-        </Popup>
-      )}
+      <div className={styles.menuPresentation}>{titles}</div>
     </div>
   );
 }

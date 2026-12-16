@@ -11,7 +11,7 @@ pub mod output;
 pub mod framing {
     use crate::output::trim_line_end as trim_line;
     use std::io::{Error, ErrorKind};
-    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite};
 
     /// Upper bound for one message body; anything larger is treated as a corrupt stream.
     pub const MAX_MESSAGE_LEN: usize = 256 * 1024 * 1024;
@@ -49,6 +49,10 @@ pub mod framing {
                 }
                 return Ok(None);
             }
+            // A UTF-16LE line break is `\n\0`: the cut after `\n` leaves a NUL at the start of the
+            // next line, which would turn the `Content-Length` after it into noise.
+            let nuls = line.iter().take_while(|&&b| b == 0).count();
+            line.drain(..nuls);
             if line.last() != Some(&b'\n') {
                 if n as u64 >= MAX_HEADER_LINE {
                     return Err(Error::new(ErrorKind::InvalidData, "header line too long"));
@@ -109,12 +113,7 @@ pub mod framing {
 
     /// Writes one framed message and flushes once.
     pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8]) -> std::io::Result<()> {
-        let header = format!("Content-Length: {}\r\n\r\n", body.len());
-        let mut buf = Vec::with_capacity(header.len() + body.len());
-        buf.extend_from_slice(header.as_bytes());
-        buf.extend_from_slice(body);
-        writer.write_all(&buf).await?;
-        writer.flush().await
+        super::Framing::ContentLength.write(writer, body, None).await
     }
 
     /// Reads one newline-terminated message, skipping blank lines.
@@ -138,11 +137,7 @@ pub mod framing {
 
     /// Writes one message followed by `\n` and flushes once.
     pub async fn write_line_message<W: AsyncWrite + Unpin>(writer: &mut W, body: &[u8]) -> std::io::Result<()> {
-        let mut buf = Vec::with_capacity(body.len() + 1);
-        buf.extend_from_slice(body);
-        buf.push(b'\n');
-        writer.write_all(&buf).await?;
-        writer.flush().await
+        super::Framing::Lines.write(writer, body, None).await
     }
 }
 
@@ -190,6 +185,9 @@ pub mod codes {
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
+    /// LSP `RequestFailed`: the request was understood and could not be carried out; the
+    /// message says why.
+    pub const REQUEST_FAILED: i64 = -32803;
     /// LSP `ServerCancelled`.
     pub const SERVER_CANCELLED: i64 = -32802;
     /// LSP `ContentModified`.
@@ -211,11 +209,29 @@ pub trait Handler: Send + Sync + 'static {
     /// Respond to a server→client request (e.g. `workspace/configuration`).
     fn on_request(&self, method: &str, params: Value) -> Result<Value, (i64, String)>;
 
-    /// [`on_request`](Self::on_request) for handlers whose errors carry `data`. This is the
-    /// one the connection calls.
+    /// Whether wire traces may include message bodies on this connection.
+    fn trace_payloads(&self) -> bool {
+        true
+    }
+
+    /// [`on_request`](Self::on_request) for handlers whose errors carry `data`.
     fn on_request_with_data(&self, method: &str, params: Value) -> Result<Value, (i64, String, Option<Value>)> {
         self.on_request(method, params).map_err(|(code, message)| (code, message, None))
     }
+
+    /// [`on_request_with_data`](Self::on_request_with_data) with the request as received, for
+    /// handlers that need what `Value` drops, such as the order of an object's keys. This is the
+    /// one the connection calls.
+    fn on_request_raw(&self, method: &str, params: Value, _raw: &[u8]) -> Result<Value, (i64, String, Option<Value>)> {
+        self.on_request_with_data(method, params)
+    }
+
+    /// Called once the response to a `method` request is queued: what it sends follows the response.
+    fn after_response(&self, _method: &str) {}
+
+    /// Adjusts every message from the peer (responses included) before it is dispatched, e.g.
+    /// to repair values the peer spells more loosely than the types that read them accept.
+    fn normalize_incoming(&self, _message: &mut Value) {}
 }
 
 /// A [`Handler`] that ignores notifications and rejects requests.
@@ -229,11 +245,25 @@ impl Handler for NoopHandler {
 }
 
 type Pending = HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>;
+type ProcessExitResult = Result<Option<i32>, (std::io::ErrorKind, String)>;
+type ProcessExitSender = watch::Sender<Option<ProcessExitResult>>;
+
+enum Outgoing {
+    Message(Vec<u8>),
+    Flush(oneshot::Sender<()>),
+}
+
+// Charge at least one slot per frame, and more for large replies. This bounds both
+// the number of pending events and their bytes while allowing one maximum-size frame.
+const SLOT_BYTES: usize = 64 * 1024;
+const WRITE_SLOTS: usize = framing::MAX_MESSAGE_LEN / SLOT_BYTES;
 
 struct Inner {
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: mpsc::UnboundedSender<(Outgoing, Option<tokio::sync::OwnedSemaphorePermit>)>,
+    write_slots: Option<Arc<tokio::sync::Semaphore>>,
     pending: Mutex<Pending>,
     next_id: AtomicI64,
+    trace_payloads: bool,
     /// Set once the transport is gone; new requests fail fast.
     transport_closed: AtomicBool,
     /// `None` while open; `Some(exit code)` once fully closed.
@@ -243,16 +273,50 @@ struct Inner {
     pid: Option<u32>,
     /// Fired when the reader task has stopped (EOF, error or kill).
     reader_done: CancellationToken,
+    /// Fired by [`Peer::supervise`] after teardown and wait completes.
+    /// `None` while process is running; `Some(Ok(exit code))` or `Some(Err(...))` when process exited.
+    process_exited: ProcessExitSender,
+    /// Fired once the child process has exited and been reaped (after [`Peer::kill`],
+    /// also what it started); at once when there is no child.
+    exited: CancellationToken,
 }
 
 impl Inner {
+    fn trace_message(&self, direction: &str, body: &[u8]) {
+        if self.trace_payloads {
+            tracing::trace!(target: "ide_jsonrpc::wire", "{direction} {}", String::from_utf8_lossy(body));
+        } else {
+            tracing::trace!(target: "ide_jsonrpc::wire", "{direction} {} bytes", body.len());
+        }
+    }
+
     fn send_value(&self, value: &Value) -> Result<(), RpcError> {
         if self.transport_closed.load(Ordering::Acquire) {
             return Err(RpcError::Closed);
         }
         let body = serde_json::to_vec(value).map_err(|e| RpcError::Protocol(e.to_string()))?;
-        tracing::trace!(target: "ide_jsonrpc::wire", "--> {}", String::from_utf8_lossy(&body));
-        self.out.send(body).map_err(|_| RpcError::Closed)
+        self.trace_message("-->", &body);
+        self.enqueue(Outgoing::Message(body))
+    }
+
+    fn enqueue(&self, frame: Outgoing) -> Result<(), RpcError> {
+        let permit = if let Some(slots) = &self.write_slots {
+            let count = match &frame {
+                Outgoing::Message(body) => body.len().div_ceil(SLOT_BYTES),
+                Outgoing::Flush(_) => 1,
+            };
+            // Called from synchronous event sinks. Never wait for a slow client or
+            // silently drop part of its ordered event stream.
+            let Ok(permit) = slots.clone().try_acquire_many_owned(count as u32) else {
+                tracing::warn!("jsonrpc outbound queue full, disconnecting slow client");
+                self.kill.cancel();
+                return Err(RpcError::Closed);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        self.out.send((frame, permit)).map_err(|_| RpcError::Closed)
     }
 
     /// Fails every in-flight request and refuses new ones.
@@ -269,6 +333,18 @@ impl Inner {
         self.closed.send_if_modified(|state| {
             if state.is_none() {
                 *state = Some(code);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn mark_process_exited(&self, result: std::io::Result<Option<i32>>) {
+        let stored = result.map_err(|e| (e.kind(), e.to_string()));
+        self.process_exited.send_if_modified(|state| {
+            if state.is_none() {
+                *state = Some(stored);
                 true
             } else {
                 false
@@ -305,10 +381,44 @@ impl Framing {
         }
     }
 
-    async fn write<W: AsyncWrite + Unpin>(self, writer: &mut W, body: &[u8]) -> std::io::Result<()> {
-        match self {
-            Framing::ContentLength => framing::write_message(writer, body).await,
-            Framing::Lines => framing::write_line_message(writer, body).await,
+    async fn write<W: AsyncWrite + Unpin>(
+        self,
+        writer: &mut W,
+        body: &[u8],
+        write_timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::timeout;
+
+        let buf = match self {
+            Framing::ContentLength => {
+                let header = format!("Content-Length: {}\r\n\r\n", body.len());
+                let mut buf = Vec::with_capacity(header.len() + body.len());
+                buf.extend_from_slice(header.as_bytes());
+                buf.extend_from_slice(body);
+                buf
+            }
+            Framing::Lines => {
+                let mut buf = Vec::with_capacity(body.len() + 1);
+                buf.extend_from_slice(body);
+                buf.push(b'\n');
+                buf
+            }
+        };
+        if let Some(limit) = write_timeout {
+            // A large frame can take many timeout intervals on a slow link.
+            let mut remaining = buf.as_slice();
+            while !remaining.is_empty() {
+                let n = timeout(limit, writer.write(remaining)).await??;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                remaining = &remaining[n..];
+            }
+            timeout(limit, writer.flush()).await?
+        } else {
+            writer.write_all(&buf).await?;
+            writer.flush().await
         }
     }
 }
@@ -336,19 +446,25 @@ impl Drop for KillOnDrop {
 /// child's `PATH` (a caller's `env` PATH, else the login shell's, else ours), so
 /// that on Windows `PATHEXT` names (`codex` → `codex.cmd`) start; anything else
 /// is kept as given.
-fn resolve_spawn_program(command: &str, env: &[(String, String)]) -> std::path::PathBuf {
+pub fn resolve_spawn_program(command: &str, env: &[(String, String)]) -> std::path::PathBuf {
     let path = std::path::Path::new(command);
     if path.components().count() > 1 || path.is_absolute() {
         return path.to_path_buf();
     }
-    let search = env
+    if let Some(found) = env
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        .map(|(_, v)| std::ffi::OsString::from(v))
-        .or_else(|| ide_core::process::shell_env().find(|(k, _)| k == "PATH").map(|(_, v)| v))
-        .or_else(|| ide_core::process::host_var_os("PATH"))
-        .unwrap_or_default();
-    ide_core::process::find_executable(command, &search).unwrap_or_else(|| path.to_path_buf())
+        .and_then(|(_, v)| ide_core::process::find_executable(command, std::ffi::OsStr::new(v)))
+    {
+        return found;
+    }
+    if let Some(shell_path) = ide_core::process::shell_env().find(|(k, _)| k == "PATH").map(|(_, v)| v)
+        && let Some(found) = ide_core::process::find_executable(command, &shell_path)
+    {
+        return found;
+    }
+    ide_core::process::find_executable(command, &ide_core::tool_path::search_path())
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 impl Peer {
@@ -412,18 +528,19 @@ impl Peer {
         // would (`PATH` × `PATHEXT`, e.g. `codex` → `codex.cmd`) first.
         let resolved = resolve_spawn_program(command, env);
         let mut cmd = tokio::process::Command::new(&resolved);
+        // The working directory first: it picks the project's environment.
+        cmd.current_dir(cwd)
+            .envs(ide_core::process::shell_env_in(cwd))
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         ide_core::process::prepare(cmd.as_std_mut());
+        // Fork (Windows): agents run in a job object that owns their whole tree.
         if contain {
             ide_core::process_tree::ProcessTree::contain(cmd.as_std_mut());
         }
-        cmd.args(args)
-            .current_dir(cwd)
-            .envs(ide_core::process::shell_env())
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        // Upstream: wrappers (`npx`, `codex.cmd`, launcher scripts) start the real server as a child:
+        // stopping the connection stops the whole tree (own process group on Unix; no-op on Windows).
+        ide_core::process::own_group(cmd.as_std_mut());
+        cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = cmd.spawn()?;
         let tree = if contain {
             #[cfg(windows)]
@@ -445,7 +562,7 @@ impl Peer {
         let pid = child.id();
 
         let on_output: Arc<dyn Fn(String) + Send + Sync> = Arc::from(on_stderr);
-        let peer = Self::start(stdout, stdin, handler, false, pid, framing, Some(on_output.clone()));
+        let peer = Self::start(stdout, stdin, handler, false, pid, framing, Some(on_output.clone()), None);
 
         let stderr_task = stderr.map(|stderr| {
             let name = command.to_owned();
@@ -471,13 +588,20 @@ impl Peer {
         let inner = self.inner.clone();
         tokio::spawn(async move {
             let (status, killed) = tokio::select! {
-                status = child.wait() => (status.ok(), false),
+                status = child.wait() => (status, false),
                 _ = inner.kill.cancelled() => {
+                    // Fork: a contained agent's job ends its whole tree (Windows).
+                    let in_job = tree.is_some() && cfg!(windows);
                     kill_process_tree(tree.take()).await;
+                    // Upstream: `taskkill /T` (Windows) or the process group (Unix) for the rest.
+                    if !in_job && let Some(pid) = child.id() {
+                        let _ = tokio::task::spawn_blocking(move || ide_core::process::kill_tree_of(pid)).await;
+                    }
                     let _ = child.start_kill();
-                    (child.wait().await.ok(), true)
+                    (child.wait().await, true)
                 }
             };
+            inner.exited.cancel();
             if !killed {
                 // Bounded: a grandchild may keep the pipes open.
                 let drained = async {
@@ -487,14 +611,19 @@ impl Peer {
                     inner.reader_done.cancelled().await;
                 };
                 let _ = tokio::time::timeout(OUTPUT_DRAIN, drained).await;
-                if status.is_some() {
+                if status.is_ok() {
                     kill_exited_process_tree(tree.take()).await;
                 } else {
                     // A failed wait does not establish that the leader has exited.
                     kill_process_tree(tree.take()).await;
                 }
             }
-            inner.mark_closed(status.and_then(|s| s.code()));
+            let exit_code = match &status {
+                Ok(s) => Ok(s.code()),
+                Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+            };
+            inner.mark_process_exited(exit_code);
+            inner.mark_closed(status.ok().and_then(|s| s.code()));
         });
     }
 
@@ -507,7 +636,21 @@ impl Peer {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start(reader, writer, handler, true, None, Framing::ContentLength, None)
+        Self::start(reader, writer, handler, true, None, Framing::ContentLength, None, None)
+    }
+
+    /// Like [`Peer::connect`], with diagnostics from a launcher sharing the stdout stream.
+    pub fn connect_with_output<R, W>(
+        reader: R,
+        writer: W,
+        handler: Arc<dyn Handler>,
+        on_output: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start(reader, writer, handler, true, None, Framing::ContentLength, Some(Arc::new(on_output)), None)
     }
 
     /// [`connect`](Self::connect) with the given wire framing.
@@ -516,7 +659,7 @@ impl Peer {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::start(reader, writer, handler, true, None, framing, None)
+        Self::start(reader, writer, handler, true, None, framing, None, None)
     }
 
     /// [`Peer::connect`] over streams served by `child` (a server reached over a socket
@@ -533,11 +676,27 @@ impl Peer {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let peer = Self::start(reader, writer, handler, true, child.id(), Framing::ContentLength, None);
+        let peer = Self::start(reader, writer, handler, true, child.id(), Framing::ContentLength, None, None);
         peer.supervise(child, None, None);
         peer
     }
 
+    /// Persistent server connection. Disconnect if its outbound queue fills or
+    /// a write or flush makes no progress for `write_timeout`.
+    pub fn connect_bounded<R, W>(
+        reader: R,
+        writer: W,
+        handler: Arc<dyn Handler>,
+        write_timeout: std::time::Duration,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::start(reader, writer, handler, true, None, Framing::ContentLength, None, Some(write_timeout))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start<R, W>(
         reader: R,
         mut writer: W,
@@ -546,23 +705,32 @@ impl Peer {
         pid: Option<u32>,
         framing: Framing,
         on_noise: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        write_timeout: Option<std::time::Duration>,
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (closed, _) = watch::channel(None);
+        let (process_exited, _) = watch::channel(None);
         let inner = Arc::new(Inner {
             out: out_tx,
+            write_slots: write_timeout.map(|_| Arc::new(tokio::sync::Semaphore::new(WRITE_SLOTS))),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(1),
+            trace_payloads: handler.trace_payloads(),
             transport_closed: AtomicBool::new(false),
             closed,
             kill: CancellationToken::new(),
             pid,
             reader_done: CancellationToken::new(),
+            process_exited,
+            exited: CancellationToken::new(),
         });
+        if pid.is_none() {
+            inner.exited.cancel();
+        }
 
         // Writer: a single task drains the queue so messages never interleave.
         {
@@ -574,11 +742,31 @@ impl Peer {
                         body = out_rx.recv() => body,
                         _ = kill.cancelled() => None,
                     };
-                    let Some(body) = body else { break };
-                    if let Err(e) = framing.write(&mut writer, &body).await {
+                    let Some((frame, _permit)) = body else { break };
+                    let body = match frame {
+                        Outgoing::Message(body) => body,
+                        Outgoing::Flush(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
+                    let write = framing.write(&mut writer, &body, write_timeout);
+                    let result = if write_timeout.is_some() {
+                        tokio::select! {
+                            _ = kill.cancelled() => return,
+                            result = write => result,
+                        }
+                    } else {
+                        write.await
+                    };
+                    if let Err(e) = result {
                         tracing::debug!("jsonrpc write failed: {e}");
                         if let Some(inner) = weak.upgrade() {
                             inner.close_transport();
+                        }
+                        if write_timeout.is_some() {
+                            kill.cancel();
+                            return;
                         }
                         break;
                     }
@@ -610,8 +798,8 @@ impl Peer {
                                     tracing::error!("jsonrpc notification handler panicked on {method}");
                                 }
                             }
-                            Incoming::Request(id, method, params) => {
-                                runtime.spawn(handle_request(inner.clone(), handler.clone(), id, method, params));
+                            Incoming::Request(id, method, params, raw) => {
+                                runtime.spawn(handle_request(inner.clone(), handler.clone(), id, method, params, raw));
                             }
                             Incoming::Response(tx, result) => {
                                 let _ = tx.send(result);
@@ -622,9 +810,10 @@ impl Peer {
                 .expect("spawn jsonrpc notification thread");
         }
 
-        // Reader: parses and dispatches; never runs handler code itself.
+        // Reader: parses and dispatches; runs no handler code beyond `normalize_incoming`.
         {
             let inner = inner.clone();
+            let handler = handler.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(reader);
                 let seen_message = AtomicBool::new(false);
@@ -647,7 +836,7 @@ impl Peer {
                     match msg {
                         Ok(Some(body)) => {
                             seen_message.store(true, Ordering::Relaxed);
-                            dispatch(&inner, &notif_tx, &body);
+                            dispatch(&inner, &*handler, &notif_tx, &body);
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -661,9 +850,12 @@ impl Peer {
                 }
                 inner.reader_done.cancel();
                 inner.close_transport();
-                if close_on_eof || inner.kill.is_cancelled() {
+                if close_on_eof || (inner.kill.is_cancelled() && inner.pid.is_none()) {
                     inner.mark_closed(None);
                     inner.kill.cancel();
+                } else if inner.kill.is_cancelled() {
+                    // Supervised child process is present. The supervisor task handles process
+                    // tree teardown and wait(), and will mark closed and process_exited.
                 } else {
                     // The process closed stdout; give it a moment to exit on its own.
                     let kill = inner.kill.clone();
@@ -732,11 +924,34 @@ impl Peer {
         self.inner.send_value(&msg)
     }
 
+    /// Waits until previously queued messages have been written.
+    pub async fn flush(&self) -> Result<(), RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.inner.enqueue(Outgoing::Flush(tx))?;
+        rx.await.map_err(|_| RpcError::Closed)
+    }
+
     /// Resolves when the connection closes (process exit or EOF), with the exit code if known.
     pub async fn closed(&self) -> Option<i32> {
         let mut rx = self.inner.closed.subscribe();
         match rx.wait_for(|s| s.is_some()).await {
             Ok(state) => state.flatten(),
+            Err(_) => None,
+        }
+    }
+
+    /// Awaits completion of process tree teardown and exit of the child process.
+    /// If this peer does not own a child process, returns `Some(Ok(None))` immediately.
+    pub async fn process_exited(&self) -> Option<std::io::Result<Option<i32>>> {
+        if self.inner.pid.is_none() {
+            return Some(Ok(None));
+        }
+        let mut rx = self.inner.process_exited.subscribe();
+        match rx.wait_for(|s| s.is_some()).await {
+            Ok(state) => state.as_ref().map(|res| match res {
+                Ok(code) => Ok(*code),
+                Err((kind, msg)) => Err(std::io::Error::new(*kind, msg.clone())),
+            }),
             Err(_) => None,
         }
     }
@@ -755,6 +970,13 @@ impl Peer {
     pub fn kill(&self) {
         self.inner.close_transport();
         self.inner.kill.cancel();
+    }
+
+    /// Resolves once the child process is gone: exited on its own, or killed with what it
+    /// started and reaped. [`closed`](Self::closed) can come earlier, at EOF. Until then the
+    /// child may still hold files open, which on Windows can't be deleted.
+    pub async fn exited(&self) {
+        self.inner.exited.cancelled().await;
     }
 }
 
@@ -805,13 +1027,21 @@ fn parse_id(id: &Value) -> Option<i64> {
 
 enum Incoming {
     Notification(String, Value),
-    Request(Value, String, Value),
+    Request(Value, String, Value, Arc<[u8]>),
     Response(oneshot::Sender<Result<Value, RpcError>>, Result<Value, RpcError>),
 }
 
-async fn handle_request(inner: Arc<Inner>, handler: Arc<dyn Handler>, id: Value, method: String, params: Value) {
+async fn handle_request(
+    inner: Arc<Inner>,
+    handler: Arc<dyn Handler>,
+    id: Value,
+    method: String,
+    params: Value,
+    raw: Arc<[u8]>,
+) {
     let m = method.clone();
-    let result = tokio::task::spawn_blocking(move || handler.on_request_with_data(&m, params)).await;
+    let h = handler.clone();
+    let result = tokio::task::spawn_blocking(move || h.on_request_raw(&m, params, &raw)).await;
     let reply = match result {
         Ok(Ok(result)) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
         Ok(Err((code, message, data))) => {
@@ -826,18 +1056,21 @@ async fn handle_request(inner: Arc<Inner>, handler: Arc<dyn Handler>, id: Value,
             "error": { "code": codes::INTERNAL_ERROR, "message": format!("handler for {method} panicked") }
         }),
     };
-    let _ = inner.send_value(&reply);
+    if inner.send_value(&reply).is_ok() {
+        handler.after_response(&method);
+    }
 }
 
-fn dispatch(inner: &Arc<Inner>, notif_tx: &std::sync::mpsc::Sender<Incoming>, body: &[u8]) {
-    tracing::trace!(target: "ide_jsonrpc::wire", "<-- {}", String::from_utf8_lossy(body));
-    let msg: Value = match serde_json::from_slice(body) {
+fn dispatch(inner: &Arc<Inner>, handler: &dyn Handler, notif_tx: &std::sync::mpsc::Sender<Incoming>, body: &[u8]) {
+    inner.trace_message("<--", body);
+    let mut msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("jsonrpc: unparsable message: {e}");
             return;
         }
     };
+    handler.normalize_incoming(&mut msg);
     let Value::Object(mut obj) = msg else {
         tracing::warn!("jsonrpc: ignoring non-object message");
         return;
@@ -848,7 +1081,7 @@ fn dispatch(inner: &Arc<Inner>, notif_tx: &std::sync::mpsc::Sender<Incoming>, bo
             let params = obj.remove("params").unwrap_or(Value::Null);
             match id {
                 Some(id) if !id.is_null() => {
-                    let _ = notif_tx.send(Incoming::Request(id, method, params));
+                    let _ = notif_tx.send(Incoming::Request(id, method, params, Arc::from(body)));
                 }
                 _ => {
                     let _ = notif_tx.send(Incoming::Notification(method, params));
@@ -859,7 +1092,11 @@ fn dispatch(inner: &Arc<Inner>, notif_tx: &std::sync::mpsc::Sender<Incoming>, bo
         None => {
             let Some(id) = id.as_ref().and_then(parse_id) else {
                 if let Some(err) = obj.get("error") {
-                    tracing::warn!("jsonrpc: error response without id: {err}");
+                    if inner.trace_payloads {
+                        tracing::warn!("jsonrpc: error response without id: {err}");
+                    } else {
+                        tracing::warn!("jsonrpc: error response without id");
+                    }
                 }
                 return;
             };

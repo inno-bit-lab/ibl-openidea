@@ -12,7 +12,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
 }
 .searchInput {
   flex: 1;
@@ -21,14 +21,14 @@
 .providers {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
 }
 .provider {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--space-3);
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-small);
@@ -37,7 +37,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 0;
   flex: 1;
 }
@@ -58,7 +58,7 @@
 .providerActions {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-3);
 }
 .empty {
   padding: 24px 0;
@@ -81,13 +81,13 @@
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  background: var(--bg-panel);
+  background: var(--bg-elev);
 }
 
 .presetsToolbar {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-0-5);
   padding: 4px 6px;
   border-bottom: 1px solid var(--border);
 }
@@ -98,13 +98,13 @@
   padding: 4px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--space-0-5);
 }
 
 .presetItem {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   width: 100%;
   padding: 5px 8px;
   border: 0;
@@ -141,18 +141,18 @@
   display: grid;
   grid-template-columns: 76px minmax(0, 1fr);
   align-items: center;
-  gap: 8px 12px;
+  gap: var(--space-2) var(--space-3);
 }
 
 .fieldLabel {
   color: var(--fg);
-  font-size: var(--fs-base);
+  font-size: var(--fs-ui);
 }
 
 .advancedToggle {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   border: 0;
   background: none;
   padding: 4px 0;
@@ -166,7 +166,7 @@
 .instructionsWrap {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 .instructionsArea {
@@ -176,7 +176,7 @@
   padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-small);
-  background: var(--bg-input, var(--bg));
+  background: var(--bg-input);
   color: var(--fg);
   font: inherit;
 }
@@ -198,7 +198,7 @@
 .argsPrompt {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 0;
 }
 

@@ -1,10 +1,11 @@
 /** Which "New › Package" flavour a folder offers, from the project's roots. */
 import { rootFor, type RootFolder } from "@/platform/languageSettings";
+import { isAbsolutePath } from "@/platform/paths";
+import { useBuildPresentation, type BuildPresentation } from "@/platform/projectPresentation";
+import { isJvmSourcePackage, JVM_BUILD } from "@/ui/folderPresentation";
 import type { PackageKind } from "./paths";
 
-const JVM_BUILD = /(^|\/)(pom\.xml|build\.gradle(\.kts)?)$/;
 const PY_BUILD = /(^|\/)(pyproject\.toml|setup\.py|setup\.cfg|Pipfile|requirements\.txt)$/;
-const JVM_DIR = /(^|\/)(java|kotlin|scala|groovy)$/;
 
 const moduleDir = (buildFile: string) =>
   buildFile.includes("/") ? buildFile.slice(0, buildFile.lastIndexOf("/")) : "";
@@ -18,16 +19,31 @@ export function packageKindAt(
   rel: string,
   roots: readonly RootFolder[],
   detected: readonly RootFolder[] = [],
+  modules: BuildPresentation["modules"] = useBuildPresentation.getState().modules,
 ): PackageKind | null {
-  const root = rootFor(roots, rel);
-  if (root?.kind === "excluded") return null;
-  if (
-    (root?.kind === "source" || root?.kind === "test") &&
-    (JVM_BUILD.test(root.detectedFrom ?? "") || JVM_DIR.test(root.path))
-  )
-    return "jvm";
-  const python = [...roots, ...detected].some(
-    (r) => r.detectedFrom && PY_BUILD.test(r.detectedFrom) && within(rel, moduleDir(r.detectedFrom)),
-  );
-  return python ? "python" : null;
+  if (rootFor(roots, rel)?.kind === "excluded") return null;
+  if (isJvmSourcePackage(rel, roots, modules)) return "jvm";
+  // A root `pyproject.toml` must not claim `frontend/src`, a root that
+  // `frontend/package.json` detected, nor any folder of a nested Maven / Gradle module,
+  // unless a deeper Python module holds the folder.
+  let python = -1;
+  let other = -1;
+  let jvmModule = -1;
+  for (const r of [...roots, ...detected]) {
+    if (!r.detectedFrom) continue;
+    if (PY_BUILD.test(r.detectedFrom)) {
+      const dir = moduleDir(r.detectedFrom);
+      if (within(rel, dir)) python = Math.max(python, dir.length);
+    } else if (within(rel, r.path)) other = Math.max(other, r.path.length);
+    else if (JVM_BUILD.test(r.detectedFrom) && within(rel, moduleDir(r.detectedFrom)))
+      jvmModule = Math.max(jvmModule, moduleDir(r.detectedFrom).length);
+  }
+  // Absolute keys are workspace members; `rel` is relative to the open project.
+  for (const dir of modules.keys())
+    if (!isAbsolutePath(dir) && within(rel, dir)) jvmModule = Math.max(jvmModule, dir.length);
+  if (python >= 0 && python >= Math.max(other, jvmModule)) return "python";
+  const source = rootFor(roots, rel);
+  // A source root in an empty project has no build file to identify its language yet.
+  if (source?.detectedFrom === null && (source.kind === "source" || source.kind === "test") && other < 0) return "jvm";
+  return null;
 }

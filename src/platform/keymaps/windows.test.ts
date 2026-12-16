@@ -1,6 +1,16 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { usePlatform } from "../platformInfo";
-import { defaultPreset, formatBinding, hasPrimaryModifier, hostBinding, macStroke } from "../keymap";
+import {
+  bindingsFor,
+  defaultPreset,
+  effectiveBindings,
+  formatBinding,
+  hasPrimaryModifier,
+  hostBinding,
+  macStroke,
+  normalizeBinding,
+  useKeymap,
+} from "../keymap";
 import { intellijMacos } from "./intellij-macos";
 import { intellijWindows } from "./intellij-windows";
 import { vscodeMacos } from "./vscode-macos";
@@ -28,9 +38,41 @@ describe("Windows keymaps", () => {
     ["code.commentLine", "Ctrl+/"],
   ])("IDEA %s → %s", (id, key) => expect(intellijWindows[id]).toEqual([key]));
 
+  it("cycles the case of an identifier with ⇧⌥U in both IDEA presets", () => {
+    expect(intellijWindows["code.cycleCase"]).toEqual(["Alt+Shift+U"]);
+    expect(intellijMacos["code.cycleCase"]).toEqual(["Alt+Shift+U"]);
+  });
+
   it("VS Code reads ⌘ as Ctrl", () => {
     expect(vscodeWindows["navigate.gotoFile"]).toEqual(["Ctrl+P"]);
     expect(vscodeWindows["code.quickDocumentation"]).toEqual(["Ctrl+K Ctrl+I"]);
+  });
+
+  it("scrolls the editor a line with Ctrl+↑ / Ctrl+↓ in VS Code", () => {
+    expect(vscodeWindows["editor.scrollUp"]).toEqual(["Ctrl+Up"]);
+    expect(vscodeWindows["editor.scrollDown"]).toEqual(["Ctrl+Down"]);
+  });
+});
+
+describe("VS Code's last-tab shortcuts", () => {
+  const original = useKeymap.getState();
+  const platform = usePlatform.getState();
+  afterEach(() => {
+    useKeymap.setState(original);
+    usePlatform.setState(platform);
+  });
+
+  it.each([
+    ["macos", "vscode-macos", "Meta+9", "Ctrl+0", "Ctrl+9"],
+    ["windows", "vscode-windows", "Ctrl+9", "Alt+0", "Alt+9"],
+    ["linux", "vscode-windows", "Ctrl+9", "Alt+0", "Alt+9"],
+  ])("binds the last and ninth tabs separately on %s", (os, preset, secondary, primary, ninth) => {
+    usePlatform.setState({ os });
+    useKeymap.setState({ preset, overrides: {}, extensions: {} });
+    expect(bindingsFor("editor.goToLastTab")).toEqual([primary, secondary]);
+    const owners = (key: string) => effectiveBindings().filter(([stroke]) => stroke === normalizeBinding(key));
+    expect(owners(secondary)).toEqual([[normalizeBinding(secondary), "editor.goToLastTab"]]);
+    expect(owners(ninth)).toEqual([[normalizeBinding(ninth), "editor.goToTab9"]]);
   });
 });
 

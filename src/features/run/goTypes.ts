@@ -22,12 +22,12 @@ const fields: RunConfigTypeContribution["fields"] = [
     validate: (value, p) =>
       p.goKind === "test" && p.scope === "file" && value.includes("|") ? "Select one Go test file" : null,
   },
-  { key: "outputDir", label: "Output directory", mono: true, visible: (p) => p.goKind !== "test" },
+  { key: "outputDir", label: "Output directory", mono: true, browse: "directory", visible: (p) => p.goKind !== "test" },
   { key: "runAfterBuild", label: "Run after build", control: "checkbox", visible: (p) => p.goKind !== "test" },
   { key: "pattern", label: "Pattern", mono: true, visible: (p) => p.goKind === "test" },
   { key: "toolArgs", label: "Go tool arguments", mono: true },
   { key: "useTags", label: "Use all custom build tags", control: "checkbox" },
-  { key: "programArgs", label: "Program arguments", mono: true },
+  { key: "programArgs", label: "Program arguments", control: "arguments", mono: true },
   {
     key: "module",
     label: "Module",

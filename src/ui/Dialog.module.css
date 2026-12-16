@@ -13,6 +13,13 @@
   align-items: flex-start;
   padding-top: 10vh;
 }
+/* macOS draws its window buttons over the page; keep dialogs out of that band. */
+.belowTitleBar {
+  padding-top: max(24px, var(--h-titlebar));
+}
+.belowTitleBar.top {
+  padding-top: max(10vh, var(--h-titlebar));
+}
 .dialog {
   display: flex;
   flex-direction: column;
@@ -43,6 +50,7 @@
   position: absolute;
   right: 0;
   bottom: 0;
+  z-index: 2;
   width: 16px;
   height: 16px;
   cursor: nwse-resize;
@@ -63,6 +71,60 @@
 .resizeGrip:hover {
   opacity: 1;
 }
+.resizeEdge {
+  position: absolute;
+  z-index: 2;
+  touch-action: none;
+}
+.resizeN {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 4px;
+  cursor: ns-resize;
+}
+.resizeS {
+  bottom: 0;
+  left: 10px;
+  right: 16px;
+  height: 4px;
+  cursor: ns-resize;
+}
+.resizeW {
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 4px;
+  cursor: ew-resize;
+}
+.resizeE {
+  right: 0;
+  top: 10px;
+  bottom: 16px;
+  width: 4px;
+  cursor: ew-resize;
+}
+.resizeNW {
+  top: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nwse-resize;
+}
+.resizeNE {
+  top: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+}
+.resizeSW {
+  bottom: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  cursor: nesw-resize;
+}
 
 /* Title bar (drag handle). macOS: traffic lights then the title; else title + close. */
 .titleBar {
@@ -70,23 +132,22 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 0 6px 0 14px;
   cursor: default;
   user-select: none;
   touch-action: none;
 }
 .macTitleBar {
-  height: var(--h-dialog-titlebar-mac, 28px);
-  padding: 0 12px 0 8px;
-  gap: 12px;
+  height: var(--h-dialog-titlebar-mac, 40px);
+  padding: 0 var(--space-4);
 }
 .popupHeader {
   height: 32px;
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   padding: 0 14px;
 }
 .title {
@@ -101,54 +162,9 @@
 .macTitleBar .title {
   font-size: var(--fs-ui);
 }
-
-/* NSWindow standard buttons: 12px, 8px apart; close red, minimise / zoom disabled (modal). */
-.lights {
-  flex: none;
-  display: inline-flex;
-  gap: 8px;
-}
-.light {
-  position: relative;
-  width: 12px;
-  height: 12px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  background: var(--traffic-off);
-  box-shadow: inset 0 0 0 0.5px var(--traffic-off-border);
-  cursor: default;
-}
-.lightClose {
-  background: var(--traffic-close);
-  box-shadow: inset 0 0 0 0.5px var(--traffic-close-border);
-}
-[data-inactive] .lightClose {
-  background: var(--traffic-off);
-  box-shadow: inset 0 0 0 0.5px var(--traffic-off-border);
-}
-.lightGlyph {
-  --icon-color: var(--traffic-glyph);
-  color: var(--traffic-glyph);
-  opacity: 0;
-}
-.lights:hover .lightClose,
-.lightClose:focus-visible {
-  background: var(--traffic-close);
-  box-shadow: inset 0 0 0 0.5px var(--traffic-close-border);
-}
-.lights:hover .lightGlyph,
-.lightClose:focus-visible .lightGlyph {
-  opacity: 1;
-}
-.lightClose:active {
-  background: var(--traffic-close-pressed);
-}
-.lightClose:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
+/* An inactive window's title dims, as AppKit's does. */
+[data-inactive] .macTitleBar .title {
+  color: var(--fg-muted);
 }
 
 .body {
@@ -178,8 +194,12 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 12px;
+  gap: var(--space-3);
   padding: 12px 16px;
+}
+/* macOS: the buttons sit in the content's corner, as in the dialog windows. */
+[data-platform="mac"] > .footer:not(.messageFooter) {
+  padding-bottom: var(--space-4);
 }
 .footerStart {
   flex: 1 1 0;
@@ -187,13 +207,16 @@
   max-width: 100%;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: var(--space-3);
 }
 .buttons {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  justify-content: flex-end;
+  gap: var(--space-3);
   margin-left: auto;
 }
 /* macOS round help button. */
@@ -218,13 +241,13 @@
   outline-offset: 1px;
 }
 
-/* Messages alert (IDEA AlertDialog): 32px icon, bold title, text; draggable anywhere but controls. */
+/* Messages alert (IDEA AlertDialog): icon, bold title, text; draggable anywhere but controls. */
 .message {
   flex: 1;
   min-height: 0;
   overflow: auto;
   display: flex;
-  gap: 16px;
+  gap: var(--space-4);
   padding: 20px 24px 4px 20px;
   cursor: default;
   touch-action: none;
@@ -259,7 +282,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
   padding-top: 4px;
 }
 .messageTitle {
@@ -283,11 +306,69 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 8px;
+  gap: var(--space-2);
   margin-top: 8px;
 }
 .messageFooter {
   padding: 16px 24px 20px;
+}
+.alert {
+  border: 0;
+  border-radius: var(--radius-popup);
+  background: var(--bg-message-dialog, var(--bg-dialog, var(--bg-elev)));
+  color: var(--fg);
+  font-family: var(--font-message-dialog, var(--ui-platform-fonts, var(--ui-system-fonts)));
+  font-size: var(--fs-small);
+  box-shadow:
+    inset 0 0 0 1px var(--border-popup),
+    var(--shadow-dialog);
+}
+.alert .message {
+  gap: var(--space-3);
+  padding: 20px 17px 0 20px;
+}
+.alert .messageText {
+  padding-top: 0;
+}
+.alert .messageTitle {
+  color: inherit;
+  font-size: var(--fs-ui);
+  font-weight: 700;
+  line-height: calc(1em + 5px);
+}
+.alert .messageBody {
+  color: inherit;
+  line-height: calc(1em + 5px);
+}
+/* Match the visible button bounds, excluding Swing's 3px control insets. */
+.alert .messageFooter {
+  padding: 22px 20px 20px;
+}
+.alert .messageFooter button {
+  height: calc(var(--fs-small) + 12px);
+  font-size: inherit;
+}
+.alert .messageFooter [data-dialog-default]:not(:disabled):not(:hover) {
+  background: var(--bg-message-dialog-primary, var(--bg-button-primary));
+}
+.alert .messageFooter [data-dialog-default]:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--bg-dialog, var(--bg-elev));
+}
+.alert .buttons {
+  gap: 18px;
+}
+/* AlertDialog.RootLayout: a 22px close button inset by 2px, with no title bar. */
+.messageClose {
+  position: absolute;
+  top: var(--space-0-5);
+  right: var(--space-0-5);
+  width: 22px;
+  height: 22px;
+  cursor: default;
+}
+.messageClose:not(:disabled):hover,
+.messageClose:not(:disabled):active {
+  background: transparent;
 }
 
 @keyframes rise {
@@ -305,4 +386,91 @@
   .dialog {
     border: 1px solid CanvasText;
   }
+}
+
+/* Phone: a dialog is a full-screen page (`sheet`), its actions in the header. */
+.sheetBackdrop,
+.sheetBackdrop.top,
+.sheetBackdrop.belowTitleBar {
+  bottom: auto;
+  height: var(--visible-height, 100%);
+  padding: 0;
+  align-items: stretch;
+  background: var(--bg-app);
+}
+.sheetBackdrop:not(.bottomBackdrop),
+.bottomBackdrop .dialog.sheet {
+  animation: presentSheet var(--dur-slow) var(--ease);
+}
+/* Over the dialog's own size (a search popup's fixed height). */
+.dialog.sheet {
+  animation: none;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: env(safe-area-inset-top) var(--safe-area-right) env(safe-area-inset-bottom) var(--safe-area-left);
+}
+.sheetHeader {
+  flex: none;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 36px;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 48px;
+  padding: 0 var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.sheetTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  text-align: center;
+}
+/* Flat icon buttons in the foreground colour, as the toolbar's: ✕ / ‹ on the left, ✓ (the default button) on the right. */
+.sheetRound {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-toolbar-button);
+  background: none;
+  --icon-color: var(--fg);
+}
+.sheetRound:active {
+  background: var(--bg-hover);
+}
+.sheetDone {
+  justify-self: end;
+}
+.sheetRound:disabled {
+  opacity: 0.4;
+}
+.sheetSpacer {
+  width: 36px;
+}
+
+.sheetBackdrop.bottomBackdrop {
+  /* A submenu sheet can sit over an anchored popup. */
+  z-index: var(--z-popup);
+  align-items: flex-end;
+  background: var(--bg-scrim);
+}
+@keyframes presentSheet {
+  from {
+    transform: translateY(100%);
+  }
+}
+.bottomBackdrop .dialog.sheet {
+  height: auto !important;
+  max-height: calc(100% - env(safe-area-inset-top) - var(--space-4)) !important;
+  padding-top: 0;
+  border-radius: var(--radius-dialog) var(--radius-dialog) 0 0;
 }

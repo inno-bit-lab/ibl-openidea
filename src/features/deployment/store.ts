@@ -1,6 +1,6 @@
 /** Session state of the deployment feature: the Sync dialog, the SSH secret prompt and the Remote Host tree. */
 import { create } from "zustand";
-import type { TransferReport, RemoteEntry, RequestId, SyncEntry } from "@/platform/ipc";
+import type { TransferReport, ResolvedMapping, RemoteEntry, RequestId, SyncEntry } from "@/platform/ipc";
 import type { FocusedPart, SyncChoice } from "./model";
 
 export const REMOTE_HOST_WINDOW = "remoteHost";
@@ -29,6 +29,7 @@ export interface SecretPrompt {
 export interface RemoteTreeState {
   source: string | null;
   root: string | null;
+  mappings: ResolvedMapping[];
   error: string | null;
   listings: Record<string, RemoteEntry[]>;
   folderErrors: Record<string, string>;
@@ -40,8 +41,10 @@ interface DeploymentState {
   secret: SecretPrompt | null;
   /** Which workbench part had focus last (targets of actions run from Find Action). */
   part: FocusedPart;
-  /** Server shown in the Remote Host tool window. */
+  /** Server or direct SSH target id shown in the Remote Host tool window. */
   remoteServer: string | null;
+  /** Navigated root paths for direct SSH targets (keyed by target id). */
+  customRoots: Record<string, string>;
   trees: Record<string, RemoteTreeState>;
 }
 
@@ -50,12 +53,18 @@ export const useDeployment = create<DeploymentState>(() => ({
   secret: null,
   part: null,
   remoteServer: null,
+  customRoots: {},
   trees: {},
 }));
+
+export function setCustomRoot(targetId: string, path: string) {
+  useDeployment.setState((s) => ({ customRoots: { ...s.customRoots, [targetId]: path } }));
+}
 
 export const EMPTY_TREE: RemoteTreeState = {
   source: null,
   root: null,
+  mappings: [],
   error: null,
   listings: {},
   folderErrors: {},
@@ -77,19 +86,52 @@ export function patchSync(patch: Partial<SyncDialogState>) {
   useDeployment.setState((s) => (s.sync ? { sync: { ...s.sync, ...patch } } : {}));
 }
 
-/** Asks for the password / passphrase of SSH configuration `ssh`. */
-export function promptSecret(ssh: string, message: string): Promise<{ secret: string; save: boolean } | null> {
-  return new Promise((resolve) => {
-    useDeployment.getState().secret?.resolve(null);
-    useDeployment.setState({
-      secret: {
-        ssh,
-        message,
-        resolve: (answer) => {
-          useDeployment.setState({ secret: null });
-          resolve(answer);
-        },
+const secretQueue: SecretPrompt[] = [];
+
+function showNextSecretPrompt() {
+  const next = secretQueue.shift() ?? null;
+  useDeployment.setState({ secret: next });
+}
+
+/** Dismisses the active SSH secret prompt and any queued prompts (e.g. on window close). */
+export function dismissSecretPrompts() {
+  const queued = secretQueue.splice(0);
+  useDeployment.getState().secret?.resolve(null);
+  for (const prompt of queued) prompt.resolve(null);
+}
+
+type SecretAnswer = { secret: string; save: boolean } | null;
+
+/** Prompts shown or queued, by SSH configuration: concurrent requests for one configuration share an answer. */
+const pendingSecrets = new Map<string, Promise<SecretAnswer>>();
+
+/**
+ * Asks for the password / passphrase of SSH configuration `ssh`. Prompts for different
+ * configurations queue FIFO; a request for a configuration already being asked about waits
+ * for that prompt's answer instead of asking again.
+ */
+export function promptSecret(ssh: string, message: string): Promise<SecretAnswer> {
+  const pending = pendingSecrets.get(ssh);
+  if (pending) return pending;
+  const prompt = new Promise<SecretAnswer>((resolve) => {
+    let settled = false;
+    const entry: SecretPrompt = {
+      ssh,
+      message,
+      resolve: (answer) => {
+        if (settled) return;
+        settled = true;
+        pendingSecrets.delete(ssh);
+        if (useDeployment.getState().secret === entry) showNextSecretPrompt();
+        resolve(answer);
       },
-    });
+    };
+    if (useDeployment.getState().secret) {
+      secretQueue.push(entry);
+    } else {
+      useDeployment.setState({ secret: entry });
+    }
   });
+  pendingSecrets.set(ssh, prompt);
+  return prompt;
 }

@@ -2,44 +2,66 @@
 import type {
   DbCellValue,
   DbColor,
+  DbDriver,
   DbProperty,
   DbRowEdit,
+  DbSnowflakeAuth,
   DbSortKey,
   DbSsh,
   DbSslMode,
   DataSource,
 } from "@/platform/ipc";
 import type { SshConfigValid } from "@/platform/remoteSettings";
-import { vendorOf, vendorOfScheme } from "./vendors";
+import { DUCKDB_JDBC_PREFIX, blankSnowflake, vendorOf, vendorOfScheme } from "./vendors";
 
 export type Cell = string | null;
 
 /** Tab-separated values (Excel / IDEA "Copy"): NULL is empty, tabs / newlines become spaces. */
 export function toTsv(header: readonly string[] | null, rows: ReadonlyArray<readonly Cell[]>): string {
-  const clean = (v: Cell) => (v ?? "").replace(/[\t\r\n]+/g, " ");
-  const lines = rows.map((r) => r.map(clean).join("\t"));
+  const clean = (v: Cell) => {
+    const text = (v ?? "").replace(/[\t\r\n]+/g, " ");
+    // Paste treats a quote at the start of a field as the opening delimiter.
+    return text.startsWith('"') ? `"${text.replace(/"/g, '""')}"` : text;
+  };
+  // A final empty record would look like a trailing newline to the paste reader.
+  const lines = rows.map((r, i) => (i === rows.length - 1 && r.length === 1 && !r[0] ? '""' : r.map(clean).join("\t")));
   if (header) lines.unshift(header.map(clean).join("\t"));
   return lines.join("\n");
+}
+
+/**
+ * Every value on a single `, `-separated line (IDEA's One-Row extractor, for
+ * `IN (…)` lists): NULL for nulls, numbers unquoted, everything else
+ * single-quoted with `'` doubled. `literal` writes a value of column `col`.
+ */
+export function toOneRow(rows: ReadonlyArray<readonly Cell[]>, literal: (v: Cell, col: number) => string): string {
+  return rows.flatMap((r) => r.map(literal)).join(", ");
 }
 
 /** RFC 4180 CSV; NULL is an empty field. */
 export function toCsv(header: readonly string[] | null, rows: ReadonlyArray<readonly Cell[]>): string {
   const field = (v: Cell) => {
     const s = v ?? "";
-    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    return /[",\t\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
-  const lines = rows.map((r) => r.map(field).join(","));
-  if (header) lines.unshift(header.map(field).join(","));
+  const record = (row: readonly Cell[]) => (row.length === 1 && !row[0] ? '""' : row.map(field).join(","));
+  const lines = rows.map(record);
+  if (header) lines.unshift(record(header));
   return lines.join("\r\n");
 }
 
 /** Rows of RFC 4180 text with separator `sep` (quoted fields, `""`, CR LF); a trailing newline adds no row. */
-export function parseDelimited(text: string, sep: string): string[][] {
+export function parseDelimited(text: string, sep: string, skipBlankLines = false): string[][] {
+  return readDelimited(text, sep, false, skipBlankLines)!;
+}
+
+function readDelimited(text: string, sep: string, clipboardCsv: boolean, skipBlankLines = false): string[][] | null {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
   let quoted = false;
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  let recordStart = i;
   for (; i < text.length; i++) {
     const ch = text[i]!;
     if (quoted) {
@@ -47,24 +69,43 @@ export function parseDelimited(text: string, sep: string): string[][] {
       else if (text[i + 1] === '"') {
         field += '"';
         i++;
-      } else quoted = false;
+      } else {
+        const next = text[i + 1];
+        if (clipboardCsv && next !== sep && next !== "\r" && next !== "\n" && next !== undefined) return null;
+        quoted = false;
+      }
     } else if (ch === '"' && field === "") quoted = true;
+    else if (clipboardCsv && (ch === "\t" || ch === '"')) return null;
     else if (ch === sep) {
       row.push(field);
       field = "";
     } else if (ch === "\n" || ch === "\r") {
+      if (!skipBlankLines || i > recordStart) {
+        row.push(field);
+        rows.push(row);
+      }
       if (ch === "\r" && text[i + 1] === "\n") i++;
-      row.push(field);
-      rows.push(row);
+      recordStart = i + 1;
       row = [];
       field = "";
     } else field += ch;
   }
-  if (field !== "" || row.length) {
+  if (clipboardCsv && quoted) return null;
+  if (i > recordStart) {
     row.push(field);
     rows.push(row);
   }
   return rows;
+}
+
+/** Infer CSV for a selected rectangle. Tabs outside CSV quotes indicate TSV. */
+export function parseGridPaste(text: string, selectedColumns: number): string[][] {
+  if (selectedColumns > 1 && text.includes(",")) {
+    const csv = readDelimited(text, ",", true);
+    const width = csv?.[0]?.length ?? 0;
+    if (csv && width > 1 && width <= selectedColumns && csv.every((row) => row.length === width)) return csv;
+  }
+  return parseDelimited(text, "\t");
 }
 
 /** The separator of delimited text: tab when its first line has more tabs than commas or semicolons. */
@@ -88,7 +129,10 @@ export function importEdits(
   const target = (h: string) => columns.find((c) => c.toLowerCase() === h.trim().toLowerCase()) ?? null;
   const map: Array<string | null> = header
     ? (rows[0] ?? []).map(target)
-    : columns.slice(0, Math.max(0, ...rows.map((r) => r.length)));
+    : columns.slice(
+        0,
+        rows.reduce((width, row) => Math.max(width, row.length), 0),
+      );
   const body = header ? rows.slice(1) : rows;
   const edits: DbRowEdit[] = body
     .filter((r) => r.some((v) => v !== ""))
@@ -116,6 +160,22 @@ export function hasEdits(e: PendingEdits): boolean {
   return e.updates.size > 0 || e.deletes.size > 0 || e.inserts.length > 0;
 }
 
+/** Whether any of `rows` has a pending change. Rows from `loaded` on are the inserted ones. */
+export function rowsHaveEdits(e: PendingEdits, rows: readonly number[], loaded: number): boolean {
+  return rows.some((r) => (r >= loaded ? r - loaded < e.inserts.length : e.deletes.has(r) || !!e.updates.get(r)?.size));
+}
+
+/** `e` without the pending changes of `rows` (Revert Selected): their edits and deletes, and the inserted rows among them. */
+export function revertRows(e: PendingEdits, rows: readonly number[], loaded: number): PendingEdits {
+  const picked = new Set(rows);
+  const insertsGone = new Set(rows.filter((r) => r >= loaded).map((r) => r - loaded));
+  return {
+    updates: new Map([...e.updates].filter(([r]) => !picked.has(r))),
+    deletes: new Set([...e.deletes].filter((r) => !picked.has(r))),
+    inserts: e.inserts.filter((_, i) => !insertsGone.has(i)),
+  };
+}
+
 /** The DML requests for `edits` of a page with `columns` / `rows`, keyed by `primaryKey`. */
 export function buildRowEdits(
   columns: readonly string[],
@@ -140,6 +200,10 @@ export function buildRowEdits(
 export function fileSourceName(file: string): string {
   const base = file.split(/[\\/]/).pop() ?? file;
   return base.replace(/\.[^.]+$/, "") || base;
+}
+
+export function supportsExplain(source?: Pick<DataSource, "vendor" | "driver"> | null): boolean {
+  return source?.driver !== "jdbc" || source.vendor === "duckdb";
 }
 
 /** The tree / menu icon of a data source (IDEA shows the vendor's mark). */
@@ -193,6 +257,25 @@ export function passesObjectFilter(name: string, filter: string | null | undefin
 }
 
 /**
+ * Whether a console of `driver` gets the active-schema dropdown (a server with
+ * several schemas / databases to switch between; SQLite has one database only).
+ */
+export function schemaSwitchable(driver: DbDriver | null | undefined): boolean {
+  return (
+    driver === "postgres" ||
+    driver === "mysql" ||
+    driver === "sqlServer" ||
+    driver === "oracle" ||
+    driver === "snowflake"
+  );
+}
+
+/** The schema a console's statements run in: its pick, else the connection's default. */
+export function activeSchema(picked: string | null | undefined, defaultSchema: string | null | undefined): string {
+  return picked || defaultSchema || "";
+}
+
+/**
  * The databases / schemas the tree shows (Schemas tab): all of them, or the
  * ones matching a chosen name or pattern; `keep` (the connected database) always stays.
  */
@@ -219,12 +302,16 @@ export function idleTargets(
   now: number,
 ): string[] {
   const out: string[] = [];
+  const activeSiblings = new Set<string>();
   for (const t of connected) {
-    const secs = sources.find((s) => s.id === splitTarget(t).id)?.options?.autoDisconnectSecs;
-    if (!secs || busy(t)) continue;
-    if (now - (lastUsed.get(t) ?? now) >= secs * 1000) out.push(t);
+    const { id, database } = splitTarget(t);
+    const secs = sources.find((s) => s.id === id)?.options?.autoDisconnectSecs;
+    if (!secs) continue;
+    if (!busy(t) && now - (lastUsed.get(t) ?? now) >= secs * 1000) out.push(t);
+    else if (database) activeSiblings.add(id);
   }
-  return out;
+  // Disconnecting the source row also disconnects its other databases.
+  return out.filter((t) => !activeSiblings.has(t));
 }
 
 export function newSourceId(): string {
@@ -244,7 +331,7 @@ export type ConnectRemedy = "password" | "sshSecret" | "trustHostKey" | null;
 export function connectRemedy(
   kind: string | undefined,
   message: string,
-  source?: Pick<DataSource, "ssh">,
+  source?: Pick<DataSource, "ssh" | "auth">,
 ): ConnectRemedy {
   if (/^Unknown SSH host key/.test(message)) return "trustHostKey";
   if (kind !== "permissionDenied") return null;
@@ -253,6 +340,7 @@ export function connectRemedy(
   if (/^SSH authentication failed/.test(message))
     // With OpenSSH config + agent there is nothing to type unless a key is encrypted.
     return source?.ssh?.auth === "openSsh" ? null : "sshSecret";
+  if (message.startsWith("SSH ") || source?.auth === "windows") return null;
   return "password";
 }
 
@@ -303,7 +391,28 @@ export function targetOf(id: string, database: string | null, current: string | 
 }
 
 /** Key of the Database tree node of database `name` of data source `id`. */
-export const databaseKey = (id: string, name: string) => `${id}/@${name}`;
+export const databaseKey = (id: string, name: string, catalog = false) =>
+  `${id}/@${catalog ? encodeURIComponent(name) : name}`;
+
+export const treeIdentifier = (name: string, catalog?: string) =>
+  catalog === undefined ? name : encodeURIComponent(name);
+
+export const schemaNodeKey = (id: string, schema: string, catalog?: string) =>
+  catalog === undefined ? `${id}/${schema}` : `${databaseKey(id, catalog, true)}/${treeIdentifier(schema, catalog)}`;
+
+/**
+ * `expanded` without the Database tree nodes that show what target `id` loaded (a data source
+ * id: the source and all its databases). Once that is forgotten, an expanded node would wait
+ * for children nothing loads until it is expanded again.
+ */
+export function collapseTarget(expanded: ReadonlySet<string>, id: string): Set<string> {
+  const { id: source, database } = splitTarget(id);
+  const under = (key: string, node: string) => key === node || key.startsWith(`${node}/`);
+  const shows = database
+    ? (key: string) => under(key, databaseKey(source, database)) || under(key, id)
+    : (key: string) => under(key, source) || key.startsWith(`${source}:`);
+  return new Set([...expanded].filter((key) => !shows(key)));
+}
 
 const SSL_MODES: Record<string, DbSslMode> = {
   disable: "disable",
@@ -319,22 +428,68 @@ const SSL_MODES: Record<string, DbSslMode> = {
   "verify-identity": "verifyFull",
 };
 
+const SNOWFLAKE_AUTHENTICATORS: Record<string, DbSnowflakeAuth> = {
+  snowflake_jwt: "keyPair",
+  snowflake: "password",
+  programmatic_access_token: "token",
+  oauth: "oAuth",
+  externalbrowser: "browser",
+};
+
+/** Applies a parameter of a Snowflake JDBC URL that names a connection setting. */
+function snowflakeParameter(source: Partial<DataSource>, name: string, value: string): boolean {
+  const settings = (source.snowflake ??= blankSnowflake());
+  switch (name.toLowerCase()) {
+    case "db":
+    case "database":
+      source.database = value;
+      return true;
+    case "schema":
+      source.options = { ...source.options, defaultSchema: value } as DataSource["options"];
+      return true;
+    case "warehouse":
+      settings.warehouse = value;
+      return true;
+    case "role":
+      settings.role = value;
+      return true;
+    case "private_key_file":
+      settings.privateKeyFile = value;
+      return true;
+    case "authenticator": {
+      const auth = SNOWFLAKE_AUTHENTICATORS[value.toLowerCase()];
+      if (auth) settings.auth = auth;
+      return !!auth;
+    }
+    default:
+      return false;
+  }
+}
+
 /**
  * Data Source from URL (and the General tab's URL field): `postgres://user:pass@host:5432/db`,
  * `mysql://…`, `mariadb://…`, wire-compatible products (`redshift://`, `tidb://`…), the
- * `jdbc:` forms of those, `jdbc:sqlite:path` / `sqlite:path`. SSL parameters fill the
- * SSL tab, other parameters become driver properties. Null when the URL names no supported driver.
+ * `jdbc:` forms of those, `jdbc:sqlite:path` / `sqlite:path` and `jdbc:duckdb:`.
+ * DuckDB keeps the explicit JDBC URL. For native drivers, SSL parameters fill
+ * the SSL tab and other parameters become driver properties.
  */
 export function parseSourceUrl(raw: string): { source: Partial<DataSource>; password: string | null } | null {
-  const url = raw.trim().replace(/^jdbc:/i, "");
+  const trimmed = raw.trim();
+  if (trimmed.startsWith(DUCKDB_JDBC_PREFIX)) {
+    if (/[\r\n]/.test(trimmed)) return null;
+    return { source: { driver: "jdbc", vendor: "duckdb", url: trimmed, urlOnly: true }, password: null };
+  }
+  const url = trimmed.replace(/^jdbc:/i, "");
   const sqlite = /^sqlite3?:(?:\/\/)?(.+)$/i.exec(url);
   if (sqlite) {
     const file = sqlite[1]!.replace(/^\/([A-Za-z]:)/, "$1");
     return { source: { driver: "sqlite", file, name: fileSourceName(file) }, password: null };
   }
+  // JDBC thin URLs: `jdbc:oracle:thin:@//host:port/service`.
+  const thin = /^(?:oracle|oracledb):thin:@(.+)$/i.exec(url);
   const m =
     /^([a-z][a-z0-9]*):\/\/(?:([^:@/]*)(?::([^@/]*))?@)?([^:/?,]+|\[[^\]]+\])(?::(\d+))?(?:,[^/?]*)?(?:\/([^?]*))?(?:\?(.*))?$/i.exec(
-      url,
+      thin ? `oracle://${thin[1]!.replace(/^\/+/, "")}` : url,
     );
   const vendor = m ? vendorOfScheme(m[1]!) : undefined;
   if (!m || !vendor || vendor.driver === "sqlite") return null;
@@ -386,10 +541,85 @@ export function parseSourceUrl(raw: string): { source: Partial<DataSource>; pass
         source.sslKeyFile = v;
         break;
       default:
+        if (vendor.driver === "snowflake" && snowflakeParameter(source, k, v)) break;
         properties.push({ name: k, value: v });
     }
   }
   source.user = user;
+  if (vendor.driver === "clickhouse") {
+    if (m[1]!.toLowerCase() === "https") source.ssl = "verifyFull";
+    else if (m[1]!.toLowerCase() === "http") source.ssl = "disable";
+  }
   if (properties.length) source.properties = properties;
   return { source, password };
+}
+
+/** A row of the console's database › schema switcher. */
+export interface SchemaTreeRow {
+  value: string;
+  label: string;
+  verbatim?: boolean;
+  icon?: string;
+  disabled?: boolean;
+  /** Searching a database's name keeps its schemas visible. */
+  keywords?: string;
+  tree: { depth: number; expanded?: boolean };
+}
+
+const TREE_SEP = "\u0000";
+
+/** The switcher value of database `database`, or of its schema `schema`. */
+export function schemaTreeValue(database: string, schema?: string): string {
+  return schema === undefined ? `d${TREE_SEP}${database}` : `s${TREE_SEP}${database}${TREE_SEP}${schema}`;
+}
+
+/** The database (and schema, for a schema row) a switcher value names. */
+export function parseSchemaTreeValue(value: string): { database: string; schema: string | null } {
+  const [kind, database = "", schema = ""] = value.split(TREE_SEP);
+  return { database, schema: kind === "s" ? schema : null };
+}
+
+/**
+ * Rows of the switcher (IDEA's `database.schema` popup): every database, each expanded one followed
+ * by its schemas, a "Loading…" row while `schemasOf` has none for it yet, or the error reading them.
+ */
+export function schemaTreeRows(
+  databases: readonly string[],
+  expanded: ReadonlySet<string>,
+  schemasOf: (database: string) => readonly string[] | { error: string } | undefined,
+): SchemaTreeRow[] {
+  const out: SchemaTreeRow[] = [];
+  for (const database of databases) {
+    const open = expanded.has(database);
+    out.push({
+      value: schemaTreeValue(database),
+      label: database,
+      verbatim: true,
+      icon: "toolwindow-database",
+      tree: { depth: 0, expanded: open },
+    });
+    if (!open) continue;
+    const schemas = schemasOf(database);
+    if (!schemas || "error" in schemas) {
+      out.push({
+        value: `l${TREE_SEP}${database}`,
+        label: schemas ? schemas.error : "Loading…",
+        verbatim: !!schemas,
+        disabled: true,
+        keywords: database,
+        tree: { depth: 1 },
+      });
+      continue;
+    }
+    for (const schema of schemas)
+      out.push({
+        value: schemaTreeValue(database, schema),
+        label: schema,
+        verbatim: true,
+        icon: "db-schema",
+        keywords: database,
+        tree: { depth: 1 },
+      });
+  }
+  return out;
 }

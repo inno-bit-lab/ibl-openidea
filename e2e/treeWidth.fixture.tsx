@@ -7,10 +7,11 @@ interface Node {
   label: string;
   children?: Node[];
 }
+const rowCount = new URLSearchParams(location.search).has("large") ? 6000 : 160;
 const longLabel = `z_${"long_file_name_".repeat(16)}.ts`;
 const initial: Node[] = [
   { key: "src", label: "src", children: [{ key: "child", label: "child.ts" }] },
-  ...Array.from({ length: 160 }, (_, i) => ({ key: `file-${i}`, label: `file_${i}.ts` })),
+  ...Array.from({ length: rowCount }, (_, i) => ({ key: `file-${i}`, label: `file_${i}.ts` })),
   { key: "wide", label: longLabel },
 ];
 const shorten = (nodes: Node[]): Node[] =>
@@ -36,6 +37,15 @@ function Fixture() {
       <style>{`* { box-sizing: border-box; } body { font-family: monospace; } button { margin: 4px; }`}</style>
       <button onClick={() => setRoots((nodes) => nodes.filter((node) => node.key !== "wide"))}>Delete widest</button>
       <button onClick={() => setRoots(shorten)}>Shorten same key</button>
+      <button onClick={() => setRoots([])}>Empty list</button>
+      <button onClick={() => setRoots(Array.from({ length: 30 }, (_, i) => ({ key: `g${i}`, label: `g${i}.ts` })))}>
+        Refill list
+      </button>
+      <button
+        onClick={() => setRoots((nodes) => [...nodes, { key: `g${nodes.length}`, label: `g${nodes.length}.ts` }])}
+      >
+        Grow one
+      </button>
       <button onClick={() => setRoots((nodes) => [{ key: "folder", label: "folder", children: nodes }])}>
         Nest rows
       </button>
@@ -44,7 +54,10 @@ function Fixture() {
       <button onClick={() => setIndent((value) => (value === 16 ? 40 : 16))}>Change indent</button>
       <button onClick={() => setHorizontal((value) => !value)}>Toggle horizontal</button>
       <button onClick={() => setHidden((value) => !value)}>Toggle visibility</button>
-      <div hidden={hidden} style={{ width, height: 300, fontSize: font }}>
+      <div
+        hidden={hidden}
+        style={{ width, height: new URLSearchParams(location.search).has("short") ? 220 : 300, fontSize: font }}
+      >
         <Tree
           aria-label="Width fixture"
           roots={roots}
@@ -54,8 +67,10 @@ function Fixture() {
           isExpandable={isExpandable}
           defaultExpanded={["folder"]}
           horizontalScroll={horizontal}
+          overlayHorizontalScrollbar={new URLSearchParams(location.search).has("overlay")}
           indent={indent}
           speedSearchMode="filter"
+          empty={new URLSearchParams(location.search).has("empty") ? <span>Nothing</span> : undefined}
         />
       </div>
     </>

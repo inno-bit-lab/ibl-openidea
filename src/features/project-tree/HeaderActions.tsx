@@ -1,74 +1,202 @@
 import { shortcutLabel } from "@/platform/keymap";
 import { IconButton, type MenuItem } from "@/ui";
-import { VIEW_MODES, setViewMode, setViewOption, useProjectTree, type ViewOptions } from "./store";
+import { useProject } from "@/platform/project";
+import { userScopes } from "@/platform/scopes";
+import { useEditorPrefs } from "@/platform/editorSettings";
+import { useTreeStickyScroll } from "@/ui/treeStickyScroll";
+import { isPluginProjectViewPane, projectViewPanes, useProjectViewPanes } from "@/workbench/projectViewPanes";
+import { openFileNestingDialog } from "./FileNestingDialog";
+import {
+  VIEW_MODES,
+  hasVisibleSelection,
+  previewTabEnabled,
+  setPreviewTabEnabled,
+  setScopeView,
+  setTreeStickyScrollEnabled,
+  setViewMode,
+  setViewOption,
+  useProjectTree,
+  type ViewOptions,
+} from "./store";
 import type { SortKey } from "./model";
 
 /** The title's "Project ▾" pane switcher (IDEA: Project / Project Files / Open Files / …). */
-export function useProjectTitleMenu(): { label: string; items: MenuItem[] } {
+export function useProjectTitleMenu(): { label: string; items: MenuItem[]; verbatim?: boolean } {
   const mode = useProjectTree((s) => s.mode);
+  const scope = useProjectTree((s) => s.scope);
+  const unity = useProjectTree((s) => s.unity);
+  const unreal = useProjectTree((s) => s.unreal);
+  const pluginPanes = useProjectViewPanes((s) => s.panes);
+  const pluginPane = isPluginProjectViewPane(mode) ? pluginPanes.get(mode) : undefined;
+  // The engine panes only exist in a project of that engine.
+  const available = (id: string) => (id !== "unity" || Boolean(unity)) && (id !== "unreal" || Boolean(unreal));
+  // User scopes (Settings › Scopes) follow the built-in panes, as in IDEA.
+  const scopes = userScopes(useProject((s) => (s.settings as { scopes?: unknown } | null)?.scopes));
+  const items: MenuItem[] = VIEW_MODES.filter(([id]) => available(id)).map(([id, label]) => ({
+    id,
+    label,
+    checked: id === mode,
+    run: () => setViewMode(id),
+  }));
+  for (const pane of projectViewPanes(pluginPanes))
+    items.push({
+      id: pane.id,
+      label: pane.title,
+      verbatim: true,
+      checked: pane.id === mode,
+      run: () => setViewMode(pane.id),
+    });
+  if (scopes.length) {
+    items.push({ kind: "separator" });
+    for (const s of scopes)
+      items.push({
+        id: `scope:${s.name}`,
+        verbatim: true,
+        label: s.name,
+        checked: mode === "scope" && scope === s.name,
+        run: () => setScopeView(s.name),
+      });
+  }
   return {
-    label: VIEW_MODES.find(([id]) => id === mode)?.[1] ?? "Project",
-    items: VIEW_MODES.map(([id, label]) => ({ id, label, checked: id === mode, run: () => setViewMode(id) })),
+    label:
+      mode === "scope"
+        ? (scope ?? "Project")
+        : (pluginPane?.title ?? VIEW_MODES.find(([id]) => id === mode)?.[1] ?? "Project"),
+    ...(pluginPane ? { verbatim: true } : {}),
+    items,
   };
 }
 
 /** The on / off view options. */
-export type ToggleOption = { [K in keyof ViewOptions]: ViewOptions[K] extends boolean ? K : never }[keyof ViewOptions];
+type ViewToggle = {
+  [K in keyof ViewOptions]-?: ViewOptions[K] extends boolean ? K : never;
+}[keyof ViewOptions];
+/**
+ * The view's switches, plus the global settings it shares: the editor's preview tab (as in IDEA) and sticky folders.
+ */
+export type ToggleOption = ViewToggle | "previewTab" | "treeStickyScroll";
 
-export const OPTION_LABELS: Array<[ToggleOption, string]> = [
+const toggleState = (key: ToggleOption, options: ViewOptions, preview: boolean, sticky: boolean) => {
+  if (key === "previewTab") {
+    return preview;
+  }
+  if (key === "treeStickyScroll") {
+    return sticky;
+  }
+  return options[key];
+};
+
+export const isToggled = (key: ToggleOption) =>
+  toggleState(key, useProjectTree.getState().options, previewTabEnabled(), useTreeStickyScroll.getState().enabled);
+
+export function flipToggle(key: ToggleOption) {
+  if (key === "previewTab") {
+    void setPreviewTabEnabled(!previewTabEnabled());
+  } else if (key === "treeStickyScroll") {
+    void setTreeStickyScrollEnabled(!useTreeStickyScroll.getState().enabled);
+  } else {
+    setViewOption(key, !useProjectTree.getState().options[key]);
+  }
+}
+
+const APPEARANCE_OPTIONS: Array<[ToggleOption, string]> = [
   ["showHidden", "Show Hidden Files"],
   ["showExcluded", "Show Excluded Files"],
+  ["showMembers", "Show Members"],
+  ["showScratches", "Show Scratches and Consoles"],
+  ["showRootPaths", "Show Root Paths"],
+  ["showFileDetails", "File Details"],
+  ["horizontalScroll", "Horizontal Scrolling"],
+  ["treeStickyScroll", "Sticky Folders"],
   ["compact", "Compact Middle Packages"],
-  ["foldersFirst", "Sort Folders First"],
+];
+
+const FOLDERS_FIRST: [ToggleOption, string] = ["foldersFirst", "Sort Folders First"];
+
+const BEHAVIOR_OPTIONS: Array<[ToggleOption, string]> = [
+  ["autoscrollFromSource", "Always Select Opened File"],
   ["autoscrollToSource", "Autoscroll to Source"],
-  ["autoscrollFromSource", "Autoscroll from Source"],
   ["singleClickOpen", "Open Files with Single Click"],
   ["singleClickExpand", "Expand Directories with Single Click"],
   ["previewTab", "Enable Preview Tab"],
 ];
 
-/** Header controls of the Project tool window (IDEA: Locate, Expand/Collapse All). */
+export const OPTION_LABELS = [...APPEARANCE_OPTIONS, FOLDERS_FIRST, ...BEHAVIOR_OPTIONS];
+
+/** Header controls of the Project tool window. */
 export function ProjectHeaderActions() {
+  // IDEA hides Select Opened File while Always Select Opened File keeps the tree in sync.
+  const alwaysSelect = useProjectTree((s) => s.options.autoscrollFromSource);
+  const hasSelection = useProjectTree(hasVisibleSelection);
   return (
     <>
+      {!alwaysSelect && (
+        <IconButton
+          icon="locate"
+          action="project.selectOpenedFile"
+          title="Select Opened File"
+          shortcut={shortcutLabel("project.selectOpenedFile")}
+          size="small"
+        />
+      )}
       <IconButton
-        icon="locate"
-        action="navigate.selectInProjectView"
-        title="Select Opened File"
-        shortcut={shortcutLabel("navigate.selectInProjectView")}
+        icon="expand-all"
+        action="project.expandSelected"
+        title="Expand Selected"
         size="small"
+        disabled={!hasSelection}
       />
-      <IconButton icon="expand-all" action="project.expandAll" title="Expand All" size="small" />
       <IconButton icon="collapse-all" action="project.collapseAll" title="Collapse All" size="small" />
     </>
   );
 }
 
-export const SORT_LABELS: Array<[SortKey, string]> = [
-  ["name", "Sort by Name"],
-  ["type", "Sort by Type"],
-  ["modified", "Sort by Modification Time"],
+export const SORT_LABELS: Array<[key: SortKey, actionLabel: string, menuLabel: string]> = [
+  ["name", "Sort by Name", "Name"],
+  ["type", "Sort by Type", "Type"],
+  ["modified", "Sort by Modification Time", "Modification Time"],
 ];
 
-/** View options in the header's "⋮" menu (IDEA: Project › Options › Appearance / Behavior). */
+/** Project view options in the header's "⋮" menu. */
 export function useProjectHeaderMenu(): MenuItem[] {
   const options = useProjectTree((s) => s.options);
+  const preview = useEditorPrefs().tabs.previewTab;
+  const sticky = useTreeStickyScroll((state) => state.enabled);
+  const option = (key: ToggleOption, label: string): MenuItem => ({
+    id: key,
+    label,
+    checked: toggleState(key, options, preview, sticky),
+    run: () => flipToggle(key),
+  });
+  const unity = useProjectTree((s) => s.mode === "unity");
   return [
-    { kind: "header", label: "Appearance" },
-    ...OPTION_LABELS.slice(0, 4).map(([key, label]) => option(key, label, options)),
-    { kind: "separator" },
-    ...SORT_LABELS.map(([sortBy, label]): MenuItem => ({
-      id: `sort.${sortBy}`,
-      label,
-      checked: options.sortBy === sortBy,
-      run: () => setViewOption("sortBy", sortBy),
-    })),
-    { kind: "separator" },
-    { kind: "header", label: "Behavior" },
-    ...OPTION_LABELS.slice(4).map(([key, label]) => option(key, label, options)),
+    {
+      label: "Behavior",
+      submenu: BEHAVIOR_OPTIONS.map(([key, label]) => option(key, label)),
+    },
+    {
+      label: "Appearance",
+      submenu: [
+        ...(unity
+          ? [option("showUnityMeta", "Show Meta Files"), option("showUnityGenerated", "Show Generated Files")]
+          : []),
+        ...APPEARANCE_OPTIONS.map(([key, label]) => option(key, label)),
+        { kind: "separator" },
+        { id: "project.fileNesting", label: "File Nesting…", run: openFileNestingDialog },
+      ],
+    },
+    {
+      label: "Sort By",
+      submenu: [
+        ...SORT_LABELS.map(([sortBy, , label]): MenuItem => ({
+          id: `sort.${sortBy}`,
+          label,
+          checked: options.sortBy === sortBy,
+          run: () => setViewOption("sortBy", sortBy),
+        })),
+        { kind: "separator" },
+        option(...FOLDERS_FIRST),
+      ],
+    },
   ];
-}
-
-function option(key: ToggleOption, label: string, options: ViewOptions): MenuItem {
-  return { id: key, label, checked: options[key], run: () => setViewOption(key, !options[key]) };
 }

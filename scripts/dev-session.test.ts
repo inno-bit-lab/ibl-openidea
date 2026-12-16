@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:net";
+import { createServer as createVite } from "vite";
 import { claimSession, preferredVitePort, withDevConfig, worktreeId } from "./dev-session.ts";
 
 const servers: Server[] = [];
@@ -26,7 +27,6 @@ async function freePort(): Promise<number> {
 
 describe("development worktrees", () => {
   it("keeps Vite origins stable and uses an available port when the preferred port is occupied", async () => {
-    const { createServer: createVite } = await import("vite");
     const preferred = preferredVitePort(worktreeId("/repo/idea"));
     expect(preferred).toBe(preferredVitePort(worktreeId("/repo/idea")));
     expect(preferred).not.toBe(preferredVitePort(worktreeId("/repo/idea-other")));
@@ -37,6 +37,8 @@ describe("development worktrees", () => {
     const vite = await createVite({
       configFile: false,
       logLevel: "silent",
+      // This fixture checks TCP binding, not application dependency discovery/prebundling.
+      optimizeDeps: { noDiscovery: true, include: [] },
       server: { host: "127.0.0.1", port, strictPort: false, watch: null },
     });
     try {
@@ -73,6 +75,7 @@ describe("development worktrees", () => {
   it("keeps different worktrees independent even when their control ports collide", async () => {
     const port = await freePort();
     for (const root of ["/repo/a", "/repo/b"]) {
+      // oxlint-disable-next-line no-await-in-loop -- both claims share one control port and are asserted in order
       const claim = await claimSession({ worktree: root, identifier: worktreeId(root), pid: process.pid }, port);
       expect("server" in claim).toBe(true);
       if ("server" in claim) servers.push(claim.server);
@@ -91,5 +94,18 @@ describe("development worktrees", () => {
     );
     expect(args.slice(-5)).toEqual(["--", "--features", "test", "--", "/project"]);
     expect(JSON.parse(args[4]!)).toEqual({ build: { beforeDevCommand: "", devUrl: "http://localhost:54321/" } });
+  });
+
+  it("puts the Vite URL before a project path, which tauri dev hands to the app with what follows", () => {
+    const config = JSON.stringify({ build: { beforeDevCommand: "", devUrl: "http://localhost:54321/" } });
+    expect(
+      withDevConfig(["dev", "--config", "custom.json", "/project", "--verbose"], "http://localhost:54321/"),
+    ).toEqual(["dev", "--config", "custom.json", "--config", config, "/project", "--verbose"]);
+    expect(withDevConfig(["dev", "--release"], "http://localhost:54321/")).toEqual([
+      "dev",
+      "--release",
+      "--config",
+      config,
+    ]);
   });
 });

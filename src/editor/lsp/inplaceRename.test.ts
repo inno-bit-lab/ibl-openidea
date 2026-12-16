@@ -87,6 +87,48 @@ describe("in-place rename", () => {
     expect(commit).toHaveBeenCalledWith("bar");
     expect(inplaceRenameActive(view.state)).toBe(false);
   });
+
+  it("leaves the caret at the statement end after a postfix-style commit", () => {
+    const view = new EditorView({
+      state: EditorState.create({
+        doc: "let foo = 1; foo + foo;",
+        extensions: [inplaceRenameExtension()],
+      }),
+    });
+    views.push(view);
+    startInplaceRename(view, {
+      primary: { from: 4, to: 7 },
+      others: [
+        { from: 13, to: 16 },
+        { from: 19, to: 22 },
+      ],
+      hint: "",
+      caretAfterCommit: true,
+      commit: vi.fn(),
+      dialog: vi.fn(),
+    });
+    type(view, 4, 7, "count");
+    endInplaceRename(view, "commit");
+    // The first statement's semicolon is at 11; the caret lands right after it.
+    expect(view.state.selection.main.head).toBe(12);
+  });
+
+  it("skips semicolons inside string literals when moving past the statement", () => {
+    const doc = 'let foo = f(";"); foo;';
+    const view = new EditorView({ state: EditorState.create({ doc, extensions: [inplaceRenameExtension()] }) });
+    views.push(view);
+    startInplaceRename(view, {
+      primary: { from: 4, to: 7 },
+      others: [{ from: 18, to: 21 }],
+      hint: "",
+      caretAfterCommit: true,
+      commit: vi.fn(),
+      dialog: vi.fn(),
+    });
+    type(view, 4, 7, "bar");
+    endInplaceRename(view, "commit");
+    expect(view.state.selection.main.head).toBe(view.state.doc.toString().indexOf("); ") + 2);
+  });
 });
 
 describe("in-place rename edits elsewhere", () => {
@@ -122,6 +164,33 @@ describe("in-place rename edits elsewhere", () => {
     endInplaceRename(view, "commit");
     expect(commit).toHaveBeenCalledWith("count");
     expect(view.state.doc.toString()).toBe("let foo = 1; foo + foo;");
+  });
+
+  it("puts a clicked suggestion in, and finishes on a double click", () => {
+    const view = new EditorView({
+      parent: document.body,
+      state: EditorState.create({ doc: "let foo = 1; foo + foo;", extensions: [inplaceRenameExtension()] }),
+    });
+    views.push(view);
+    const commit = vi.fn();
+    startInplaceRename(view, {
+      primary: { from: 4, to: 7 },
+      others: [{ from: 13, to: 16 }],
+      hint: "",
+      suggestions: ["count", "total"],
+      commit,
+      dialog: vi.fn(),
+    });
+    const item = (name: string) =>
+      [...view.dom.querySelectorAll<HTMLButtonElement>(".cm-lsp-inplace-suggestions button")].find(
+        (button) => button.textContent === name,
+      )!;
+    item("total").dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, detail: 1 }));
+    expect(view.state.doc.toString()).toBe("let total = 1; total + foo;");
+    expect(inplaceRenameActive(view.state)).toBe(true);
+    item("count").dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, detail: 2 }));
+    expect(commit).toHaveBeenCalledWith("count");
+    expect(inplaceRenameActive(view.state)).toBe(false);
   });
 
   it("leaves the arrows alone without suggestions", () => {

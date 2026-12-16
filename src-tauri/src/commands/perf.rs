@@ -1,13 +1,15 @@
 //! Diagnostics for the memory indicator / performance overlay.
 
-use crate::commands::doc::blocking;
 use crate::state::AppState;
+use ide_command::desktop_command;
 use ide_core::IdeResult;
 use ide_core::event::ServerStatus;
+use ide_host::ops::blocking;
 use ide_language::SyntaxCacheStats;
-use ide_workspace::memory::{self, MemoryCategory, MemoryRoot, ProcessMemory, ProcessTable};
+use ide_workspace::memory::{self, CpuSampler, MemoryCategory, MemoryRoot, ProcessMemory, ProcessTable};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::sync::{LazyLock, Mutex};
 use tauri::{AppHandle, State, Window};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Type)]
@@ -55,8 +57,12 @@ fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
+/// CPU time of every measured process at the previous `app_metrics` call, shared by all windows.
+static CPU: LazyLock<Mutex<CpuSampler>> = LazyLock::new(Default::default);
+
 /// Snapshot of process memory and subsystem sizes, summed over all projects.
 /// Async: the process walk runs on the blocking pool, not the main thread.
+#[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
 pub async fn app_metrics(app: AppHandle, state: State<'_, AppState>) -> IdeResult<AppMetrics> {
@@ -83,7 +89,6 @@ pub async fn app_metrics(app: AppHandle, state: State<'_, AppState>) -> IdeResul
         m.index_files += status.files;
         m.index_symbols += status.symbols;
         m.indexing |= status.indexing;
-        let project = project_name(&p.root);
         for s in p.lsp.servers() {
             if matches!(s.status, ServerStatus::Starting | ServerStatus::Ready | ServerStatus::Busy) {
                 m.language_servers += 1;
@@ -93,7 +98,10 @@ pub async fn app_metrics(app: AppHandle, state: State<'_, AppState>) -> IdeResul
                     pid,
                     category: MemoryCategory::LanguageServer,
                     label: s.name,
-                    detail: Some(project.clone()),
+                    // A project can attach several roots (additional content
+                    // roots); name the server's own workspace root, not the
+                    // project folder, so rows of one name don't collide.
+                    detail: Some(project_name(s.root.as_ref())),
                     with_children: true,
                 });
             }
@@ -127,7 +135,9 @@ pub async fn app_metrics(app: AppHandle, state: State<'_, AppState>) -> IdeResul
                     .map(|(pid, label)| openidea_root(pid, label.into(), None)),
             );
         }
-        Ok(memory::attribute(&table, me, &roots, memory::footprint_bytes))
+        let mut cpu = CPU.lock().unwrap_or_else(|e| e.into_inner());
+        cpu.retain(&table);
+        Ok(memory::attribute(&table, me, &roots, memory::footprint_bytes, |pid| cpu.percent(pid)))
     })
     .await?;
     Ok(m)
@@ -149,6 +159,17 @@ fn openidea_root(pid: u32, label: String, detail: Option<String>) -> MemoryRoot 
     MemoryRoot { pid, category: MemoryCategory::App, label, detail, with_children: false }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn webview_detail(label: &str, remote: Option<(&str, &str)>, local: Option<&std::path::Path>) -> String {
+    if label.starts_with("settings") {
+        "Settings".to_owned()
+    } else if let Some((name, host)) = remote {
+        format!("{name} [{host}]")
+    } else {
+        local.map(project_name).unwrap_or_else(|| "Welcome".to_owned())
+    }
+}
+
 /// WebKit WebContent processes per window, then the shared GPU and Networking
 /// processes, asked from each `WKWebView` on the main thread. A window that
 /// does not answer within the deadline is skipped for this sample.
@@ -160,9 +181,9 @@ async fn webview_processes(app: &AppHandle, state: &AppState) -> Vec<MemoryRoot>
     let mut pending = Vec::new();
     for (label, w) in app.webview_windows() {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let sent = w.with_webview(move |pv| {
-            // SAFETY: `with_webview` runs on the main thread with the live WKWebView.
-            let _ = tx.send(unsafe { memory::webkit_process_ids(pv.inner()) });
+        let sent = w.with_webview(move |view| {
+            // SAFETY: runs on the main thread with the live WKWebView.
+            let _ = tx.send(unsafe { memory::webkit_process_ids(view.inner()) });
         });
         if sent.is_ok() {
             pending.push((label, rx));
@@ -172,12 +193,14 @@ async fn webview_processes(app: &AppHandle, state: &AppState) -> Vec<MemoryRoot>
     let mut shared: BTreeMap<u32, &'static str> = BTreeMap::new();
     for (label, rx) in pending {
         let Ok(Ok(pids)) = tokio::time::timeout(Duration::from_millis(500), rx).await else { continue };
-        let window = if label.starts_with("settings") {
-            "Settings".to_owned()
-        } else {
-            state.project(&label).map(|p| project_name(&p.root)).unwrap_or_else(|_| "Welcome".to_owned())
-        };
         if pids.web_content != 0 {
+            let remote = state.remote_dev.get(AppState::owner_window(&label));
+            let local = state.project(&label).ok();
+            let window = webview_detail(
+                &label,
+                remote.as_ref().map(|c| (c.display_name.as_str(), c.host.as_str())),
+                local.as_ref().map(|p| p.root.as_path()),
+            );
             content.entry(pids.web_content).or_default().push(window);
         }
         if pids.gpu != 0 {
@@ -217,6 +240,17 @@ pub struct ClearCachesResult {
 
 /// "Clear caches": drops syntax trees and EditorConfig files of the window's
 /// project, shrinks the in-memory index and compacts its on-disk cache.
+/// Ends a process OpenIDEA started (a row of the memory breakdown) and its
+/// children; its owner (language server, run, terminal) sees it exit. Returns
+/// false for a process that isn't ours.
+#[desktop_command(trust = trusted)]
+#[tauri::command]
+#[specta::specta]
+pub async fn end_process(pid: u32) -> IdeResult<bool> {
+    blocking(move || Ok(memory::end_process_tree(std::process::id(), pid, std::time::Duration::from_secs(3)))).await
+}
+
+#[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
 pub async fn clear_caches(window: Window, state: State<'_, AppState>) -> IdeResult<ClearCachesResult> {
@@ -233,3 +267,35 @@ pub async fn clear_caches(window: Window, state: State<'_, AppState>) -> IdeResu
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_webview_uses_the_project_and_host_without_a_local_project() {
+        let remote = Some(("idea", "dev@box"));
+        assert_eq!(webview_detail("project-1", remote, None), "idea [dev@box]");
+        assert_eq!(webview_detail("settings-project-1", remote, None), "Settings");
+        assert_eq!(webview_detail("main", None, Some(std::path::Path::new("/repo/idea"))), "idea");
+        assert_eq!(webview_detail("main", None, None), "Welcome");
+    }
+
+    /// Language server rows are named by the server's own workspace root, not
+    /// the project folder: one project window can attach additional content
+    /// roots, and a server per root would otherwise show up as rows with the
+    /// same label and detail (e.g. "pyrefly MindSpeed" twice for MindSpeed +
+    /// Megatron-LM).
+    #[test]
+    fn server_row_detail_is_the_server_root_folder() {
+        let project = std::path::Path::new("B:/Program/Project/Ascend/MindSpeed");
+        let megatron = std::path::PathBuf::from("B:/Program/Project/Source/Megatron-LM");
+        assert_eq!(project_name(project), "MindSpeed");
+        assert_ne!(project_name(&megatron), project_name(project));
+        // IPC paths are `/`-separated on every OS, so `file_name` sees the
+        // folder without a Windows special case.
+        assert_eq!(project_name(&megatron), "Megatron-LM");
+    }
+}
+
+ide_command::desktop_domain!(app_metrics, clear_caches, end_process);
