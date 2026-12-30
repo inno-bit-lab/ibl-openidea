@@ -78,6 +78,7 @@ Reproduced on the owner's PC, Windows 11 26300:
   - `remove_dir_all(cwd)` succeeds.
 
   RED first: the same body against today's `spawn_framed` on `2847c42` must fail on the last two.
+
 - **T2:** natural exit. The parent exits right after `ready`; `closed()` resolves within `OUTPUT_DRAIN` plus a margin, and the grandchild is gone.
 - **T3:** fault injection through a test seam in the helper.
   - A failed assignment: spawn still succeeds, a `warn` is logged, and kill (the `taskkill` fallback) still ends the grandchild.

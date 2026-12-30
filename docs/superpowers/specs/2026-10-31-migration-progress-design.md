@@ -11,6 +11,7 @@
 On the first start of 0.2.3-2 after the update, the owner's PC showed no window for about 94 s ("first IPC 94382 ms ... setup at 92663 ms"). `seed_profile` was copying 18,895 files, 1.23 GB (EBWebView, tools, acp-agents). The owner thought the app was dead and started it again; the second start reported `Resumed` and the final profile was correct. These figures come from the owner's log; nobody has measured them again.
 
 The cause is the bootstrap order in `src-tauri/src/lib.rs`:
+
 - `seed_profile` runs synchronously at :50-58, before `logging::init` (:59), the managed tool `PATH` (:68-72), the single-instance plugin (:84), `AppState::new` (:107) and `create_main_window` (:123). `main` has `create: false` in `tauri.conf.json`, so nothing is on screen until setup.
 - `migrate::seed_profile` passes an empty hook (`migrate.rs:119-121`), and the copy loop updates only the report counters (`:485-486`).
 - A second start also reaches the seeding before the single-instance check. It waits on the migration lock (`:265-273`), which protects the profile but shows nothing.
@@ -20,23 +21,25 @@ The ordering itself is correct: nothing may read or create the `<to>` profile be
 
 ## 2. Options
 
-| Option | Result | Verdict |
-|---|---|---|
-| A. Native Windows task dialog on a helper thread, started before `seed_profile` | Visible within a second, no profile access, no Tauri or WebView involved | **Chosen** |
-| B. WebView splash window in Tauri, with a separate WebView data directory | The seed must move after the Tauri builder. Logging, window-state, the updater and AppState would then have to be shown not to create `<to>` first, and WebView2 start-up adds its own delay | Rejected for v0.3.1 |
-| C. Hand-written Win32 window (`CreateWindowExW`, progress control, message loop) | Same behaviour as A, about three times the code | Fallback if A does not hold up in Task 4 |
-| D. Lazy migration of tools and `acp-agents` | Needs a gate per component and consistent manifests; the tool `PATH` is set right after the seed (`lib.rs:68-72`) | Rejected (mandate) |
-| E. Copy less: leave out WebView caches (`EBWebView/Default/Cache`, `Code Cache`, `GPUCache`) | Shorter copy, still no feedback | Optional follow-up, separate decision |
+| Option                                                                                       | Result                                                                                                                                                                                       | Verdict                                  |
+| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| A. Native Windows task dialog on a helper thread, started before `seed_profile`              | Visible within a second, no profile access, no Tauri or WebView involved                                                                                                                     | **Chosen**                               |
+| B. WebView splash window in Tauri, with a separate WebView data directory                    | The seed must move after the Tauri builder. Logging, window-state, the updater and AppState would then have to be shown not to create `<to>` first, and WebView2 start-up adds its own delay | Rejected for v0.3.1                      |
+| C. Hand-written Win32 window (`CreateWindowExW`, progress control, message loop)             | Same behaviour as A, about three times the code                                                                                                                                              | Fallback if A does not hold up in Task 4 |
+| D. Lazy migration of tools and `acp-agents`                                                  | Needs a gate per component and consistent manifests; the tool `PATH` is set right after the seed (`lib.rs:68-72`)                                                                            | Rejected (mandate)                       |
+| E. Copy less: leave out WebView caches (`EBWebView/Default/Cache`, `Code Cache`, `GPUCache`) | Shorter copy, still no feedback                                                                                                                                                              | Optional follow-up, separate decision    |
 
 ## 3. Decision
 
 **a. `migrate.rs`: a progress record, no change to the state machine.**
+
 - `pub struct Progress` holds atomics: `phase` (`Checking`, `WaitingForOtherStart`, `Copying`, `Publishing`, `Done`), `files`, `bytes`. A new `pub fn seed_profile_with_progress(bases, from, to, progress: &Progress)` does what `seed_profile` does; `seed_profile` keeps its signature and passes a throwaway record.
 - `Run` gets a `progress` reference. `copy_entry` adds to `files` and `bytes` next to the report counters (`:485-486`), and the phase changes at the existing points: the copy phase journal write (`:354-355`), the rename phase (`:363`, `publish` `:370`), and the end of `start`.
 - Where `lock.lock()` is today (`:273`), `start` first calls `lock.try_lock()` on the same handle. On success it keeps that lock and does not call `lock()`: the std documentation leaves a second lock on a handle that already holds one unspecified, and it may deadlock. Only `WouldBlock` means another start is migrating: phase `WaitingForOtherStart`, then the blocking `lock()` as today. Any other error is an I/O fault, as today.
 - The journal, the partial copies, the renames, the marker and the hook for tests keep their behaviour. No new file is written.
 
 **b. `src-tauri/src/migration_feedback.rs` (new, Windows only; a no-op on other systems).**
+
 - `start(progress: Arc<Progress>) -> Feedback` spawns a thread. That thread waits up to 500 ms on a channel (`recv_timeout`), not with a sleep. Release builds call `start` on every launch, because `seed_from` is always the legacy identifier there; when `finish()` signals before the timeout, the thread ends without a dialog and `finish()` returns at once, so a start with nothing to migrate pays no delay. After the timeout, if the phase is not `Done`, the thread opens a `TaskDialogIndirect`:
   - A window title used only by this dialog ("IBLOpenIdea: updating your profile", translated), a fixed main instruction, a marquee progress bar, and a text line updated on every `TDN_TIMER` (about 200 ms): the phase, then "N files, X MB copied".
   - The only button is disabled at `TDN_CREATED`, there is no Cancel, and `TDN_BUTTON_CLICKED` returns `S_FALSE` until the phase is `Done`, so the user cannot dismiss the dialog; a closed dialog would bring back the silent start. The copy is never cancelled from the UI. A user who ends the process anyway gets the existing journal recovery (`Resumed`).
@@ -72,12 +75,12 @@ RED baseline: `next/v0.3.1` at the dispatch SHA. The new API does not compile th
 - **W1, copy barrier** (`migrate.rs` tests, every OS), `progress_is_published_before_the_copy_and_the_target_stays_closed`. The existing `Fixture`, with a hook that blocks on the first `Step::Copy`, as `second_caller_waits_and_finds_the_seeded_profile` does (`:1326-1357`). While it blocks:
   - the phase is `Copying`, which the dialog reads;
   - no `<to>` directory exists in any base, only `<to>.partial`, the journal and the lock. This is the "AppState not yet open" condition: nothing has published the profile.
-  After the barrier is released: `Seeded`, `files` and `bytes` equal the report counters, and the target equals `expected(base)`.
+    After the barrier is released: `Seeded`, `files` and `bytes` equal the report counters, and the target equals `expected(base)`.
 - **W2, second start** (same module), `second_start_during_the_copy_reports_waiting_and_converges`. A second thread calls `seed_profile_with_progress` while W1's barrier holds. Its phase becomes `WaitingForOtherStart` and it does not return within 500 ms. After the release: the first gets `Seeded`, the second `NotNeeded`, and both targets are intact.
 - **W3, the combined witness** (`migration_feedback.rs`, `cfg(windows)`), `dialog_is_visible_while_the_copy_is_blocked_and_the_target_is_closed`. `migrate` and `migration_feedback` are in the same crate, so the test drives both: it calls `start()`, then runs `seed_profile_with_progress` on a thread through a `#[cfg(test)]` variant that takes W1's barrier hook. While the barrier holds, at the same moment:
   - the dialog is found (class `#32770`, its title, this executable) and its text shows the counters;
   - no `<to>` directory exists in any base.
-  It then releases the barrier and calls `finish()`, and asserts that the window is gone, the thread has ended and the outcome is `Seeded`. A second `start()` in `WaitingForOtherStart` must find the first dialog and open none of its own.
+    It then releases the barrier and calls `finish()`, and asserts that the window is gone, the thread has ended and the outcome is `Seeded`. A second `start()` in `WaitingForOtherStart` must find the first dialog and open none of its own.
 - **W4, no delay without a migration** (`migration_feedback.rs`, every OS): `finish()` on a feedback whose dialog was never shown returns within 50 ms, and no window is created.
 - **W5, bootstrap order**: the review checks that in `run()` only the lines of 3c changed and that `AppState::new` and `create_main_window` are still after the seed. No test can start Tauri's setup without a display; the manual run below covers it.
 - The existing `migrate.rs` tests stay unchanged and green, including `crash_at_every_step_converges` and the journal, partial and rename tests.
