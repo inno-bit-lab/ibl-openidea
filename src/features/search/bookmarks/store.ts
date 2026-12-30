@@ -44,6 +44,7 @@ export function isMnemonic(c: unknown): c is string {
 const KEY_PREFIX = "openidea.bookmarks.v1:";
 /** Lists and file / folder bookmarks; line bookmarks stay under `KEY_PREFIX` (readable by older versions). */
 const LISTS_PREFIX = "openidea.bookmarkLists.v1:";
+export const BOOKMARK_PREVIEW_KEY = "openidea.bookmarks.previewEnabled.v1";
 export const DEFAULT_LIST_ID = "default";
 
 // --- pure helpers -----------------------------------------------------------
@@ -109,8 +110,15 @@ function withoutMnemonic(b: Bookmark): Bookmark {
 }
 
 /** ⌃⇧digit: the line already has `mnemonic` → remove the bookmark; otherwise assign it. */
-export function toggleMnemonic(list: readonly Bookmark[], path: string, line: number, text: string, mnemonic: string): Bookmark[] {
-  if (bookmarkAt(list, path, line)?.mnemonic === mnemonic) return list.filter((b) => !(b.path === path && b.line === line));
+export function toggleMnemonic(
+  list: readonly Bookmark[],
+  path: string,
+  line: number,
+  text: string,
+  mnemonic: string,
+): Bookmark[] {
+  if (bookmarkAt(list, path, line)?.mnemonic === mnemonic)
+    return list.filter((b) => !(b.path === path && b.line === line));
   return assignMnemonic(list, path, line, text, mnemonic);
 }
 
@@ -119,7 +127,12 @@ export function bookmarkByMnemonic(list: readonly Bookmark[], mnemonic: string):
 }
 
 /** Rename (F2 in the Bookmarks view): an empty description shows the line again. */
-export function describeBookmark(list: readonly Bookmark[], path: string, line: number, description: string): Bookmark[] {
+export function describeBookmark(
+  list: readonly Bookmark[],
+  path: string,
+  line: number,
+  description: string,
+): Bookmark[] {
   return list.map((b) => {
     if (b.path !== path || b.line !== line) return b;
     const { description: _, ...rest } = b;
@@ -136,31 +149,6 @@ export function removeBookmarks(list: readonly Bookmark[], pred: (b: Bookmark) =
   return list.filter((b) => !pred(b));
 }
 
-/**
- * Replaces the lines of `path`'s bookmarks after an edit moved them
- * (`lines` in the same order as the file's current bookmarks; duplicates collapse).
- */
-export function setFileLines(
-  list: readonly Bookmark[],
-  path: string,
-  lines: ReadonlyArray<{ line: number; text: string }>,
-): Bookmark[] {
-  const old = list.filter((b) => b.path === path);
-  const seen = new Set<number>();
-  const moved: Bookmark[] = [];
-  lines.forEach((l, i) => {
-    if (seen.has(l.line)) return;
-    seen.add(l.line);
-    const prev = old[i];
-    const b: Bookmark = { path, line: l.line, text: clip(l.text), created: prev?.created ?? Date.now() };
-    if (prev?.list) b.list = prev.list;
-    if (prev?.mnemonic) b.mnemonic = prev.mnemonic;
-    if (prev?.description) b.description = prev.description;
-    moved.push(b);
-  });
-  return sortBookmarks([...list.filter((b) => b.path !== path), ...moved]);
-}
-
 export function renameBookmarks(list: readonly Bookmark[], from: string, to: string | null): Bookmark[] {
   const out: Bookmark[] = [];
   for (const b of list) {
@@ -172,7 +160,10 @@ export function renameBookmarks(list: readonly Bookmark[], from: string, to: str
 }
 
 export function linesOf(list: readonly Bookmark[], path: string): number[] {
-  return list.filter((b) => b.path === path).map((b) => b.line).sort((a, b) => a - b);
+  return list
+    .filter((b) => b.path === path)
+    .map((b) => b.line)
+    .sort((a, b) => a - b);
 }
 
 /** Lines of `path`'s bookmarks with their mnemonics (gutter), sorted by line. */
@@ -186,16 +177,26 @@ export function marksOf(list: readonly Bookmark[], path: string): Array<{ line: 
 function sanitize(raw: unknown): Bookmark[] {
   if (!Array.isArray(raw)) return [];
   return sortBookmarks(
-    raw.filter(
-      (b): b is Bookmark =>
-        !!b && typeof b === "object" && typeof (b as Bookmark).path === "string" && Number.isInteger((b as Bookmark).line),
-    ).map((b) => {
-      const out: Bookmark = { path: b.path, line: Math.max(0, b.line), text: String(b.text ?? ""), created: Number(b.created) || 0 };
-      if (isMnemonic(b.mnemonic)) out.mnemonic = b.mnemonic;
-      if (typeof b.description === "string" && b.description.trim()) out.description = b.description;
-      if (typeof b.list === "string" && b.list) out.list = b.list;
-      return out;
-    }),
+    raw
+      .filter(
+        (b): b is Bookmark =>
+          !!b &&
+          typeof b === "object" &&
+          typeof (b as Bookmark).path === "string" &&
+          Number.isInteger((b as Bookmark).line),
+      )
+      .map((b) => {
+        const out: Bookmark = {
+          path: b.path,
+          line: Math.max(0, b.line),
+          text: String(b.text ?? ""),
+          created: Number(b.created) || 0,
+        };
+        if (isMnemonic(b.mnemonic)) out.mnemonic = b.mnemonic;
+        if (typeof b.description === "string" && b.description.trim()) out.description = b.description;
+        if (typeof b.list === "string" && b.list) out.list = b.list;
+        return out;
+      }),
   );
 }
 
@@ -339,6 +340,52 @@ const EMPTY: BookmarkData = {
 };
 
 export const useBookmarks = create<BookmarksState>(() => ({ scope: null, ...EMPTY }));
+
+/** The tree's selection and expansion, shared with the toolbar; Editor Preview is remembered. */
+export const useBookmarkTreeState = create<{
+  selected: ReadonlySet<string>;
+  expanded: ReadonlySet<string>;
+  showPreview: boolean;
+}>(() => ({
+  selected: new Set(),
+  expanded: new Set(),
+  showPreview: loadJson(BOOKMARK_PREVIEW_KEY, false),
+}));
+
+useBookmarks.subscribe((s, prev) => {
+  if (s.scope !== prev.scope) {
+    useBookmarkTreeState.setState({ selected: new Set(), expanded: new Set() });
+    return;
+  }
+  const keys: string[] = [];
+  if (s.items !== prev.items)
+    for (const b of addedBookmarks(prev.items, s.items, (b) => `${b.path}:${b.line}`))
+      keys.push(`l:${b.list}`, `f:${b.list}:${b.path}`);
+  if (s.paths !== prev.paths)
+    for (const p of addedBookmarks(prev.paths, s.paths, (b) => b.path)) keys.push(`l:${p.list}`);
+  if (!keys.length) return;
+  const { expanded } = useBookmarkTreeState.getState();
+  if (keys.every((k) => expanded.has(k))) return;
+  useBookmarkTreeState.setState({ expanded: new Set([...expanded, ...keys]) });
+});
+
+function addedBookmarks<T extends { created: number }>(previous: T[], current: T[], key: (b: T) => string): T[] {
+  const previousAt = new Map(previous.map((b) => [key(b), b.created]));
+  const currentAt = new Map(current.map((b) => [key(b), b.created]));
+  // A rename or line edit preserves the creation time. Match unchanged locations first since two bookmarks can
+  // share a timestamp.
+  const relocated = new Map<number, number>();
+  for (const b of previous) {
+    if (currentAt.get(key(b)) !== b.created) relocated.set(b.created, (relocated.get(b.created) ?? 0) + 1);
+  }
+  return current.filter((b) => {
+    if (previousAt.get(key(b)) === b.created) return false;
+    const remaining = relocated.get(b.created) ?? 0;
+    if (remaining === 0) return true;
+    relocated.set(b.created, remaining - 1);
+    return false;
+  });
+}
 
 export function loadBookmarks(scope: string | null) {
   if (!scope) return useBookmarks.setState({ scope, ...EMPTY });

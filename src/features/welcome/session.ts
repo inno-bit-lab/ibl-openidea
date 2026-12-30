@@ -5,9 +5,15 @@
  */
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { create } from "zustand";
-import { commands, isTauri, type Settings } from "@/platform/ipc";
-import { openProject, startupLaunchHandled, useProject } from "@/platform/project";
-import { connectRemote, parseRemoteLocation, projectLocation } from "@/platform/remote";
+import { commands, isCancelled, isTauri, type Settings } from "@/platform/ipc";
+import { closeProject, openProject, startupLaunchHandled, useProject } from "@/platform/project";
+import {
+  cancelRemoteConnect,
+  connectRemote,
+  onRemoteConnectCancel,
+  projectLocation,
+  resolveRemoteLocation,
+} from "@/platform/remote";
 import { notifications } from "@/workbench/contributions";
 
 const SESSION_KEY = "openidea.session.openProject";
@@ -82,12 +88,34 @@ export function lastSessionProject(): string | null {
 }
 
 let attempted = false;
+let reopenEpoch = 0;
+
+onRemoteConnectCancel(() => {
+  if (!useSession.getState().reopening) return;
+  reopenEpoch++;
+  write(SESSION_KEY, null);
+  windowProject(null);
+  useSession.setState({ reopening: null });
+});
+
+/** Cancels an in-flight startup project reopen or remote connection and returns to the Welcome screen. */
+export function cancelReopen() {
+  reopenEpoch++;
+  write(SESSION_KEY, null);
+  windowProject(null);
+  useSession.setState({ reopening: null });
+  // A local open can't be interrupted; `reopen` closes it again once it finishes.
+  cancelRemoteConnect();
+}
 
 /** On startup: reopens the project that was open at exit. Robust against a missing folder. */
 export async function reopenLastProject(): Promise<void> {
   if (attempted || !isTauri()) return;
   attempted = true;
-  if (useProject.getState().project) return;
+  // An explicit launch wins over both this window's and the last session's project.
+  await startupLaunchHandled();
+  const startup = useProject.getState();
+  if (startup.project || startup.lightEdit) return;
   // A reloaded webview gets back its own project, whatever window it is.
   const own = windowProject();
   if (own) {
@@ -96,7 +124,6 @@ export async function reopenLastProject(): Promise<void> {
   }
   // Secondary windows open the project they were created for (features/app/windows.ts).
   if (getCurrentWindow().label !== "main") return;
-  if (useProject.getState().project) return;
   const path = lastSessionProject();
   if (!path) return;
   let settings: Settings | null = null;
@@ -106,22 +133,36 @@ export async function reopenLastProject(): Promise<void> {
     /* use the local preference */
   }
   if (!reopenEnabled(settings, useSession.getState().reopenPref)) return;
-  // A project passed on the command line wins over the last session's.
-  await startupLaunchHandled();
-  if (useProject.getState().project) return;
+  const current = useProject.getState();
+  if (current.project || current.lightEdit) return;
   await reopen(path);
 }
 
 async function reopen(path: string) {
+  const epoch = ++reopenEpoch;
   const name = path.slice(path.lastIndexOf("/") + 1) || path;
+  // Clear before connecting so force-quitting a hung reopen does not loop on the next launch.
+  write(SESSION_KEY, null);
+  windowProject(null);
   useSession.setState({ reopening: path });
   try {
-    const remote = parseRemoteLocation(path);
-    if (remote) await connectRemote(remote.sshConfig, remote.path);
-    else await openProject(path);
+    const remote = await resolveRemoteLocation(path);
+    if (remote) await connectRemote(remote.target, remote.path);
+    else {
+      const project = await openProject(path);
+      // Cancelled while opening: close it again unless the user has opened another project since.
+      if (reopenEpoch !== epoch) {
+        if (useProject.getState().project?.root === project.root) await closeProject().catch(() => {});
+        return;
+      }
+    }
+    const opened = projectLocation(useProject.getState().project?.root) ?? path;
+    write(SESSION_KEY, opened);
+    windowProject(opened);
   } catch (e) {
     write(SESSION_KEY, null);
     windowProject(null);
+    if (reopenEpoch !== epoch || isCancelled(e)) return;
     notifications().notify({
       level: "warning",
       title: `Cannot reopen ${name}`,
@@ -129,12 +170,13 @@ async function reopen(path: string) {
       key: "welcome.reopen",
     });
   } finally {
-    useSession.setState({ reopening: null });
+    if (reopenEpoch === epoch) useSession.setState({ reopening: null });
   }
 }
 
 /** Tests only. */
 export function _resetSessionForTests() {
   attempted = false;
+  reopenEpoch = 0;
   useSession.setState({ reopening: null, reopenPref: read(PREF_KEY) !== "false" });
 }

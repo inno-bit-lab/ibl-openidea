@@ -7,6 +7,7 @@ import { create } from "zustand";
 import {
   applyToolWindowLayout,
   defaultLayoutSnapshot,
+  loadToolWindowLayout,
   sanitizeLayoutSnapshot,
   toolWindowLayoutSnapshot,
   type ToolWindowLayoutSnapshot,
@@ -40,6 +41,19 @@ function read(): LayoutsState {
 
 export const useToolWindowLayouts = create<LayoutsState>(read);
 
+export function loadProjectToolWindowLayout(scope: string) {
+  const { layouts, active } = useToolWindowLayouts.getState();
+  loadToolWindowLayout(scope, layouts.find((entry) => entry.name === active)?.layout);
+}
+
+export function installToolWindowLayoutsSync(): () => void {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === STORAGE_KEY || event.key === null) useToolWindowLayouts.setState(read());
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
 function write(next: LayoutsState) {
   useToolWindowLayouts.setState(next);
   try {
@@ -69,6 +83,20 @@ export function restoreLayout(name: string): boolean {
   if (!found) return false;
   applyToolWindowLayout(found.layout);
   write({ ...s, active: name });
+  return true;
+}
+
+/** Restore Current Layout: the active saved layout again, or the default one when none is active. */
+export function restoreCurrentLayout() {
+  const { active } = useToolWindowLayouts.getState();
+  if (!active || !restoreLayout(active)) restoreDefaultLayout();
+}
+
+/** Save Changes in Current Layout: the active saved layout takes the windows as they are now. */
+export function saveCurrentLayout(): boolean {
+  const { active } = useToolWindowLayouts.getState();
+  if (!active) return false;
+  saveLayout(active);
   return true;
 }
 

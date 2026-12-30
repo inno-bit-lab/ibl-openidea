@@ -13,17 +13,31 @@ import {
   rootFor,
   useProjectStructure,
   validateProjectStructure,
+  type ProjectStructureValid,
   type RootFolder,
 } from "./languageSettings";
-import { useProject } from "./project";
+import { basename, projectFolder, useProject } from "./project";
+
+/** A project attached to the open one: it keeps its own Project Structure. */
+export interface AttachedProject {
+  root: string;
+  structure: ProjectStructureValid;
+  detected: RootFolder[];
+  /** The name File › Rename Project… gave it, if any. */
+  name?: string;
+}
 
 interface RootsState {
   /** Project the roots belong to. */
   root: string | null;
   detected: RootFolder[];
+  attached: AttachedProject[];
 }
 
-export const useProjectRoots = create<RootsState>(() => ({ root: null, detected: [] }));
+export const useProjectRoots = create<RootsState>(() => ({ root: null, detected: [], attached: [] }));
+
+const rootFolders = (folders: readonly { path: string; kind: RootFolder["kind"]; detectedFrom?: string | null }[]) =>
+  folders.map((r) => ({ path: r.path, kind: r.kind, detectedFrom: r.detectedFrom ?? null }));
 
 let generation = 0;
 
@@ -32,18 +46,27 @@ export async function loadProjectRoots(): Promise<void> {
   const root = useProject.getState().project?.root ?? null;
   const gen = ++generation;
   if (!root || !isTauri()) {
-    useProjectRoots.setState({ root, detected: [] });
+    useProjectRoots.setState({ root, detected: [], attached: [] });
     return;
   }
   try {
-    const roots = await call(commands.projectRoots());
+    const [roots, members] = await Promise.all([
+      call(commands.projectRoots()),
+      call(commands.projectWorkspaceMembers()).catch(() => []),
+    ]);
     if (gen !== generation) return;
     useProjectRoots.setState({
       root,
-      detected: roots.detected.map((r) => ({ path: r.path, kind: r.kind, detectedFrom: r.detectedFrom ?? null })),
+      detected: rootFolders(roots.detected),
+      attached: members.map((m) => ({
+        root: m.root,
+        structure: validateProjectStructure(m.structure),
+        detected: rootFolders(m.detected),
+        ...(m.name ? { name: m.name } : {}),
+      })),
     });
   } catch {
-    if (gen === generation) useProjectRoots.setState({ root, detected: [] });
+    if (gen === generation) useProjectRoots.setState({ root, detected: [], attached: [] });
   }
 }
 
@@ -84,6 +107,13 @@ export function currentRoots(): RootFolder[] {
   return effectiveRoots(currentDetected(), validateProjectStructure(useProject.getState().settings?.projectStructure));
 }
 
+/** The attached project holding the absolute `path` (outside the open project's folder), if any. */
+export function attachedProjectOf(path: string): AttachedProject | null {
+  const s = useProjectRoots.getState();
+  if (s.root !== (useProject.getState().project?.root ?? null)) return null;
+  return s.attached.find((p) => path === p.root || path.startsWith(`${p.root}/`)) ?? null;
+}
+
 /** Detected roots of the open project right now (non-reactive). */
 export function currentDetectedRoots(): RootFolder[] {
   return currentDetected();
@@ -108,7 +138,7 @@ const EMPTY: RootFolder[] = [];
 
 /** Project-relative path of an absolute `path`, or null outside the project. */
 export function projectRelative(path: string): string | null {
-  const root = useProject.getState().project?.root;
+  const root = projectFolder(useProject.getState().project, path)?.root;
   if (!root) return null;
   if (path === root) return "";
   return path.startsWith(root + "/") ? path.slice(root.length + 1) : null;
@@ -130,8 +160,12 @@ export function isTestFile(path: string, roots: readonly RootFolder[] = currentR
 export type ProjectFileSet = "all" | "production" | "test";
 
 /** Whether the absolute `path` belongs to a named project scope ("Project Production Files" …). */
-export function inFileSet(set: ProjectFileSet, path: string, roots: readonly RootFolder[] = currentRoots()): boolean {
-  const rel = projectRelative(path);
+export function inFileSet(
+  set: ProjectFileSet,
+  path: string,
+  roots: readonly RootFolder[] = currentRoots(),
+  rel: string | null = projectRelative(path),
+): boolean {
   if (rel === null) return false;
   const root = rootFor(roots, rel);
   if (root?.kind === "excluded") return false;
@@ -142,7 +176,7 @@ export function inFileSet(set: ProjectFileSet, path: string, roots: readonly Roo
 /** A module: the project itself or a folder with a build file roots were detected from. */
 export interface ProjectModule {
   name: string;
-  /** Project-relative, `/`-separated; `""` is the project root. */
+  /** Project-relative, or absolute for a workspace member; `""` is a plain project root. */
   path: string;
 }
 
@@ -152,7 +186,10 @@ export function projectModules(detected: readonly RootFolder[], projectName: str
   for (const r of detected) {
     if (!r.detectedFrom) continue;
     const i = r.detectedFrom.lastIndexOf("/");
-    dirs.add(i < 0 ? "" : r.detectedFrom.slice(0, i));
+    const dir = i < 0 ? "" : r.detectedFrom.slice(0, i);
+    // Standalone excluded directories (linked worktrees, virtualenvs) are not modules.
+    if (r.kind === "excluded" && r.path === dir) continue;
+    dirs.add(dir);
   }
   return [...dirs]
     .sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a < b ? -1 : a > b ? 1 : 0))
@@ -162,6 +199,12 @@ export function projectModules(detected: readonly RootFolder[], projectName: str
 /** Modules of the open project (reactive). */
 export function useProjectModules(): ProjectModule[] {
   const detected = useDetectedRoots();
-  const name = useProject((s) => s.project?.name ?? "");
-  return useMemo(() => projectModules(detected, name), [detected, name]);
+  const project = useProject((s) => s.project);
+  return useMemo(
+    () =>
+      project?.workspace
+        ? project.workspace.projects.map((path) => ({ path, name: basename(path) }))
+        : projectModules(detected, project?.name ?? ""),
+    [detected, project],
+  );
 }

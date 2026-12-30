@@ -2,6 +2,10 @@
  * IDEA's Export Data dialog: extractor (format) and its options on the left,
  * a live preview on the right; copies to the clipboard or writes a file.
  */
+import { toBase64 } from "@/platform/base64";
+import { hasMachineRoute } from "@/platform/tauriCore";
+import { useProject } from "@/platform/project";
+import { writeClipboardText } from "@/platform/clipboard";
 import { useEffect, useMemo, useState } from "react";
 import { call, commands } from "@/platform/ipc";
 import { Checkbox, Dialog, IconButton, Input, Select, T } from "@/ui";
@@ -9,6 +13,7 @@ import { notifications } from "@/workbench/contributions";
 import {
   DEFAULT_EXPORT_OPTIONS,
   EXPORT_FORMATS,
+  SQL_FORMATS,
   exportData,
   type ExportData,
   type ExportFormat,
@@ -17,6 +22,7 @@ import {
 import { CodePreview } from "./CodePreview";
 import { closeDialog } from "./store";
 import styles from "./Database.module.css";
+import { cellPreview } from "./cellPreview";
 
 const PREVIEW_ROWS = 100;
 /** Formats with a tabular layout (the options apply). */
@@ -38,9 +44,11 @@ export function ExportDialog({
   const [format, setFormat] = useState<ExportFormat>(initialFormat);
   const [options, setOptions] = useState<ExportOptions>(DEFAULT_EXPORT_OPTIONS);
   const ext = EXPORT_FORMATS.find((f) => f.id === format)!.extension;
-  const [file, setFile] = useState(`${data.table}.${ext}`);
-  const [dir, setDir] = useState<string | null>(null);
+  const paired = hasMachineRoute();
+  const [dir, setDir] = useState(() => (paired ? (useProject.getState().project?.root ?? null) : null));
+  const [file, setFile] = useState(() => (dir ? joinPath(dir, `${data.table}.${ext}`) : `${data.table}.${ext}`));
   useEffect(() => {
+    if (paired) return;
     void import("@tauri-apps/api/path")
       .then((p) => p.homeDir())
       .then((home) => {
@@ -48,7 +56,7 @@ export function ExportDialog({
         setFile((f) => (f.includes("/") || f.includes("\\") ? f : joinPath(home, f)));
       })
       .catch(() => {});
-  }, []);
+  }, [paired]);
   const changeFormat = (f: ExportFormat) => {
     setFormat(f);
     // The file follows the format's extension.
@@ -59,7 +67,15 @@ export function ExportDialog({
   const tabular = TABULAR.has(format);
   const effective = tabular ? options : DEFAULT_EXPORT_OPTIONS;
   const preview = useMemo(
-    () => exportData(format, { ...data, rows: data.rows.slice(0, PREVIEW_ROWS) }, effective),
+    () =>
+      exportData(
+        format,
+        {
+          ...data,
+          rows: data.rows.slice(0, PREVIEW_ROWS).map((row) => row.map((v) => (v === null ? null : cellPreview(v)))),
+        },
+        effective,
+      ),
     [format, data, effective],
   );
   const text = () => exportData(format, data, effective);
@@ -67,7 +83,7 @@ export function ExportDialog({
 
   const browse = async () => {
     try {
-      const { save } = await import("@tauri-apps/plugin-dialog");
+      const { save } = await import("@/platform/dialog");
       const f = EXPORT_FORMATS.find((x) => x.id === format)!;
       const path = await save({ defaultPath: file, filters: [{ name: f.label, extensions: [f.extension] }] });
       if (path) setFile(path);
@@ -81,7 +97,9 @@ export function ExportDialog({
     if (!path) return;
     const target = /^([a-zA-Z]:)?[\\/]/.test(path) || !dir ? path : joinPath(dir, path);
     try {
-      await call(commands.dbExportFile(target, text()));
+      // The phone has no desktop file writer. Create a new file on the project host without overwriting.
+      if (paired) await call(commands.fsCreateFileBytes(target, toBase64(new TextEncoder().encode(text()))));
+      else await call(commands.dbExportFile(target, text()));
       notifications().notify({
         level: "info",
         title: `${data.rows.length} rows exported`,
@@ -109,7 +127,7 @@ export function ExportDialog({
         {
           label: "Copy to Clipboard",
           onClick: () => {
-            void navigator.clipboard?.writeText(text());
+            void writeClipboardText(text());
             closeDialog();
           },
         },
@@ -159,7 +177,7 @@ export function ExportDialog({
           <CodePreview
             className={styles.exportPreviewText}
             aria-label="Export preview"
-            sql={format === "sql"}
+            sql={SQL_FORMATS.has(format)}
             text={preview + (data.rows.length > PREVIEW_ROWS ? `\n… ${data.rows.length - PREVIEW_ROWS} more rows` : "")}
           />
         </div>

@@ -1,10 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { Text } from "@codemirror/state";
+import { _resetI18nForTests, setLocale } from "@/platform/i18n";
 import { describeSummary, editPreviewLines, needsPreview, summarizeWorkspaceEdit } from "./workspaceEdit";
 
 const edit = (line: number) => ({ range: { start: { line, col: 0 }, end: { line, col: 3 } }, new_text: "new" });
 
 describe("summarizeWorkspaceEdit", () => {
+  afterEach(() => _resetI18nForTests());
+
   it("counts files and occurrences", () => {
     const s = summarizeWorkspaceEdit({
       files: [
@@ -38,6 +41,23 @@ describe("summarizeWorkspaceEdit", () => {
     expect(describeSummary(s)).toBe("1 occurrence in 1 file");
   });
 
+  it("translates the count line", async () => {
+    await setLocale("zh");
+    const s = summarizeWorkspaceEdit({
+      files: [
+        { kind: "edit", path: "/p/a.py", edits: [edit(0), edit(1)] },
+        { kind: "edit", path: "/p/b.py", edits: [edit(0), edit(1)] },
+        { kind: "edit", path: "/p/c.py", edits: [] },
+        { kind: "edit", path: "/p/d.py", edits: [edit(2)] },
+      ],
+    });
+    expect(describeSummary(s)).toBe("3 个文件中的 5 处匹配项");
+    const count = (occurrences: number, files: number) => describeSummary({ ...s, occurrences, files });
+    expect(count(1, 1)).toBe("1 个文件中的 1 处匹配项");
+    expect(count(1, 2)).toBe("2 个文件中的 1 处匹配项");
+    expect(count(4, 1)).toBe("1 个文件中的 4 处匹配项");
+  });
+
   it("applies single-file renames directly", () => {
     const s = summarizeWorkspaceEdit({ files: [{ kind: "edit", path: "/p/a.ts", edits: [edit(0), edit(3)] }] });
     expect(needsPreview(s)).toBe(false);
@@ -50,7 +70,15 @@ describe("summarizeWorkspaceEdit", () => {
 });
 
 describe("editPreviewLines", () => {
-  const doc = Text.of(["function f() {", "  return price * 2;", "}", "", "const a = 1;", "const b = 2;", "const c = 3;"]);
+  const doc = Text.of([
+    "function f() {",
+    "  return price * 2;",
+    "}",
+    "",
+    "const a = 1;",
+    "const b = 2;",
+    "const c = 3;",
+  ]);
   const at = (line: number, col: number) => ({ line, col });
 
   it("shows changed lines with one line of context, hunks separated", () => {

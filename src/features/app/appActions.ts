@@ -1,13 +1,20 @@
 import { redo, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
-import type { Action } from "@/platform/actions";
+import { executeAction, isActionKeyEnabled, type Action } from "@/platform/actions";
+import { actionForShortcut } from "@/platform/keymap";
+import { shortcutFamilies } from "@/platform/keymaps/shortcutInheritance";
+import { revealInFileManager } from "@/platform/fileManager";
 import { t } from "@/platform/i18n";
-import { call, commands, isTauri, type UpdateInfo } from "@/platform/ipc";
-import { notifications } from "@/workbench/contributions";
+import { call, commands, isTauri } from "@/platform/ipc";
+import { selectReadingPane } from "@/ui";
+import { maybeEditorService, notifications, runUndoHandlers } from "@/workbench/contributions";
 import { showAbout } from "./AboutDialog";
+import { canDictate, startDictation } from "./dictation";
 import { quitApp } from "./closeGuard";
 import { guessOs } from "./host";
 import { showKeymapReference } from "./KeymapReference";
+import { checkForUpdates } from "./updates";
+import { readClipboardPlainText } from "@/platform/clipboard";
 
 function errorText(e: unknown) {
   return e instanceof Error ? e.message : String(e);
@@ -17,64 +24,10 @@ export async function showLog(): Promise<void> {
   if (!isTauri()) return;
   try {
     const loc = await call(commands.appLogLocation());
-    const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
-    await revealItemInDir(loc.file ?? loc.dir);
+    await revealInFileManager(loc.file ?? loc.dir, null);
   } catch (e) {
     notifications().notify({ level: "error", title: t("app.log.failed"), body: errorText(e) });
   }
-}
-
-/** Manual update check. Does nothing over the network unless an endpoint is configured. */
-export async function checkForUpdates(): Promise<void> {
-  if (!isTauri()) return;
-  try {
-    const r = await call(commands.appCheckUpdate());
-    if (!r.enabled) {
-      notifications().notify({
-        level: "info",
-        title: t("app.update.disabled"),
-        body: t("app.update.disabledBody"),
-        key: "app.update",
-      });
-    } else if (!r.update) {
-      const info = await commands.appBuildInfo();
-      notifications().notify({
-        level: "info",
-        title: t("app.update.none", { version: info.version }),
-        key: "app.update",
-      });
-    } else {
-      notifyUpdate(r.update);
-    }
-  } catch (e) {
-    notifications().notify({ level: "error", title: t("app.update.failed"), body: errorText(e), key: "app.update" });
-  }
-}
-
-/** Silent check once per app start; only an available update is shown. */
-export async function checkForUpdatesOnStartup(): Promise<void> {
-  if (!isTauri()) return;
-  const update = await commands.appStartupUpdateCheck().catch(() => null);
-  if (update) notifyUpdate(update);
-}
-
-function notifyUpdate(update: UpdateInfo) {
-  notifications().notify({
-    level: "info",
-    title: t("app.update.available", { version: update.version }),
-    body: update.notes ?? undefined,
-    sticky: true,
-    key: "app.update",
-    actions: [
-      {
-        label: t("app.update.install"),
-        run: () =>
-          void call(commands.appInstallUpdate()).catch((e) =>
-            notifications().notify({ level: "error", title: t("app.update.installFailed"), body: errorText(e) }),
-          ),
-      },
-    ],
-  });
 }
 
 /**
@@ -87,15 +40,37 @@ export function editCommand(command: "undo" | "redo" | "cut" | "copy" | "paste" 
   return () => {
     if (command === "undo" || command === "redo") {
       const focused = document.activeElement;
+      if (
+        focused instanceof Element &&
+        focused.closest("[data-editor-area], [data-pane-id]") &&
+        maybeEditorService()?.documentHistory?.(command)
+      )
+        return;
       const view = focused instanceof HTMLElement ? EditorView.findFromDOM(focused) : null;
       if (view) {
         (command === "undo" ? undo : redo)(view);
         return;
       }
+      if (focused instanceof Element && runUndoHandlers(command, focused)) return;
     }
-    if (command === "paste" && navigator.clipboard?.readText) {
-      void navigator.clipboard.readText().then((text) => document.execCommand("insertText", false, text));
-      return;
+    if (command === "selectAll" && selectReadingPane(document.activeElement)) return;
+    if (command === "paste") {
+      const focused = document.activeElement;
+      const view = focused instanceof HTMLElement ? EditorView.findFromDOM(focused) : null;
+      const selection = view && view.contentDOM === focused ? view.state.selection : undefined;
+      return readClipboardPlainText().then((text) => {
+        // A Windows clipboard's "\r\n" becomes two line breaks through insertText, and one
+        // transaction per line through the editor: paste the line feeds alone.
+        const plain = text.replace(/\r\n?/g, "\n");
+        if (view && selection) {
+          // CodeMirror owns the caret, including Vim's Insert mode and its Visual range.
+          // Replace it in one transaction so any cursor update sees the finished paste.
+          if (plain && focused === document.activeElement && view.state.selection.eq(selection) && !view.state.readOnly)
+            view.dispatch(view.state.replaceSelection(plain), { userEvent: "input.paste", scrollIntoView: true });
+        } else {
+          document.execCommand("insertText", false, plain);
+        }
+      });
     }
     document.execCommand(command);
   };
@@ -120,10 +95,28 @@ export function appActions(): Action[] {
     id,
     title: t(key),
     category: t("app.category.edit"),
+    // The native ⌘C / Ctrl+C keep working unbound; listed so another key can be added (IDEA's $Copy…).
     hidden: true,
+    keymap: true,
     run: editCommand(command),
   });
-  return [
+  const actions: Action[] = [
+    {
+      id: "view.jumpToSource",
+      title: "Jump to Source",
+      category: "View",
+      icon: "edit-source",
+      hidden: true,
+      keymap: true,
+      run: () => {
+        // Direct invocations (e.g. IdeaVim's EditSource) also target the focused view.
+        const target = shortcutFamilies.get("view.jumpToSource")!.findLast((id) => {
+          const action = actionForShortcut(id);
+          return action && isActionKeyEnabled(action);
+        });
+        if (target) void executeAction(target);
+      },
+    },
     { id: "app.about", title: t("app.action.about"), category: t("app.category.help"), icon: "info", run: showAbout },
     { id: "app.quit", title: t("app.action.quit", { os }), category: t("app.category.file"), run: () => quitApp() },
     {
@@ -148,4 +141,17 @@ export function appActions(): Action[] {
     edit("edit.paste", "paste", "app.action.paste"),
     edit("edit.selectAll", "selectAll", "app.action.selectAll"),
   ];
+  if (!import.meta.env.VITE_OPENIDEA_PHONE) {
+    actions.push({
+      id: "edit.startDictation",
+      title: t("app.action.startDictation"),
+      category: t("app.category.edit"),
+      icon: "microphone",
+      keywords: ["voice", "speech", "speak", "talk", "microphone", "voice typing", "speech to text"],
+      // macOS Dictation and Windows voice typing type into the focused text field.
+      enabled: () => canDictate(),
+      run: startDictation,
+    });
+  }
+  return actions;
 }

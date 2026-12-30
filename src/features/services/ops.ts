@@ -1,37 +1,82 @@
 /** What the Services toolbar, context menu and `docker.*` actions do with a node of a connection. */
+import { writeClipboardText } from "@/platform/clipboard";
 import { tx, txTemplate } from "@/platform/i18n";
 import type { PruneTarget } from "@/platform/ipc";
+import { shortcutLabel } from "@/platform/keymap";
 import { executeAction } from "@/platform/actions";
 import type { MenuItem } from "@/ui";
 import { confirm, confirmChecked } from "@/workbench/messages";
 import { promptText } from "./dialogs";
-import { isRunning, nodeContainers, nodeLabel, shortId, type DockerTarget, type ServiceNode } from "./model";
-import { composeOp, connectionState, containerOp, prune, pullImage, refresh, removeObjects, useServices } from "./store";
+import { openContainerLogInEditor } from "./logEditor";
+import { hasComposeSource, jumpToComposeProjectSource, jumpToContainerComposeSource } from "./composeSource";
+import { devContainerConfigOf, devContainerFolderOf, openServiceDevContainerLimitsDialog } from "./containerResources";
+import {
+  isDevContainer,
+  isRunning,
+  nodeContainers,
+  nodeLabel,
+  shortId,
+  type DockerTarget,
+  type ServiceNode,
+} from "./model";
+import { openDevContainerConfig } from "@/workbench/devcontainerResources";
+import {
+  busyOp,
+  composeOp,
+  connectionState,
+  containerOp,
+  prune,
+  pullImage,
+  pushImage,
+  refresh,
+  removeObjects,
+  setDockerFilters,
+  useServices,
+  type DetailTab,
+} from "./store";
+
+/**
+ * The operation in progress on `t`: a start / stop / … of its containers, or for a
+ * Compose project a running Docker task. Its actions stay disabled until it ends.
+ */
+export function targetBusy(t: DockerTarget | null, s = useServices.getState()): string | null {
+  if (!t) return null;
+  if (t.node.kind === "compose" && s.task) return "task";
+  return busyOp(
+    t.conn,
+    nodeContainers(t.node).map((c) => c.id),
+    s,
+  );
+}
 
 export function canStart(t: DockerTarget | null): boolean {
-  return !!t && nodeContainers(t.node).some((c) => !isRunning(c));
+  return !!t && !targetBusy(t) && nodeContainers(t.node).some((c) => !isRunning(c));
 }
 export function canStop(t: DockerTarget | null): boolean {
-  return !!t && nodeContainers(t.node).some(isRunning);
+  return !!t && !targetBusy(t) && nodeContainers(t.node).some(isRunning);
 }
 export function canRestart(t: DockerTarget | null): boolean {
-  return !!t && (t.node.kind === "container" || t.node.kind === "compose");
+  return !!t && !targetBusy(t) && (t.node.kind === "container" || t.node.kind === "compose");
 }
 export function canRemove(t: DockerTarget | null): boolean {
-  return !!t && ["container", "compose", "image", "volume", "network"].includes(t.node.kind);
+  return !!t && !targetBusy(t) && ["container", "compose", "image", "volume", "network"].includes(t.node.kind);
 }
 
 export async function start(t: DockerTarget | null) {
   if (!t) return;
   if (t.node.kind === "compose") return composeAction(t.conn, t.node, "start");
-  const ids = nodeContainers(t.node).filter((c) => !isRunning(c)).map((c) => c.id);
+  const ids = nodeContainers(t.node)
+    .filter((c) => !isRunning(c))
+    .map((c) => c.id);
   if (ids.length) await containerOp(t.conn, ids, "start");
 }
 
 export async function stop(t: DockerTarget | null) {
   if (!t) return;
   if (t.node.kind === "compose") return composeAction(t.conn, t.node, "stop");
-  const ids = nodeContainers(t.node).filter(isRunning).map((c) => c.id);
+  const ids = nodeContainers(t.node)
+    .filter(isRunning)
+    .map((c) => c.id);
   if (ids.length) await containerOp(t.conn, ids, "stop");
 }
 
@@ -42,9 +87,15 @@ export async function restart(t: DockerTarget | null) {
   if (ids.length) await containerOp(t.conn, ids, "restart");
 }
 
-function composeAction(conn: string, n: Extract<ServiceNode, { kind: "compose" }>, op: "start" | "stop" | "restart" | "down") {
+function composeAction(
+  conn: string,
+  n: Extract<ServiceNode, { kind: "compose" }>,
+  op: "start" | "stop" | "restart" | "down",
+) {
   const first = n.containers[0];
-  return composeOp(conn, n.project, first?.composeFiles ?? [], first?.composeWorkingDir ?? null, op).then(() => undefined);
+  return composeOp(conn, n.project, first?.composeFiles ?? [], first?.composeWorkingDir ?? null, op).then(
+    () => undefined,
+  );
 }
 
 function deleteQuestion(kind: "container" | "image" | "volume" | "network", label: string, running: boolean) {
@@ -87,7 +138,14 @@ export async function remove(t: DockerTarget | null) {
     checkbox: n.kind === "image" ? "Force (also untag / remove when used by stopped containers)" : undefined,
   });
   if (!answer) return;
-  const id = n.kind === "container" ? n.container.id : n.kind === "image" ? n.image.id : n.kind === "volume" ? n.volume.name : n.network.id;
+  const id =
+    n.kind === "container"
+      ? n.container.id
+      : n.kind === "image"
+        ? n.image.id
+        : n.kind === "volume"
+          ? n.volume.name
+          : n.network.id;
   await removeObjects(t.conn, what, [id], running || answer.checked);
 }
 
@@ -98,9 +156,23 @@ export function execShell(t: DockerTarget | null) {
   const snap = connectionState(t.conn).snapshot;
   void executeAction("terminal.runCommand", {
     program: snap?.executable ?? "docker",
-    args: [...(snap?.globalArgs ?? []), "exec", "-it", c.id, "sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"],
+    args: [
+      ...(snap?.globalArgs ?? []),
+      "exec",
+      "-it",
+      c.id,
+      "sh",
+      "-c",
+      "command -v bash >/dev/null 2>&1 && exec bash || exec sh",
+    ],
     name: c.name,
   });
+}
+
+/** Push Image…: the image under another repository or tag when the name is changed. */
+export async function pushPrompt(conn: string, image: string) {
+  const target = await promptText("Push Image", "Push as:", "e.g. registry.example.com/team/app:1.0", image);
+  if (target) await pushImage(conn, image, target);
 }
 
 export async function pullPrompt(conn: string) {
@@ -114,7 +186,11 @@ const PRUNE: Array<[PruneTarget, string, string]> = [
   ["allImages", "Unused Images", "Remove all images not used by a container?"],
   ["volumes", "Unused Volumes", "Remove all anonymous volumes not used by a container? Their data is lost."],
   ["networks", "Unused Networks", "Remove all networks not used by a container?"],
-  ["system", "Everything Unused (System Prune)", "Remove stopped containers, unused networks, dangling images and the build cache?"],
+  [
+    "system",
+    "Everything Unused (System Prune)",
+    "Remove stopped containers, unused networks, dangling images and the build cache?",
+  ],
 ];
 
 export async function prunePrompt(conn: string, target: PruneTarget) {
@@ -145,10 +221,26 @@ export function pruneMenu(conn: string): MenuItem[] {
   return PRUNE.map(([target, label]) => ({ label, run: () => void prunePrompt(conn, target) }));
 }
 
-const copy = (text: string) => void navigator.clipboard?.writeText(text);
+const copy = (text: string) => void writeClipboardText(text);
 
-export function showDetail(tab: "log" | "inspect") {
+export function showDetail(tab: DetailTab) {
   useServices.setState({ detailTab: tab });
+}
+
+export function viewFilterMenu(): MenuItem[] {
+  const { filters } = useServices.getState();
+  return [
+    {
+      label: "Stopped Containers",
+      checked: filters.showStoppedContainers,
+      run: () => setDockerFilters({ showStoppedContainers: !useServices.getState().filters.showStoppedContainers }),
+    },
+    {
+      label: "Untagged Images",
+      checked: filters.showUntaggedImages,
+      run: () => setDockerFilters({ showUntaggedImages: !useServices.getState().filters.showUntaggedImages }),
+    },
+  ];
 }
 
 /** Context menu of a node of a connection's subtree. */
@@ -162,14 +254,70 @@ export function nodeMenu(t: DockerTarget): MenuItem[] {
       { label: "Restart", icon: "rerun", run: () => void restart(t) },
     );
   }
+  if (n.kind === "compose" && n.containers[0] && hasComposeSource(n.containers[0])) {
+    items.push(
+      { kind: "separator" },
+      {
+        label: "Jump to Source",
+        icon: "autoscroll-to-source",
+        shortcut: shortcutLabel("docker.jumpToSource", "F4"),
+        run: () => void jumpToComposeProjectSource(n.project, n.containers),
+      },
+    );
+  }
   if (n.kind === "container") {
     const running = isRunning(n.container);
     items.push(
       n.container.state === "paused"
         ? { label: "Unpause", icon: "resume", run: () => void containerOp(conn, [n.container.id], "unpause") }
-        : { label: "Pause", icon: "pause", disabled: !running, run: () => void containerOp(conn, [n.container.id], "pause") },
+        : {
+            label: "Pause",
+            icon: "pause",
+            disabled: !running,
+            run: () => void containerOp(conn, [n.container.id], "pause"),
+          },
       { kind: "separator" },
+      { label: "Dashboard", icon: "layout", run: () => showDetail("dashboard") },
+      ...(hasComposeSource(n.container)
+        ? [
+            {
+              label: "Jump to Source",
+              icon: "autoscroll-to-source",
+              shortcut: shortcutLabel("docker.jumpToSource", "F4"),
+              run: () => void jumpToContainerComposeSource(n.container),
+            },
+          ]
+        : []),
+      ...(isDevContainer(n.container) && (devContainerConfigOf(n.container) || devContainerFolderOf(n.container))
+        ? [
+            ...(devContainerFolderOf(n.container)
+              ? [
+                  {
+                    label: "Change Limits…",
+                    icon: "settings" as const,
+                    disabled: !running,
+                    run: () => void openServiceDevContainerLimitsDialog(conn, n.container),
+                  },
+                ]
+              : []),
+            {
+              label: "Open Dev Container Configuration",
+              icon: "autoscroll-to-source" as const,
+              run: () => {
+                const folder = devContainerFolderOf(n.container);
+                const cfg = devContainerConfigOf(n.container) || `${folder}/.devcontainer/devcontainer.json`;
+                void openDevContainerConfig(cfg, folder);
+              },
+            },
+          ]
+        : []),
       { label: "Show Log", icon: "file-log", run: () => showDetail("log") },
+      {
+        label: "Open Log in Editor",
+        icon: "external-link",
+        run: () => openContainerLogInEditor(conn, n.container),
+      },
+      { label: "Show Processes", icon: "list", disabled: !running, run: () => showDetail("processes") },
       { label: "Inspect", icon: "info", run: () => showDetail("inspect") },
       { label: "Create Terminal", icon: "terminal", disabled: !running, run: () => execShell(t) },
       { kind: "separator" },
@@ -178,16 +326,54 @@ export function nodeMenu(t: DockerTarget): MenuItem[] {
     );
   }
   if (n.kind === "image" || n.kind === "volume" || n.kind === "network") {
+    items.push({ label: "Dashboard", icon: "layout", run: () => showDetail("dashboard") });
+    if (n.kind === "image") {
+      items.push({ label: "Show Layers", icon: "list", run: () => showDetail("layers") });
+    }
     items.push({ label: "Inspect", icon: "info", run: () => showDetail("inspect") });
     if (n.kind === "image")
       items.push(
-        { label: "Pull Again", icon: "git-pull", disabled: n.image.repository === "<none>", run: () => void pullImage(conn, nodeLabel(n)) },
+        {
+          label: "Pull Again",
+          icon: "docker-pull",
+          disabled: n.image.repository === "<none>",
+          run: () => void pullImage(conn, nodeLabel(n)),
+        },
+        {
+          label: "Push Image…",
+          icon: "docker-push",
+          disabled: n.image.repository === "<none>",
+          run: () => void pushPrompt(conn, nodeLabel(n)),
+        },
         { label: "Copy Image ID", icon: "copy", run: () => copy(shortId(n.image.id)) },
       );
   }
-  if (n.kind === "group" && n.group === "images") items.push({ label: "Pull Image…", icon: "git-pull", run: () => void pullPrompt(conn) });
+  if (n.kind === "group" && n.group === "images")
+    items.push({ label: "Pull Image…", icon: "docker-pull", run: () => void pullPrompt(conn) });
   if (n.kind === "group") {
-    const target: PruneTarget = n.group === "containers" ? "containers" : n.group === "images" ? "images" : n.group === "volumes" ? "volumes" : "networks";
+    if (n.group === "containers" || n.group === "devContainers") {
+      const { filters } = useServices.getState();
+      items.push({
+        label: "Stopped Containers",
+        checked: filters.showStoppedContainers,
+        run: () => setDockerFilters({ showStoppedContainers: !useServices.getState().filters.showStoppedContainers }),
+      });
+    } else if (n.group === "images") {
+      const { filters } = useServices.getState();
+      items.push({
+        label: "Untagged Images",
+        checked: filters.showUntaggedImages,
+        run: () => setDockerFilters({ showUntaggedImages: !useServices.getState().filters.showUntaggedImages }),
+      });
+    }
+    const target: PruneTarget =
+      n.group === "containers" || n.group === "devContainers"
+        ? "containers"
+        : n.group === "images"
+          ? "images"
+          : n.group === "volumes"
+            ? "volumes"
+            : "networks";
     items.push({
       label: pruneLabel(target),
       run: () => void prunePrompt(conn, target),
@@ -196,11 +382,20 @@ export function nodeMenu(t: DockerTarget): MenuItem[] {
   if (n.kind === "docker")
     items.push(
       { label: "Refresh", icon: "refresh", run: () => void refresh(conn) },
-      { label: "Pull Image…", icon: "git-pull", run: () => void pullPrompt(conn) },
+      { label: "Pull Image…", icon: "docker-pull", run: () => void pullPrompt(conn) },
+      { label: "View Options", icon: "filter", submenu: viewFilterMenu() },
       { label: "Prune", submenu: pruneMenu(conn) },
     );
   if (canRemove(t)) {
-    items.push({ kind: "separator" }, { label: n.kind === "compose" ? "Compose Down" : "Delete…", icon: "trash", danger: true, run: () => void remove(t) });
+    items.push(
+      { kind: "separator" },
+      {
+        label: n.kind === "compose" ? "Compose Down" : "Delete…",
+        icon: "trash",
+        danger: true,
+        run: () => void remove(t),
+      },
+    );
   }
   return items;
 }

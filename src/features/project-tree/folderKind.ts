@@ -1,16 +1,11 @@
 /** Folder icon kind in the project view, from the effective roots. */
-import { rootRole, type FolderRole, type RootFolder } from "@/platform/languageSettings";
-import { basename, relativePath } from "@/platform/project";
+import type { RootFolder } from "@/platform/languageSettings";
+import type { BuildPresentation } from "@/platform/projectPresentation";
 import type { FolderKind } from "@/ui";
+import { directoryFolderKind, outputFolderKind } from "@/ui/folderPresentation";
 import type { ProjectNode } from "./model";
 
-const ROLE_KIND: Record<FolderRole, FolderKind> = {
-  source: "source",
-  test: "test",
-  resources: "resources",
-  testResources: "testResources",
-  excluded: "excluded",
-};
+export { outputFolderKind };
 
 /**
  * Project Structure marks and roots detected from build files. Like IDEA, only
@@ -20,9 +15,9 @@ export function folderKind(
   node: Pick<ProjectNode, "path" | "excluded">,
   roots: readonly RootFolder[],
   root: string | null,
+  build?: BuildPresentation,
+  detected: readonly RootFolder[] = [],
+  webRoots: readonly string[] = [],
 ): FolderKind {
-  if (node.excluded) return "excluded";
-  const role = root ? rootRole(roots, relativePath(root, node.path)) : null;
-  if (role) return ROLE_KIND[role];
-  return basename(node.path) === ".github" ? "github" : "plain";
+  return directoryFolderKind(node.path, roots, root, build, detected, !!node.excluded, false, webRoots);
 }

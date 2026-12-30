@@ -63,7 +63,7 @@ export function languageNames(ids: readonly string[], known: readonly LanguageCh
 // Form building blocks (IDEA layout: "Label: [control]", titled separators)
 
 /** A titled separator; `collapsible` ones fold away like IDEA's hideable separators. */
-function Section({
+export function Section({
   title,
   note,
   collapsible,
@@ -297,7 +297,7 @@ function executableHint(tool: ToolInfo, pending: boolean): ReactNode {
       </>
     );
   }
-  return tool.installHint ?? <T>Not found on PATH.</T>;
+  return <T>{tool.installHint ?? "Not found on PATH."}</T>;
 }
 
 function ExecutableRow({ tool, pending }: { tool: ToolInfo; pending: boolean }) {
@@ -343,6 +343,33 @@ function ExecutableRow({ tool, pending }: { tool: ToolInfo; pending: boolean }) 
   );
 }
 
+function VueVersionRow() {
+  const form = useSettingsForm();
+  const key = "toolDownloads.vueLanguageServerVersion";
+  const version = form.useValue(key) as string | undefined;
+  return (
+    <Field<string>
+      label="Vue Language Server version"
+      value={version}
+      format={(value) => value ?? ""}
+      parse={(text) => {
+        const value = text.trim();
+        if (!value) return null;
+        if (
+          value === "latest" ||
+          value === "3.0.x" ||
+          /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(value)
+        )
+          return value;
+        throw new Error(tx("Enter latest, 3.0.x, or an exact Vue Language Server version."));
+      }}
+      onChange={(value) => form.set(key, value)}
+      placeholder={tx("Auto-detect")}
+      hint={<T>Auto uses 3.0.x for Vue 2 projects and the latest release for Vue 3.</T>}
+    />
+  );
+}
+
 /** Debug adapters: only where the executable is. */
 export function ToolSettings({ tool }: { tool: ToolInfo }) {
   return (
@@ -352,15 +379,24 @@ export function ToolSettings({ tool }: { tool: ToolInfo }) {
   );
 }
 
-/** A language server: on/off, executable, startup options, workspace configuration. */
+/**
+ * Stages a server on or off. On is the default, so only a project spells it out
+ * (to win over a global "off").
+ */
+export function setServerEnabled(form: ReturnType<typeof useSettingsForm>, name: string, on: boolean) {
+  form.set(serverKey(name, "enabled"), on ? (form.scope === "project" ? true : null) : false);
+}
+
+/**
+ * A language server: executable, startup options, workspace configuration.
+ * Whether it runs is chosen in the page's server table.
+ */
 export function ServerSettings({ tool, pending }: { tool: ToolInfo; pending: boolean }) {
   const form = useSettingsForm();
   const entry = useServerEntry(tool.name);
   const custom = (entry.languages?.length ?? 0) > 0;
   const set = (field: ServerField) => (value: unknown) => form.set(serverKey(tool.name, field), value);
-  const known = useLanguageChoices();
   const languagesId = useId();
-  const languages = custom ? languageNames(entry.languages ?? [], known) : tool.languages;
   const defaultOptions = useMemo(() => {
     try {
       return tool.defaultInitializationOptions ? JSON.parse(tool.defaultInitializationOptions) : null;
@@ -372,17 +408,9 @@ export function ServerSettings({ tool, pending }: { tool: ToolInfo; pending: boo
 
   return (
     <div className={styles.form}>
-      <Checkbox
-        checked={entry.enabled !== false}
-        label={
-          languages.length ? tx`Use ${tool.displayName} for ${languages.join(", ")} files` : tx`Use ${tool.displayName}`
-        }
-        // Enabled is the default; a project says so explicitly to win over a global "off".
-        onChange={(on) => set("enabled")(on ? (form.scope === "project" ? true : null) : false)}
-      />
-
       <Section title="Executable">
         <ExecutableRow tool={tool} pending={pending} />
+        {tool.name === "vue-language-server" && <VueVersionRow />}
         {custom && (
           <>
             <Row label="Languages" htmlFor={languagesId}>
@@ -486,7 +514,7 @@ export function NewServerDialog({
   const [commandLine, setCommandLine] = useState("");
   const [name, setName] = useState<string | null>(null);
   const [languages, setLanguages] = useState<string[]>([]);
-  // "ruff server": the executable, then its arguments.
+  // "pylyzer --server": the executable, then its arguments.
   let words: string[] = [];
   let quoteError: string | null = null;
   try {
@@ -521,7 +549,13 @@ export function NewServerDialog({
       title={tx("New Language Server")}
       width={480}
       buttons={[
-        { label: "OK", role: "default", disabled: !!problem, title: problem ?? undefined, onClick: add },
+        {
+          label: "OK",
+          role: "default",
+          disabled: !!problem,
+          title: problem ?? undefined,
+          onClick: add,
+        },
         { label: "Cancel", role: "cancel" },
       ]}
     >
@@ -533,7 +567,7 @@ export function NewServerDialog({
             autoFocus
             className={styles.grow}
             value={commandLine}
-            placeholder="ruff server"
+            placeholder="pylyzer --server"
             onChange={(e) => setCommandLine(e.target.value)}
           />
           <IconButton

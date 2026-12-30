@@ -21,6 +21,7 @@ On Windows the only `PATH` writer is the startup `set_var` (src-tauri lib.rs:69 
   - lookups in ide-run wrap.rs:39, ide-build `program_path` and the Http curl lookup.
 
   On Windows the fallbacks add 16 entries (574 characters), 13 of them absent.
+
 - **B.** Explicit `PATH` = `Tools.child_path`: the 36 candidates plus `search_path()` (ide-tools lib.rs:421-425, forced in `Tools::command` :461-465). Used for tool installs, `query_version` and detect probes.
 - **C.** The child inherits the startup process `PATH`. This covers:
   - ACP agents (ide-agent lib.rs:243 to ide-jsonrpc spawn_framed :384-395) and native Codex (native/codex/mod.rs:40-41);
@@ -48,11 +49,13 @@ There is no `set_var` after startup and no new call site.
 `environment.rs` needs no change: `path_with_tools` becomes existing-only, so Reload behaves as before.
 
 **Accepted trade-off.**
+
 - Paths A and B see a tool installed after startup on the next spawn.
 - Path C (terminal, runs, agents) sees only the tools that existed at startup, until the app restarts. Today C sees every candidate, including absent ones.
 - Managed tools are LSP and DAP binaries, reached through A and through DAP's own scan, so the cost is small. The release notes say that a tool installed from Settings becomes available in the terminal after a restart.
 
 **Alternatives rejected.**
+
 - Injecting the managed `PATH` in `ide_core::process::child_env_changes` for every child. It costs about 36 `stat` calls per lookup and per git spawn, and it changes precedence over a remote `PATH` on `openidea-server`.
 - One shim directory for all tools. It needs a new install layout, uninstall and migration; it is a follow-up only if a-d is not enough.
 - Removing managed directories from the inherited `PATH`. That breaks the terminal promise in ide-tools lib.rs:153-157.

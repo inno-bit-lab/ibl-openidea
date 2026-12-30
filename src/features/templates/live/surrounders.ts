@@ -143,6 +143,19 @@ const go = set("go", [
   notParens,
 ]);
 
+const zig = set("zig", [
+  { description: "if", body: braceBlock("if ($COND$)") },
+  { description: "if / else", body: "if ($COND$) {\n\t$SELECTION$\n} else {\n\t$END$\n}" },
+  { description: "while", body: braceBlock("while ($COND$)") },
+  { description: "for", body: braceBlock("for ($ITER$) |$ITEM$|"), variables: [v("ITEM", '"item"')] },
+  { description: "defer", body: braceBlock("defer") },
+  { description: "test", body: braceBlock('test "$NAME$"'), variables: [v("NAME", '"name"')] },
+  { description: "{ }", body: "{\n\t$SELECTION$\n}$END$" },
+  region("//"),
+  parens,
+  notParens,
+]);
+
 const rust = set("rust", [
   { description: "if", body: braceBlock("if $COND$") },
   { description: "if / else", body: "if $COND$ {\n\t$SELECTION$\n} else {\n\t$END$\n}" },
@@ -173,6 +186,7 @@ const BY_LANGUAGE: Record<string, readonly Surrounder[]> = {
   kotlin,
   python,
   go,
+  zig,
   rust,
   ...Object.fromEntries(TS_LANGS.map((l) => [l, js])),
   ...Object.fromEntries(["c", "cpp", "csharp", "swift", "scala", "dart", "php", "objective-c"].map((l) => [l, cLike])),
@@ -205,7 +219,10 @@ export interface SurroundEntry {
  * IDEA's mnemonics: surrounders get 1–9, 0, then A–Z in order; each template
  * the first character of its abbreviation not taken yet (none if all are).
  */
-export function surroundEntries(surrounders: readonly Surrounder[], templates: readonly LiveTemplate[]): SurroundEntry[] {
+export function surroundEntries(
+  surrounders: readonly Surrounder[],
+  templates: readonly LiveTemplate[],
+): SurroundEntry[] {
   const used = new Set<string>();
   const out: SurroundEntry[] = surrounders.map((s, i) => {
     const mnemonic = i < 9 ? String(i + 1) : i === 9 ? "0" : String.fromCharCode(65 + i - 10);

@@ -15,16 +15,19 @@ export function lineStarts(text: string): number[] {
   return starts;
 }
 
-function startOfLine(starts: number[], line: number): number {
+function startOfLine(starts: readonly number[], line: number): number {
   return starts[Math.min(line, starts.length - 1)]!;
 }
 
-/** The edit that restores the hunk's original text (IDEA "Rollback Lines"). */
+/**
+ * The edit that restores the hunk's original text (IDEA "Rollback Lines"). Callers handling
+ * many hunks of one text pass its `lineStarts` once instead of rescanning the text per hunk.
+ */
 export function rollbackEdit(
   text: string,
   hunk: Pick<LineHunk, "start" | "lines" | "oldText">,
+  starts: readonly number[] = lineStarts(text),
 ): { from: number; to: number; insert: string } {
-  const starts = lineStarts(text);
   const from = startOfLine(starts, hunk.start);
   const to = hunk.lines === 0 ? from : startOfLine(starts, hunk.start + hunk.lines);
   // Hunks are computed over terminator-inclusive lines, so a plain replacement restores
@@ -55,13 +58,19 @@ export function hunkAtLine<H extends Pick<LineHunk, "start" | "lines">>(
 }
 
 /** Next hunk starting after `line` (wraps around). */
-export function nextHunk<H extends Pick<LineHunk, "start" | "lines">>(hunks: readonly H[], line: number): H | undefined {
+export function nextHunk<H extends Pick<LineHunk, "start" | "lines">>(
+  hunks: readonly H[],
+  line: number,
+): H | undefined {
   if (!hunks.length) return undefined;
   return hunks.find((h) => h.start > line) ?? hunks[0];
 }
 
 /** Previous hunk ending before `line` (wraps around). */
-export function prevHunk<H extends Pick<LineHunk, "start" | "lines">>(hunks: readonly H[], line: number): H | undefined {
+export function prevHunk<H extends Pick<LineHunk, "start" | "lines">>(
+  hunks: readonly H[],
+  line: number,
+): H | undefined {
   if (!hunks.length) return undefined;
   for (let i = hunks.length - 1; i >= 0; i--) {
     const h = hunks[i]!;
@@ -70,10 +79,13 @@ export function prevHunk<H extends Pick<LineHunk, "start" | "lines">>(hunks: rea
   return hunks[hunks.length - 1];
 }
 
-/** Current text of the hunk's lines (for the popup's "new" side). */
-export function currentHunkText(text: string, hunk: Pick<LineHunk, "start" | "lines">): string {
+/** Current text of the hunk's lines (for the popup's "new" side); `starts` as in `rollbackEdit`. */
+export function currentHunkText(
+  text: string,
+  hunk: Pick<LineHunk, "start" | "lines">,
+  starts: readonly number[] = lineStarts(text),
+): string {
   if (hunk.lines === 0) return "";
-  const starts = lineStarts(text);
   return text.slice(startOfLine(starts, hunk.start), startOfLine(starts, hunk.start + hunk.lines));
 }
 
@@ -106,8 +118,9 @@ export function hunksOverlapping(
  */
 export function hunkKeys(text: string, hunks: readonly Pick<LineHunk, "start" | "lines" | "oldText">[]): string[] {
   const seen = new Map<string, number>();
+  const starts = lineStarts(text);
   return hunks.map((h) => {
-    const body = `${h.oldText}\u0000${currentHunkText(text, h)}`;
+    const body = `${h.oldText}\u0000${currentHunkText(text, h, starts)}`;
     let x = 0x811c9dc5;
     for (let i = 0; i < body.length; i++) x = Math.imul(x ^ body.charCodeAt(i), 0x01000193);
     const base = `${(x >>> 0).toString(36)}:${body.length}`;

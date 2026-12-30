@@ -18,16 +18,16 @@ Delivered as two releases (see the roadmap's release plan):
 
 ## 2. Decisions taken
 
-| Topic | Decision |
-|---|---|
-| Approach | Harden the current `main` and release from CI; the upstream sync comes afterwards and ports these changes |
-| Build matrix | Same as upstream: Windows x64, macOS arm64 and x64, Linux x64, plus 4 `openidea-server` targets. macOS ships unsigned (no Apple certificates) |
-| Pipeline validation | Release candidates (`v0.2.2-rc.N`, `v0.2.3-rc.N`): prereleases that the updater ignores |
-| Identifier | Change to `it.innobitlab.iblopenidea`, copying existing data on first start, `tools/` included |
-| Version history | Tag `v0.2.1` stays without a release; the v0.2.2 notes include the v0.2.1 changes |
-| Commits | Separate commits per area, no squash, so the upstream sync can port them per subsystem |
-| Local loop | Built for several worktrees and harnesses running at the same time |
-| Execution | A few macro tasks, one per harness, each run with that harness's own multi-agent mode; a different harness reviews and consolidates; this Claude Code session coordinates through a bridge session (section 8) |
+| Topic               | Decision                                                                                                                                                                                                       |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Approach            | Harden the current `main` and release from CI; the upstream sync comes afterwards and ports these changes                                                                                                      |
+| Build matrix        | Same as upstream: Windows x64, macOS arm64 and x64, Linux x64, plus 4 `openidea-server` targets. macOS ships unsigned (no Apple certificates)                                                                  |
+| Pipeline validation | Release candidates (`v0.2.2-rc.N`, `v0.2.3-rc.N`): prereleases that the updater ignores                                                                                                                        |
+| Identifier          | Change to `it.innobitlab.iblopenidea`, copying existing data on first start, `tools/` included                                                                                                                 |
+| Version history     | Tag `v0.2.1` stays without a release; the v0.2.2 notes include the v0.2.1 changes                                                                                                                              |
+| Commits             | Separate commits per area, no squash, so the upstream sync can port them per subsystem                                                                                                                         |
+| Local loop          | Built for several worktrees and harnesses running at the same time                                                                                                                                             |
+| Execution           | A few macro tasks, one per harness, each run with that harness's own multi-agent mode; a different harness reviews and consolidates; this Claude Code session coordinates through a bridge session (section 8) |
 
 ## 3. Scope
 
@@ -200,10 +200,10 @@ pub fn seed_profile(bases: &[PathBuf], from: &str, to: &str, excludes: &[&str]) 
 - **Copy, never move**: an installed upstream OpenIDEA keeps using its own directory.
 - **Excluded** (rebuilt on demand): `cache`, `index`, `lsp`, `server`, `logs`, `webview-dev`, `webview-*`. Everything else is copied, so unknown user data is not lost.
 
-| Base (Windows) | Copied (measured on 2026-10-30) | Excluded |
-|---|---|---|
-| `%APPDATA%` | `settings.toml`, `recent.json`, `agents/`, `history/`, `scratches/`, `plugins/`, `tools/` (619 MB) | `cache/` (62 MB), `index/` (71 MB), `lsp/` (1.1 GB), `server/` (156 MB) |
-| `%LOCALAPPDATA%` | `acp-agents/` (222 MB), `EBWebView/` (174 MB, holds localStorage) | `logs/`, `webview-dev/` |
+| Base (Windows)   | Copied (measured on 2026-10-30)                                                                    | Excluded                                                                |
+| ---------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `%APPDATA%`      | `settings.toml`, `recent.json`, `agents/`, `history/`, `scratches/`, `plugins/`, `tools/` (619 MB) | `cache/` (62 MB), `index/` (71 MB), `lsp/` (1.1 GB), `server/` (156 MB) |
+| `%LOCALAPPDATA%` | `acp-agents/` (222 MB), `EBWebView/` (174 MB, holds localStorage)                                  | `logs/`, `webview-dev/`                                                 |
 
 - **Locked WebView profile**: `EBWebView` is skipped when `EBWebView/Default/LOCK` is held, which happens when upstream OpenIDEA is running. A one-time notification says that layouts and presets were not carried over, instead of copying a half-written Chromium profile.
 - **macOS and Linux**: config and data directories are copied; WebKit storage is not. No IBLOpenIdea release has existed on those platforms.
@@ -234,13 +234,13 @@ The v0.2.3 installer has a different manufacturer and identifier, so it may not 
 
 ### 7.1 Shared resources that conflict today
 
-| Resource | Today | With two or more worktrees |
-|---|---|---|
-| Vite port | `1420` fixed, `strictPort` (`vite.config.ts`), `devUrl` hard-wired | the second `tauri dev` fails |
-| App data | one identifier for every dev build | shared settings, index and LSP data; `webview-dev` hits `ERROR_BUSY`, so the second instance falls back to `webview-<pid>` with empty localStorage |
-| `target/` | per worktree, about 24 GB, built from scratch | disk usage and 15 to 20 minutes per new worktree |
-| RAM and CPU | 8 cores, about 32 GB; release profile with full LTO | parallel builds killed by memory pressure; vitest flaky under load |
-| MSVC environment | `cargo` picks the VS 18 Insiders linker | LNK1104 in every agent shell |
+| Resource         | Today                                                              | With two or more worktrees                                                                                                                         |
+| ---------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Vite port        | `1420` fixed, `strictPort` (`vite.config.ts`), `devUrl` hard-wired | the second `tauri dev` fails                                                                                                                       |
+| App data         | one identifier for every dev build                                 | shared settings, index and LSP data; `webview-dev` hits `ERROR_BUSY`, so the second instance falls back to `webview-<pid>` with empty localStorage |
+| `target/`        | per worktree, about 24 GB, built from scratch                      | disk usage and 15 to 20 minutes per new worktree                                                                                                   |
+| RAM and CPU      | 8 cores, about 32 GB; release profile with full LTO                | parallel builds killed by memory pressure; vitest flaky under load                                                                                 |
+| MSVC environment | `cargo` picks the VS 18 Insiders linker                            | LNK1104 in every agent shell                                                                                                                       |
 
 Checked and not shared: askpass binds an ephemeral port (`crates/ide-ssh/src/askpass.rs:67`); `ide-web` uses a random port.
 
@@ -281,7 +281,7 @@ Worktrees follow the Crew rule: `<base>/.ibl-crew-worktree/<name>`, with `.ibl-c
   - Antigravity in teamwork mode;
   - Claude Code with subagents (multi-agent orchestration is authorised by this spec for that member);
   - Codex with its native parallel agents, if the installed version offers them (NOT_VERIFIED).
-  The harness splits the work internally.
+    The harness splits the work internally.
 - **Reviewers and consolidators**: one per macro task, always on a different harness from its implementer. Each one:
   - reviews the macro-task branch against its plan's Definition of Done;
   - closes the necessary findings itself;
@@ -291,23 +291,23 @@ Worktrees follow the Crew rule: `<base>/.ibl-crew-worktree/<name>`, with `.ibl-c
 
 ### 8.2 Macro tasks
 
-| Macro task | Release | Content (from sections 4, 5, 7) | Proposed implementer | Allowlist |
-|---|---|---|---|---|
-| MT-A Infrastructure | v0.2.2 | CI baseline, `release.yml`, `export_bindings` (section 4); local loop (section 7) | Codex (`dev-codex`) | `.github/workflows/release.yml`, `export_bindings` in `src-tauri/src/lib.rs`, `src-tauri/tests/export_bindings.rs`, `scripts/local/**`, `src-tauri/tauri.local.conf.json`, `vite.config.ts`, `package.json` (scripts only), `docs/development/**`, plus whatever the CI baseline requires (fmt or clippy findings) |
-| MT-B Fixes | v0.2.2 | the six fixes of section 5 | Antigravity, teamwork mode (`dev-agy`) | `crates/ide-agent/**`, `crates/ide-vcs/**`, `crates/ide-host/src/{project.rs,lib.rs,rpc.rs,ops/agent.rs,ops/vcs.rs,bin/server.rs}`, `crates/ide-host/tests/**`, `src-tauri/src/state.rs`, `src-tauri/src/commands/**`, `src/features/vcs/**`, `src/features/analysis/**`, `src/features/settings/pages/vcs.tsx`, `src/platform/locales/**`, `src/bindings.ts` |
-| MT-C Identity | v0.2.3 | identifier and migration (section 6) | Claude Code (`dev-claude`) | `src-tauri/tauri.conf.json`, `src-tauri/src/migrate.rs`, `run()` in `src-tauri/src/lib.rs`, a test-only dev-dependency in `src-tauri/Cargo.toml` if needed |
+| Macro task          | Release | Content (from sections 4, 5, 7)                                                   | Proposed implementer                   | Allowlist                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------- | ------- | --------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MT-A Infrastructure | v0.2.2  | CI baseline, `release.yml`, `export_bindings` (section 4); local loop (section 7) | Codex (`dev-codex`)                    | `.github/workflows/release.yml`, `export_bindings` in `src-tauri/src/lib.rs`, `src-tauri/tests/export_bindings.rs`, `scripts/local/**`, `src-tauri/tauri.local.conf.json`, `vite.config.ts`, `package.json` (scripts only), `docs/development/**`, plus whatever the CI baseline requires (fmt or clippy findings)                                            |
+| MT-B Fixes          | v0.2.2  | the six fixes of section 5                                                        | Antigravity, teamwork mode (`dev-agy`) | `crates/ide-agent/**`, `crates/ide-vcs/**`, `crates/ide-host/src/{project.rs,lib.rs,rpc.rs,ops/agent.rs,ops/vcs.rs,bin/server.rs}`, `crates/ide-host/tests/**`, `src-tauri/src/state.rs`, `src-tauri/src/commands/**`, `src/features/vcs/**`, `src/features/analysis/**`, `src/features/settings/pages/vcs.tsx`, `src/platform/locales/**`, `src/bindings.ts` |
+| MT-C Identity       | v0.2.3  | identifier and migration (section 6)                                              | Claude Code (`dev-claude`)             | `src-tauri/tauri.conf.json`, `src-tauri/src/migrate.rs`, `run()` in `src-tauri/src/lib.rs`, a test-only dev-dependency in `src-tauri/Cargo.toml` if needed                                                                                                                                                                                                    |
 
 **Crew team** (owner's choice, 2026-10-30): team `ibl-openidea`, base folder the repository root, six working members plus the bridge.
 
-| Member | Harness and model | Role |
-|---|---|---|
-| `pilot-bridge` | Claude, `sonnet` | bridge between the coordinator and the team |
-| `dev-agy` | Antigravity, `gemini-4-argon-high` | implements MT-B in teamwork mode |
-| `dev-codex` | Codex, `gpt-6.1-sol`, effort `xhigh` | implements MT-A |
-| `dev-claude` | Claude, `opus`, effort `xhigh` | implements MT-C |
-| `rev-claude` | Claude, `opus`, effort `xhigh` | reviews and consolidates MT-B |
-| `rev-agy` | Antigravity, `gemini-4-argon-high` | reviews and consolidates MT-A |
-| `rev-codex` | Codex, `gpt-6.1-sol`, effort `xhigh` | reviews and consolidates MT-C |
+| Member         | Harness and model                    | Role                                        |
+| -------------- | ------------------------------------ | ------------------------------------------- |
+| `pilot-bridge` | Claude, `sonnet`                     | bridge between the coordinator and the team |
+| `dev-agy`      | Antigravity, `gemini-4-argon-high`   | implements MT-B in teamwork mode            |
+| `dev-codex`    | Codex, `gpt-6.1-sol`, effort `xhigh` | implements MT-A                             |
+| `dev-claude`   | Claude, `opus`, effort `xhigh`       | implements MT-C                             |
+| `rev-claude`   | Claude, `opus`, effort `xhigh`       | reviews and consolidates MT-B               |
+| `rev-agy`      | Antigravity, `gemini-4-argon-high`   | reviews and consolidates MT-A               |
+| `rev-codex`    | Codex, `gpt-6.1-sol`, effort `xhigh` | reviews and consolidates MT-C               |
 
 Reviewers rotate so that no harness reviews its own work. Before dispatch, each reviewer also lints the plan of the macro task it will review.
 
@@ -360,19 +360,19 @@ Three multi-agent swarms building Rust on one machine (8 cores, about 32 GB) wil
 
 ## 10. Risks and unverified points
 
-| Item | Status | Mitigation |
-|---|---|---|
-| NSIS upgrade with a new manufacturer and identifier | NOT_VERIFIED | B1 in Windows Sandbox before v0.2.3 |
-| `tauri dev --config` overrides the identifier compiled by `generate_context!` | NOT_VERIFIED | first task of MT-A; fallback: an env-driven identifier suffix in `run()` (debug only) |
-| sccache hit rate with MSVC and Tauri | NOT_VERIFIED | measure in MT-A; the loop works without it |
-| Time and memory of the thin-LTO local build | NOT_VERIFIED | measure in MT-A |
-| CI clippy and fmt findings in fork code | unknown size | first PR measures it; fix only what CI reports |
-| Agents' real mode values (`default`, `read-only`) | read from code and adapter documentation, not run | A3 |
-| The signing secret matches the committed public key | NOT_VERIFIED | A2 |
-| macOS unsigned DMG blocked by Gatekeeper | expected | documented workaround |
-| Cross-session messaging between the coordinator and the bridge | NOT_VERIFIED | owner enables it (section 11); a test message both ways before the first dispatch |
-| Antigravity teamwork mode and Codex parallel agents on these macro tasks | NOT_VERIFIED | the plan names the harness's own verification commands; the reviewer judges the result, not the process |
-| Two swarms exhausting RAM before the build slots exist | likely | section 8.4 |
+| Item                                                                          | Status                                            | Mitigation                                                                                              |
+| ----------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| NSIS upgrade with a new manufacturer and identifier                           | NOT_VERIFIED                                      | B1 in Windows Sandbox before v0.2.3                                                                     |
+| `tauri dev --config` overrides the identifier compiled by `generate_context!` | NOT_VERIFIED                                      | first task of MT-A; fallback: an env-driven identifier suffix in `run()` (debug only)                   |
+| sccache hit rate with MSVC and Tauri                                          | NOT_VERIFIED                                      | measure in MT-A; the loop works without it                                                              |
+| Time and memory of the thin-LTO local build                                   | NOT_VERIFIED                                      | measure in MT-A                                                                                         |
+| CI clippy and fmt findings in fork code                                       | unknown size                                      | first PR measures it; fix only what CI reports                                                          |
+| Agents' real mode values (`default`, `read-only`)                             | read from code and adapter documentation, not run | A3                                                                                                      |
+| The signing secret matches the committed public key                           | NOT_VERIFIED                                      | A2                                                                                                      |
+| macOS unsigned DMG blocked by Gatekeeper                                      | expected                                          | documented workaround                                                                                   |
+| Cross-session messaging between the coordinator and the bridge                | NOT_VERIFIED                                      | owner enables it (section 11); a test message both ways before the first dispatch                       |
+| Antigravity teamwork mode and Codex parallel agents on these macro tasks      | NOT_VERIFIED                                      | the plan names the harness's own verification commands; the reviewer judges the result, not the process |
+| Two swarms exhausting RAM before the build slots exist                        | likely                                            | section 8.4                                                                                             |
 
 ## 11. Owner actions
 

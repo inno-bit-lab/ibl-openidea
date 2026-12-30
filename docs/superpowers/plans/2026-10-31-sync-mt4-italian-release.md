@@ -130,14 +130,14 @@ gh run watch <run id> --repo inno-bit-lab/ibl-openidea --exit-status
 
 ## 8. Acceptance criteria
 
-| Criterion | Verified by |
-|---|---|
-| C1: every `ci.yml` job green on the final `port/v0.3.0` | Task 6 dispatched run |
-| C2: `v0.3.0-N` has every release asset | Task 8 asset check |
-| C6: Italian UI complete | `textCatalog.test.ts` and `i18n.test.ts` for `it` |
-| Version 0.3.0 everywhere, lock churn minimal | Task 4 diff and grep |
-| History kept, no force-push, `v0.2.x` tags valid | Task 8 ancestry checks and tree diff |
-| Release notes ready for people | `docs/releases/v0.3.0.md`, humanizer pass |
+| Criterion                                               | Verified by                                       |
+| ------------------------------------------------------- | ------------------------------------------------- |
+| C1: every `ci.yml` job green on the final `port/v0.3.0` | Task 6 dispatched run                             |
+| C2: `v0.3.0-N` has every release asset                  | Task 8 asset check                                |
+| C6: Italian UI complete                                 | `textCatalog.test.ts` and `i18n.test.ts` for `it` |
+| Version 0.3.0 everywhere, lock churn minimal            | Task 4 diff and grep                              |
+| History kept, no force-push, `v0.2.x` tags valid        | Task 8 ancestry checks and tree diff              |
+| Release notes ready for people                          | `docs/releases/v0.3.0.md`, humanizer pass         |
 
 ## 9. Risks and NOT_VERIFIED
 

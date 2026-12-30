@@ -4,43 +4,33 @@
   min-width: 0;
   display: flex;
 }
-.editor {
-  flex: 1 1 50%;
+.group {
+  flex: 1;
   min-width: 0;
+  min-height: 0;
+}
+.editor {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   position: relative;
 }
-.withPreview .editor {
-  border-right: 1px solid var(--border-editor-tabs, var(--border));
-}
 
-/* Below the inspection widget; shown while the pointer is over the editor, like IDEA. */
-.bar {
-  position: absolute;
-  top: 32px;
-  right: 20px;
-  z-index: 5;
+.actions {
   display: flex;
-  gap: 1px;
-  padding: 2px;
-  border: 1px solid var(--border-popup);
-  border-radius: var(--radius-toolbar-button);
-  background: var(--bg-popup);
-  box-shadow: var(--shadow-popup);
-  opacity: 0;
-  transition: opacity 120ms ease;
+  align-items: center;
 }
-.editor:hover .bar {
-  opacity: 0.85;
-}
-.bar:hover,
-.bar:focus-within {
-  opacity: 1;
+.browserBar {
+  top: var(--floating-toolbar-browser-top);
 }
 
 .preview {
-  flex: 1 1 50%;
+  width: 100%;
+  height: 100%;
   min-width: 0;
   border: 0;
   background: var(--bg-editor, var(--bg-app));
@@ -49,4 +39,21 @@
   padding: 16px;
   color: var(--fg-muted);
   font-family: var(--font-ui);
+}
+
+.confirmBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--fs-ui);
+  line-height: 1.5;
+}
+.confirmPath {
+  padding: var(--space-1-5) var(--space-2);
+  border-radius: var(--radius-small);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: var(--fs-code);
+  word-break: break-all;
 }

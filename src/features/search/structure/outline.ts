@@ -22,7 +22,10 @@ export function keyOutline(items: readonly OutlineItem[], parent = ""): OutlineN
 }
 
 /** Appends each type's inherited members (keyed by `typeKey`) after its own ones. */
-export function withInherited(nodes: readonly OutlineNode[], inherited: ReadonlyMap<string, readonly InheritedMember[]> | null): OutlineNode[] {
+export function withInherited(
+  nodes: readonly OutlineNode[],
+  inherited: ReadonlyMap<string, readonly InheritedMember[]> | null,
+): OutlineNode[] {
   if (!inherited?.size) return nodes as OutlineNode[];
   return nodes.map((n) => {
     const children = withInherited(n.children, inherited);
@@ -33,7 +36,12 @@ export function withInherited(nodes: readonly OutlineNode[], inherited: Readonly
       const id = `${m.owner}:${m.item.kind}:${m.item.name}`;
       const k = seen.get(id) ?? 0;
       seen.set(id, k + 1);
-      return { key: `${n.key}/inherited:${id}${k ? `#${k}` : ""}`, item: m.item, children: [], inherited: { path: m.path, owner: m.owner } };
+      return {
+        key: `${n.key}/inherited:${id}${k ? `#${k}` : ""}`,
+        item: m.item,
+        children: [],
+        inherited: { path: m.path, owner: m.owner },
+      };
     });
     return { ...n, children: [...children, ...added] };
   });
@@ -44,17 +52,16 @@ const VISIBILITY_RANK: Record<Visibility, number> = { public: 0, protected: 1, p
 /** Rank for "Sort by Visibility": unknown counts as public. */
 export const visibilityRank = (item: OutlineItem) => (item.visibility ? VISIBILITY_RANK[item.visibility] : 0);
 
-export function sortOutline(
-  nodes: readonly OutlineNode[],
-  alphabetical: boolean,
-  byVisibility = false,
-): OutlineNode[] {
+export function sortOutline(nodes: readonly OutlineNode[], alphabetical: boolean, byVisibility = false): OutlineNode[] {
   if (!alphabetical && !byVisibility) return nodes as OutlineNode[];
+  // Widgets keep their source order, which is how they nest on screen.
+  const inSourceOrder = nodes.some((n) => n.item.kind === "widget");
   return [...nodes]
-    .sort(
-      (a, b) =>
-        (byVisibility ? visibilityRank(a.item) - visibilityRank(b.item) : 0) ||
-        (alphabetical ? a.item.name.localeCompare(b.item.name, undefined, { sensitivity: "base" }) : 0),
+    .sort((a, b) =>
+      inSourceOrder
+        ? 0
+        : (byVisibility ? visibilityRank(a.item) - visibilityRank(b.item) : 0) ||
+          (alphabetical ? a.item.name.localeCompare(b.item.name, undefined, { sensitivity: "base" }) : 0),
     )
     .map((n) => ({ ...n, children: sortOutline(n.children, alphabetical, byVisibility) }));
 }
@@ -112,6 +119,21 @@ export function outlinePathAt(items: readonly OutlineItem[], pos: Pos): OutlineI
   return [];
 }
 
+/** Show Only Widgets: widgets and the declarations that lead to one. */
+export function onlyWidgets(nodes: readonly OutlineNode[]): OutlineNode[] {
+  return nodes.flatMap((n) => {
+    const children = onlyWidgets(n.children);
+    return n.item.kind === "widget" || children.length ? [{ ...n, children }] : [];
+  });
+}
+
+/** The letter of a widget's badge: `_Badge` shows B. */
+export const widgetLetter = (name: string) => /\p{L}/u.exec(name)?.[0]?.toUpperCase() ?? "";
+
+/** A `build` method that creates widgets, emphasised like in the Flutter plugin. */
+export const isWidgetBuild = (item: OutlineItem) =>
+  item.kind === "method" && item.name.startsWith("build(") && item.children.some((c) => c.kind === "widget");
+
 export function allKeys(nodes: readonly OutlineNode[], out: string[] = []): string[] {
   for (const n of nodes) {
     if (n.children.length) out.push(n.key);
@@ -127,20 +149,33 @@ export interface OutlineFilter {
   matches: Map<string, number[]>;
   /** Matching keys in tree order (↑/↓ cycle them when not narrowing). */
   order: string[];
-  /** The best-scoring match (preselected while filtering). */
+  /** The best-scoring match, regardless of the caret. */
   best: string | null;
+  /** The best-scoring match in the first non-empty caret-relative tier, or `best` without a caret. */
+  preferred: string | null;
 }
 
 /** The File Structure popup's speed search: matches keep their ancestors; without `narrow` nothing is hidden. */
-export function filterOutline(nodes: readonly OutlineNode[], query: string, narrow: boolean): OutlineFilter {
+export function filterOutline(
+  nodes: readonly OutlineNode[],
+  query: string,
+  narrow: boolean,
+  caretPath: readonly string[] = [],
+): OutlineFilter {
   const q = query.trim();
   const matches = new Map<string, number[]>();
   const order: string[] = [];
   let best: string | null = null;
   let bestScore = -Infinity;
-  const walk = (list: readonly OutlineNode[]): OutlineNode[] => {
+  const current = caretPath[caretPath.length - 1];
+  const currentParent = caretPath.length > 1 ? caretPath[caretPath.length - 2]! : null;
+  // IDEA's preference tiers: direct child, sibling (including self), descendant (including self).
+  const tierBest: (string | null)[] = [null, null, null];
+  const tierScores = [-Infinity, -Infinity, -Infinity];
+  const walk = (list: readonly OutlineNode[], ancestors: readonly string[] = []): OutlineNode[] => {
     const out: OutlineNode[] = [];
     for (const node of list) {
+      const parent = ancestors[ancestors.length - 1] ?? null;
       const hit = q ? matchText(node.item.name, q, { wordAligned: true }) : null;
       if (hit) {
         matches.set(node.key, hit.indices);
@@ -149,19 +184,37 @@ export function filterOutline(nodes: readonly OutlineNode[], query: string, narr
           best = node.key;
           bestScore = hit.score;
         }
+        const tier =
+          current === undefined
+            ? -1
+            : parent === current
+              ? 0
+              : parent === currentParent
+                ? 1
+                : node.key === current || ancestors.includes(current)
+                  ? 2
+                  : -1;
+        if (tier >= 0 && hit.score > tierScores[tier]!) {
+          tierBest[tier] = node.key;
+          tierScores[tier] = hit.score;
+        }
       }
-      const children = walk(node.children);
-      if (!q || !narrow || hit || children.length)
-        out.push(narrow ? { ...node, children } : node);
+      const children = walk(node.children, [...ancestors, node.key]);
+      if (!q || !narrow || hit || children.length) out.push(narrow ? { ...node, children } : node);
     }
     return out;
   };
   const filtered = walk(nodes);
-  return { nodes: q && narrow ? filtered : (nodes as OutlineNode[]), matches, order, best };
+  const preferred = tierBest.find((key) => key !== null) ?? best;
+  return { nodes: q && narrow ? filtered : (nodes as OutlineNode[]), matches, order, best, preferred };
 }
 
 /** Parent key of every node (`null` for top-level ones). */
-export function parentKeys(nodes: readonly OutlineNode[], parent: string | null = null, out = new Map<string, string | null>()) {
+export function parentKeys(
+  nodes: readonly OutlineNode[],
+  parent: string | null = null,
+  out = new Map<string, string | null>(),
+) {
   for (const n of nodes) {
     out.set(n.key, parent);
     parentKeys(n.children, n.key, out);

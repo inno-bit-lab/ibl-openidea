@@ -10,8 +10,28 @@ describe("settings window bridge", () => {
   });
 
   it("describes actions without their handlers", () => {
-    const [info] = describeActions([{ id: "a.b", title: "B", when: "editorFocus", run: () => {} }]);
-    expect(info).toEqual({ id: "a.b", title: "B", when: "editorFocus" });
+    const [info] = describeActions([
+      {
+        id: "a.b",
+        title: "B",
+        when: "editorFocus",
+        keyWhen: "!popupOpen",
+        sharedKeyWhen: "servicesViewFocus",
+        run: () => {},
+      },
+    ]);
+    expect(info).toEqual({
+      id: "a.b",
+      title: "B",
+      when: "editorFocus",
+      keyWhen: "!popupOpen",
+      sharedKeyWhen: "servicesViewFocus",
+    });
     expect(JSON.parse(JSON.stringify(info))).toEqual(info);
+  });
+
+  it("keeps the keymap flag so hidden Cut / Copy / Paste stay in the settings window's Keymap", () => {
+    const [info] = describeActions([{ id: "edit.copy", title: "Copy", hidden: true, keymap: true, run: () => {} }]);
+    expect(info).toMatchObject({ hidden: true, keymap: true });
   });
 });

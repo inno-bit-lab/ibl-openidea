@@ -3,9 +3,11 @@
  * (its Reload/AutoFill items would act on the webview), no reload/print/
  * save-page/history shortcuts, no navigation on file drop. Copy/paste/undo
  * shortcuts stay untouched. A right-click no component handled on selected or
- * selectable read-only text gets IDEA's Copy menu instead of nothing.
+ * selectable read-only text gets IDEA's Copy menu instead of nothing, and one in a
+ * text field gets Cut / Copy / Paste / Select All.
  */
-import { copyMenuFor, showContextMenu, useContextMenuStore } from "@/ui";
+import { letterOf } from "@/platform/keymap";
+import { copyMenuFor, showContextMenu, textFieldMenuFor, useContextMenuStore } from "@/ui";
 
 const BLOCKED = new Set([
   "Meta+P",
@@ -23,13 +25,7 @@ const BLOCKED = new Set([
 const RELOAD = new Set(["Meta+R", "Meta+Shift+R", "Ctrl+R", "Ctrl+Shift+R", "F5", "Shift+F5"]);
 
 function keyId(e: KeyboardEvent) {
-  const key = e.code.startsWith("Key")
-    ? e.code.slice(3)
-    : e.code === "BracketLeft"
-      ? "["
-      : e.code === "BracketRight"
-        ? "]"
-        : e.key;
+  const key = letterOf(e) ?? (e.code === "BracketLeft" ? "[" : e.code === "BracketRight" ? "]" : e.key);
   return [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Meta", key]
     .filter(Boolean)
     .join("+");
@@ -45,7 +41,7 @@ export function installBrowserGuards(opts: { blockReload?: boolean } = {}): () =
     const handled = e.defaultPrevented || useContextMenuStore.getState().menu !== menuBefore;
     e.preventDefault();
     if (handled) return;
-    const items = copyMenuFor(e.target);
+    const items = copyMenuFor(e.target) ?? textFieldMenuFor(e.target);
     if (items) showContextMenu(e, items);
   };
   const onKeyDown = (e: KeyboardEvent) => {

@@ -2,8 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { FileStatus } from "@/bindings";
 import { getFileDecoration, setFileDecorations } from "@/workbench/contributions";
 import { effectiveKind, stashLabel, statusDecorations } from "../model";
+import { useVcs } from "../store";
 
-const fs = (rel: string, staged: FileStatus["staged"], unstaged: FileStatus["unstaged"], renamedFrom: string | null = null): FileStatus => ({
+const fs = (
+  rel: string,
+  staged: FileStatus["staged"],
+  unstaged: FileStatus["unstaged"],
+  renamedFrom: string | null = null,
+): FileStatus => ({
   path: `/repo/${rel}`,
   relPath: rel,
   staged,
@@ -16,6 +22,12 @@ describe("effectiveKind", () => {
     expect(effectiveKind(fs("a", null, "modified"))).toBe("modified");
     expect(effectiveKind(fs("a", "modified", null))).toBe("modified");
     expect(effectiveKind(fs("a", "added", "modified"))).toBe("added");
+    // Git's intent-to-add (added with nothing staged) is a modification, as before (PR review);
+    // the same shape in a root without an index is a working copy's scheduled file (Review #3 High 2).
+    expect(effectiveKind(fs("a", null, "added"))).toBe("modified");
+    useVcs.setState({ roots: ["/repo"], kinds: { "/repo": "subversion" } });
+    expect(effectiveKind(fs("a", null, "added"))).toBe("added");
+    useVcs.setState({ roots: [], kinds: {} });
     expect(effectiveKind(fs("a", null, "untracked"))).toBe("untracked");
     expect(effectiveKind(fs("a", null, "deleted"))).toBe("deleted");
     expect(effectiveKind(fs("a", "deleted", null))).toBe("deleted");
@@ -43,7 +55,7 @@ describe("statusDecorations", () => {
     expect(d.get("/repo/build")?.propagate).toBeUndefined();
     expect(d.get("/repo/docs/Moved.md")?.tooltip).toContain("docs/Old.md");
 
-    // Backend IpcPath strips trailing slash from `path` while keeping it on `relPath`.
+    // The backend's absolute `path` has no trailing slash; `relPath` keeps it.
     const fromIpc = statusDecorations([
       { path: "/repo/target", relPath: "target/", staged: null, unstaged: "ignored", renamedFrom: null },
     ]);
@@ -72,7 +84,10 @@ describe("statusDecorations", () => {
 describe("stashLabel", () => {
   it("splits git's stash subjects into branch and message", () => {
     expect(stashLabel("On main: wip make")).toEqual({ branch: "main", text: "wip make" });
-    expect(stashLabel("WIP on feature/x: 1a2b3c4 Add thing")).toEqual({ branch: "feature/x", text: "1a2b3c4 Add thing" });
+    expect(stashLabel("WIP on feature/x: 1a2b3c4 Add thing")).toEqual({
+      branch: "feature/x",
+      text: "1a2b3c4 Add thing",
+    });
     expect(stashLabel("custom subject")).toEqual({ branch: null, text: "custom subject" });
   });
 });

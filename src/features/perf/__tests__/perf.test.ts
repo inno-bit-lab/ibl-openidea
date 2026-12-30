@@ -141,7 +141,15 @@ describe("polling", () => {
 });
 
 const row = (category: ProcessMemory["category"], label: string, mb: number | null, detail: string | null = null) =>
-  ({ category, label, detail, processes: 1, bytes: mb == null ? null : mb * MB }) satisfies ProcessMemory;
+  ({
+    category,
+    label,
+    detail,
+    pid: 1,
+    processes: 1,
+    bytes: mb == null ? null : mb * MB,
+    cpuPercent: null,
+  }) satisfies ProcessMemory;
 
 describe("memory breakdown", () => {
   const rows: ProcessMemory[] = [
@@ -150,28 +158,28 @@ describe("memory breakdown", () => {
     row("app", "GPU", 40),
     row("app", "Networking", 20),
     row("languageServer", "jdtls", 900, "idea"),
-    { ...row("languageServer", "rust-analyzer", 226, "idea"), processes: 2 },
+    { ...row("languageServer", "rust-analyzer", 226, "idea"), pid: 300, processes: 2, cpuPercent: 12.4 },
     row("process", "zsh", null, "Terminal"),
   ];
 
   it("sums per group and labels the indicator without a fake denominator", () => {
     const s = summarizeMemory({ memory: rows, rssBytes: 1 });
     expect(s).toEqual({ app: 520 * MB, languageServers: 1126 * MB, processes: null, total: 1646 * MB });
-    expect(indicatorLabel(s)).toBe("OpenIDEA 520M");
-    expect(indicatorTooltip(s)).toBe("OpenIDEA 520 MB · language servers 1.1 GB");
+    expect(indicatorLabel(s)).toBe("IBLOpenIdea 520M");
+    expect(indicatorTooltip(s)).toBe("IBLOpenIdea 520 MB · language servers 1.1 GB");
   });
 
   it("falls back to the backend's resident memory without a breakdown", () => {
     const s = summarizeMemory({ memory: [], rssBytes: 125 * MB });
-    expect(indicatorLabel(s)).toBe("OpenIDEA 125M");
-    expect(indicatorTooltip(s)).toBe("OpenIDEA 125 MB");
-    expect(indicatorLabel(summarizeMemory(null))).toBe("OpenIDEA –");
+    expect(indicatorLabel(s)).toBe("IBLOpenIdea 125M");
+    expect(indicatorTooltip(s)).toBe("IBLOpenIdea 125 MB");
+    expect(indicatorLabel(summarizeMemory(null))).toBe("IBLOpenIdea –");
   });
 
   it("builds popup sections in category order", () => {
     const sections = memorySections(rows);
     expect(sections.map((s) => [s.title, s.total, s.rows.length])).toEqual([
-      ["OpenIDEA", "520 MB", 4],
+      ["IBLOpenIdea", "520 MB", 4],
       ["Language servers", "1.1 GB", 2],
       ["Debug adapters & processes", "–", 1],
     ]);
@@ -179,8 +187,14 @@ describe("memory breakdown", () => {
       label: "rust-analyzer",
       detail: "idea",
       value: "226 MB",
+      cpu: "12%",
+      pid: 300,
       processes: 2,
+      endable: true,
     });
+    expect(sections[1]!.cpu).toBe("12%");
+    expect(sections[0]!.cpu).toBe("–");
+    expect(sections[0]!.rows.every((r) => !r.endable)).toBe(true);
     expect(memorySections([])).toEqual([]);
   });
 });

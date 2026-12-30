@@ -10,10 +10,12 @@ import type { Text } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { whenSynced, type EditorDocContext } from "@/editor/api";
 import { call, commands, isTauri, type DocumentLink } from "@/platform/ipc";
+import { onOtherShare } from "@/platform/paths";
 import { openExternalUrl } from "@/platform/openUrl";
 import { executeAction } from "@/platform/actions";
 import { editorService } from "@/workbench/contributions";
 import { lspRequest } from "./lsp";
+import { npmDependencyReference } from "./npmDependencies";
 import { rangeToOffsets } from "./positions";
 
 export type Reference =
@@ -53,10 +55,17 @@ export function knownLinks(view: EditorView): DocumentLink[] | undefined {
   return fetchedLinks.get(view.state.doc);
 }
 
-export function linkReference(text: Text, links: readonly DocumentLink[], offset: number): Reference | null {
+/** The server's link around `offset` in the document at `path`; none to a network share that document is not on. */
+export function linkReference(
+  text: Text,
+  links: readonly DocumentLink[],
+  offset: number,
+  path: string,
+): Reference | null {
   for (const l of links) {
     const { from, to } = rangeToOffsets(text, l.range);
     if (offset < from || offset > to) continue;
+    if (l.path && onOtherShare(l.path, path)) return null;
     if (l.path) return { kind: "file", from, to, path: l.path, fragment: l.fragment };
     if (l.url) return { kind: "url", from, to, url: l.url };
   }
@@ -70,6 +79,21 @@ const QUOTED_RE = /"([^"\\\n]*)"|'([^'\\\n]*)'|`([^`\\\n]*)`/g;
 /** Unquoted targets: Markdown `[x](path)` / `![x](path "title")`, CSS `url(path)`. */
 const BARE_RE = /\]\(([^()\s]+)(?:\s+"[^"]*")?\)|\burl\(\s*([^()'"\s]+)\s*\)/g;
 const MAX_PATH = 260;
+
+/**
+ * A JSP expression for the web application's context path at the start of a URL
+ * (`${pageContext.request.contextPath}/js/a.js`, `<%= request.getContextPath() %>/js/a.js`):
+ * what follows is served from the web content folder's root, as a `/` path is.
+ */
+const CONTEXT_PATH = /^(?:\$\{\s*pageContext\.request\.contextPath\s*\}|<%=\s*request\.getContextPath\(\)\s*%>)(?=\/)/;
+
+/** `value` without a leading context path expression: the `/` path it names, without its query; or null. */
+function contextRooted(value: string): { path: string; offset: number } | null {
+  const root = CONTEXT_PATH.exec(value);
+  if (!root) return null;
+  const path = value.slice(root[0].length).replace(/[?#].*$/, "");
+  return looksLikePath(path) ? { path, offset: root[0].length } : null;
+}
 
 /** Whether a string literal looks like a file path rather than prose or an identifier. */
 export function looksLikePath(value: string): boolean {
@@ -87,14 +111,25 @@ export function textReference(text: Text, offset: number): Reference | null {
       return { kind: "url", from: line.from + m.index, to: line.from + m.index + m[0].length, url: m[0] };
   }
   const strings = [
-    ...[...line.text.matchAll(QUOTED_RE)].map((m) => ({ value: m[1] ?? m[2] ?? m[3] ?? "", from: m.index + 1 })),
+    ...[...line.text.matchAll(QUOTED_RE)].map((m) => ({
+      value: m[1] ?? m[2] ?? m[3] ?? "",
+      from: m.index + 1,
+      fragment: /\bhref\s*=\s*$/i.test(line.text.slice(0, m.index)),
+    })),
     ...[...line.text.matchAll(BARE_RE)].map((m) => {
       const value = m[1] ?? m[2] ?? "";
-      return { value, from: m.index + m[0].indexOf(value) };
+      return { value, from: m.index + m[0].indexOf(value), fragment: m[1] !== undefined };
     }),
   ];
-  for (const { value, from } of strings) {
-    if (col < from || col > from + value.length || !looksLikePath(value)) continue;
+  for (const { value, from, fragment } of strings) {
+    const rooted = contextRooted(value);
+    if (rooted) {
+      const start = from + rooted.offset;
+      if (col < start || col > start + rooted.path.length) continue;
+      return { kind: "path", from: line.from + start, to: line.from + start + rooted.path.length, value: rooted.path };
+    }
+    if (col < from || col > from + value.length || (!looksLikePath(value) && !(fragment && /^#[^\s]+$/.test(value))))
+      continue;
     return { kind: "path", from: line.from + from, to: line.from + from + value.length, value };
   }
   return null;
@@ -113,6 +148,13 @@ async function isFile(path: string): Promise<boolean> {
 /** Resolves a `path` reference (in the backend, like IDEA's file references); null when nothing exists there. */
 export async function resolvePath(ref: Reference, from: string): Promise<Reference | null> {
   if (ref.kind !== "path") return ref;
+  if (ref.value.startsWith("#")) {
+    try {
+      return { kind: "file", from: ref.from, to: ref.to, path: from, fragment: decodeURIComponent(ref.value.slice(1)) };
+    } catch {
+      return null;
+    }
+  }
   if (!isTauri()) return null;
   const path = await call(commands.fsResolveReference(from, ref.value)).catch(() => null);
   if (!path) return null;
@@ -142,7 +184,6 @@ export function fragmentOffset(text: string, path: string, fragment: string): nu
       if (h && slug(h[1]!) === fragment.toLowerCase()) return offset;
       offset += l.length + 1;
     }
-    return null;
   }
   const m = new RegExp(`\\b(?:id|name)\\s*=\\s*["']?${esc}(?=["'\\s>])`).exec(text);
   return m ? m.index : null;
@@ -184,14 +225,25 @@ export async function followReference(ref: Reference): Promise<void> {
  * named by a quoted path. Null when there is none.
  */
 export async function referenceAt(view: EditorView, doc: EditorDocContext, offset: number): Promise<Reference | null> {
-  const link = linkReference(view.state.doc, await documentLinks(view, doc), offset);
+  const link = linkReference(view.state.doc, await documentLinks(view, doc), offset, doc.path);
   const ref = textReference(view.state.doc, offset);
   if (link?.kind !== "file") {
     if (link) return link;
+    // A dependency entry in `package.json` names its installed package — a name or a
+    // version, which the generic quoted-path guess below cannot resolve (#7665, #7734).
+    if (!doc.virtual) {
+      const npm = await npmDependencyReference(view.state.doc, offset, doc.path);
+      if (npm) return npm;
+    }
     if (!ref || doc.virtual) return ref?.kind === "url" ? ref : null;
     return resolvePath(ref, doc.path);
   }
-  if (await isFile(link.path)) return link;
+  if (await isFile(link.path)) {
+    // A workspace package the server reaches through `node_modules` opens where it lives in the project.
+    if (link.path === doc.path) return link;
+    const real = await call(commands.fsRealProjectPath(link.path)).catch(() => null);
+    return real ? { ...link, path: real } : link;
+  }
   // Servers resolve `/x` against the file system or workspace root; web roots (`public/`) are ours.
   const own = ref && !doc.virtual ? await resolvePath(ref, doc.path) : null;
   if (own) return own;

@@ -7,98 +7,80 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+$devExitCode = 1
 
-function Get-FreeDevPort([string] $Root) {
-    $pathBytes = [Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant())
-    $pathHash = [Security.Cryptography.SHA256]::HashData($pathBytes)
-    $firstPort = 1420 + ([BitConverter]::ToUInt32($pathHash, 0) % 200) * 2
+function Warn-OccupiedDevPorts([int] $Port) {
     $addresses = @([Net.IPAddress]::Loopback)
     if ([Net.Sockets.Socket]::OSSupportsIPv6) { $addresses += [Net.IPAddress]::IPv6Loopback }
     if ($env:TAURI_DEV_HOST) { $addresses += [Net.Dns]::GetHostAddresses($env:TAURI_DEV_HOST) }
     $addresses = @($addresses | Sort-Object -Property IPAddressToString -Unique)
-    for ($candidate = $firstPort; $candidate -lt 65534; $candidate += 2) {
-        try {
-            foreach ($port in @($candidate, ($candidate + 1))) {
-                foreach ($address in $addresses) {
-                    $listener = [Net.Sockets.TcpListener]::new($address, $port)
-                    try { $listener.Start() }
-                    finally { $listener.Stop() }
-                }
+    foreach ($candidate in @($Port, ($Port + 1))) {
+        foreach ($address in $addresses) {
+            $listener = [Net.Sockets.TcpListener]::new($address, $candidate)
+            try { $listener.Start() }
+            catch [Net.Sockets.SocketException] {
+                if ($_.Exception.SocketErrorCode -notin 'AddressAlreadyInUse', 'AccessDenied') { throw }
+                Write-Warning "Development port $candidate is unavailable on $address. Vite uses strictPort=false and may choose another port; the launcher's resolved devUrl will then differ from the prebuild TAURI_CONFIG and openidea will rebuild."
             }
-            return [int]$candidate
-        }
-        catch [Net.Sockets.SocketException] {
-            # Both the Vite port and its HMR port must be free.
-            if ($_.Exception.SocketErrorCode -notin 'AddressAlreadyInUse', 'AccessDenied') { throw }
+            finally { $listener.Stop() }
         }
     }
-    throw 'No free TCP port pair is available for the local development server.'
 }
 
 Push-Location -LiteralPath $repoRoot
 try {
-    $gitDirectory = & git rev-parse --absolute-git-dir
-    if ($LASTEXITCODE -ne 0) { throw 'The local development script must run inside a Git worktree.' }
-    $gitDirectory = [IO.Path]::GetFullPath($gitDirectory)
-    $commonDirectory = & git rev-parse --git-common-dir
-    if ($LASTEXITCODE -ne 0) { throw 'Could not identify the primary Git checkout.' }
-    $commonDirectory = [IO.Path]::GetFullPath($commonDirectory, $repoRoot)
-    $slug = if ($gitDirectory -ieq $commonDirectory) { 'main' } else { Split-Path -Leaf $repoRoot }
-    $slug = $slug.ToLowerInvariant() -replace '[^a-z0-9-]', '-'
-    if (-not $slug) { throw 'The worktree folder name cannot produce an empty profile slug.' }
-
-    $identifier = "it.innobitlab.iblopenidea.dev.$slug"
+    # Use the same identity and preferred port as the upstream launcher and Rust runtime.
+    $selectionJson = & node --input-type=module -e "import { worktreeId, worktreeRoot, preferredVitePort } from './scripts/dev-session.ts'; const id = worktreeId(worktreeRoot); console.log(JSON.stringify({ id, port: preferredVitePort(id) }))"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the development identity from scripts/dev-session.ts.' }
+    $selection = $selectionJson | ConvertFrom-Json
+    $identifier = [string]$selection.id
+    $devPort = [int]$selection.port
     if (-not $SeedFrom) {
         $installedIdentifier = 'it.innobitlab.iblopenidea'
-        $profileBases = @([Environment]::GetFolderPath('ApplicationData'), [Environment]::GetFolderPath('LocalApplicationData'))
+        $profileBases = @($env:APPDATA, $env:LOCALAPPDATA)
         $installedProfile = $profileBases | Where-Object {
             $_ -and (Test-Path -LiteralPath (Join-Path $_ $installedIdentifier) -PathType Container)
         }
         $SeedFrom = if ($installedProfile) { $installedIdentifier } else { 'ai.l0ng.openidea' }
     }
-    $devPort = Get-FreeDevPort $repoRoot
-    $overlayPath = Join-Path $repoRoot "target/local/tauri.dev.$slug.json"
     $debugInfo = if ($FullDebug) { 'full' } else { 'line-tables-only' }
     Write-Host "Profile: $identifier"
-    Write-Host "Port: $devPort (HMR $($devPort + 1))"
-    Write-Host "Overlay: $overlayPath"
-    Write-Host "OPENIDEA_DEV_PORT=$devPort"
+    Write-Host "Port: $devPort (check also $($devPort + 1))"
     Write-Host "IBLOPENIDEA_SEED_FROM=$SeedFrom"
     Write-Host "CARGO_PROFILE_DEV_DEBUG=$debugInfo"
     if ($WhatIf) { return }
 
     . (Join-Path $PSScriptRoot 'env.ps1')
     $env:CARGO_PROFILE_DEV_DEBUG = $debugInfo
-    $env:IBLOPENIDEA_SEED_FROM = $SeedFrom
-    [IO.Directory]::CreateDirectory((Split-Path -Parent $overlayPath)) | Out-Null
-    $overlay = [ordered]@{
-        build = [ordered]@{ devUrl = "http://localhost:$devPort" }
-        identifier = $identifier
-        app = [ordered]@{ withGlobalTauri = $true }
+    Warn-OccupiedDevPorts $devPort
+    $devConfig = Get-Content -LiteralPath 'src-tauri/tauri.dev.conf.json' -Raw | ConvertFrom-Json -AsHashtable
+    $devConfig['build'] = [ordered]@{
+        beforeDevCommand = ''
+        devUrl = "http://localhost:$devPort/"
     }
-    $overlay | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $overlayPath -Encoding utf8NoBOM
-    # Match `tauri dev`'s feature set (--no-default-features) and TAURI_CONFIG env var
-    # so the post-slot `tauri dev` launch does not invalidate and recompile openidea.
-    $env:TAURI_CONFIG = $overlay | ConvertTo-Json -Depth 4 -Compress
+    # Match the two --config values passed by pnpm dev:app, including JSON key order.
+    $env:TAURI_CONFIG = $devConfig | ConvertTo-Json -Depth 20 -Compress
     try {
+        # Tauri CLI dev_options disables default features even when the package has none.
         & (Join-Path $PSScriptRoot 'cargo-slot.ps1') -- cargo build -p openidea --no-default-features
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $prebuildExit = $LASTEXITCODE
     }
     finally {
         Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
     }
-
-    # Re-check after compilation: another worktree may have started in the meantime.
-    $postBuildPort = Get-FreeDevPort $repoRoot
-    if ($postBuildPort -ne $devPort) {
-        $devPort = $postBuildPort
-        $overlay.build.devUrl = "http://localhost:$devPort"
-        $overlay | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $overlayPath -Encoding utf8NoBOM
+    if ($prebuildExit -ne 0) { $devExitCode = $prebuildExit }
+    else {
+        # The launcher owns the actual Vite listener and session lock.
+        Warn-OccupiedDevPorts $devPort
+        $env:IBLOPENIDEA_SEED_FROM = $SeedFrom
+        Write-Host "Starting $identifier on preferred port $devPort outside the build slot."
+        & pnpm dev:app
+        $devExitCode = $LASTEXITCODE
     }
-    $env:OPENIDEA_DEV_PORT = [string]$devPort
-    Write-Host "Starting $identifier on port $devPort outside the build slot."
-    & pnpm tauri dev --config $overlayPath
-    $devExitCode = $LASTEXITCODE
+}
+catch {
+    [Console]::Error.WriteLine("[dev:local] $($_.Exception.Message)")
+    $devExitCode = 1
 }
 finally {
     Pop-Location

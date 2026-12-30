@@ -9,7 +9,9 @@ import type { Location, Pos, Range, SymbolKind, SymbolMatch } from "@/bindings";
 import { call, commands } from "@/platform/ipc";
 import { structure, type Locals, type LocalSymbol, type NodeAt } from "@/editor/structure";
 import { comparePos, rangeContains, rangeToOffsets } from "./positions";
+import { isJvmLanguage, narrowByImports, packageOf } from "./jvmImports";
 import { tx } from "@/platform/i18n";
+import { charAround } from "@/platform/codePoints";
 
 /** Subtle marker for answers that did not come from the language server. */
 export const SYNTAX_NOTE = "Based on syntax (language server not ready)";
@@ -19,6 +21,8 @@ export interface DeclarationTarget extends Location {
   name?: string;
   kind?: SymbolKind;
   container?: string | null;
+  /** Index symbols only: whether the declaration carries its implementation. */
+  definition?: boolean;
 }
 
 export type DeclarationFallback =
@@ -42,7 +46,8 @@ const NON_DECLARATIONS: ReadonlySet<SymbolKind> = new Set(["file", "package", "m
 export type UsageRole = "type" | "call" | "new" | "other";
 
 const TYPE_NODE = /(^|_)type_identifier$|^user_type$|^scoped_type_identifier$/;
-const TYPE_PARENT = /^(generic_type|user_type|nullable_type|type_annotation|type_arguments|scoped_type_identifier|qualified_type|array_type)$/;
+const TYPE_PARENT =
+  /^(generic_type|user_type|nullable_type|type_annotation|type_arguments|scoped_type_identifier|qualified_type|array_type)$/;
 const CALL_PARENT = /(^|_)(call|invocation)(_expression)?$|^call$/;
 const NEW_PARENT = /^(new_expression|object_creation_expression|instance_creation_expression|constructor_invocation)$/;
 
@@ -53,9 +58,21 @@ export function usageRole(at: NodeAt | null): UsageRole {
   const parent = at.ancestors[0];
   if (parent && NEW_PARENT.test(parent.kind)) return "new";
   if (TYPE_NODE.test(node.kind) || node.field === "type" || (parent && TYPE_PARENT.test(parent.kind))) return "type";
-  if (parent && CALL_PARENT.test(parent.kind) && (node.field === "function" || node.field === "name" || node.field == null))
+  if (
+    parent &&
+    CALL_PARENT.test(parent.kind) &&
+    (node.field === "function" || node.field === "name" || node.field == null)
+  )
     return "call";
   return "other";
+}
+
+const DECLARATION = /(declaration|definition|declarator)$/;
+
+/** Whether the syntax tree puts the identifier at `at` as the name of a declaration (`int f()`'s `f`). */
+export function isDeclarationName(at: NodeAt | null): boolean {
+  const parent = at?.ancestors[0];
+  return !!parent && at.node.field === "name" && DECLARATION.test(parent.kind);
 }
 
 /** Index symbols that may be the declaration of `name` used in `role`. */
@@ -127,6 +144,56 @@ export function localTargets(path: string, symbol: LocalSymbol): { targets: Decl
 const SYMBOL_LIMIT = 500;
 
 /**
+ * Index definitions named `name` — what the project index knows beyond the language
+ * server's scope: only the roots `path` may navigate into (its own root plus its
+ * configured dependencies; see Project Structure › Dependencies). No local-variable
+ * heuristics: an empty server answer stays authoritative about the code it analyses.
+ */
+export async function indexDefinitions(path: string, name: string): Promise<DeclarationTarget[]> {
+  const matches = await call(commands.navIndexDefinitions(name, path));
+  const symbols = filterSymbols(matches, name, "other").filter((s) => compatibleFiles(path, s.path));
+  return rankTargets(
+    symbols.map((s) => ({
+      path: s.path,
+      range: s.range,
+      name: s.name,
+      kind: s.kind,
+      container: s.container,
+      definition: s.definition,
+    })),
+    path,
+  );
+}
+
+/**
+ * Exact-name declarations from the whole project index, filtered by use and language
+ * family. `definitionsOnly` keeps symbols that carry their implementation (C/C++ prototypes
+ * out), for Go to Implementation.
+ */
+export async function projectIndexDefinitions(
+  path: string,
+  name: string,
+  role: UsageRole,
+  definitionsOnly = false,
+): Promise<DeclarationTarget[]> {
+  const matches = await call(commands.findSymbols(name, "all", SYMBOL_LIMIT));
+  const symbols = filterSymbols(matches, name, role).filter(
+    (s) => (!definitionsOnly || s.definition) && compatibleFiles(path, s.path),
+  );
+  return rankTargets(
+    symbols.map((s) => ({
+      path: s.path,
+      range: s.range,
+      name: s.name,
+      kind: s.kind,
+      container: s.container,
+      definition: s.definition,
+    })),
+    path,
+  );
+}
+
+/**
  * Go to Declaration without a language server: a certain local definition,
  * otherwise project index symbols with exactly that name (filtered by the
  * syntactic role when the tree tells). Call after `whenSynced`.
@@ -136,32 +203,70 @@ export async function declarationFallback(
   text: Text,
   pos: Pos,
   signal?: AbortSignal,
+  allowMember = true,
 ): Promise<DeclarationFallback> {
   const support = await structure.support(doc.language);
   if (!support.tree) return { kind: "unsupported" };
   let locals: Locals | null = null;
   if (support.locals) locals = await structure.locals(doc.doc, pos, { signal });
-  if (locals?.status === "noIdentifier") return { kind: "targets", targets: [], ambiguous: false };
   if (locals?.status === "local") return { kind: "targets", ...localTargets(doc.path, locals.symbol) };
+  if (!allowMember && locals?.status === "notLocal" && locals.reason === "member")
+    return { kind: "targets", targets: [], ambiguous: false };
 
   const at = await structure.nodeAt(doc.doc, { start: pos, end: pos }, { signal });
-  const name = locals?.status === "notLocal" ? locals.name : identifierText(text, at);
+  if (locals?.status === "noIdentifier" && at?.node.kind !== "preproc_arg")
+    return { kind: "targets", targets: [], ambiguous: false };
+  if (!allowMember && at?.node.kind === "field_identifier") return { kind: "targets", targets: [], ambiguous: false };
+  const name = locals?.status === "notLocal" ? locals.name : identifierText(text, at, pos);
   if (!name) return { kind: "targets", targets: [], ambiguous: false };
   // A member (`obj.name`) can be any member of that name; only a plain name has a syntactic role.
   const role = locals?.status === "notLocal" && locals.reason === "member" ? "other" : usageRole(at);
-  const matches = await call(commands.findSymbols(name, "all", SYMBOL_LIMIT));
-  const symbols = filterSymbols(matches, name, role).filter((s) => compatibleFiles(doc.path, s.path));
-  const targets = rankTargets(
-    symbols.map((s) => ({ path: s.path, range: s.range, name: s.name, kind: s.kind, container: s.container })),
-    doc.path,
-  );
+  const targets = await resolveImported(doc, text, name, await projectIndexDefinitions(doc.path, name, role));
   return { kind: "targets", targets, ambiguous: targets.length > 1 };
 }
 
-const IDENT = /^[\p{L}_$][\p{L}\p{N}_$]*$/u;
+/** At most this many same-named candidates are read for their package. */
+const MAX_PACKAGE_READS = 20;
 
-/** Name of a leaf identifier node (languages without `locals.scm`). */
-function identifierText(text: Text, at: NodeAt | null): string | null {
+/** Of several same-named JVM classes, the one the file's imports or package refer to. */
+async function resolveImported(
+  doc: { path: string; language: string },
+  text: Text,
+  name: string,
+  targets: DeclarationTarget[],
+): Promise<DeclarationTarget[]> {
+  if (!isJvmLanguage(doc.language) || targets.length < 2 || targets.length > MAX_PACKAGE_READS) return targets;
+  const source = text.toString();
+  const packages = new Map<string, string | null>();
+  await Promise.all(
+    [...new Set(targets.map((t) => t.path))].map(async (path) => {
+      const content = await call(commands.fsReadText(path)).catch(() => null);
+      packages.set(path, content === null ? null : packageOf(content));
+    }),
+  );
+  return narrowByImports(doc.language, source, name, targets, (t) => {
+    const pkg = packages.get(t.path);
+    if (pkg === null || pkg === undefined) return null;
+    const outer = t.container ? `${t.container}.` : "";
+    return `${pkg ? `${pkg}.` : ""}${outer}${t.name ?? name}`;
+  });
+}
+
+const IDENT = /^[\p{L}_$][\p{L}\p{N}_$]*$/u;
+const IDENT_PART = /[\p{L}\p{N}_$]/u;
+
+/** Name of a leaf identifier node, or the identifier at `pos` in a macro replacement body. */
+export function identifierText(text: Text, at: NodeAt | null, pos: Pos): string | null {
+  if (at?.node.kind === "preproc_arg") {
+    if (pos.line >= text.lines) return null;
+    const line = text.line(pos.line + 1).text;
+    let from = Math.min(pos.col, line.length);
+    let to = from;
+    while (from > 0 && IDENT_PART.test(charAround(line, from - 1))) from--;
+    while (to < line.length && IDENT_PART.test(charAround(line, to))) to++;
+    const name = line.slice(from, to);
+    return IDENT.test(name) ? name : null;
+  }
   if (!at || !/identifier|^name$|^constant$|^word$/.test(at.node.kind)) return null;
   const { from, to } = rangeToOffsets(text, at.node.range);
   const name = text.sliceString(from, to);
@@ -194,8 +299,19 @@ export function localHighlights(locals: Locals): LocalHighlight[] | null {
 // ---------------------------------------------------------------------------
 // Rename
 
-/** Languages whose shorthand fields (`{ x }`, `S { x }`) name both a key and a variable. */
-const SHORTHAND_LANGUAGES = new Set(["javascript", "javascriptreact", "typescript", "typescriptreact", "rust"]);
+/** Languages whose shorthand fields (`{ x }`, `S { x }`) name both a key and a variable;
+ * the web containers host the same TS/JS inside their `<script>` blocks. */
+const SHORTHAND_LANGUAGES = new Set([
+  "javascript",
+  "javascriptreact",
+  "typescript",
+  "typescriptreact",
+  "rust",
+  "vue",
+  "svelte",
+  "html",
+  "jsp",
+]);
 const SHORTHAND_NODES = new Set([
   "shorthand_property_identifier",
   "shorthand_property_identifier_pattern",
@@ -238,14 +354,17 @@ export async function planLocalRename(
   if (locals.status === "notLocal")
     return {
       kind: "refused",
-      message: tx`Can't rename '${locals.name}' without the language server: only local variables can be renamed based on syntax`,
+      message: tx`Can't rename '${locals.name}' based on syntax: only local variables can be renamed this way`,
     };
   const { symbol } = locals;
   const ranges = [symbol.definition, ...symbol.references].sort((a, b) => comparePos(a.start, b.start));
   const shorthand = SHORTHAND_LANGUAGES.has(doc.language)
     ? await Promise.all(ranges.map((r) => structure.nodeAt(doc.doc, r, { signal }).then(isShorthand)))
     : ranges.map(() => false);
-  return { kind: "plan", plan: { symbol, occurrences: ranges.map((range, i) => ({ range, shorthand: shorthand[i]! })) } };
+  return {
+    kind: "plan",
+    plan: { symbol, occurrences: ranges.map((range, i) => ({ range, shorthand: shorthand[i]! })) },
+  };
 }
 
 /** CodeMirror changes renaming every occurrence; shorthands keep their key. Null when the text no longer matches. */
@@ -260,7 +379,12 @@ export function renameChanges(doc: Text, plan: LocalRenamePlan, newName: string)
 }
 
 /** Why a syntax-based rename needs confirmation (empty: safe to apply). */
-export async function renameRisks(doc: number, plan: LocalRenamePlan, newName: string, signal?: AbortSignal): Promise<string[]> {
+export async function renameRisks(
+  doc: number,
+  plan: LocalRenamePlan,
+  newName: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
   const risks: string[] = [];
   const { symbol } = plan;
   if (!symbol.certain)
@@ -271,7 +395,9 @@ export async function renameRisks(doc: number, plan: LocalRenamePlan, newName: s
     (o) => !o.qualified && rangeContains(symbol.scope, o.range.start),
   );
   if (clashes.length)
-    risks.push(`'${newName}' is already used in this scope (${clashes.length} ${clashes.length === 1 ? "occurrence" : "occurrences"}).`);
+    risks.push(
+      `'${newName}' is already used in this scope (${clashes.length} ${clashes.length === 1 ? "occurrence" : "occurrences"}).`,
+    );
   return risks;
 }
 

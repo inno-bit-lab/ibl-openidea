@@ -12,13 +12,20 @@ pub enum ToolKind {
     Debugger,
     /// Loaded into another tool's process, e.g. a jdtls agent.
     Plugin,
+    Formatter,
+    /// A command the IDE itself runs, e.g. the Dev Containers CLI.
+    Cli,
 }
 
 /// Where release archives come from.
 #[derive(Clone, Copy, Debug)]
 pub enum ReleaseSource {
+    /// One pinned archive, verified against its SHA-256 before extraction.
+    Fixed { version: &'static str, url: &'static str, sha256: &'static str },
     /// Latest GitHub release of `owner/repo`; assets plus links in the release notes.
     GitHub { repo: &'static str },
+    /// Assets from a specific GitHub release tag.
+    GitHubTag { repo: &'static str, tag: &'static str },
     /// `api.releases.hashicorp.com` product.
     HashiCorp { product: &'static str },
     /// Latest Eclipse JDT LS milestone tarball from download.eclipse.org.
@@ -31,6 +38,8 @@ pub enum ReleaseSource {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    /// An app-owned plugin jar, materialized without a network download.
+    Bundled { filename: &'static str, version: &'static str, bytes: &'static [u8] },
     /// `rustup component add <component>`.
     Rustup { component: &'static str },
     /// npm / pnpm packages installed into `<tools>/node_modules`; the first is the primary one.
@@ -46,9 +55,16 @@ pub enum Method {
     PipTarget { package: &'static str, module: &'static str },
     /// `gem install` into `<tools>/<name>/gems`, launched through `GEM_HOME` wrappers in `bin/`.
     Gem { gem: &'static str },
+    /// `gem install <gem>` into the active Ruby (the project's, installed from a project window),
+    /// launched through that Ruby's own executables. For tools that re-launch themselves under
+    /// Bundler (ruby-lsp), which breaks in a gem home under a path with spaces
+    /// (`~/Library/Application Support`: Bundler `exec`s a lone path string, and Ruby splits it).
+    GemActive { gem: &'static str },
     /// `dotnet tool install --tool-path <tools>/<name>/tool <package>`, launched
-    /// through `DOTNET_ROOT` wrappers in `bin/`.
-    DotnetTool { package: &'static str },
+    /// through `DOTNET_ROOT` wrappers in `bin/`. `prerelease` installs the newest version,
+    /// prerelease or not, for packages that publish no stable one; `min_sdk` is the lowest
+    /// .NET SDK major that can install the package (0: any).
+    DotnetTool { package: &'static str, prerelease: bool, min_sdk: u32 },
     /// Platform archive download into `<tools>/<name>/`.
     Release { source: ReleaseSource, assets: &'static [AssetRule], locate: &'static [&'static str] },
 }
@@ -56,10 +72,12 @@ pub enum Method {
 impl Method {
     pub fn label(&self) -> &'static str {
         match self {
+            Method::Bundled { .. } => "Bundled",
             Method::Rustup { .. } => "rustup",
             Method::Npm { .. } => "npm",
             Method::Go { .. } => "go install",
             Method::Gem { .. } => "gem",
+            Method::GemActive { .. } => "gem (project Ruby)",
             Method::DotnetTool { .. } => "dotnet tool",
             Method::PipVenv { .. } => "pip (virtualenv)",
             Method::PipUser { .. } => "pip --user",
@@ -68,6 +86,7 @@ impl Method {
             Method::Release { source: ReleaseSource::EclipseJdtls, .. } => "Eclipse download",
             Method::Release { source: ReleaseSource::OpenVsx { .. }, .. } => "Open VSX",
             Method::Release { source: ReleaseSource::MavenCentral { .. }, .. } => "Maven Central",
+            Method::Release { source: ReleaseSource::Fixed { .. }, .. } => "Verified download",
             Method::Release { .. } => "GitHub release",
         }
     }
@@ -82,6 +101,8 @@ pub struct ToolSpec {
     /// is a plugin bundle loaded by another tool (copied to `bin/` under this name).
     pub commands: &'static [&'static str],
     pub method: Method,
+    /// Used when the primary installer is unavailable.
+    pub fallback: Option<Method>,
     /// Version query: a command (looked up next to the main binary first) and its args.
     pub version: Option<(&'static str, &'static [&'static str])>,
     pub homepage: &'static str,
@@ -100,7 +121,7 @@ impl ToolSpec {
 
 use Arch::{Arm64, X64};
 use Os::{Linux, Mac, Windows};
-use ToolKind::{Debugger, LanguageServer, Plugin};
+use ToolKind::{Cli, Debugger, Formatter, LanguageServer, Plugin};
 
 const V: Option<(&str, &[&str])> = None;
 const JAVA: &[(&str, &str)] = &[("java", "Java is required (https://adoptium.net)")];
@@ -114,15 +135,190 @@ const fn ver(cmd: &'static str) -> Option<(&'static str, &'static [&'static str]
 
 /// The TypeScript these npm servers load as a library (`tsserver.js`, `ts.server`):
 /// TypeScript 7 (the native port) ships neither, and `@latest` resolves to it.
-pub const TYPESCRIPT: &str = "typescript@<7";
+pub const TYPESCRIPT: &str = "typescript@6";
+
+/// The CSS Modules tsserver plugin vtsls loads, at an exact version: a newer one comes with a
+/// new pin here (the installed one then reads as missing and is offered again).
+pub const CSS_MODULES_KIT: &str = "@css-modules-kit/ts-plugin@1.4.2";
+
+/// The tsserver plugin for CSS in styled-components / emotion templates, pinned likewise.
+pub const TYPESCRIPT_STYLED_PLUGIN: &str = "@styled/typescript-styled-plugin@1.1.1";
 
 pub static TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "unity-debug",
+        display: "Unity Debugger",
+        kind: Debugger,
+        commands: &["unity-debug"],
+        method: Method::Release {
+            source: ReleaseSource::Fixed {
+                version: "3.0.1",
+                url: "https://github.com/Unity-Technologies/vscode-unity-debug/releases/download/Version-3.0.1/unity-debug-3.0.1.vsix",
+                sha256: "4fa00660e0b52b0413726f80962e7d3d6efd41ac6cfd4df39520cae4a8ba5bd0",
+            },
+            assets: &[any_arch(Mac, "*.vsix"), any_arch(Linux, "*.vsix"), any_arch(Windows, "*.vsix")],
+            locate: &["UnityDebug.exe"],
+        },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/Unity-Technologies/vscode-unity-debug",
+        needs: if cfg!(windows) {
+            &[]
+        } else {
+            &[("mono", "Mono is required to run the Unity debugger (https://www.mono-project.com)")]
+        },
+    },
+    ToolSpec {
+        name: "prettier",
+        display: "Prettier",
+        kind: Formatter,
+        commands: &["prettier"],
+        method: Method::Npm { packages: &["prettier"] },
+        fallback: None,
+        version: ver("prettier"),
+        needs: NODE,
+        homepage: "https://prettier.io",
+    },
+    ToolSpec {
+        name: "devcontainer",
+        display: "Dev Containers CLI",
+        kind: Cli,
+        commands: &["devcontainer"],
+        method: Method::Npm { packages: &["@devcontainers/cli"] },
+        fallback: None,
+        version: ver("devcontainer"),
+        needs: NODE,
+        homepage: "https://github.com/devcontainers/cli",
+    },
+    ToolSpec {
+        name: "gh",
+        display: "GitHub CLI",
+        kind: Cli,
+        commands: &["gh"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "cli/cli" },
+            assets: &[
+                rule(Mac, Arm64, "gh_*_macOS_arm64.zip"),
+                rule(Mac, X64, "gh_*_macOS_amd64.zip"),
+                rule(Linux, Arm64, "gh_*_linux_arm64.tar.gz"),
+                rule(Linux, X64, "gh_*_linux_amd64.tar.gz"),
+                rule(Windows, Arm64, "gh_*_windows_arm64.zip"),
+                rule(Windows, X64, "gh_*_windows_amd64.zip"),
+            ],
+            locate: &["gh"],
+        },
+        fallback: None,
+        version: ver("gh"),
+        needs: &[],
+        homepage: "https://cli.github.com",
+    },
+    // Run by the IDE on Swift files below a `.swiftlint.yml` (not a language server).
+    ToolSpec {
+        name: "swiftlint",
+        display: "SwiftLint",
+        kind: Cli,
+        commands: &["swiftlint"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "realm/SwiftLint" },
+            assets: &[
+                any_arch(Mac, "portable_swiftlint.zip"),
+                rule(Linux, X64, "swiftlint_linux_amd64.zip"),
+                rule(Linux, Arm64, "swiftlint_linux_arm64.zip"),
+                rule(Windows, X64, "SwiftLint.amd64.zip"),
+                rule(Windows, Arm64, "SwiftLint.arm64.zip"),
+            ],
+            locate: &["swiftlint"],
+        },
+        fallback: None,
+        version: ver("swiftlint"),
+        needs: &[],
+        homepage: "https://realm.github.io/SwiftLint/",
+    },
+    ToolSpec {
+        name: "oxfmt",
+        display: "oxfmt",
+        kind: Formatter,
+        commands: &["oxfmt"],
+        method: Method::Npm { packages: &["oxfmt"] },
+        fallback: None,
+        version: ver("oxfmt"),
+        needs: NODE,
+        homepage: "https://oxc.rs/docs/guide/usage/formatter",
+    },
+    ToolSpec {
+        name: "dprint",
+        display: "dprint",
+        kind: Formatter,
+        commands: &["dprint"],
+        method: Method::Npm { packages: &["dprint"] },
+        fallback: None,
+        version: ver("dprint"),
+        needs: NODE,
+        homepage: "https://dprint.dev",
+    },
+    ToolSpec {
+        name: "oxlint",
+        display: "oxlint",
+        kind: LanguageServer,
+        commands: &["oxlint"],
+        method: Method::Npm { packages: &["oxlint"] },
+        fallback: None,
+        version: ver("oxlint"),
+        needs: NODE,
+        homepage: "https://oxc.rs/docs/guide/usage/linter",
+    },
+    // Linter and formatter: `biome lsp-proxy` lints, and Reformat Code runs `biome format`.
+    ToolSpec {
+        name: "biome",
+        display: "Biome",
+        kind: LanguageServer,
+        commands: &["biome"],
+        method: Method::Npm { packages: &["@biomejs/biome"] },
+        fallback: None,
+        version: ver("biome"),
+        needs: NODE,
+        homepage: "https://biomejs.dev",
+    },
+    ToolSpec {
+        name: "eslint",
+        display: "ESLint Language Server",
+        kind: LanguageServer,
+        commands: &["vscode-eslint-language-server"],
+        method: Method::Npm { packages: &["vscode-langservers-extracted"] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/hrsh7th/vscode-langservers-extracted",
+        needs: NODE,
+    },
+    ToolSpec {
+        name: "stylelint",
+        display: "Stylelint Language Server",
+        kind: LanguageServer,
+        commands: &["stylelint-language-server"],
+        method: Method::Npm { packages: &["@stylelint/language-server"] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/stylelint/vscode-stylelint",
+        needs: NODE,
+    },
     ToolSpec {
         name: "rust-analyzer",
         display: "rust-analyzer",
         kind: LanguageServer,
         commands: &["rust-analyzer"],
         method: Method::Rustup { component: "rust-analyzer" },
+        fallback: Some(Method::Release {
+            source: ReleaseSource::OpenVsx { namespace: "rust-lang", extension: "rust-analyzer" },
+            assets: &[
+                rule(Mac, Arm64, "rust-lang.rust-analyzer-*@darwin-arm64.vsix"),
+                rule(Mac, X64, "rust-lang.rust-analyzer-*@darwin-x64.vsix"),
+                rule(Linux, Arm64, "rust-lang.rust-analyzer-*@linux-arm64.vsix"),
+                rule(Linux, X64, "rust-lang.rust-analyzer-*@linux-x64.vsix"),
+                rule(Windows, Arm64, "rust-lang.rust-analyzer-*@win32-arm64.vsix"),
+                rule(Windows, X64, "rust-lang.rust-analyzer-*@win32-x64.vsix"),
+            ],
+            locate: &["rust-analyzer"],
+        }),
         version: ver("rust-analyzer"),
         homepage: "https://rust-analyzer.github.io",
         needs: &[],
@@ -133,8 +329,32 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["vtsls"],
         method: Method::Npm { packages: &["@vtsls/language-server"] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/yioneko/vtsls",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "css-modules-kit",
+        display: "CSS Modules Kit (tsserver plugin)",
+        kind: Plugin,
+        // An npm plugin has no executable: this is the package vtsls loads from `<tools>/node_modules`.
+        commands: &["@css-modules-kit/ts-plugin"],
+        method: Method::Npm { packages: &[CSS_MODULES_KIT] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/mizdra/css-modules-kit",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "typescript-styled-plugin",
+        display: "typescript-styled-plugin (tsserver plugin)",
+        kind: Plugin,
+        commands: &["@styled/typescript-styled-plugin"],
+        method: Method::Npm { packages: &[TYPESCRIPT_STYLED_PLUGIN] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/styled-components/typescript-styled-plugin",
         needs: &[],
     },
     ToolSpec {
@@ -143,6 +363,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["typescript-language-server"],
         method: Method::Npm { packages: &["typescript-language-server", TYPESCRIPT] },
+        fallback: None,
         version: ver("typescript-language-server"),
         homepage: "https://github.com/typescript-language-server/typescript-language-server",
         needs: &[],
@@ -153,6 +374,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["pyright-langserver", "pyright"],
         method: Method::Npm { packages: &["pyright"] },
+        fallback: None,
         version: ver("pyright"),
         homepage: "https://github.com/microsoft/pyright",
         needs: &[],
@@ -163,6 +385,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["basedpyright-langserver", "basedpyright"],
         method: Method::PipVenv { package: "basedpyright" },
+        fallback: None,
         version: ver("basedpyright"),
         homepage: "https://docs.basedpyright.com",
         needs: &[],
@@ -173,8 +396,64 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["ty"],
         method: Method::PipVenv { package: "ty" },
+        fallback: None,
         version: ver("ty"),
         homepage: "https://docs.astral.sh/ty/",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "pylsp",
+        display: "pylsp-rope (Python refactorings)",
+        kind: LanguageServer,
+        commands: &["pylsp"],
+        method: Method::PipVenv { package: "pylsp-rope" },
+        fallback: None,
+        version: ver("pylsp"),
+        homepage: "https://github.com/python-rope/pylsp-rope",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "pyrefly",
+        display: "Pyrefly (Python)",
+        kind: LanguageServer,
+        commands: &["pyrefly"],
+        method: Method::PipVenv { package: "pyrefly" },
+        fallback: None,
+        version: ver("pyrefly"),
+        homepage: "https://pyrefly.org",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "ruff",
+        display: "Ruff",
+        kind: LanguageServer,
+        commands: &["ruff"],
+        method: Method::PipVenv { package: "ruff" },
+        fallback: None,
+        version: ver("ruff"),
+        homepage: "https://docs.astral.sh/ruff/",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "black",
+        display: "Black",
+        kind: Formatter,
+        commands: &["black"],
+        method: Method::PipVenv { package: "black" },
+        fallback: None,
+        version: ver("black"),
+        homepage: "https://black.readthedocs.io",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "djlsp",
+        display: "Django Template LSP",
+        kind: LanguageServer,
+        commands: &["djlsp"],
+        method: Method::PipVenv { package: "django-template-lsp" },
+        fallback: None,
+        version: ver("djlsp"),
+        homepage: "https://github.com/fourdigits/django-template-lsp",
         needs: &[],
     },
     ToolSpec {
@@ -183,8 +462,30 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["bash-language-server"],
         method: Method::Npm { packages: &["bash-language-server"] },
+        fallback: None,
         version: ver("bash-language-server"),
         homepage: "https://github.com/bash-lsp/bash-language-server",
+        needs: &[],
+    },
+    // Rust linter/formatter for bash, zsh and POSIX sh; `shuck server` speaks LSP over stdio.
+    ToolSpec {
+        name: "shuck",
+        display: "shuck (Shell)",
+        kind: LanguageServer,
+        commands: &["shuck"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "ewhauser/shuck" },
+            assets: &[
+                rule(Mac, Arm64, "shuck-cli-aarch64-apple-darwin.tar.xz"),
+                rule(Linux, Arm64, "shuck-cli-aarch64-unknown-linux-gnu.tar.xz"),
+                rule(Linux, X64, "shuck-cli-x86_64-unknown-linux-gnu.tar.xz"),
+                rule(Windows, X64, "shuck-cli-x86_64-pc-windows-msvc.zip"),
+            ],
+            locate: &["shuck"],
+        },
+        fallback: None,
+        version: ver("shuck"),
+        homepage: "https://github.com/ewhauser/shuck",
         needs: &[],
     },
     ToolSpec {
@@ -193,6 +494,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["yaml-language-server"],
         method: Method::Npm { packages: &["yaml-language-server"] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/redhat-developer/yaml-language-server",
         needs: &[],
@@ -203,6 +505,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["vscode-json-language-server"],
         method: Method::Npm { packages: &["vscode-langservers-extracted"] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/hrsh7th/vscode-langservers-extracted",
         needs: &[],
@@ -213,8 +516,20 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["vscode-css-language-server"],
         method: Method::Npm { packages: &["vscode-langservers-extracted"] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/hrsh7th/vscode-langservers-extracted",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "some-sass-language-server",
+        display: "Some Sass Language Server",
+        kind: LanguageServer,
+        commands: &["some-sass-language-server"],
+        method: Method::Npm { packages: &["some-sass-language-server"] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/wkillerud/some-sass",
         needs: &[],
     },
     ToolSpec {
@@ -223,6 +538,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["vscode-html-language-server"],
         method: Method::Npm { packages: &["vscode-langservers-extracted"] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/hrsh7th/vscode-langservers-extracted",
         needs: &[],
@@ -233,9 +549,32 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["docker-langserver"],
         method: Method::Npm { packages: &["dockerfile-language-server-nodejs"] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/rcjsuen/dockerfile-language-server",
         needs: &[],
+    },
+    ToolSpec {
+        name: "astro-ls",
+        display: "Astro Language Server",
+        kind: LanguageServer,
+        commands: &["astro-ls"],
+        method: Method::Npm { packages: &["@astrojs/language-server", TYPESCRIPT] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/withastro/astro/tree/main/packages/language-tools",
+        needs: NODE,
+    },
+    ToolSpec {
+        name: "mdx-language-server",
+        display: "MDX Language Server",
+        kind: LanguageServer,
+        commands: &["mdx-language-server"],
+        method: Method::Npm { packages: &["@mdx-js/language-server", TYPESCRIPT] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/mdx-js/mdx-analyzer",
+        needs: NODE,
     },
     ToolSpec {
         name: "svelte-language-server",
@@ -243,6 +582,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["svelteserver"],
         method: Method::Npm { packages: &["svelte-language-server", TYPESCRIPT] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/sveltejs/language-tools",
         needs: &[],
@@ -253,9 +593,34 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["vue-language-server"],
         method: Method::Npm { packages: &["@vue/language-server", TYPESCRIPT] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/vuejs/language-tools",
         needs: &[],
+    },
+    ToolSpec {
+        name: "angular-language-server",
+        display: "Angular Language Server",
+        kind: LanguageServer,
+        commands: &["ngserver"],
+        // Brings the TypeScript and `@angular/language-service` it loads.
+        method: Method::Npm { packages: &["@angular/language-server"] },
+        fallback: None,
+        version: V,
+        homepage: "https://angular.dev/tools/language-service",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "tailwindcss-language-server",
+        display: "Tailwind CSS Language Server",
+        kind: LanguageServer,
+        commands: &["tailwindcss-language-server"],
+        // Brings Tailwind CSS 3 and 4 for projects whose own `tailwindcss` isn't installed yet.
+        method: Method::Npm { packages: &["@tailwindcss/language-server"] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/tailwindlabs/tailwindcss-intellisense",
+        needs: NODE,
     },
     ToolSpec {
         name: "graphql-lsp",
@@ -263,8 +628,20 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["graphql-lsp"],
         method: Method::Npm { packages: &["graphql-language-service-cli"] },
+        fallback: None,
         version: V,
         homepage: "https://github.com/graphql/graphiql",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "prisma-language-server",
+        display: "Prisma Language Server",
+        kind: LanguageServer,
+        commands: &["prisma-language-server"],
+        method: Method::Npm { packages: &["@prisma/language-server"] },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/prisma/language-tools",
         needs: &[],
     },
     ToolSpec {
@@ -273,8 +650,133 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["intelephense"],
         method: Method::Npm { packages: &["intelephense"] },
+        fallback: None,
         version: V,
         homepage: "https://intelephense.com",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "phpactor",
+        display: "Phpactor (PHP)",
+        kind: LanguageServer,
+        commands: &["phpactor"],
+        // One PHP archive for every platform, run through the project's PHP.
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "phpactor/phpactor" },
+            assets: &[
+                any_arch(Mac, "phpactor.phar"),
+                any_arch(Linux, "phpactor.phar"),
+                any_arch(Windows, "phpactor.phar"),
+            ],
+            locate: &["phpactor.phar"],
+        },
+        fallback: None,
+        version: ver("phpactor"),
+        homepage: "https://phpactor.readthedocs.io",
+        needs: &[("php", "Phpactor runs on PHP")],
+    },
+    ToolSpec {
+        name: "laravel-lsp",
+        display: "Laravel LSP",
+        kind: LanguageServer,
+        commands: &["laravel-lsp"],
+        // Plain binaries per platform (`server-v*-<arch>-<os>[.exe]`).
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "laravel/lsp" },
+            assets: &[
+                rule(Mac, Arm64, "server-v*-arm64-darwin"),
+                rule(Mac, X64, "server-v*-x64-darwin"),
+                rule(Linux, Arm64, "server-v*-arm64-linux"),
+                rule(Linux, X64, "server-v*-x64-linux"),
+                rule(Windows, X64, "server-v*-x64-win32.exe"),
+            ],
+            locate: &[
+                "laravel-lsp",
+                "server-v*-arm64-darwin",
+                "server-v*-x64-darwin",
+                "server-v*-arm64-linux",
+                "server-v*-x64-linux",
+                "server-v*-x64-win32",
+            ],
+        },
+        fallback: None,
+        version: ver("laravel-lsp"),
+        homepage: "https://github.com/laravel/lsp",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "phpantom",
+        display: "PHPantom",
+        kind: LanguageServer,
+        commands: &["phpantom_lsp"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "PHPantom-dev/phpantom_lsp" },
+            assets: &[
+                rule(Mac, Arm64, "phpantom_lsp-aarch64-apple-darwin.tar.gz"),
+                rule(Mac, X64, "phpantom_lsp-x86_64-apple-darwin.tar.gz"),
+                rule(Linux, Arm64, "phpantom_lsp-aarch64-unknown-linux-gnu.tar.gz"),
+                rule(Linux, X64, "phpantom_lsp-x86_64-unknown-linux-gnu.tar.gz"),
+                rule(Windows, Arm64, "phpantom_lsp-aarch64-pc-windows-msvc.zip"),
+                rule(Windows, X64, "phpantom_lsp-x86_64-pc-windows-msvc.zip"),
+            ],
+            locate: &["phpantom_lsp"],
+        },
+        fallback: None,
+        version: ver("phpantom_lsp"),
+        homepage: "https://github.com/PHPantom-dev/phpantom_lsp",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "phoxite",
+        display: "Phoxite",
+        kind: LanguageServer,
+        commands: &["phoxite-lsp"],
+        // Plain binaries per platform (`phoxite-lsp-<target triple>[.exe]`), each with a
+        // `.sha256` beside it.
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "samehelhawary/phoxite" },
+            assets: &[
+                rule(Mac, Arm64, "phoxite-lsp-aarch64-apple-darwin"),
+                rule(Mac, X64, "phoxite-lsp-x86_64-apple-darwin"),
+                rule(Linux, Arm64, "phoxite-lsp-aarch64-unknown-linux-gnu"),
+                rule(Linux, X64, "phoxite-lsp-x86_64-unknown-linux-gnu"),
+                rule(Windows, Arm64, "phoxite-lsp-aarch64-pc-windows-msvc.exe"),
+                rule(Windows, X64, "phoxite-lsp-x86_64-pc-windows-msvc.exe"),
+            ],
+            locate: &[
+                "phoxite-lsp",
+                "phoxite-lsp-aarch64-apple-darwin",
+                "phoxite-lsp-x86_64-apple-darwin",
+                "phoxite-lsp-aarch64-unknown-linux-gnu",
+                "phoxite-lsp-x86_64-unknown-linux-gnu",
+                "phoxite-lsp-aarch64-pc-windows-msvc",
+                "phoxite-lsp-x86_64-pc-windows-msvc",
+            ],
+        },
+        fallback: None,
+        version: ver("phoxite-lsp"),
+        homepage: "https://github.com/samehelhawary/phoxite",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "helm-ls",
+        display: "helm-ls",
+        kind: LanguageServer,
+        commands: &["helm_ls"],
+        method: Method::Release {
+            source: ReleaseSource::GitHubTag { repo: "mrjosh/helm-ls", tag: "v0.5.4" },
+            assets: &[
+                rule(Mac, Arm64, "helm_ls_darwin_arm64"),
+                rule(Mac, X64, "helm_ls_darwin_amd64"),
+                rule(Linux, Arm64, "helm_ls_linux_arm64"),
+                rule(Linux, X64, "helm_ls_linux_amd64"),
+                rule(Windows, X64, "helm_ls_windows_amd64.exe"),
+            ],
+            locate: &["helm_ls"],
+        },
+        fallback: None,
+        version: Some(("helm_ls", &["version"])),
+        homepage: "https://github.com/mrjosh/helm-ls",
         needs: &[],
     },
     ToolSpec {
@@ -283,6 +785,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["gopls"],
         method: Method::Go { module: "golang.org/x/tools/gopls@latest" },
+        fallback: None,
         version: Some(("gopls", &["version"])),
         homepage: "https://pkg.go.dev/golang.org/x/tools/gopls",
         needs: &[],
@@ -293,6 +796,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["sqls"],
         method: Method::Go { module: "github.com/sqls-server/sqls@latest" },
+        fallback: None,
         version: Some(("sqls", &["--version"])),
         homepage: "https://github.com/sqls-server/sqls",
         needs: &[],
@@ -303,6 +807,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: Debugger,
         commands: &["dlv"],
         method: Method::Go { module: "github.com/go-delve/delve/cmd/dlv@latest" },
+        fallback: None,
         version: Some(("dlv", &["version"])),
         homepage: "https://github.com/go-delve/delve",
         needs: &[],
@@ -313,6 +818,7 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: Debugger,
         commands: &["python3"],
         method: Method::PipTarget { package: "debugpy", module: "debugpy" },
+        fallback: None,
         version: V,
         homepage: "https://github.com/microsoft/debugpy",
         needs: &[],
@@ -331,6 +837,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["clangd"],
         },
+        fallback: None,
         version: ver("clangd"),
         homepage: "https://clangd.llvm.org",
         needs: &[],
@@ -351,6 +858,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["lua-language-server"],
         },
+        fallback: None,
         version: ver("lua-language-server"),
         homepage: "https://luals.github.io",
         needs: &[],
@@ -370,6 +878,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["marksman"],
         },
+        fallback: None,
         version: ver("marksman"),
         homepage: "https://github.com/artempyanykh/marksman",
         needs: &[],
@@ -387,9 +896,11 @@ pub static TOOLS: &[ToolSpec] = &[
                 rule(Linux, X64, "taplo-linux-x86_64.gz"),
                 rule(Linux, Arm64, "taplo-linux-aarch64.gz"),
                 rule(Windows, X64, "taplo-windows-x86_64.zip"),
+                rule(Windows, Arm64, "taplo-windows-aarch64.zip"),
             ],
             locate: &["taplo"],
         },
+        fallback: None,
         version: ver("taplo"),
         homepage: "https://taplo.tamasfe.dev",
         needs: &[],
@@ -407,11 +918,35 @@ pub static TOOLS: &[ToolSpec] = &[
                 rule(Linux, X64, "zls-x86_64-linux.tar.xz"),
                 rule(Linux, Arm64, "zls-aarch64-linux.tar.xz"),
                 rule(Windows, X64, "zls-x86_64-windows.zip"),
+                rule(Windows, Arm64, "zls-aarch64-windows.zip"),
             ],
             locate: &["zls"],
         },
+        fallback: None,
         version: ver("zls"),
         homepage: "https://github.com/zigtools/zls",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "ols",
+        display: "OLS (Odin)",
+        kind: LanguageServer,
+        commands: &["ols"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "DanielGavin/ols" },
+            assets: &[
+                rule(Mac, Arm64, "ols-arm64-darwin.zip"),
+                rule(Mac, X64, "ols-x86_64-darwin.zip"),
+                rule(Linux, X64, "ols-x86_64-unknown-linux-gnu.zip"),
+                rule(Linux, Arm64, "ols-arm64-unknown-linux-gnu.zip"),
+                rule(Windows, X64, "ols-x86_64-pc-windows-msvc.zip"),
+            ],
+            // The release names the program after its platform: `ols-x86_64-pc-windows-msvc.exe`.
+            locate: &["ols", "ols-*"],
+        },
+        fallback: None,
+        version: Some(("ols", &["version"])),
+        homepage: "https://github.com/DanielGavin/ols",
         needs: &[],
     },
     ToolSpec {
@@ -427,9 +962,11 @@ pub static TOOLS: &[ToolSpec] = &[
                 rule(Linux, X64, "terraform-ls_*_linux_amd64.zip"),
                 rule(Linux, Arm64, "terraform-ls_*_linux_arm64.zip"),
                 rule(Windows, X64, "terraform-ls_*_windows_amd64.zip"),
+                rule(Windows, Arm64, "terraform-ls_*_windows_arm64.zip"),
             ],
             locate: &["terraform-ls"],
         },
+        fallback: None,
         version: Some(("terraform-ls", &["version"])),
         homepage: "https://github.com/hashicorp/terraform-ls",
         needs: &[],
@@ -455,6 +992,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["codelldb"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/vadimcn/codelldb",
         needs: &[],
@@ -474,6 +1012,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["dapDebugServer.js"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/microsoft/vscode-js-debug",
         needs: &[],
@@ -492,8 +1031,55 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["jdtls", "jdtls.bat"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/eclipse-jdtls/eclipse.jdt.ls",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "java-analyzer",
+        display: "java-analyzer",
+        kind: LanguageServer,
+        commands: &["java-analyzer"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "l0ng-ai/java-analyzer" },
+            assets: &[
+                rule(Mac, Arm64, "java-analyzer-macos-aarch64.gz"),
+                rule(Mac, X64, "java-analyzer-macos-x86_64.gz"),
+                rule(Linux, Arm64, "java-analyzer-linux-aarch64.gz"),
+                rule(Linux, X64, "java-analyzer-linux-x86_64.gz"),
+                rule(Windows, Arm64, "java-analyzer-windows-aarch64.zip"),
+                rule(Windows, X64, "java-analyzer-windows-x86_64.zip"),
+            ],
+            locate: &["java-analyzer"],
+        },
+        fallback: None,
+        version: ver("java-analyzer"),
+        homepage: "https://github.com/l0ng-ai/java-analyzer",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "kmp-lsp",
+        display: "kmp-lsp",
+        kind: LanguageServer,
+        commands: &["kmp-lsp"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "Hessesian/kmp-lsp" },
+            // These distributions include the native JAR indexer next to the server.
+            // The single-binary .gz and Windows .zip assets do not.
+            assets: &[
+                rule(Mac, Arm64, "kmp-lsp-darwin-aarch64.tar.gz"),
+                rule(Mac, X64, "kmp-lsp-darwin-x86_64.tar.gz"),
+                rule(Linux, Arm64, "kmp-lsp-linux-aarch64.tar.gz"),
+                rule(Linux, X64, "kmp-lsp-linux-x86_64.tar.gz"),
+                rule(Windows, Arm64, "kmp-lsp-win32-arm64-*.vsix"),
+                rule(Windows, X64, "kmp-lsp-win32-x64-*.vsix"),
+            ],
+            locate: &["kmp-lsp"],
+        },
+        fallback: None,
+        version: ver("kmp-lsp"),
+        homepage: "https://github.com/Hessesian/kmp-lsp",
         needs: &[],
     },
     ToolSpec {
@@ -511,6 +1097,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["com.microsoft.java.debug.plugin-*.jar"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/microsoft/java-debug",
         needs: &[],
@@ -520,16 +1107,19 @@ pub static TOOLS: &[ToolSpec] = &[
         display: "Lombok (jdtls agent)",
         kind: Plugin,
         commands: &["lombok.jar"],
-        // Newer than the Lombok a project pins: old ones fail inside current ECJ.
-        method: Method::Release {
-            source: ReleaseSource::MavenCentral { group: "org.projectlombok", artifact: "lombok" },
-            assets: &[
-                any_arch(Mac, "lombok-*.jar"),
-                any_arch(Linux, "lombok-*.jar"),
-                any_arch(Windows, "lombok-*.jar"),
-            ],
-            locate: &["lombok.jar"],
+        // Equinox removed getModuleClassLoader(boolean), breaking lombok.config lookup (lombok#4059);
+        // ECJ 3.46.200 keeps the constructor call in a constructor's statements, which
+        // @SneakyThrows / @NonNull must not wrap or precede (lombok#4089).
+        // Builders on compact record constructors and @SneakyThrows on interface methods need the
+        // patches in java/lombok/patches.
+        // Return to Maven Central once an official release includes all of these fixes.
+        // Source commit, build instructions and checksum: java/lombok/README.md.
+        method: Method::Bundled {
+            filename: "lombok-1.18.48-openidea.4.jar",
+            version: "1.18.48-openidea.4",
+            bytes: include_bytes!("../../../java/lombok/lombok-1.18.48-openidea.4.jar"),
         },
+        fallback: None,
         version: V,
         homepage: "https://projectlombok.org",
         needs: &[],
@@ -542,18 +1132,31 @@ pub static TOOLS: &[ToolSpec] = &[
         method: Method::Release {
             source: ReleaseSource::GitHub { repo: "Kotlin/kotlin-lsp" },
             assets: &[
+                // Current releases (kotlin-server-*): the CLI distribution is a
+                // .sit on macOS, .tar.gz on Linux and .win.zip on Windows. x64 ships as the
+                // un-suffixed archive, aarch64 as `-aarch64`; the un-suffixed one
+                // comes first in the release notes, which is what the x64 pattern
+                // matches first. Without a matching rule the installer used to fall
+                // through to a loose `kotlin-*.zip` pattern and POSIX picked the
+                // Windows archive (#723).
+                rule(Mac, Arm64, "kotlin-server-*-aarch64.sit"),
+                rule(Mac, X64, "kotlin-server-*.sit"),
+                rule(Linux, Arm64, "kotlin-server-*-aarch64.tar.gz"),
+                rule(Linux, X64, "kotlin-server-*.tar.gz"),
+                rule(Windows, X64, "kotlin-server-*.win.zip"),
+                rule(Windows, Arm64, "kotlin-server-*-aarch64.win.zip"),
+                // Old releases named the archives kotlin-lsp-*.
                 rule(Mac, Arm64, "kotlin-lsp-*-mac-aarch64.zip"),
                 rule(Mac, X64, "kotlin-lsp-*-mac-x64.zip"),
                 rule(Linux, X64, "kotlin-lsp-*-linux-x64.zip"),
                 rule(Linux, Arm64, "kotlin-lsp-*-linux-aarch64.zip"),
                 rule(Windows, X64, "kotlin-lsp-*-win-x64.zip"),
-                // Older releases ship one platform-independent archive.
-                any_arch(Mac, "kotlin-*.zip"),
-                any_arch(Linux, "kotlin-*.zip"),
-                any_arch(Windows, "kotlin-*.zip"),
             ],
-            locate: &["kotlin-lsp", "kotlin-lsp.sh", "kotlin-lsp.cmd"],
+            // `bin/intellij-server` is the launcher; current releases still ship the
+            // `kotlin-lsp.sh` / `kotlin-lsp.cmd` wrappers around it, deprecated, and old ones only those.
+            locate: &["intellij-server", "kotlin-lsp", "kotlin-lsp.sh", "kotlin-lsp.cmd"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/Kotlin/kotlin-lsp",
         needs: &[],
@@ -570,6 +1173,7 @@ pub static TOOLS: &[ToolSpec] = &[
             assets: ELIXIR_LS_ASSETS,
             locate: &["language_server.sh", "language_server.bat"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/elixir-lsp/elixir-ls",
         needs: ELIXIR,
@@ -584,6 +1188,7 @@ pub static TOOLS: &[ToolSpec] = &[
             assets: ELIXIR_LS_ASSETS,
             locate: &["debug_adapter.sh", "debug_adapter.bat"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/elixir-lsp/elixir-ls",
         needs: ELIXIR,
@@ -605,6 +1210,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["buf"],
         },
+        fallback: None,
         version: ver("buf"),
         homepage: "https://buf.build",
         needs: &[],
@@ -625,6 +1231,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["clojure-lsp"],
         },
+        fallback: None,
         version: V,
         homepage: "https://clojure-lsp.io",
         needs: &[],
@@ -646,8 +1253,52 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["texlab"],
         },
+        fallback: None,
         version: ver("texlab"),
         homepage: "https://github.com/latex-lsp/texlab",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "tinymist",
+        display: "Tinymist (Typst)",
+        kind: LanguageServer,
+        commands: &["tinymist"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "Myriad-Dreamin/tinymist" },
+            assets: &[
+                rule(Mac, Arm64, "tinymist-aarch64-apple-darwin.tar.gz"),
+                rule(Mac, X64, "tinymist-x86_64-apple-darwin.tar.gz"),
+                rule(Linux, X64, "tinymist-x86_64-unknown-linux-gnu.tar.gz"),
+                rule(Linux, Arm64, "tinymist-aarch64-unknown-linux-gnu.tar.gz"),
+                rule(Windows, X64, "tinymist-x86_64-pc-windows-msvc.zip"),
+                rule(Windows, Arm64, "tinymist-aarch64-pc-windows-msvc.zip"),
+            ],
+            locate: &["tinymist"],
+        },
+        fallback: None,
+        version: ver("tinymist"),
+        homepage: "https://myriad-dreamin.github.io/tinymist/",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "slint-lsp",
+        display: "Slint LSP",
+        kind: LanguageServer,
+        commands: &["slint-lsp"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "slint-ui/slint" },
+            assets: &[
+                any_arch(Mac, "slint-lsp-universal-apple-darwin.tar.gz"),
+                rule(Linux, X64, "slint-lsp-x86_64-unknown-linux-gnu.tar.gz"),
+                rule(Linux, Arm64, "slint-lsp-aarch64-unknown-linux-gnu.tar.gz"),
+                rule(Windows, X64, "slint-lsp-x86_64-pc-windows-msvc.zip"),
+                rule(Windows, Arm64, "slint-lsp-aarch64-pc-windows-msvc.zip"),
+            ],
+            locate: &["slint-lsp"],
+        },
+        fallback: None,
+        version: ver("slint-lsp"),
+        homepage: "https://slint.dev",
         needs: &[],
     },
     ToolSpec {
@@ -666,6 +1317,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["neocmakelsp"],
         },
+        fallback: None,
         version: ver("neocmakelsp"),
         homepage: "https://github.com/Decodetalkers/neocmakelsp",
         needs: &[],
@@ -686,6 +1338,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["lemminx-*"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/eclipse/lemminx",
         needs: &[],
@@ -704,6 +1357,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["perlnavigator"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/bscan/PerlNavigator",
         needs: &[("perl", "Perl is required (https://www.perl.org/get.html)")],
@@ -718,6 +1372,7 @@ pub static TOOLS: &[ToolSpec] = &[
             assets: &[any_arch(Mac, "server.zip"), any_arch(Linux, "server.zip"), any_arch(Windows, "server.zip")],
             locate: &["kotlin-language-server"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/fwcd/kotlin-language-server",
         needs: JAVA,
@@ -732,6 +1387,7 @@ pub static TOOLS: &[ToolSpec] = &[
             assets: &[any_arch(Mac, "adapter.zip"), any_arch(Linux, "adapter.zip"), any_arch(Windows, "adapter.zip")],
             locate: &["kotlin-debug-adapter"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/fwcd/kotlin-debug-adapter",
         needs: JAVA,
@@ -751,6 +1407,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["netcoredbg"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/Samsung/netcoredbg",
         needs: &[],
@@ -769,6 +1426,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["bashDebug.js"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/rogalmic/vscode-bash-debug",
         needs: NODE,
@@ -787,6 +1445,7 @@ pub static TOOLS: &[ToolSpec] = &[
             ],
             locate: &["phpDebug.js"],
         },
+        fallback: None,
         version: V,
         homepage: "https://github.com/xdebug/vscode-php-debug",
         needs: NODE,
@@ -796,7 +1455,8 @@ pub static TOOLS: &[ToolSpec] = &[
         display: "Ruby LSP (Shopify)",
         kind: LanguageServer,
         commands: &["ruby-lsp"],
-        method: Method::Gem { gem: "ruby-lsp" },
+        method: Method::GemActive { gem: "ruby-lsp" },
+        fallback: None,
         version: V,
         homepage: "https://shopify.github.io/ruby-lsp",
         needs: &[],
@@ -807,8 +1467,21 @@ pub static TOOLS: &[ToolSpec] = &[
         kind: LanguageServer,
         commands: &["solargraph"],
         method: Method::Gem { gem: "solargraph" },
+        fallback: None,
         version: ver("solargraph"),
         homepage: "https://solargraph.org",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "roslyn-language-server",
+        display: "Roslyn (C#)",
+        kind: LanguageServer,
+        commands: &["roslyn-language-server"],
+        // Prerelease builds only, as platform-specific tool packages: the .NET 10 SDK installs them.
+        method: Method::DotnetTool { package: "roslyn-language-server", prerelease: true, min_sdk: 10 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/dotnet/roslyn",
         needs: &[],
     },
     ToolSpec {
@@ -816,9 +1489,82 @@ pub static TOOLS: &[ToolSpec] = &[
         display: "csharp-ls",
         kind: LanguageServer,
         commands: &["csharp-ls"],
-        method: Method::DotnetTool { package: "csharp-ls" },
+        method: Method::DotnetTool { package: "csharp-ls", prerelease: false, min_sdk: 0 },
+        fallback: None,
         version: V,
         homepage: "https://github.com/razzmatazz/csharp-language-server",
+        needs: &[],
+    },
+    // Reformat Code for C# in projects that use it; a local `dotnet` tool wins over this one.
+    ToolSpec {
+        name: "csharpier",
+        display: "CSharpier",
+        kind: Formatter,
+        commands: &["csharpier"],
+        method: Method::DotnetTool { package: "csharpier", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://csharpier.com",
+        needs: &[],
+    },
+    // Opens .NET assemblies: their types, decompiled C# and IL (the IDE runs it, not a server).
+    ToolSpec {
+        name: "ilspycmd",
+        display: "ILSpy (ilspycmd)",
+        kind: Cli,
+        commands: &["ilspycmd"],
+        method: Method::DotnetTool { package: "ilspycmd", prerelease: false, min_sdk: 10 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/icsharpcode/ILSpy",
+        needs: &[],
+    },
+    // Runs T4 templates (`.tt`) in the Build window (the IDE runs it, not a server).
+    ToolSpec {
+        name: "t4",
+        display: "T4 (dotnet-t4)",
+        kind: Cli,
+        commands: &["t4"],
+        method: Method::DotnetTool { package: "dotnet-t4", prerelease: false, min_sdk: 0 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/mono/t4",
+        needs: &[],
+    },
+    // Run with Profiler for .NET projects: CPU samples as a speedscope file.
+    ToolSpec {
+        name: "dotnet-trace",
+        display: "dotnet-trace",
+        kind: Cli,
+        commands: &["dotnet-trace"],
+        method: Method::DotnetTool { package: "dotnet-trace", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: Some(("dotnet-trace", &["--version"])),
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
+    // .NET Counters of a running .NET program.
+    ToolSpec {
+        name: "dotnet-counters",
+        display: "dotnet-counters",
+        kind: Cli,
+        commands: &["dotnet-counters"],
+        method: Method::DotnetTool { package: "dotnet-counters", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/dotnet/diagnostics",
+        needs: &[],
+    },
+    // Heap snapshots of a running .NET program.
+    ToolSpec {
+        name: "dotnet-gcdump",
+        display: "dotnet-gcdump",
+        kind: Cli,
+        commands: &["dotnet-gcdump"],
+        method: Method::DotnetTool { package: "dotnet-gcdump", prerelease: false, min_sdk: 8 },
+        fallback: None,
+        version: V,
+        homepage: "https://github.com/dotnet/diagnostics",
         needs: &[],
     },
     ToolSpec {
@@ -826,7 +1572,8 @@ pub static TOOLS: &[ToolSpec] = &[
         display: "FsAutoComplete (F#)",
         kind: LanguageServer,
         commands: &["fsautocomplete"],
-        method: Method::DotnetTool { package: "fsautocomplete" },
+        method: Method::DotnetTool { package: "fsautocomplete", prerelease: false, min_sdk: 0 },
+        fallback: None,
         version: V,
         homepage: "https://github.com/ionide/FsAutoComplete",
         needs: &[],
@@ -834,7 +1581,20 @@ pub static TOOLS: &[ToolSpec] = &[
 ];
 
 /// Plugin tools and the tool that loads them.
-pub const PLUGIN_HOSTS: &[(&str, &str)] = &[("lombok", "jdtls")];
+pub const PLUGIN_HOSTS: &[(&str, &str)] =
+    &[("lombok", "jdtls"), ("css-modules-kit", "vtsls"), ("typescript-styled-plugin", "vtsls")];
+
+/// Command-line tools the IDE runs on one language's files or programs (dotnet-trace,
+/// dotnet-counters and dotnet-gcdump inspect a .NET program), listed with that language.
+pub const LANGUAGE_CLIS: &[(&str, &str)] = &[
+    ("swiftlint", "Swift"),
+    ("csharpier", "C#"),
+    ("ilspycmd", "C#"),
+    ("t4", "T4 Template"),
+    ("dotnet-trace", "C#"),
+    ("dotnet-counters", "C#"),
+    ("dotnet-gcdump", "C#"),
+];
 
 pub fn find(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|t| t.name == name)
@@ -857,6 +1617,8 @@ mod tests {
     fn registry_names_match_language_configs() {
         let langs = ide_language::LanguageRegistry::load(None).unwrap().all();
         let mut known = std::collections::HashSet::new();
+        // The Unity debugger comes with Unity projects, apart from the C# debugger.
+        known.insert(("unity-debug".to_owned(), "unity-debug".to_owned()));
         for l in &langs {
             for s in &l.language_servers {
                 known.insert((s.name.clone(), s.command.clone()));
@@ -865,7 +1627,8 @@ mod tests {
                 known.insert((d.adapter.clone(), d.command.clone()));
             }
         }
-        for t in TOOLS.iter().filter(|t| t.kind != Plugin) {
+        // The host selects the formatter of each file (Prettier, oxfmt, Biome or dprint) and runs its own CLIs.
+        for t in TOOLS.iter().filter(|t| !matches!(t.kind, Plugin | Formatter | Cli)) {
             assert!(
                 known.contains(&(t.name.to_string(), t.commands[0].to_string())),
                 "{} / {} is not referenced by languages/*.toml",
@@ -892,5 +1655,145 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn helm_ls_picks_the_pinned_native_binary() {
+        use crate::platform::{Platform, select_asset};
+        let spec = find("helm-ls").unwrap();
+        assert!(matches!(
+            spec.method,
+            Method::Release { source: ReleaseSource::GitHubTag { repo: "mrjosh/helm-ls", tag: "v0.5.4" }, .. }
+        ));
+        let releases = [
+            (Mac, Arm64, "helm_ls_darwin_arm64"),
+            (Mac, X64, "helm_ls_darwin_amd64"),
+            (Linux, Arm64, "helm_ls_linux_arm64"),
+            (Linux, X64, "helm_ls_linux_amd64"),
+            (Windows, X64, "helm_ls_windows_amd64.exe"),
+        ];
+        let checksums = releases.map(|(_, _, name)| format!("{name}.sha256sum"));
+        let names: Vec<_> = checksums.iter().map(String::as_str).chain(releases.map(|(_, _, name)| name)).collect();
+        for (os, arch, name) in releases {
+            assert_eq!(select_asset(&names, spec.asset_rules(), Platform { os, arch }), Some(name));
+        }
+    }
+
+    /// The v263 kotlin-server-* release notes: the CLI distribution archives plus
+    /// the VS Code extension and checksums; each platform must pick its native
+    /// distribution and the aarch64 archive must never be picked on x64.
+    #[test]
+    fn kotlin_lsp_runs_its_launcher_rather_than_the_deprecated_wrapper() {
+        let Method::Release { locate, .. } = &find("kotlin-lsp").unwrap().method else { unreachable!() };
+        let names: Vec<String> = locate.iter().map(|n| n.to_string()).collect();
+        let tmp = tempfile::tempdir().unwrap();
+        // Current releases: `kotlin-lsp.sh` warns that it will go and execs `bin/intellij-server`.
+        let current = tmp.path().join("current");
+        let dist = current.join("kotlin-server-263.7084.0");
+        std::fs::create_dir_all(dist.join("bin")).unwrap();
+        std::fs::write(dist.join("kotlin-lsp.sh"), "").unwrap();
+        std::fs::write(dist.join("bin/intellij-server"), "").unwrap();
+        assert_eq!(crate::archive::locate(&current, &names), Some(dist.join("bin/intellij-server")));
+        // Older releases have only the script.
+        let old = tmp.path().join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("kotlin-lsp.sh"), "").unwrap();
+        assert_eq!(crate::archive::locate(&old, &names), Some(old.join("kotlin-lsp.sh")));
+    }
+
+    #[test]
+    fn kotlin_lsp_picks_the_native_archive_for_each_platform() {
+        use crate::platform::{Platform, select_asset};
+        let names = [
+            "kotlin-server-0.0.27-mac-amd64.vsix",
+            "kotlin-server-0.0.27-mac-amd64.vsix.sha256",
+            "kotlin-server-0.0.27-mac-aarch64.vsix",
+            "kotlin-server-0.0.27-mac-aarch64.vsix.sha256",
+            "kotlin-server-0.0.27-linux-amd64.vsix",
+            "kotlin-server-0.0.27-linux-amd64.vsix.sha256",
+            "kotlin-server-0.0.27-linux-aarch64.vsix",
+            "kotlin-server-0.0.27-linux-aarch64.vsix.sha256",
+            "kotlin-server-0.0.27-win-amd64.vsix",
+            "kotlin-server-0.0.27-win-amd64.vsix.sha256",
+            "kotlin-server-0.0.27-win-aarch64.vsix",
+            "kotlin-server-0.0.27-win-aarch64.vsix.sha256",
+            "kotlin-server-263.7084.0.sit",
+            "kotlin-server-263.7084.0.sit.sha256",
+            "kotlin-server-263.7084.0-aarch64.sit",
+            "kotlin-server-263.7084.0-aarch64.sit.sha256",
+            "kotlin-server-263.7084.0.tar.gz",
+            "kotlin-server-263.7084.0.tar.gz.sha256",
+            "kotlin-server-263.7084.0-aarch64.tar.gz",
+            "kotlin-server-263.7084.0-aarch64.tar.gz.sha256",
+            "kotlin-server-263.7084.0.win.zip",
+            "kotlin-server-263.7084.0.win.zip.sha256",
+            "kotlin-server-263.7084.0-aarch64.win.zip",
+            "kotlin-server-263.7084.0-aarch64.win.zip.sha256",
+        ];
+        let rules = find("kotlin-lsp").unwrap().asset_rules();
+        let mac_arm = Platform { os: Mac, arch: Arm64 };
+        assert_eq!(select_asset(&names, rules, mac_arm), Some("kotlin-server-263.7084.0-aarch64.sit"));
+        let mac_x64 = Platform { os: Mac, arch: X64 };
+        assert_eq!(select_asset(&names, rules, mac_x64), Some("kotlin-server-263.7084.0.sit"));
+        let linux_x64 = Platform { os: Linux, arch: X64 };
+        assert_eq!(select_asset(&names, rules, linux_x64), Some("kotlin-server-263.7084.0.tar.gz"));
+        let linux_arm = Platform { os: Linux, arch: Arm64 };
+        assert_eq!(select_asset(&names, rules, linux_arm), Some("kotlin-server-263.7084.0-aarch64.tar.gz"));
+        let win_x64 = Platform { os: Windows, arch: X64 };
+        assert_eq!(select_asset(&names, rules, win_x64), Some("kotlin-server-263.7084.0.win.zip"));
+        let win_arm = Platform { os: Windows, arch: Arm64 };
+        assert_eq!(select_asset(&names, rules, win_arm), Some("kotlin-server-263.7084.0-aarch64.win.zip"));
+    }
+
+    #[test]
+    fn gh_release_picks_portable_archive_for_every_supported_platform() {
+        use crate::platform::{Platform, select_asset};
+        let names = [
+            "gh_2.106.0_checksums.txt",
+            "gh_2.106.0_linux_386.deb",
+            "gh_2.106.0_linux_386.tar.gz",
+            "gh_2.106.0_linux_amd64.deb",
+            "gh_2.106.0_linux_amd64.rpm",
+            "gh_2.106.0_linux_amd64.tar.gz",
+            "gh_2.106.0_linux_arm64.deb",
+            "gh_2.106.0_linux_arm64.tar.gz",
+            "gh_2.106.0_linux_armv6.tar.gz",
+            "gh_2.106.0_macOS_amd64.zip",
+            "gh_2.106.0_macOS_arm64.zip",
+            "gh_2.106.0_macOS_universal.pkg",
+            "gh_2.106.0_windows_386.zip",
+            "gh_2.106.0_windows_amd64.msi",
+            "gh_2.106.0_windows_amd64.zip",
+            "gh_2.106.0_windows_arm64.msi",
+            "gh_2.106.0_windows_arm64.zip",
+        ];
+        let spec = find("gh").unwrap();
+        assert_eq!(spec.kind, Cli);
+        let rules = spec.asset_rules();
+        for (os, arch, expected) in [
+            (Mac, Arm64, "gh_2.106.0_macOS_arm64.zip"),
+            (Mac, X64, "gh_2.106.0_macOS_amd64.zip"),
+            (Linux, Arm64, "gh_2.106.0_linux_arm64.tar.gz"),
+            (Linux, X64, "gh_2.106.0_linux_amd64.tar.gz"),
+            (Windows, Arm64, "gh_2.106.0_windows_arm64.zip"),
+            (Windows, X64, "gh_2.106.0_windows_amd64.zip"),
+        ] {
+            assert_eq!(select_asset(&names, rules, Platform { os, arch }), Some(expected));
+        }
+
+        let Method::Release { locate, .. } = &spec.method else { unreachable!() };
+        let tmp = tempfile::tempdir().unwrap();
+        let unix_bin = tmp.path().join("gh_2.106.0_macOS_arm64/bin/gh");
+        std::fs::create_dir_all(unix_bin.parent().unwrap()).unwrap();
+        std::fs::write(&unix_bin, "").unwrap();
+        let unix_names: Vec<String> = locate.iter().map(|n| (*n).to_owned()).collect();
+        assert_eq!(crate::archive::locate(tmp.path(), &unix_names), Some(unix_bin));
+
+        let win_dir = tempfile::tempdir().unwrap();
+        let win_bin = win_dir.path().join("bin/gh.exe");
+        std::fs::create_dir_all(win_bin.parent().unwrap()).unwrap();
+        std::fs::write(&win_bin, "").unwrap();
+        let win_names: Vec<String> = locate.iter().map(|n| format!("{n}.exe")).collect();
+        assert_eq!(crate::archive::locate(win_dir.path(), &win_names), Some(win_bin));
     }
 }

@@ -140,14 +140,14 @@ gh pr checks --watch
 
 ## 8. Acceptance criteria
 
-| Criterion | Verified by |
-|---|---|
-| Slots serialize and survive a killed holder | `cargo-slot.tests.ps1` |
-| Two worktrees run the app at once with separate ports and profiles | Task 2 run, spec A5 |
-| Local installer builds without a signing key | Task 3 script review; the measured run was waived (release builds only in CI) |
-| `latest.json` is written once and fails on a missing platform | Task 4 diff; first release candidate (spec A1) |
-| Broken bindings export fails CI | Task 5 |
-| CI green | PR checks |
+| Criterion                                                          | Verified by                                                                   |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| Slots serialize and survive a killed holder                        | `cargo-slot.tests.ps1`                                                        |
+| Two worktrees run the app at once with separate ports and profiles | Task 2 run, spec A5                                                           |
+| Local installer builds without a signing key                       | Task 3 script review; the measured run was waived (release builds only in CI) |
+| `latest.json` is written once and fails on a missing platform      | Task 4 diff; first release candidate (spec A1)                                |
+| Broken bindings export fails CI                                    | Task 5                                                                        |
+| CI green                                                           | PR checks                                                                     |
 
 ## 9. Risks and NOT_VERIFIED
 

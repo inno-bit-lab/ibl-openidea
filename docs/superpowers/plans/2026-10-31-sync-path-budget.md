@@ -77,6 +77,7 @@ Hermetic tests: unit tests exercise the managed contribution through the pure he
   - create that directory; the next `search_path()` has it exactly once, ahead of the process `PATH`.
 
   It is RED (compile or assert) on the base, which has no registration.
+
 - [ ] Red, implement c, green. Commit.
 
 ### Task 4: Windows fallbacks and the warning (d, e)
@@ -137,14 +138,14 @@ git diff --exit-code src/bindings.ts
 
 ## 8. Acceptance criteria and their verification
 
-| Criterion | Verification |
-|---|---|
-| P1. App `PATH` with a plain 4,586-character user `PATH` is below 8,191 and equals user `PATH` + existing managed directories | Task 6 item 1 |
-| P2. Native Codex and Pi start from the app with the plain user `PATH` (C4) | Task 6 items 2-3 |
-| P3. A tool installed after startup is found on the next path A spawn without a restart | Task 3 test + Task 6 item 5 |
-| P4. `openidea-server` and Unix behaviour unchanged | `remote_env.rs` and `search_dirs_*` green in the CI Ubuntu and macOS jobs (named in the delivery) |
-| P5. cmd shim works below the limit and fails above it on Windows | Task 1 fixture, RED on the base and green after Task 2 (or the length assertion, as noted) |
-| P6. CI green on every job | the dispatched run |
+| Criterion                                                                                                                    | Verification                                                                                      |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| P1. App `PATH` with a plain 4,586-character user `PATH` is below 8,191 and equals user `PATH` + existing managed directories | Task 6 item 1                                                                                     |
+| P2. Native Codex and Pi start from the app with the plain user `PATH` (C4)                                                   | Task 6 items 2-3                                                                                  |
+| P3. A tool installed after startup is found on the next path A spawn without a restart                                       | Task 3 test + Task 6 item 5                                                                       |
+| P4. `openidea-server` and Unix behaviour unchanged                                                                           | `remote_env.rs` and `search_dirs_*` green in the CI Ubuntu and macOS jobs (named in the delivery) |
+| P5. cmd shim works below the limit and fails above it on Windows                                                             | Task 1 fixture, RED on the base and green after Task 2 (or the length assertion, as noted)        |
+| P6. CI green on every job                                                                                                    | the dispatched run                                                                                |
 
 ## 9. Risks and NOT_VERIFIED
 

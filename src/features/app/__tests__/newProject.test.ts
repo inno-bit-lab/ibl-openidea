@@ -18,18 +18,25 @@ describe("File › New Project…", () => {
 });
 
 describe("Manage IDE Settings › Export Settings…", () => {
-  it("exports templates, macros and layouts, not per-project state", () => {
+  it("exports templates, macros, layouts and view options, not per-project state", () => {
     const data: Record<string, string> = {
       "openidea.liveTemplates.v1": "[]",
       "openidea.macros.v1": "{}",
       "openidea.toolWindowLayouts.v1": "{}",
+      "openidea.projectTree.options": '{"singleClickOpen":true}',
+      "openidea.projectTree.expanded:/p": "[]",
       "openidea.runAnything.history.v1:/p": "[]",
     };
     const keys = Object.keys(data);
-    const storage = { length: keys.length, key: (i: number) => keys[i] ?? null, getItem: (k: string) => data[k] ?? null };
+    const storage = {
+      length: keys.length,
+      key: (i: number) => keys[i] ?? null,
+      getItem: (k: string) => data[k] ?? null,
+    };
     expect(Object.keys(exportedStorage(storage)).sort()).toEqual([
       "openidea.liveTemplates.v1",
       "openidea.macros.v1",
+      "openidea.projectTree.options",
       "openidea.toolWindowLayouts.v1",
     ]);
   });

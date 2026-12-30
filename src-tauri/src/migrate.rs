@@ -2,7 +2,7 @@
 //!
 //! Up to v0.2.2 the fork used upstream's bundle identifier, so its settings,
 //! tools and WebView data live under `ai.l0ng.openidea`. On the first start
-//! under the new identifier, [`seed_profile`] copies those directories (never
+//! under the new identifier, [`seed_profile_with_progress`] copies those directories (never
 //! moves them: an installed upstream OpenIDEA keeps using its own) before
 //! anything reads or creates the new ones.
 //!
@@ -16,6 +16,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -29,7 +31,7 @@ pub const WEBVIEW_SKIPPED_MESSAGE: &str = "Layouts and other window settings fro
      because OpenIDEA was running. Set them up again.";
 
 /// Directories directly under `<from>` that the app rebuilds on demand.
-const EXCLUDED: &[&str] = &["cache", "index", "lsp", "server", "logs", "webview-dev"];
+const EXCLUDED: &[&str] = &["cache", "index", "lsp", "server", "logs", "webview-dev", "notebook-runtime"];
 const EXCLUDED_PREFIX: &str = "webview-";
 /// WebView2 user-data directory, locked by a running WebView.
 const WEBVIEW_DIR: &str = "EBWebView";
@@ -37,6 +39,91 @@ const MARKER: &str = ".migrated.json";
 /// One attempt plus five retries.
 const RENAME_ATTEMPTS: usize = 6;
 const RENAME_DELAY: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProgressPhase {
+    Checking,
+    WaitingForOtherStart,
+    Copying,
+    Publishing,
+    Done,
+}
+
+/// Bootstrap feedback kept entirely in memory, independent of the profile.
+#[derive(Default)]
+pub struct Progress {
+    phase: AtomicU8,
+    files: AtomicU64,
+    bytes: AtomicU64,
+    feedback_error: Mutex<Option<String>>,
+    dialog_shown_ms: AtomicU64,
+    last_content: Mutex<String>,
+}
+
+impl Progress {
+    // Native feedback reads phase/counters on Windows; portable migration tests also use them.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn phase(&self) -> ProgressPhase {
+        match self.phase.load(Ordering::Acquire) {
+            0 => ProgressPhase::Checking,
+            1 => ProgressPhase::WaitingForOtherStart,
+            2 => ProgressPhase::Copying,
+            3 => ProgressPhase::Publishing,
+            _ => ProgressPhase::Done,
+        }
+    }
+
+    pub(crate) fn set_phase(&self, phase: ProgressPhase) {
+        self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn files(&self) -> u64 {
+        self.files.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    fn set_counters(&self, files: u64, bytes: u64) {
+        self.files.store(files, Ordering::Relaxed);
+        self.bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn feedback_error(&self) -> Option<String> {
+        self.feedback_error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_feedback_error(&self, error: String) {
+        let mut stored = self.feedback_error.lock().unwrap_or_else(|e| e.into_inner());
+        if stored.is_none() {
+            *stored = Some(error);
+        }
+    }
+
+    pub fn dialog_shown_ms(&self) -> u64 {
+        self.dialog_shown_ms.load(Ordering::Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_dialog_shown_ms(&self, milliseconds: u64) {
+        // Zero means that no dialog was ever shown, including a sub-millisecond dialog.
+        self.dialog_shown_ms.store(milliseconds.max(1), Ordering::Relaxed);
+    }
+
+    pub fn last_content(&self) -> String {
+        self.last_content.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_last_content(&self, content: String) {
+        *self.last_content.lock().unwrap_or_else(|e| e.into_inner()) = content;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeedOutcome {
@@ -101,7 +188,7 @@ impl SeedReport {
 }
 
 /// The directories that hold a profile, config base first. On Windows the
-/// first two are the same; [`seed_profile`] deduplicates them.
+/// first two are the same; [`seed_profile_with_progress`] deduplicates them.
 pub fn profile_bases() -> Vec<PathBuf> {
     [dirs::config_dir(), dirs::data_dir(), dirs::data_local_dir()].into_iter().flatten().collect()
 }
@@ -116,8 +203,9 @@ pub fn seed_source(debug: bool, env_value: Option<&str>, to: &str) -> Option<Str
 /// Copies the `from` profile into `to` in every base when `to` exists in
 /// none of them. Never panics, never changes `from`, and returns once this or
 /// another process has finished the job.
-pub fn seed_profile(bases: &[PathBuf], from: &str, to: &str) -> SeedReport {
-    seed_profile_with(bases, from, to, &mut |_| Ok(()), RENAME_DELAY)
+/// Publishes an in-memory progress record for bootstrap feedback.
+pub fn seed_profile_with_progress(bases: &[PathBuf], from: &str, to: &str, progress: &Progress) -> SeedReport {
+    seed_run(bases, from, to, progress, &mut |_| Ok(()), RENAME_DELAY)
 }
 
 /// Whether the marker asks to tell the user that the WebView profile was not copied.
@@ -226,15 +314,32 @@ struct Marker {
     notified: bool,
 }
 
+#[cfg(test)]
 fn seed_profile_with(bases: &[PathBuf], from: &str, to: &str, hook: Hook<'_>, rename_delay: Duration) -> SeedReport {
+    seed_run(bases, from, to, &Progress::default(), hook, rename_delay)
+}
+
+fn seed_run(
+    bases: &[PathBuf],
+    from: &str,
+    to: &str,
+    progress: &Progress,
+    hook: Hook<'_>,
+    rename_delay: Duration,
+) -> SeedReport {
     let bases = dedup(bases);
-    let Some(config) = bases.first().cloned() else { return SeedReport::new() };
-    let mut run = Run { bases, config, from, to, hook, rename_delay, report: SeedReport::new(), keep_journal: false };
+    let Some(config) = bases.first().cloned() else {
+        progress.set_phase(ProgressPhase::Done);
+        return SeedReport::new();
+    };
+    let mut run =
+        Run { bases, config, from, to, progress, hook, rename_delay, report: SeedReport::new(), keep_journal: false };
     run.report.outcome = match run.start() {
         Ok(outcome) => outcome,
         Err(Fault::Io(e)) => SeedOutcome::Failed(e.to_string()),
         Err(Fault::Crash) => SeedOutcome::Failed("interrupted".to_owned()),
     };
+    progress.set_phase(ProgressPhase::Done);
     run.report
 }
 
@@ -244,6 +349,7 @@ struct Run<'a> {
     config: PathBuf,
     from: &'a str,
     to: &'a str,
+    progress: &'a Progress,
     hook: Hook<'a>,
     rename_delay: Duration,
     report: SeedReport,
@@ -270,7 +376,14 @@ impl Run<'_> {
             .open(self.config.join(format!("{}.migration.lock", self.to)))?;
         // Released by the OS if this process dies. A second process waits
         // here, then evaluates the state from the beginning.
-        lock.lock()?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                self.progress.set_phase(ProgressPhase::WaitingForOtherStart);
+                lock.lock()?;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(Fault::Io(error)),
+        }
         self.locked()
     }
 
@@ -351,16 +464,19 @@ impl Run<'_> {
     /// Copies every participating base into `<to>.partial` and records the
     /// result in the journal, ready to rename.
     fn copy_phase(&mut self, journal: &mut Journal) -> Result<(), Fault> {
+        self.progress.set_phase(ProgressPhase::Copying);
         journal.phase = Phase::Copying;
         self.write_journal(journal)?;
         for base in self.bases.clone() {
             self.remove_partial(&base)?;
         }
         self.report = SeedReport { errors: std::mem::take(&mut self.report.errors), ..SeedReport::new() };
+        self.progress.set_counters(0, 0);
         for base in journal.bases.clone() {
             self.copy_root(&base.join(self.from), &partial_path(&base, self.to))?;
         }
         journal.phase = Phase::Renaming;
+        self.progress.set_phase(ProgressPhase::Publishing);
         self.save_report(journal);
         self.write_journal(journal)
     }
@@ -368,6 +484,7 @@ impl Run<'_> {
     /// Renames each copy into place and writes the marker. The journal is
     /// in `renaming` on disk.
     fn publish(&mut self, mut journal: Journal, outcome: SeedOutcome) -> Result<SeedOutcome, Fault> {
+        self.progress.set_phase(ProgressPhase::Publishing);
         for base in journal.bases.clone() {
             let partial = partial_path(&base, self.to);
             let target = base.join(self.to);
@@ -405,6 +522,7 @@ impl Run<'_> {
         self.report.copied.clear();
         self.report.files_copied = 0;
         self.report.bytes_copied = 0;
+        self.progress.set_counters(0, 0);
         self.report.notify_webview_skipped = false;
         self.save_report(&mut journal);
         let path = self.journal_path();
@@ -417,7 +535,7 @@ impl Run<'_> {
         for base in self.bases.clone() {
             let partial = partial_path(&base, self.to);
             if exists(&partial) {
-                clean &= self.attempt(Step::RemovePartial(base), || fs::remove_dir_all(&partial))?;
+                clean &= self.attempt(Step::RemovePartial(base), || remove_dir_all_robust(&partial))?;
             }
         }
         if !exists(&self.marker_path()) {
@@ -484,6 +602,7 @@ impl Run<'_> {
             self.step(Step::Copy(dst.to_path_buf()))?;
             self.report.bytes_copied += fs::copy(src, dst).map_err(at(src))?;
             self.report.files_copied += 1;
+            self.progress.set_counters(self.report.files_copied, self.report.bytes_copied);
             Ok(())
         } else {
             self.report.skipped.push((src.to_path_buf(), "not a file, directory or link".to_owned()));
@@ -497,6 +616,7 @@ impl Run<'_> {
         self.step(Step::Copy(dst.to_path_buf()))?;
         std::os::unix::fs::symlink(&target, dst).map_err(at(dst))?;
         self.report.files_copied += 1;
+        self.progress.set_counters(self.report.files_copied, self.report.bytes_copied);
         Ok(())
     }
 
@@ -527,7 +647,7 @@ impl Run<'_> {
         let partial = partial_path(base, self.to);
         if exists(&partial) {
             self.step(Step::RemovePartial(base.to_path_buf()))?;
-            fs::remove_dir_all(&partial).map_err(at(&partial))?;
+            remove_dir_all_robust(&partial).map_err(at(&partial))?;
         }
         Ok(())
     }
@@ -536,7 +656,7 @@ impl Run<'_> {
     /// stays so the next start tries again.
     fn discard_partial(&mut self, base: &Path) -> Result<(), Fault> {
         let partial = partial_path(base, self.to);
-        if !self.attempt(Step::RemovePartial(base.to_path_buf()), || fs::remove_dir_all(&partial))? {
+        if !self.attempt(Step::RemovePartial(base.to_path_buf()), || remove_dir_all_robust(&partial))? {
             self.keep_journal = true;
         }
         Ok(())
@@ -618,6 +738,7 @@ impl Run<'_> {
         self.report.skipped.clone_from(&journal.skipped);
         self.report.files_copied = journal.files_copied;
         self.report.bytes_copied = journal.bytes_copied;
+        self.progress.set_counters(self.report.files_copied, self.report.bytes_copied);
         self.report.notify_webview_skipped = journal.webview_skipped;
     }
 
@@ -742,6 +863,64 @@ fn journal_path(config: &Path, to: &str) -> PathBuf {
 
 fn partial_path(base: &Path, to: &str) -> PathBuf {
     base.join(format!("{to}.partial"))
+}
+
+/// Recursively removes a directory tree, clearing read-only attributes on Windows so
+/// that partial directories with read-only files (e.g. copied repository objects or caches)
+/// do not fail with Access Denied and leave orphaned partial state.
+fn remove_dir_all_robust(path: &Path) -> io::Result<()> {
+    if !exists(path) {
+        return Ok(());
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        make_writable_and_remove(path)?;
+        if exists(path) {
+            fs::remove_dir_all(path)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_dir_all(path)
+    }
+}
+
+#[cfg(windows)]
+fn make_writable_and_remove(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    // Reparse points (junctions, symlinks, mount points): do NOT follow or change permissions of external targets!
+    if metadata.file_type().is_symlink() || (metadata.file_attributes() & 0x400) != 0 {
+        if metadata.is_dir() {
+            let _ = fs::remove_dir(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let p = entry.path();
+            make_writable_and_remove(&p)?;
+        }
+        let mut permissions = metadata.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+        let _ = fs::remove_dir(path);
+    } else {
+        let mut permissions = metadata.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
 }
 
 fn marker_path(config: &Path, to: &str) -> PathBuf {
@@ -875,6 +1054,7 @@ mod tests {
             fs::create_dir_all(old.join("scratches")).unwrap();
             write(&old.join("cache/x"), "x");
             write(&old.join("index/i"), "i");
+            write(&old.join("notebook-runtime/session/kernel-123/connection.json"), "temporary kernel secret");
             write(&old.join("webview-123/y"), "y");
             let old = local.join(FROM);
             write(&old.join("acp-agents/agent/bin"), "agent");
@@ -1032,7 +1212,7 @@ mod tests {
         assert_eq!(fs::read_to_string(new.join("tools/jdk/bin/server/jvm.dll")).unwrap(), "jvm");
         assert_eq!(fs::read_to_string(new.join("tools/node/cache/c")).unwrap(), "nested cache");
         assert!(new.join("scratches").is_dir());
-        for gone in ["cache", "index", "webview-123"] {
+        for gone in ["cache", "index", "webview-123", "notebook-runtime"] {
             assert!(!new.join(gone).exists(), "{gone}");
         }
         assert!(!f.local.join(TO).join("logs").exists());
@@ -1054,6 +1234,31 @@ mod tests {
         // The lock is released.
         let lock = File::open(f.roaming.join(format!("{TO}.migration.lock"))).unwrap();
         lock.try_lock().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new();
+        for base in f.bases() {
+            let source = base.join(FROM).join("git-credentials.json");
+            write(&source, "{\"credentials\": []}");
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fs::metadata(&source).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let sources = f.sources();
+        let report = seed_profile_with_progress(&f.bases(), FROM, TO, &Progress::default());
+        assert_eq!(report.outcome, SeedOutcome::Seeded);
+        for base in f.bases() {
+            let copied = base.join(TO).join("git-credentials.json");
+            assert_eq!(fs::read_to_string(&copied).unwrap(), "{\"credentials\": []}");
+            assert_eq!(fs::metadata(&copied).unwrap().permissions().mode() & 0o777, 0o600);
+            let source = base.join(FROM).join("git-credentials.json");
+            assert_eq!(fs::metadata(&source).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(f.sources(), sources);
     }
 
     #[test]
@@ -1330,6 +1535,259 @@ mod tests {
         }
     }
 
+    #[test]
+    fn not_needed_migration_interrupts_fresh_feedback_before_its_initial_delay() {
+        use crate::migration_feedback;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let f = Fixture::new();
+        assert_eq!(seed(&f.bases()).outcome, SeedOutcome::Seeded);
+        let progress = Arc::new(Progress::default());
+        assert_eq!(progress.phase(), ProgressPhase::Checking);
+        let started = Instant::now();
+        let feedback = migration_feedback::start(progress.clone());
+        let ended = feedback.worker_ended_flag();
+        let report = seed_profile_with_progress(&f.bases(), FROM, TO, &progress);
+        feedback.finish();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "FOLLOWUP_B1 outcome={:?} elapsed={elapsed:?} phase={:?} shown_ms={}",
+            report.outcome,
+            progress.phase(),
+            progress.dialog_shown_ms()
+        );
+        assert_eq!(report.outcome, SeedOutcome::NotNeeded);
+        assert_eq!(progress.phase(), ProgressPhase::Done);
+        assert!(elapsed < Duration::from_millis(50), "fresh feedback waited for its anti-flash delay: {elapsed:?}");
+        assert!(ended.load(Ordering::Acquire));
+        assert_eq!(progress.dialog_shown_ms(), 0);
+        assert!(progress.feedback_error().is_none());
+    }
+
+    struct ProgressCopyGate {
+        release: Option<mpsc::Sender<()>>,
+        worker: Option<std::thread::JoinHandle<SeedReport>>,
+    }
+
+    impl ProgressCopyGate {
+        fn start(bases: Vec<PathBuf>, progress: std::sync::Arc<Progress>) -> Self {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut blocked = false;
+                let mut hook = |step: &Step| {
+                    if matches!(step, Step::Copy(_)) && !blocked {
+                        blocked = true;
+                        let _ = entered_tx.send(());
+                        // Dropping the sender also releases the barrier after a failed assertion.
+                        let _ = release_rx.recv();
+                    }
+                    Ok(())
+                };
+                seed_run(&bases, FROM, TO, &progress, &mut hook, Duration::ZERO)
+            });
+            let gate = Self { release: Some(release_tx), worker: Some(worker) };
+            entered_rx.recv_timeout(Duration::from_secs(10)).expect("migration did not reach its first copy");
+            gate
+        }
+
+        fn finish(mut self) -> SeedReport {
+            let _ = self.release.take().unwrap().send(());
+            self.worker.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl Drop for ProgressCopyGate {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    #[test]
+    fn progress_is_published_before_the_copy_and_the_target_stays_closed() {
+        let f = Fixture::new();
+        let sources = f.sources();
+        let progress = std::sync::Arc::new(Progress::default());
+        let gate = ProgressCopyGate::start(f.bases(), progress.clone());
+        let phase_before_copy = progress.phase();
+        let targets_before_copy: Vec<_> = f.bases().iter().map(|base| exists(&base.join(TO))).collect();
+        let journal_before_copy = exists(&journal_path(&f.roaming, TO));
+        let lock_before_copy = exists(&f.roaming.join(format!("{TO}.migration.lock")));
+        let report = gate.finish();
+
+        eprintln!(
+            "MIGRATION_W1 phase={phase_before_copy:?} targets={targets_before_copy:?} journal={journal_before_copy} lock={lock_before_copy}"
+        );
+        assert_eq!(phase_before_copy, ProgressPhase::Copying);
+        assert!(targets_before_copy.iter().all(|exists| !exists), "profile was published before the copy");
+        assert!(journal_before_copy && lock_before_copy);
+        assert_eq!(report.outcome, SeedOutcome::Seeded);
+        assert_eq!(progress.phase(), ProgressPhase::Done);
+        assert_eq!(progress.files(), report.files_copied);
+        assert_eq!(progress.bytes(), report.bytes_copied);
+        for base in f.bases() {
+            assert_eq!(target(&base), expected(&base));
+        }
+        assert_eq!(f.sources(), sources);
+    }
+
+    #[test]
+    fn second_start_during_the_copy_reports_waiting_and_converges() {
+        let f = Fixture::new();
+        let first_progress = std::sync::Arc::new(Progress::default());
+        let gate = ProgressCopyGate::start(f.bases(), first_progress);
+        let second_progress = std::sync::Arc::new(Progress::default());
+        let observed = second_progress.clone();
+        let bases = f.bases();
+        let (done_tx, done_rx) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let report = seed_profile_with_progress(&bases, FROM, TO, &observed);
+            let _ = done_tx.send(report);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while second_progress.phase() != ProgressPhase::WaitingForOtherStart && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let waiting_phase = second_progress.phase();
+        let early_result = done_rx.recv_timeout(Duration::from_millis(500));
+        let returned_early = early_result.is_ok();
+        let first_report = gate.finish();
+        let second_report = early_result.unwrap_or_else(|_| {
+            done_rx.recv_timeout(Duration::from_secs(10)).expect("second start did not finish after the copy")
+        });
+        second.join().unwrap();
+
+        eprintln!("MIGRATION_W2 phase={waiting_phase:?} returned_early={returned_early}");
+        assert_eq!(waiting_phase, ProgressPhase::WaitingForOtherStart);
+        assert!(!returned_early, "second start returned while the first copy was blocked");
+        assert_eq!(first_report.outcome, SeedOutcome::Seeded);
+        assert_eq!(second_report.outcome, SeedOutcome::NotNeeded);
+        assert_eq!(second_progress.phase(), ProgressPhase::Done);
+        for base in f.bases() {
+            assert_eq!(target(&base), expected(&base));
+        }
+    }
+
+    #[test]
+    fn progress_finishes_with_cleared_counters_after_a_copy_failure() {
+        let f = Fixture::new();
+        let progress = Progress::default();
+        let mut files_before_failure = 0;
+        let mut hook = |step: &Step| {
+            if matches!(step, Step::Copy(path) if path.file_name() == Some(OsStr::new("settings.toml"))) {
+                files_before_failure = progress.files();
+                return Err(Fault::Io(io::Error::other("copy failure fixture")));
+            }
+            Ok(())
+        };
+        let report = seed_run(&f.bases(), FROM, TO, &progress, &mut hook, Duration::ZERO);
+        assert!(files_before_failure > 0, "fixture did not copy a file before its error");
+        assert!(matches!(report.outcome, SeedOutcome::Failed(_)));
+        assert_eq!(report.files_copied, 0);
+        assert_eq!(progress.files(), report.files_copied);
+        assert_eq!(progress.bytes(), report.bytes_copied);
+        assert_eq!(progress.phase(), ProgressPhase::Done);
+    }
+
+    #[test]
+    fn resumed_publish_restores_progress_counters() {
+        let f = Fixture::new();
+        let interrupted = seed_profile_with(
+            &f.bases(),
+            FROM,
+            TO,
+            &mut |step| if matches!(step, Step::Rename(_)) { Err(Fault::Crash) } else { Ok(()) },
+            Duration::ZERO,
+        );
+        assert!(matches!(interrupted.outcome, SeedOutcome::Failed(_)));
+        assert!(interrupted.files_copied > 0);
+        let progress = Progress::default();
+        let report = seed_profile_with_progress(&f.bases(), FROM, TO, &progress);
+        assert_eq!(report.outcome, SeedOutcome::Resumed);
+        assert_eq!(progress.files(), report.files_copied);
+        assert_eq!(progress.bytes(), report.bytes_copied);
+        assert_eq!(progress.phase(), ProgressPhase::Done);
+        for base in f.bases() {
+            assert_eq!(target(&base), expected(&base));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dialog_is_visible_while_the_copy_is_blocked_and_the_target_is_closed() {
+        use crate::migration_feedback::{self, testing};
+        let _serial = testing::dialog_test_guard();
+        let f = Fixture::new();
+        let progress = std::sync::Arc::new(Progress::default());
+        let feedback = migration_feedback::start(progress.clone());
+        let first_ended = feedback.worker_ended_flag();
+        let gate = ProgressCopyGate::start(f.bases(), progress.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (visible, content) = loop {
+            let windows = testing::visible_dialogs();
+            let content = progress.last_content();
+            let counter_line = content.lines().last().unwrap_or_default();
+            if !windows.is_empty()
+                && counter_line.contains(" MB")
+                && counter_line.chars().filter(char::is_ascii_digit).count() >= 2
+            {
+                break (windows, content);
+            }
+            if std::time::Instant::now() >= deadline {
+                break (windows, content);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let targets_at_visibility: Vec<_> = f.bases().iter().map(|base| exists(&base.join(TO))).collect();
+        if let Some(window) = visible.first() {
+            testing::request_close(*window);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let after_close_request = testing::visible_dialogs();
+        let waiting = std::sync::Arc::new(Progress::default());
+        waiting.set_phase(ProgressPhase::WaitingForOtherStart);
+        let second_feedback = migration_feedback::start(waiting.clone());
+        let second_ended = second_feedback.worker_ended_flag();
+        // Keep the second start alive past its initial delay, so it must search for the first window.
+        std::thread::sleep(Duration::from_millis(700));
+        let while_second_waits = testing::visible_dialogs();
+        let second_shown = waiting.dialog_shown_ms();
+        let report = gate.finish();
+        feedback.finish();
+        second_feedback.finish();
+        let after_finish = testing::visible_dialogs();
+
+        eprintln!(
+            "MIGRATION_W3 visible={visible:?} content={content:?} targets={targets_at_visibility:?} after_close={after_close_request:?} second={while_second_waits:?} after_finish={after_finish:?} feedback_error={:?} waiting_error={:?}",
+            progress.feedback_error(),
+            waiting.feedback_error()
+        );
+        assert_eq!(visible.len(), 1, "migration dialog was not visible with its counter within5s");
+        let counter_line = content.lines().last().unwrap_or_default();
+        assert!(counter_line.contains(" MB") && counter_line.chars().filter(char::is_ascii_digit).count() >= 2);
+        assert!(targets_at_visibility.iter().all(|exists| !exists), "profile opened before the copy finished");
+        assert_eq!(after_close_request, visible, "dialog was dismissible while copying");
+        assert_eq!(while_second_waits, visible, "waiting start opened a second dialog");
+        assert_eq!(second_shown, 0);
+        assert_eq!(waiting.dialog_shown_ms(), 0);
+        assert!(after_finish.is_empty(), "migration dialog survived finish");
+        assert!(first_ended.load(Ordering::Acquire));
+        assert!(second_ended.load(Ordering::Acquire));
+        assert!(progress.feedback_error().is_none(), "{:?}", progress.feedback_error());
+        assert!(waiting.feedback_error().is_none(), "{:?}", waiting.feedback_error());
+        assert_eq!(report.outcome, SeedOutcome::Seeded);
+        for base in f.bases() {
+            assert_eq!(target(&base), expected(&base));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn skips_a_locked_webview_profile() {
@@ -1524,5 +1982,168 @@ mod tests {
         assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
         assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00.000Z");
         assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123)), "2023-11-14T22:13:20.123Z");
+    }
+
+    #[test]
+    fn seeded_profile_keeps_trust_decisions() {
+        let f = Fixture::new();
+        let project = f.root().join("project-p");
+        fs::create_dir(&project).unwrap();
+        let config = f.roaming.join(FROM);
+        let data = f.local.join(FROM);
+        ide_workspace::RecentProjects::load(&config).touch(&project, None).unwrap();
+        let trust = ide_host::trust::TrustStore::load(&config, &data);
+        trust.decide(&project, false, false).unwrap();
+        let sources = f.sources();
+        let report = seed_profile_with_progress(&f.bases(), FROM, TO, &Progress::default());
+        assert_eq!(report.outcome, SeedOutcome::Seeded);
+        let target = ide_host::trust::TrustStore::load(&f.roaming.join(TO), &f.local.join(TO));
+        let status = target.status(&project).unwrap();
+        assert!(status.decided);
+        assert!(!status.trusted, "a copied explicit restriction overrides recent-project migration");
+        assert_eq!(f.sources(), sources);
+    }
+
+    #[test]
+    fn seeded_profile_without_trust_file_trusts_recent_projects() {
+        let f = Fixture::new();
+        let p = f.root().join("project-p");
+        let q = f.root().join("project-q");
+        fs::create_dir(&p).unwrap();
+        fs::create_dir(&q).unwrap();
+        ide_workspace::RecentProjects::load(&f.roaming.join(FROM)).touch(&p, None).unwrap();
+        assert!(!f.local.join(FROM).join("project-trust.json").exists());
+        let sources = f.sources();
+        let report = seed_profile_with_progress(&f.bases(), FROM, TO, &Progress::default());
+        assert_eq!(report.outcome, SeedOutcome::Seeded);
+        assert!(!f.local.join(TO).join("project-trust.json").exists());
+        let target = ide_host::trust::TrustStore::load(&f.roaming.join(TO), &f.local.join(TO));
+        assert!(target.status(&p).unwrap().trusted, "accepted one-time migration of recent projects");
+        let status = target.status(&q).unwrap();
+        assert!(!status.trusted);
+        assert!(!status.decided);
+        assert_eq!(f.sources(), sources);
+    }
+
+    #[test]
+    fn remove_dir_all_robust_removes_tree_with_readonly_files() {
+        let root = TempDir::new();
+        let partial = root.0.join("profile.partial");
+        let sub = partial.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file1 = partial.join("file1.txt");
+        let file2 = sub.join("file2.txt");
+        fs::write(&file1, "read only 1").unwrap();
+        fs::write(&file2, "read only 2").unwrap();
+
+        let mut p1 = fs::metadata(&file1).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p1.set_readonly(true);
+        fs::set_permissions(&file1, p1).unwrap();
+
+        let mut p2 = fs::metadata(&file2).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p2.set_readonly(true);
+        fs::set_permissions(&file2, p2).unwrap();
+
+        assert!(remove_dir_all_robust(&partial).is_ok());
+        assert!(!exists(&partial));
+    }
+
+    #[test]
+    fn remove_dir_all_robust_preserves_external_file_permissions() {
+        let root = TempDir::new();
+        let external = root.0.join("external.txt");
+        fs::write(&external, "external data").unwrap();
+        let mut p = fs::metadata(&external).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(true);
+        fs::set_permissions(&external, p).unwrap();
+
+        let partial = root.0.join("profile.partial");
+        fs::create_dir(&partial).unwrap();
+        let internal_file = partial.join("internal.txt");
+        fs::write(&internal_file, "internal").unwrap();
+
+        assert!(remove_dir_all_robust(&partial).is_ok());
+        assert!(!exists(&partial));
+        assert!(exists(&external));
+        assert!(fs::metadata(&external).unwrap().permissions().readonly());
+
+        // Restore writable permission so TempDir cleanup succeeds
+        let mut p = fs::metadata(&external).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        let _ = fs::set_permissions(&external, p);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_dir_all_robust_preserves_external_junction_target() {
+        let root = TempDir::new();
+        let external_target = root.0.join("external_target");
+        fs::create_dir(&external_target).unwrap();
+        let external_file = external_target.join("data.txt");
+        fs::write(&external_file, "external secret").unwrap();
+        let mut p = fs::metadata(&external_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(true);
+        fs::set_permissions(&external_file, p).unwrap();
+
+        let partial = root.0.join("profile.partial");
+        fs::create_dir(&partial).unwrap();
+
+        // Create an internal read-only file to force initial fs::remove_dir_all to fail,
+        // thereby driving execution into make_writable_and_remove!
+        let internal_ro = partial.join("internal_ro.txt");
+        fs::write(&internal_ro, "internal readonly").unwrap();
+        let mut p_ro = fs::metadata(&internal_ro).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p_ro.set_readonly(true);
+        fs::set_permissions(&internal_ro, p_ro).unwrap();
+
+        // Create a directory junction pointing to external_target
+        let link = partial.join("junction_link");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&external_target)
+            .output()
+            .expect("mklink /J execution failed");
+        assert!(output.status.success(), "mklink failed: {:?}", String::from_utf8_lossy(&output.stderr));
+
+        // Exercise remove_dir_all_robust which fails on the readonly file and invokes make_writable_and_remove
+        assert!(remove_dir_all_robust(&partial).is_ok());
+        assert!(!exists(&partial));
+        assert!(exists(&external_target));
+        assert!(exists(&external_file));
+        assert!(fs::metadata(&external_file).unwrap().permissions().readonly());
+
+        // Restore permission so TempDir drop cleans up
+        let mut p = fs::metadata(&external_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        let _ = fs::set_permissions(&external_file, p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_all_robust_does_not_modify_external_symlink_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new();
+        let external = root.0.join("external.txt");
+        fs::write(&external, "secret").unwrap();
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let partial = root.0.join("profile.partial");
+        fs::create_dir(&partial).unwrap();
+        let link = partial.join("link_to_external");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+
+        assert!(remove_dir_all_robust(&partial).is_ok());
+        assert!(!exists(&partial));
+        assert!(exists(&external));
+        let mode = fs::metadata(&external).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o400, "external target permissions must not be changed");
     }
 }

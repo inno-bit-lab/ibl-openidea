@@ -2,16 +2,31 @@
  * Web browsers (IDEA's Open In › Browser and the editor's browser bar): HTML
  * and SVG files open in an installed browser through the built-in server, and
  * HTML files get a built-in preview beside the editor. ⌃⇧R in an HTML editor
- * opens the default browser, like IDEA's Run for HTML files.
+ * opens the default browser, like IDEA's Run for HTML files. HTML files with
+ * Django template tags offer the Django Template language.
  */
 import { registerActions } from "@/platform/actions";
 import { getContext } from "@/platform/context";
+import { onFileTypesChange } from "@/platform/fileTypes";
+import { onIdeEvent } from "@/platform/ipc";
 import { basename } from "@/platform/project";
 import { lazyComponent, type MenuItem } from "@/ui";
-import { maybeEditorService, registerMenuGroup, registerTextEditorWrapper } from "@/workbench/contributions";
+import {
+  maybeEditorService,
+  registerEditorBanner,
+  registerMenuGroup,
+  registerOverlay,
+  registerTextEditorWrapper,
+  useTextEditorWrappers,
+} from "@/workbench/contributions";
+import { FileApiConfirmHost } from "./FileApiConfirmDialog";
+import { dropFileApiConfirm, enqueueFileApiConfirm, useFileApiConfirm } from "./fileApiConfirm";
+import { activeEditor, registerEditorContribution } from "@/editor/api";
+import { djangoContentWatcher, djangoTemplateBanner } from "./djangoTemplates";
 import {
   browserIcon,
   isHtmlPath,
+  isWebPagePath,
   isWebPath,
   loadBrowsers,
   openInBrowser,
@@ -34,7 +49,15 @@ function targetPath(arg: unknown): string | null {
 
 async function showPreview(path: string) {
   await maybeEditorService()?.openFile(path, { focus: true });
-  togglePreview(path, true);
+  const editor = activeEditor();
+  if (editor?.tabId && editor.ctx.path === path) togglePreview(editor.tabId, true);
+}
+
+/** The tab a preview button passes, or the focused HTML editor's. */
+function previewTab(arg: unknown): string | undefined {
+  if (typeof arg === "string") return arg;
+  const editor = activeEditor();
+  return editor && isHtmlPath(editor.ctx.path) ? editor.tabId : undefined;
 }
 
 function browserMenu(path: string): MenuItem {
@@ -46,9 +69,12 @@ function browserMenu(path: string): MenuItem {
       { kind: "action", action: "web.openInBrowser", arg: { path }, label: "Default Browser" },
       { kind: "separator" },
       ...(html ? [{ label: "Built-in Preview", icon: "eye", run: () => void showPreview(path) }] : []),
-      ...useBrowsers
-        .getState()
-        .list.map((b): MenuItem => ({ label: b.name, verbatim: true, icon: browserIcon(b.id), run: () => void openInBrowser(path, b.id) })),
+      ...useBrowsers.getState().list.map((b): MenuItem => ({
+        label: b.name,
+        verbatim: true,
+        icon: browserIcon(b.id),
+        run: () => void openInBrowser(path, b.id),
+      })),
     ],
   };
 }
@@ -56,6 +82,15 @@ function browserMenu(path: string): MenuItem {
 export function activate(): () => void {
   void loadBrowsers();
   const disposers = [
+    registerOverlay({ id: "web.fileApiConfirm", component: FileApiConfirmHost }),
+    onIdeEvent("fileApiConfirm", (e) =>
+      enqueueFileApiConfirm({ id: e.id, source: e.source, path: e.path, line: e.line }),
+    ),
+    onIdeEvent("fileApiConfirmDone", (e) => dropFileApiConfirm(e.id)),
+    // Open tabs gain or lose the browser bar and preview when File Types change.
+    onFileTypesChange(() => useTextEditorWrappers.setState((w) => ({ wrappers: new Map(w.wrappers) }))),
+    registerEditorBanner(djangoTemplateBanner),
+    registerEditorContribution({ id: "web.djangoContent", order: 57, extensions: djangoContentWatcher }),
     registerTextEditorWrapper({
       id: "web.html",
       matches: isHtmlPath,
@@ -85,12 +120,12 @@ export function activate(): () => void {
         when: "textEditorActive && editorLangId == html",
         keywords: ["browser", "html", "preview", "live"],
         toggled: () => {
-          const path = getContext().editorPath;
-          return typeof path === "string" && !!useWebPreview.getState()[path];
+          const tabId = previewTab(undefined);
+          return !!tabId && !!useWebPreview.getState()[tabId];
         },
         run: ({ arg }) => {
-          const path = targetPath(arg);
-          if (path && isHtmlPath(path)) togglePreview(path);
+          const tabId = previewTab(arg);
+          if (tabId) togglePreview(tabId);
         },
       },
     ]),
@@ -100,7 +135,7 @@ export function activate(): () => void {
       order: 5,
       items: (_menu, { paths, dirs }) => {
         const path = paths.length === 1 && !dirs?.[0] ? paths[0]! : null;
-        if (!path || !isHtmlPath(path)) return [];
+        if (!path || !isWebPagePath(path)) return [];
         return [
           {
             kind: "action",
@@ -119,5 +154,8 @@ export function activate(): () => void {
         paths.length === 1 && !dirs?.[0] && isWebPath(paths[0]!) ? [browserMenu(paths[0]!)] : [],
     }),
   ];
-  return () => disposers.reverse().forEach((d) => d());
+  return () => {
+    disposers.reverse().forEach((d) => d());
+    useFileApiConfirm.setState({ queue: [] });
+  };
 }

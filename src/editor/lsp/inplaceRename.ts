@@ -9,10 +9,31 @@
  * back before the server renames, so the project-wide rename stays a single
  * undoable edit computed against the original document.
  */
-import { Annotation, EditorSelection, EditorState, Prec, StateEffect, StateField, Transaction, type ChangeSet, type Extension } from "@codemirror/state";
-import { Decoration, EditorView, ViewPlugin, keymap, showTooltip, type Tooltip, type ViewUpdate } from "@codemirror/view";
+import {
+  Annotation,
+  EditorSelection,
+  EditorState,
+  Prec,
+  StateEffect,
+  StateField,
+  Transaction,
+  type ChangeSet,
+  type Extension,
+} from "@codemirror/state";
+import {
+  Decoration,
+  EditorView,
+  ViewPlugin,
+  keymap,
+  repositionTooltips,
+  showTooltip,
+  type Tooltip,
+  type ViewUpdate,
+} from "@codemirror/view";
 import { completionStatus } from "@codemirror/autocomplete";
-import { isExternalChange } from "@/editor/api";
+import { isExternalChange, settleWorkspaceEdit } from "@/editor/api";
+import { tooltipBounds } from "@/editor/core/cm/setup";
+import { tx } from "@/platform/i18n";
 
 export interface Span {
   from: number;
@@ -33,6 +54,10 @@ export interface InplaceSession {
   dialog: (typed: string) => void;
   /** Name suggestions listed under the name; ↑ / ↓ put the previous / next one in (Introduce Variable). */
   suggestions?: readonly string[];
+  /** Runs when the session ends, however it ends (after `commit`). */
+  onEnd?: () => void;
+  /** Postfix `.var`: after committing, leave the caret past the statement's semicolon. */
+  caretAfterCommit?: boolean;
 }
 
 const startSession = StateEffect.define<InplaceSession>();
@@ -40,7 +65,10 @@ const endSession = StateEffect.define<null>();
 /** Marks the session's own edits (mirroring, restoring). */
 const inplaceEdit = Annotation.define<boolean>();
 
-const mapSpan = (s: Span, changes: ChangeSet): Span => ({ from: changes.mapPos(s.from, -1), to: changes.mapPos(s.to, 1) });
+const mapSpan = (s: Span, changes: ChangeSet): Span => ({
+  from: changes.mapPos(s.from, -1),
+  to: changes.mapPos(s.to, 1),
+});
 
 const sessionField = StateField.define<InplaceSession | null>({
   create: () => null,
@@ -50,7 +78,11 @@ const sessionField = StateField.define<InplaceSession | null>({
       if (e.is(endSession)) return null;
     }
     if (!value || !tr.docChanged) return value;
-    return { ...value, primary: mapSpan(value.primary, tr.changes), others: value.others.map((o) => mapSpan(o, tr.changes)) };
+    return {
+      ...value,
+      primary: mapSpan(value.primary, tr.changes),
+      others: value.others.map((o) => mapSpan(o, tr.changes)),
+    };
   },
   provide: (f) => [
     EditorView.decorations.from(f, (s) => {
@@ -67,29 +99,11 @@ const sessionField = StateField.define<InplaceSession | null>({
             pos: s.primary.from,
             above: false,
             create: (view) => {
+              if (s.suggestions?.length) return nameLookup(view, s, s.suggestions);
               const dom = document.createElement("div");
               dom.className = "cm-lsp-hint cm-lsp-inplace-hint";
               dom.setAttribute("role", "status");
-              if (s.suggestions?.length) {
-                const current = view.state.sliceDoc(s.primary.from, s.primary.to);
-                const list = document.createElement("ul");
-                list.className = "cm-lsp-inplace-suggestions";
-                list.setAttribute("aria-label", "Suggested names");
-                for (const name of s.suggestions) {
-                  const li = document.createElement("li");
-                  li.textContent = name;
-                  if (name === current) li.className = "cm-lsp-inplace-suggestion-active";
-                  li.addEventListener("mousedown", (e) => {
-                    e.preventDefault();
-                    putSuggestion(view, name);
-                  });
-                  list.appendChild(li);
-                }
-                dom.appendChild(list);
-              }
-              const hint = document.createElement("div");
-              hint.textContent = s.hint;
-              dom.appendChild(hint);
+              dom.textContent = s.hint;
               return { dom };
             },
           }
@@ -97,6 +111,86 @@ const sessionField = StateField.define<InplaceSession | null>({
     ),
   ],
 });
+
+function nameLookup(view: EditorView, session: InplaceSession, suggestions: readonly string[]) {
+  const dom = document.createElement("div");
+  dom.className = "cm-lsp-inplace-lookup";
+  const current = view.state.sliceDoc(session.primary.from, session.primary.to);
+  const list = document.createElement("ul");
+  list.className = "cm-lsp-inplace-suggestions";
+  list.setAttribute("role", "list");
+  list.setAttribute("aria-label", tx("Suggested names"));
+  for (const name of suggestions) {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.tabIndex = -1;
+    button.textContent = name;
+    button.title = name;
+    if (name === current) button.setAttribute("aria-current", "true");
+    // A click puts the name in; a double click also finishes, like Enter.
+    button.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      putSuggestion(view, name);
+      if (event.detail >= 2) endInplaceRename(view, "commit");
+    });
+    button.addEventListener("click", (event) => {
+      if (event.detail === 0) putSuggestion(view, name);
+    });
+    button.addEventListener("dblclick", () => {
+      if (putSuggestion(view, name)) endInplaceRename(view, "commit");
+    });
+    row.appendChild(button);
+    list.appendChild(row);
+  }
+  dom.appendChild(list);
+  const selected = list.querySelector('button[aria-current="true"]');
+  if (session.hint) {
+    const hint = document.createElement("div");
+    hint.className = "cm-lsp-inplace-footer";
+    hint.setAttribute("role", "status");
+    hint.textContent = session.hint;
+    dom.appendChild(hint);
+  }
+
+  // The body-level tooltip needs the font and available width from its own editor.
+  const measure = () =>
+    view.requestMeasure({
+      key: dom,
+      read: () => {
+        const { left, right } = tooltipBounds(view);
+        const { fontFamily, fontSize, fontWeight } = getComputedStyle(view.contentDOM);
+        return { maxWidth: `${Math.min(480, Math.max(0, right - left))}px`, fontFamily, fontSize, fontWeight };
+      },
+      write: ({ maxWidth, fontFamily, fontSize, fontWeight }) => {
+        if (!dom.isConnected) return;
+        if (
+          dom.style.maxWidth === maxWidth &&
+          dom.style.fontFamily === fontFamily &&
+          dom.style.fontWeight === fontWeight &&
+          dom.style.getPropertyValue("--openidea-editor-font-size") === fontSize
+        )
+          return;
+        Object.assign(dom.style, { maxWidth, fontFamily, fontWeight });
+        dom.style.setProperty("--openidea-editor-font-size", fontSize);
+        repositionTooltips(view);
+      },
+    });
+  return {
+    dom,
+    offset: { x: -13, y: 0 },
+    mount: measure,
+    update: (update: ViewUpdate) => {
+      if (update.geometryChanged) measure();
+    },
+    positioned: () => {
+      if (!selected || list.scrollHeight <= list.clientHeight) return;
+      const row = selected.getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      list.scrollTop += Math.min(0, row.top - bounds.top) + Math.max(0, row.bottom - bounds.bottom);
+    },
+  };
+}
 
 const primaryMark = Decoration.mark({ class: "cm-lsp-inplace cm-lsp-inplace-primary" });
 const occurrenceMark = Decoration.mark({ class: "cm-lsp-inplace" });
@@ -164,6 +258,27 @@ export function cycleSuggestion(view: EditorView, delta: 1 | -1): boolean {
   return putSuggestion(view, next);
 }
 
+/** Puts the caret past the semicolon (or the line end) after `pos`, as IDEA does after a postfix `.var`. */
+function caretToStatementEnd(view: EditorView): void {
+  const head = view.state.selection.main.head;
+  const line = view.state.doc.lineAt(head);
+  const rest = view.state.doc.sliceString(head, line.to);
+  let quote = "";
+  let to = line.to;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i]!;
+    if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = "";
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === ";") {
+      to = head + i + 1;
+      break;
+    }
+  }
+  view.dispatch({ selection: EditorSelection.cursor(to), scrollIntoView: true });
+}
+
 /**
  * Ends the session, putting the old name back everywhere. Returns the name
  * that was typed (null without a session). `commit` then runs the rename.
@@ -186,6 +301,9 @@ export function endInplaceRename(view: EditorView, how: "commit" | "cancel" | "r
     annotations: [inplaceEdit.of(true), Transaction.addToHistory.of(false)],
   });
   if (how === "commit") s.commit(typed);
+  // Before onEnd: the history group then records this as the final caret position.
+  if (how === "commit" && s.caretAfterCommit) caretToStatementEnd(view);
+  s.onEnd?.();
   return typed;
 }
 
@@ -200,9 +318,18 @@ const watcher = ViewPlugin.fromClass(
       const outside = head < s.primary.from || head > s.primary.to || u.state.selection.ranges.length > 1;
       const foreignEdit = u.transactions.some((tr) => {
         const before = inplaceSession(tr.startState);
-        return !!before && tr.docChanged && !tr.annotation(inplaceEdit) && !isExternalChange(tr) && !changesWithin(tr.changes, before.primary);
+        return (
+          !!before &&
+          tr.docChanged &&
+          !tr.annotation(inplaceEdit) &&
+          !isExternalChange(tr) &&
+          !changesWithin(tr.changes, before.primary)
+        );
       });
-      if (outside || foreignEdit) queueMicrotask(() => endInplaceRename(this.view, "commit"));
+      // Undoing the refactoring from its notification puts the introduced name back first.
+      const settle = u.transactions.some((tr) => tr.effects.some((e) => e.is(settleWorkspaceEdit)));
+      if (settle) queueMicrotask(() => endInplaceRename(this.view, "cancel"));
+      else if (outside || foreignEdit) queueMicrotask(() => endInplaceRename(this.view, "commit"));
     }
   },
 );

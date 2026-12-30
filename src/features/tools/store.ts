@@ -1,14 +1,16 @@
 /** Tool list + running installs. Installs show in the status-bar task list too. */
 import { create } from "zustand";
-import type { RequestId, ToolInfo } from "@/bindings";
+import type { RequestId, ToolInfo, ToolUpdate } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { isCancelled, nextRequestId } from "@/platform/ipc";
-import { notifications } from "@/workbench/contributions";
-import { upsertTask } from "@/workbench/tasks";
+import { notifications, useToolUpdates } from "@/workbench/contributions";
+import { cancelTask, queueTask, upsertTask, useTasks } from "@/workbench/tasks";
 import { toolsBackend } from "./backend";
 import { tx } from "@/platform/i18n";
 
 export const SETTINGS_PAGE_ID = "languages.servers";
+/** Tool installs and JDK downloads take turns (one network download / package manager at a time). */
+export const DOWNLOAD_QUEUE = "downloads";
 const MAX_LOG_LINES = 400;
 
 export interface InstallJob {
@@ -26,6 +28,11 @@ interface ToolsState {
   jobs: Readonly<Record<string, InstallJob>>;
   /** Output of the last finished install per tool (kept for the log view). */
   logs: Readonly<Record<string, { lines: string[]; error: string | null }>>;
+  /** Newer versions of the tools the IDE installed, from the last check. */
+  updates: Readonly<Record<string, ToolUpdate>>;
+  checkingUpdates: boolean;
+  /** Whether updates were looked for in this session (the Language Servers page looks once). */
+  updatesChecked: boolean;
 }
 
 export const useTools = create<ToolsState>(() => ({
@@ -35,6 +42,9 @@ export const useTools = create<ToolsState>(() => ({
   error: null,
   jobs: {},
   logs: {},
+  updates: {},
+  checkingUpdates: false,
+  updatesChecked: false,
 }));
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -55,6 +65,99 @@ export function refreshTools(): Promise<void> {
     }
   })();
   return refreshing;
+}
+
+let checkingUpdates: Promise<void> | null = null;
+
+/** The last lookup's result, shared by the windows: `{ at, updates }`. */
+const UPDATES_KEY = "openidea.tools.updates.v1";
+/** How long a lookup stands before the next window start looks again (#7365). */
+export const UPDATES_EVERY_MS = 24 * 60 * 60 * 1000;
+
+interface CachedUpdates {
+  at: number;
+  updates: ToolUpdate[];
+}
+
+function cachedUpdates(): CachedUpdates | null {
+  try {
+    const cached = JSON.parse(localStorage.getItem(UPDATES_KEY) ?? "null") as CachedUpdates | null;
+    return cached && typeof cached.at === "number" && Array.isArray(cached.updates) ? cached : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveUpdates(cached: CachedUpdates) {
+  try {
+    localStorage.setItem(UPDATES_KEY, JSON.stringify(cached));
+  } catch {
+    // Storage full or unavailable: the next start looks again.
+  }
+}
+
+/**
+ * Shows the updates the last lookup found, and looks again when it is older than a day: the
+ * status bar's Language Servers says which servers have one without opening Settings.
+ */
+export function loadToolUpdates(now = Date.now()): Promise<void> {
+  const cached = cachedUpdates();
+  if (cached) useTools.setState({ updates: Object.fromEntries(cached.updates.map((u) => [u.name, u])) });
+  return cached && now - cached.at < UPDATES_EVERY_MS ? Promise.resolve() : checkToolUpdates();
+}
+
+/** Publishes the found updates to this window's status bar. */
+export function publishToolUpdates(): () => void {
+  const publish = (updates: Readonly<Record<string, ToolUpdate>>) =>
+    useToolUpdates.setState({
+      latest: Object.fromEntries(Object.values(updates).map((u) => [u.name, u.latest])),
+    });
+  publish(useTools.getState().updates);
+  return useTools.subscribe((s, prev) => {
+    if (s.updates !== prev.updates) publish(s.updates);
+  });
+}
+
+/** Written after an install or uninstall, so the other windows read the tools again. */
+const CHANGED_KEY = "openidea.tools.changed.v1";
+
+function announceToolsChanged() {
+  try {
+    localStorage.setItem(CHANGED_KEY, String(Date.now()));
+  } catch {
+    // Storage unavailable: other windows catch up on their next refresh.
+  }
+}
+
+/** Takes in what another window installed, uninstalled or found: its tools and updates. */
+export function syncToolsAcrossWindows(): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === CHANGED_KEY) void refreshTools();
+    if (e.key !== UPDATES_KEY) return;
+    const updates = Object.fromEntries((cachedUpdates()?.updates ?? []).map((u) => [u.name, u]));
+    if (JSON.stringify(updates) !== JSON.stringify(useTools.getState().updates)) useTools.setState({ updates });
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
+/** Looks for newer versions of the tools the IDE installed; offline, none are shown. */
+export function checkToolUpdates(): Promise<void> {
+  checkingUpdates ??= (async () => {
+    useTools.setState({ checkingUpdates: true });
+    try {
+      const found = await toolsBackend().updates(nextRequestId());
+      const updates = Object.fromEntries(found.map((u) => [u.name, u]));
+      saveUpdates({ at: Date.now(), updates: found });
+      useTools.setState({ updates });
+    } catch {
+      // A failed lookup leaves the last result.
+    } finally {
+      useTools.setState({ checkingUpdates: false, updatesChecked: true });
+      checkingUpdates = null;
+    }
+  })();
+  return checkingUpdates;
 }
 
 function upsertTool(info: ToolInfo) {
@@ -100,27 +203,35 @@ export function installTool(name: string, opts: { notificationKey?: string } = {
   const taskId = `tools:${name}`;
   const key = opts.notificationKey ?? `tools-install-${name}`;
   useTools.setState((s) => ({ jobs: { ...s.jobs, [name]: { request, lines: [], fraction: null, message: null } } }));
-  upsertTask({ id: taskId, title: tx`Installing ${display}`, message: null, fraction: null, done: false });
+  const title = tx`Installing ${display}`;
+  const cancel = () => toolsBackend().cancel(request);
+  const task = (message: string | null, fraction: number | null) =>
+    upsertTask({ id: taskId, title, message, fraction, done: false, cancel });
 
   const p = (async () => {
     try {
-      const info = await toolsBackend().install(name, request, (e) => {
-        if (e.type === "line") {
-          patchJob(name, (j) => ({ ...j, lines: [...j.lines, e.text].slice(-MAX_LOG_LINES), message: e.text }));
-          upsertTask({ id: taskId, title: tx`Installing ${display}`, message: e.text, fraction: null, done: false });
-        } else {
-          patchJob(name, (j) => ({ ...j, fraction: e.fraction, message: e.message }));
-          upsertTask({
-            id: taskId,
-            title: tx`Installing ${display}`,
-            message: e.message,
-            fraction: e.fraction,
-            done: false,
-          });
-        }
+      // Downloads and package managers run one at a time; the rest wait, cancellable.
+      const info = await queueTask(DOWNLOAD_QUEUE, { id: taskId, title }, () => {
+        task(null, null);
+        return toolsBackend().install(name, request, (e) => {
+          if (e.type === "line") {
+            patchJob(name, (j) => ({ ...j, lines: [...j.lines, e.text].slice(-MAX_LOG_LINES), message: e.text }));
+            task(e.text, null);
+          } else {
+            patchJob(name, (j) => ({ ...j, fraction: e.fraction, message: e.message }));
+            task(e.message, e.fraction);
+          }
+        });
       });
       upsertTool(info);
       endJob(name, null);
+      // Standalone Settings has no status bar. Remove the update from the cache other windows read.
+      const cached = cachedUpdates();
+      if (cached) saveUpdates({ at: cached.at, updates: cached.updates.filter((u) => u.name !== name) });
+      useTools.setState((s) => {
+        const { [name]: _updated, ...updates } = s.updates;
+        return { updates };
+      });
       void toolsBackend()
         .restartServers(name)
         .catch(() => {});
@@ -133,6 +244,7 @@ export function installTool(name: string, opts: { notificationKey?: string } = {
       });
       // Shared packages (e.g. vscode-langservers-extracted) change sibling rows too.
       void refreshTools();
+      announceToolsChanged();
       return info;
     } catch (e) {
       if (isCancelled(e)) {
@@ -151,7 +263,7 @@ export function installTool(name: string, opts: { notificationKey?: string } = {
       });
       return null;
     } finally {
-      upsertTask({ id: taskId, title: tx`Installing ${display}`, message: null, fraction: 1, done: true });
+      upsertTask({ id: taskId, title, message: null, fraction: 1, done: true });
       running.delete(name);
     }
   })();
@@ -159,7 +271,10 @@ export function installTool(name: string, opts: { notificationKey?: string } = {
   return p;
 }
 
+/** Cancels the install of `name`, queued or running (as the task's Cancel does). */
 export function cancelInstall(name: string) {
+  const taskId = `tools:${name}`;
+  if (useTasks.getState().tasks.some((t) => t.id === taskId)) return cancelTask(taskId);
   const job = useTools.getState().jobs[name];
   if (job) toolsBackend().cancel(job.request);
 }
@@ -168,6 +283,7 @@ export async function uninstallTool(name: string): Promise<boolean> {
   try {
     upsertTool(await toolsBackend().uninstall(name));
     void refreshTools();
+    announceToolsChanged();
     return true;
   } catch (e) {
     notifications().notify({

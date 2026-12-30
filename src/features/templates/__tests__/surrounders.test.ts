@@ -16,7 +16,20 @@ describe("surround with entries", () => {
     const java = surroundersFor("java", { lines: true, inline: false });
     expect(java.length).toBeGreaterThan(10);
     const entries = surroundEntries(java, []);
-    expect(entries.slice(0, 12).map((e) => e.mnemonic)).toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "A", "B"]);
+    expect(entries.slice(0, 12).map((e) => e.mnemonic)).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "0",
+      "A",
+      "B",
+    ]);
   });
 
   it("gives templates the first abbreviation character not taken yet", () => {
@@ -27,6 +40,16 @@ describe("surround with entries", () => {
       [null, null],
       [null, null],
     ]);
+  });
+
+  it("wraps Zig in its parenthesised brace syntax", () => {
+    const descriptions = (lines: boolean, inline: boolean) =>
+      surroundersFor("zig", { lines, inline }).map((s) => s.description);
+    expect(descriptions(true, false)).toEqual(
+      expect.arrayContaining(["if", "if / else", "while", "for", "defer", "test"]),
+    );
+    expect(surroundersFor("zig", { lines: true, inline: false })[0]!.body).toContain("if ($COND$)");
+    expect(descriptions(false, true)).toEqual(["(expr)", "!(expr)"]);
   });
 
   it("filters statement and expression surrounders by the selection", () => {

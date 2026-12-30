@@ -12,7 +12,9 @@
 Allow `IBLOpenIdea` to run directly inside a standard desktop web browser (Chrome, Edge, Firefox, Safari) backed by `openidea-server` over HTTP + WebSocket, without requiring the local Tauri desktop shell (`src-tauri`).
 
 ### Why Server-Backed (`code-server` model) Instead of Pure Browser/WASM (`vscode.dev` model)
+
 Enterprise development workflows in `IBLOpenIdea` depend on OS-level processes, local/remote filesystems, and network sockets:
+
 - **Multi-repository Git operations** (`crates/ide-vcs`)
 - **Language Servers & JDK/SDK toolchains** (`jdtls`, `rust-analyzer`, `vtsls`, `pyright` via `crates/ide-lsp` and `crates/ide-sdk`)
 - **Build & Run toolchains** (Maven, Gradle, Cargo, Node/pnpm, Docker via `crates/ide-build` and `crates/ide-run`)
@@ -77,6 +79,7 @@ flowchart LR
 ## 4. Implementation Scope (The Missing 15%)
 
 ### 4.1. Backend: HTTP + WebSocket Mode in `openidea-server`
+
 **Files**: `crates/ide-host/src/bin/server.rs`, `crates/ide-host/src/http.rs` (new), `crates/ide-host/Cargo.toml`
 
 1. **CLI Flags**:
@@ -90,6 +93,7 @@ flowchart LR
    - Serve the compiled Vite bundle (`dist/`) with SPA fallback (`index.html`) and cache headers for hashed `/assets/*` files.
 
 ### 4.2. Frontend: WebSocket Transport & Tauri API Shims
+
 **Files**: `src/platform/webTransport.ts` (new), `src/platform/tauriCore.ts`, `src/platform/ipc.ts`
 
 1. **Auto-Detection at Boot**:
@@ -108,19 +112,22 @@ flowchart LR
    - In `@tauri-apps/api/core`, `new Channel()` touches `window.__TAURI_INTERNALS__.transformCallback`. Provide a lightweight browser-safe `Channel<T>` class in `src/platform/tauriCore.ts` when `!isTauri()`.
 
 ### 4.3. Desktop-Only Commands & Browser Fallbacks
+
 A small set of commands in `src-tauri/src/commands/` use native OS windowing or dialogs (`rfd`, `tauri::WebviewWindow`, `arboard`, `open::that`). In Web mode:
 
-| Capability | Desktop (`src-tauri`) | Browser Mode (`openidea-server --http`) |
-|---|---|---|
-| **Open Project / File Picker** | Native OS dialog (`rfd`) | React modal (`ServerPathPickerDialog`) browsing server directories via `commands.fsReadDir(path)` and `serverInfo.home` |
-| **Window Management (`new_window`, `close_window`, maximize/minimize)** | `tauri::WebviewWindow` | `window.open("/?window=...", "_blank")`, `window.close()`, `document.title = ...` |
-| **Menu Bar** | Native menu on macOS; custom React menu bar on Windows/Linux | Always use the existing custom React menu bar (`src/workbench/TitleBar.tsx`) |
-| **Clipboard** | `arboard` / Tauri clipboard | `navigator.clipboard.writeText` / `readText` |
-| **Open External URL** (`openUrl.ts`) | Shell open | `window.open(url, "_blank", "noopener,noreferrer")` |
-| **Self-Updater (`updater.ts`)** | `tauri-plugin-updater` | Disabled in browser mode (server image/binary is managed on the host) |
+| Capability                                                              | Desktop (`src-tauri`)                                        | Browser Mode (`openidea-server --http`)                                                                                 |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| **Open Project / File Picker**                                          | Native OS dialog (`rfd`)                                     | React modal (`ServerPathPickerDialog`) browsing server directories via `commands.fsReadDir(path)` and `serverInfo.home` |
+| **Window Management (`new_window`, `close_window`, maximize/minimize)** | `tauri::WebviewWindow`                                       | `window.open("/?window=...", "_blank")`, `window.close()`, `document.title = ...`                                       |
+| **Menu Bar**                                                            | Native menu on macOS; custom React menu bar on Windows/Linux | Always use the existing custom React menu bar (`src/workbench/TitleBar.tsx`)                                            |
+| **Clipboard**                                                           | `arboard` / Tauri clipboard                                  | `navigator.clipboard.writeText` / `readText`                                                                            |
+| **Open External URL** (`openUrl.ts`)                                    | Shell open                                                   | `window.open(url, "_blank", "noopener,noreferrer")`                                                                     |
+| **Self-Updater (`updater.ts`)**                                         | `tauri-plugin-updater`                                       | Disabled in browser mode (server image/binary is managed on the host)                                                   |
 
 ### 4.4. Security & Authentication
+
 Because `openidea-server` provides full shell (`term_spawn`), filesystem (`fs_*`), and process execution (`run_start`) privileges on the host:
+
 1. **Bind Address**: Default to `127.0.0.1:8080` unless `--host 0.0.0.0` is explicitly passed.
 2. **Token Authentication**:
    - Generate a random token on startup (or read `--token` / `OPENIDEA_WEB_TOKEN`).

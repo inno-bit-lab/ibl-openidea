@@ -30,6 +30,7 @@
 //! Configurations not stored as project files live in the same format in the
 //! workspace-local, git-ignored `run.local.toml`.
 
+use crate::BuildPolicy;
 use crate::{BeforeLaunchTask, RunConfig, RunExtras};
 use ide_core::{IdeError, IdeResult, project_dir};
 use serde::Deserialize;
@@ -55,6 +56,8 @@ pub(crate) fn local_path(root: &Path) -> PathBuf {
 
 #[derive(Deserialize)]
 struct FileDoc {
+    #[serde(default, rename = "suppressed-ids")]
+    suppressed_ids: Vec<String>,
     #[serde(default)]
     configurations: Vec<FileConfig>,
     #[serde(default)]
@@ -63,6 +66,23 @@ struct FileDoc {
 
 fn yes() -> bool {
     true
+}
+
+/// A before launch task as the configuration file writes it (`project-dir` in kebab case).
+#[derive(Deserialize)]
+struct FileTask {
+    kind: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default, alias = "projectDir", alias = "project-dir")]
+    project_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct FileComposeOverride {
+    ports: Vec<String>,
+    run_options: String,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +96,7 @@ struct FileConfig {
     #[serde(default)]
     args: Vec<String>,
     cwd: Option<PathBuf>,
+    module: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default, alias = "isTest", alias = "is_test")]
@@ -96,7 +117,9 @@ struct FileConfig {
     #[serde(alias = "outputFile")]
     output_file: Option<String>,
     #[serde(default, alias = "beforeLaunch")]
-    before_launch: Vec<BeforeLaunchTask>,
+    before_launch: Vec<FileTask>,
+    #[serde(alias = "buildPolicy")]
+    build_policy: Option<BuildPolicy>,
     #[serde(default)]
     compound: Vec<String>,
     #[serde(default, alias = "showOnStdout")]
@@ -112,9 +135,14 @@ struct FileConfig {
     #[serde(alias = "stopCommand")]
     stop_command: Option<String>,
     target: Option<String>,
+    compose_override: Option<FileComposeOverride>,
+    #[serde(alias = "testRunner")]
+    test_runner: Option<String>,
+    #[serde(default)]
+    watch: bool,
 }
 
-fn slug(s: &str) -> String {
+pub(crate) fn slug(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         if c.is_alphanumeric() {
@@ -159,6 +187,7 @@ fn convert(configs: Vec<FileConfig>, local: bool) -> Vec<RunConfig> {
             debug_adapter: c.debug_adapter.filter(|d| !d.is_empty()),
             allow_parallel: c.allow_parallel,
             extras: RunExtras {
+                module: c.module,
                 params: c.params,
                 folder: non_empty(c.folder),
                 local,
@@ -166,7 +195,13 @@ fn convert(configs: Vec<FileConfig>, local: bool) -> Vec<RunConfig> {
                 env_files: c.env_files.into_iter().filter(|f| !f.trim().is_empty()).collect(),
                 stdin_file: non_empty(c.stdin_file),
                 output_file: non_empty(c.output_file),
-                before_launch: c.before_launch.into_iter().filter(|t| !t.kind.is_empty()).collect(),
+                before_launch: c
+                    .before_launch
+                    .into_iter()
+                    .filter(|t| !t.kind.is_empty())
+                    .map(|t| BeforeLaunchTask { kind: t.kind, target: t.target, project_dir: t.project_dir })
+                    .collect(),
+                build_policy: c.build_policy,
                 compound: c.compound,
                 show_on_stdout: c.show_on_stdout,
                 show_on_stderr: c.show_on_stderr,
@@ -174,7 +209,15 @@ fn convert(configs: Vec<FileConfig>, local: bool) -> Vec<RunConfig> {
                 focus_tool_window: c.focus_tool_window,
                 emulate_terminal: c.emulate_terminal,
                 stop_command: non_empty(c.stop_command),
-                target: non_empty(c.target),
+                // Only the exact empty string explicitly selects Local machine.
+                target: c.target.filter(|s| s.is_empty() || !s.trim().is_empty()),
+                compose_override: c
+                    .compose_override
+                    .map(|p| crate::ComposeOverride { ports: p.ports, run_options: p.run_options }),
+                test_runner: non_empty(c.test_runner),
+                watch: c.watch,
+                executor: None,
+                display: None,
             },
         });
     }
@@ -195,6 +238,10 @@ pub(crate) fn load_templates(root: &Path) -> IdeResult<Vec<RunConfig>> {
     Ok(read_doc(&config_path(root))?.map(|d| convert(d.templates, false)).unwrap_or_default())
 }
 
+pub(crate) fn load_suppressed(root: &Path) -> IdeResult<Vec<String>> {
+    Ok(read_doc(&local_path(root))?.map(|d| d.suppressed_ids).unwrap_or_default())
+}
+
 fn to_table(c: &RunConfig) -> Table {
     let mut t = Table::new();
     t.insert("id", value(&c.id));
@@ -203,6 +250,9 @@ fn to_table(c: &RunConfig) -> Table {
     t.insert("command", value(&c.command));
     if !c.args.is_empty() {
         t.insert("args", value(c.args.iter().collect::<Array>()));
+    }
+    if let Some(module) = &c.extras.module {
+        t.insert("module", value(module));
     }
     if let Some(cwd) = &c.cwd {
         t.insert("cwd", value(cwd.to_string_lossy().replace('\\', "/")));
@@ -254,9 +304,15 @@ fn to_table(c: &RunConfig) -> Table {
             if !task.target.is_empty() {
                 it.insert("target", task.target.as_str().into());
             }
+            if let Some(dir) = &task.project_dir {
+                it.insert("project-dir", dir.as_str().into());
+            }
             tasks.push(it);
         }
         t.insert("before-launch", value(tasks));
+    }
+    if let Some(policy) = x.build_policy {
+        t.insert("build-policy", value(policy.key()));
     }
     if !x.compound.is_empty() {
         t.insert("compound", value(x.compound.iter().collect::<Array>()));
@@ -266,6 +322,7 @@ fn to_table(c: &RunConfig) -> Table {
         ("show-on-stderr", x.show_on_stderr),
         ("focus-tool-window", x.focus_tool_window),
         ("emulate-terminal", x.emulate_terminal),
+        ("watch", x.watch),
     ] {
         if on {
             t.insert(key, value(true));
@@ -280,17 +337,26 @@ fn to_table(c: &RunConfig) -> Table {
     if let Some(target) = &x.target {
         t.insert("target", value(target));
     }
+    if let Some(pair) = &x.compose_override {
+        let mut table = InlineTable::new();
+        table.insert("ports", pair.ports.iter().collect::<Array>().into());
+        table.insert("run-options", pair.run_options.as_str().into());
+        t.insert("compose-override", value(table));
+    }
+    if let Some(runner) = &x.test_runner {
+        t.insert("test-runner", value(runner));
+    }
     t
 }
 
 /// Replaces the `key` array of tables in the file at `path`, keeping unrelated keys and comments.
-fn write_array(path: &Path, key: &str, configs: &[&RunConfig]) -> IdeResult<()> {
+fn write_array(path: &Path, key: &str, configs: &[&RunConfig], suppressed: Option<&[String]>) -> IdeResult<()> {
     let existing = match fs::read_to_string(path) {
         Ok(t) => Some(t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    if existing.is_none() && configs.is_empty() {
+    if existing.is_none() && configs.is_empty() && suppressed.is_none_or(|ids| ids.is_empty()) {
         return Ok(());
     }
     // A file we cannot parse is replaced.
@@ -303,6 +369,13 @@ fn write_array(path: &Path, key: &str, configs: &[&RunConfig]) -> IdeResult<()> 
             array.push(to_table(c));
         }
         doc.insert(key, Item::ArrayOfTables(array));
+    }
+    if let Some(ids) = suppressed {
+        if ids.is_empty() {
+            doc.remove("suppressed-ids");
+        } else {
+            doc.insert("suppressed-ids", value(ids.iter().collect::<Array>()));
+        }
     }
     let text = doc.to_string();
     if existing.as_deref() == Some(text.as_str()) {
@@ -322,7 +395,11 @@ fn write_array(path: &Path, key: &str, configs: &[&RunConfig]) -> IdeResult<()> 
 
 /// Keeps the workspace-local file out of version control (`.openidea/.gitignore`).
 fn ignore_local(root: &Path) -> IdeResult<()> {
-    let entry = format!("/{LOCAL_FILE}");
+    ignore_private(root, &format!("/{LOCAL_FILE}"))
+}
+
+/// Adds `entry` to `.openidea/.gitignore` unless it is already listed.
+pub(crate) fn ignore_private(root: &Path, entry: &str) -> IdeResult<()> {
     let file = project_dir::path(root, ".gitignore");
     let current = fs::read_to_string(&file).unwrap_or_default();
     if current.lines().any(|l| l.trim() == entry) {
@@ -334,7 +411,7 @@ fn ignore_local(root: &Path) -> IdeResult<()> {
     } else if !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&entry);
+    text.push_str(entry);
     text.push('\n');
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
@@ -343,15 +420,20 @@ fn ignore_local(root: &Path) -> IdeResult<()> {
     Ok(())
 }
 
-pub(crate) fn save(root: &Path, configs: &[RunConfig]) -> IdeResult<()> {
+pub(crate) fn save(root: &Path, configs: &[RunConfig], removed_detected_ids: &[String]) -> IdeResult<()> {
+    let mut suppressed = load_suppressed(root)?;
+    suppressed.extend_from_slice(removed_detected_ids);
+    suppressed.sort();
+    suppressed.dedup();
+    suppressed.retain(|id| !configs.iter().any(|c| &c.id == id));
     let (local, shared): (Vec<&RunConfig>, Vec<&RunConfig>) = configs.iter().partition(|c| c.extras.local);
-    write_array(&config_path(root), CONFIGURATIONS, &shared)?;
-    if !local.is_empty() {
+    write_array(&config_path(root), CONFIGURATIONS, &shared, None)?;
+    if !local.is_empty() || !suppressed.is_empty() {
         ignore_local(root)?;
     }
-    write_array(&local_path(root), CONFIGURATIONS, &local)
+    write_array(&local_path(root), CONFIGURATIONS, &local, Some(&suppressed))
 }
 
 pub(crate) fn save_templates(root: &Path, templates: &[RunConfig]) -> IdeResult<()> {
-    write_array(&config_path(root), TEMPLATES, &templates.iter().collect::<Vec<_>>())
+    write_array(&config_path(root), TEMPLATES, &templates.iter().collect::<Vec<_>>(), None)
 }

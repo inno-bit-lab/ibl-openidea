@@ -14,6 +14,10 @@ describe("window title", () => {
     expect(windowTitle("openidea", null)).toBe("openidea");
     expect(windowTitle(null, null)).toBe("IBLOpenIdea");
   });
+  it("names the host of a remote project", () => {
+    expect(windowTitle("rproj", "/home/me/rproj/a.ts", false, "me@server")).toBe("rproj [me@server] – a.ts");
+    expect(windowTitle("rproj", null, false, "me@server")).toBe("rproj [me@server]");
+  });
 });
 
 describe("keymap reference", () => {
@@ -134,7 +138,11 @@ describe("prompt", () => {
     });
     const dialog = await screen.findByRole("dialog");
     const footer = dialog.querySelector("[data-dialog-footer]") as HTMLElement;
-    expect([...footer.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Cancel", "This Window", "New Window"]);
+    expect([...footer.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Cancel",
+      "This Window",
+      "New Window",
+    ]);
     await userEvent.setup().keyboard("{Enter}");
     await expect(result).resolves.toMatchObject({ button: "new" });
     usePlatform.setState({ os });

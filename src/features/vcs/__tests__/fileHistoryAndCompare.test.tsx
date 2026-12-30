@@ -1,15 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ChangedFile, Commit } from "@/bindings";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { Commit } from "@/bindings";
 
 const vcsLog = vi.fn();
 const vcsFileAt = vi.fn();
 const vcsCommitFiles = vi.fn();
+const vcsBlockHistorySummary = vi.fn();
 const vcsCommitsChanges = vi.fn();
 const vcsConfigGet = vi.fn();
+const vcsDiffWithWorktree = vi.fn();
+const vcsDiffRevisions = vi.fn();
 const fsReadText = vi.fn();
-const docEdit = vi.fn();
-const docSave = vi.fn();
+const editor = vi.hoisted(() => ({ current: undefined as { openInput: (...args: unknown[]) => unknown } | undefined }));
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/platform/ipc")>();
@@ -21,15 +23,36 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsLog: (repo: string | null, opts: unknown) => vcsLog(repo, opts),
       vcsFileAt: (path: string, rev: string) => vcsFileAt(path, rev),
       vcsCommitFiles: (repo: string | null, id: string) => vcsCommitFiles(repo, id),
+      vcsBlockHistorySummary: (...args: unknown[]) => vcsBlockHistorySummary(...args),
+      cancelRequest: () => Promise.resolve(null),
       vcsCommitsChanges: (repo: string | null, ids: string[]) => vcsCommitsChanges(repo, ids),
       vcsConfigGet: (repo: string | null, key: string) => vcsConfigGet(repo, key),
+      vcsDiffWithWorktree: (repo: string | null, rev: string) => vcsDiffWithWorktree(repo, rev),
+      vcsDiffRevisions: (repo: string | null, from: string, to: string) => vcsDiffRevisions(repo, from, to),
       fsReadText: (path: string) => fsReadText(path),
-      docOpen: (path: string) => Promise.resolve({ status: "ok", data: { id: 1, version: 1, path } }),
-      docEdit: (id: number, version: number, edit: unknown) => docEdit(id, version, edit),
-      docSave: (id: number) => docSave(id),
-      docClose: () => Promise.resolve({ status: "ok", data: null }),
     },
   };
+});
+
+// No editor service unless a test provides one (Compare then opens as a dialog).
+vi.mock("@/workbench/contributions", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/workbench/contributions")>();
+  return {
+    ...real,
+    maybeEditorService: () => editor.current as never,
+    editorService: () => (editor.current ?? real.editorService()) as never,
+  };
+});
+
+// isTauri() is true here, so saving before a comparison must not reach Tauri's windows.
+vi.mock("../diffWindowSave", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../diffWindowSave")>()),
+  saveDiffWindows: () => Promise.resolve(),
+}));
+
+vi.mock("../graph", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../graph")>();
+  return { ...real, computeGraph: vi.fn(real.computeGraph) };
 });
 
 vi.mock("../DiffEditor", async (importOriginal) => {
@@ -62,25 +85,25 @@ vi.mock("../DiffEditor", async (importOriginal) => {
   };
 });
 
+import { registerActions } from "@/platform/actions";
+import { setContext } from "@/platform/context";
+import { registerLogPaneActions } from "../logPaneActions";
+import type { MenuItem } from "@/ui";
 import { ContextMenuHost, hideContextMenu } from "@/ui/Menu";
-import { MessagesHost } from "@/workbench/messages";
-import {
-  CompareBranchesEditor,
-  compareBranchesInput,
-  compareBranchesTitle,
-  showCompareBranches,
-} from "../CompareBranches";
-import { VcsDialogHost, closeAllDialogs } from "../dialogs";
+import { actsOnSelection, branchMenu, commonBranchMenu, mergedBranchMenu } from "../branchMenu";
+import { CompareBranchesEditor, showCompareBranches } from "../CompareBranches";
+import { compareBranchesInput, compareBranchesTitle } from "../compareBranchesKind";
+import { useCompareTool } from "../compareTool";
+import { VcsDialogHost } from "../dialogs";
+import { computeGraph } from "../graph";
+import { commitKey } from "../multiRoot";
 import {
   SelectionHistoryDialog,
   buildSelectionRevisions,
   mapRangeToOlder,
   resolveSelectionTarget,
   sliceLineRange,
-} from "../FileHistory";
-import { GitTabs, GitToolWindow } from "../GitLog";
-import { closeFileHistory, emptyFilters, openFileHistory, useGitLog } from "../logStore";
-import { commonBranchMenu } from "../branchMenu";
+} from "../SelectionHistory";
 import { useVcs } from "../store";
 
 function makeCommit(id: string, summary: string, parents: string[] = [], author = "Alice"): Commit {
@@ -99,16 +122,14 @@ function makeCommit(id: string, summary: string, parents: string[] = [], author 
 }
 
 beforeEach(() => {
-  hideContextMenu();
-  closeAllDialogs();
   vcsLog.mockReset().mockResolvedValue({ status: "ok", data: [] });
   vcsFileAt.mockReset().mockResolvedValue({ status: "ok", data: "" });
   vcsCommitFiles.mockReset().mockResolvedValue({ status: "ok", data: [] });
-  vcsCommitsChanges.mockReset().mockResolvedValue({ status: "ok", data: [] });
-  vcsConfigGet.mockReset().mockResolvedValue({ status: "ok", data: "alice@example.com" });
+  // No `git log -L` history: the Selection History dialog tests below cover its client-side fallback.
+  vcsBlockHistorySummary
+    .mockReset()
+    .mockResolvedValue({ status: "error", error: { kind: "internal", message: "no backend" } });
   fsReadText.mockReset().mockRejectedValue(new Error("not open"));
-  docEdit.mockReset().mockResolvedValue({ status: "ok", data: 2 });
-  docSave.mockReset().mockResolvedValue({ status: "ok", data: null });
 
   useVcs.setState({
     available: true,
@@ -124,38 +145,6 @@ beforeEach(() => {
       behind: 0,
       operation: null,
     },
-    branches: [
-      {
-        name: "main",
-        remote: false,
-        current: true,
-        upstream: "origin/main",
-        ahead: 0,
-        behind: 0,
-        lastCommitMs: 0,
-        commit: "c3333333",
-      },
-      {
-        name: "origin/develop",
-        remote: true,
-        current: false,
-        upstream: null,
-        ahead: 0,
-        behind: 0,
-        lastCommitMs: 0,
-        commit: "d4444444",
-      },
-    ],
-    branchesLoaded: true,
-  });
-  useGitLog.setState({
-    filters: emptyFilters(),
-    tab: "log",
-    historyTabs: [],
-    commits: [],
-    rows: [],
-    selection: [],
-    selected: null,
   });
 });
 
@@ -346,6 +335,8 @@ describe("SelectionHistoryDialog", () => {
   });
 
   it("follows file renames across commits using vcsCommitFiles", async () => {
+    // Another repository is selected: the file's own repository is read.
+    useVcs.setState({ roots: ["/p", "/p/other"], repo: "/p/other" });
     const c2 = makeCommit("c2222222", "Rename and update calc", ["c1111111"], "Bob");
     const c1 = makeCommit("c1111111", "Initial old_calc", [], "Alice");
 
@@ -373,85 +364,78 @@ describe("SelectionHistoryDialog", () => {
 
     const listbox = await screen.findByRole("listbox", { name: "Selection revisions" });
     await waitFor(() => expect(within(listbox).getAllByRole("option")).toHaveLength(2));
+    expect(vcsLog).toHaveBeenCalledWith("/p", expect.objectContaining({ path: "/p/src/calc.ts" }));
+    expect(vcsCommitFiles).toHaveBeenCalledWith("/p", "c2222222");
     expect(screen.getByTestId("diff-left-text")).toHaveTextContent("export const v = 1;");
     expect(screen.getByTestId("diff-right-text")).toHaveTextContent("export const v = 2;");
   });
 });
 
-describe("FileHistoryView in Git tool window", () => {
-  it("opens a 'History: <file>' tab in GitTabs, loads commits, switches branches, and restores a revision", async () => {
-    const c2 = makeCommit("b2222222", "Refactor parser", ["a1111111"], "Marco");
-    const c1 = makeCommit("a1111111", "Add parser", [], "Marco");
-    vcsLog.mockResolvedValue({ status: "ok", data: [c2, c1] });
-    vcsFileAt.mockResolvedValue({ status: "ok", data: "export const parsed = true;\n" });
-
-    openFileHistory("/p/src/parser.ts");
-
-    render(
-      <>
-        <GitTabs />
-        <GitToolWindow />
-        <ContextMenuHost />
-        <VcsDialogHost />
-        <MessagesHost />
-      </>,
-    );
-
-    // Tab header shows Log, Console, and History: parser.ts
-    expect(screen.getByRole("tab", { name: "Log" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Console" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /History: parser\.ts/ })).toHaveAttribute("aria-selected", "true");
-
-    // Commits load into the file history list and diff pane renders
-    const list = await screen.findByRole("listbox", { name: "File history commits" });
-    await waitFor(() => expect(within(list).getAllByRole("option")).toHaveLength(2));
-    expect(vcsLog).toHaveBeenCalledWith(
-      "/p",
-      expect.objectContaining({
-        branch: "HEAD",
-        path: "/p/src/parser.ts",
-      }),
-    );
-    expect(screen.getByTestId("mock-diff-editor")).toBeInTheDocument();
-    expect(screen.getByTestId("diff-left")).toHaveTextContent("a1111111");
-    expect(screen.getByTestId("diff-right")).toHaveTextContent("b2222222");
-
-    // Clicking "Get from Revision" opens confirmation dialog and writes file content
-    fsReadText.mockResolvedValue({ status: "ok", data: "old content" });
-    fireEvent.click(screen.getByRole("button", { name: "Get from Revision" }));
-    const dialog = await screen.findByRole("dialog", { name: "Get from Revision" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Get" }));
-    await waitFor(() =>
-      expect(docEdit).toHaveBeenCalledWith(1, 1, {
-        changes: [{ from: 0, to: 11, insert: "export const parsed = true;\n" }],
-      }),
-    );
-    expect(docSave).toHaveBeenCalledWith(1);
-
-    // Closing the file history tab returns to Log
-    closeFileHistory("history:/p/src/parser.ts");
-    expect(useGitLog.getState().tab).toBe("log");
-  });
-});
-
 describe("CompareBranchesEditor", () => {
+  const ok = (data: unknown) => Promise.resolve({ status: "ok", data });
+  const run = (items: MenuItem[], label: string) => {
+    const item = items.find((i) => "label" in i && i.label === label);
+    expect(item).toBeDefined();
+    (item as { run: () => void }).run();
+  };
+  /** Compare tool window tabs (upstream opens every comparison there now): repository, from and to revision. */
+  const comparisons = () =>
+    useCompareTool.getState().tabs.map(({ repo, from, to }) => [repo ?? null, from.rev, to?.rev ?? null]);
+  const closeDialogs = (name: string) => {
+    for (const d of screen.queryAllByRole("dialog", { name }))
+      fireEvent.click(within(d).getAllByRole("button", { name: "Close" })[0]!);
+  };
+
+  beforeEach(() => {
+    hideContextMenu();
+    editor.current = undefined;
+    vcsCommitsChanges.mockReset().mockResolvedValue({ status: "ok", data: [] });
+    vcsConfigGet.mockReset().mockResolvedValue({ status: "ok", data: "alice@example.com" });
+    vcsDiffWithWorktree.mockReset().mockResolvedValue({ status: "ok", data: [] });
+    vcsDiffRevisions.mockReset().mockResolvedValue({ status: "ok", data: [] });
+    useCompareTool.getState().close();
+    vi.mocked(computeGraph).mockClear();
+    useVcs.setState({
+      branches: [
+        {
+          name: "main",
+          remote: false,
+          current: true,
+          upstream: "origin/main",
+          ahead: 0,
+          behind: 0,
+          lastCommitMs: 0,
+          commit: "c3333333",
+        },
+        {
+          name: "origin/develop",
+          remote: true,
+          current: false,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          lastCommitMs: 0,
+          commit: "d4444444",
+        },
+      ],
+      branchesLoaded: true,
+    });
+  });
+
   it("renders top and bottom branch comparison panes with warning banners, filters, and changed files", async () => {
     const incomingCommit = makeCommit("d4444444", "feat: add new payment gateway", ["c0000000"], "Elena");
     const outgoingCommit = makeCommit("c3333333", "fix: hotfix null pointer on checkout", ["c0000000"], "Marco");
-    const changedFiles: ChangedFile[] = [
-      { path: "/p/src/payment.ts", oldPath: null, kind: "modified" },
-    ];
 
+    // Each side is the branch against HEAD (the current branch) of the repository.
     vcsLog.mockImplementation((_repo: string | null, opts: { range?: string }) => {
-      if (opts.range === "main..origin/develop") {
-        return Promise.resolve({ status: "ok", data: [incomingCommit] });
-      }
-      if (opts.range === "origin/develop..main") {
-        return Promise.resolve({ status: "ok", data: [outgoingCommit] });
-      }
-      return Promise.resolve({ status: "ok", data: [] });
+      if (opts.range === "HEAD..origin/develop") return ok([incomingCommit]);
+      if (opts.range === "origin/develop..HEAD") return ok([outgoingCommit]);
+      return ok([]);
     });
-    vcsCommitFiles.mockResolvedValue({ status: "ok", data: changedFiles });
+    vcsCommitFiles.mockResolvedValue({
+      status: "ok",
+      data: [{ path: "src/payment.ts", oldPath: null, kind: "modified" }],
+    });
 
     const input = compareBranchesInput("origin/develop", "main", "/p");
     expect(compareBranchesTitle(input.data as never)).toBe("Compare: origin/develop and main");
@@ -465,12 +449,8 @@ describe("CompareBranchesEditor", () => {
     );
 
     // Both warning banners match IntelliJ IDEA's exact phrasing
-    expect(
-      await screen.findByText("Commits that exist in origin/develop but don't exist in main"),
-    ).toBeInTheDocument();
-    expect(
-      await screen.findByText("Commits that exist in main but don't exist in origin/develop"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Commits that exist in origin/develop but don't exist in main")).toBeInTheDocument();
+    expect(await screen.findByText("Commits that exist in main but don't exist in origin/develop")).toBeInTheDocument();
 
     // Both panes load their respective commits
     const topList = screen.getByRole("listbox", { name: "Commits in origin/develop not in main" });
@@ -492,16 +472,21 @@ describe("CompareBranchesEditor", () => {
     expect(within(bottomList).getAllByRole("option")).toHaveLength(1);
   });
 
-  it("scopes Paths filter to the target repo in multi-repo workspaces and resolves relative paths in Show History", async () => {
+  it("queries only the compared repository, filters by a typed path and shows a file's history", async () => {
+    const backend = "/p/open-idea-backend";
     useVcs.setState({
       root: "/p",
-      roots: ["/p/open-idea-backend", "/p/open-idea-frontend"],
-      repo: "/p/open-idea-backend",
+      roots: [backend, "/p/open-idea-frontend"],
+      repo: backend,
       heads: {
-        "/p/open-idea-backend": { head: "feature/auth", headCommit: "f1111111" },
+        [backend]: { head: "feature/auth", headCommit: "f1111111" },
         "/p/open-idea-frontend": { head: "main", headCommit: "f2222222" },
       },
     });
+    const showHistory = vi.fn();
+    const dispose = registerActions([
+      { id: "vcs.showHistory", title: "Show History", run: ({ arg }) => showHistory(arg) },
+    ]);
 
     const backendCommit = makeCommit("a9999999", "feat(backend): add payment endpoint", ["a0000000"], "Marco");
     vcsLog.mockResolvedValue({ status: "ok", data: [backendCommit] });
@@ -510,7 +495,7 @@ describe("CompareBranchesEditor", () => {
       data: [{ path: "src/payment.ts", oldPath: null, kind: "modified" }],
     });
 
-    const input = compareBranchesInput("main", "feature/auth", "/p/open-idea-backend");
+    const input = compareBranchesInput("main", "feature/auth", backend);
     render(
       <>
         <CompareBranchesEditor input={input} />
@@ -519,46 +504,382 @@ describe("CompareBranchesEditor", () => {
       </>,
     );
 
-    // Filter bar shows Paths: open-idea-backend
     const topToolbar = screen.getByRole("toolbar", { name: "Compare main with feature/auth" });
+    await waitFor(() => expect(vcsLog).toHaveBeenCalledWith(backend, expect.objectContaining({ range: "HEAD..main" })));
+
+    // Paths › Select Folders…: a path relative to the compared repository
+    fireEvent.click(within(topToolbar).getByRole("button", { name: "Paths" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Select Folders…" }));
+    const prompt = await screen.findByRole("dialog", { name: "Filter by Path" });
+    fireEvent.change(within(prompt).getByRole("textbox", { name: "File or folder" }), { target: { value: "src" } });
+    fireEvent.click(within(prompt).getByRole("button", { name: "OK" }));
+    await waitFor(() =>
+      expect(vcsLog).toHaveBeenCalledWith(
+        backend,
+        expect.objectContaining({ range: "HEAD..main", path: `${backend}/src` }),
+      ),
+    );
     expect(topToolbar).toHaveTextContent("Paths:");
-    expect(topToolbar).toHaveTextContent("open-idea-backend");
+    expect(topToolbar).toHaveTextContent("src");
+    // Another repository of the project is never asked.
+    expect(vcsLog.mock.calls.every(([repo]) => repo === backend)).toBe(true);
 
-    // Changed file tree groups under open-idea-backend -> src -> payment.ts
+    // Right-click payment.ts -> Show History with its path in the compared repository
     const fileItems = await screen.findAllByText("payment.ts");
-    expect(fileItems.length).toBeGreaterThan(0);
-
-    // Right-click payment.ts -> Show History resolves relative path against repo root
     fireEvent.contextMenu(fileItems[0]!);
-    const showHistoryItem = await screen.findByRole("menuitem", { name: "Show History" });
-    fireEvent.click(showHistoryItem);
-
-    expect(useGitLog.getState().historyTabs).toEqual([
-      expect.objectContaining({
-        path: "/p/open-idea-backend/src/payment.ts",
-        repo: "/p/open-idea-backend",
-      }),
-    ]);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Show History" }));
+    await waitFor(() => expect(showHistory).toHaveBeenCalledWith(`${backend}/src/payment.ts`));
+    dispose();
   });
 
   it("includes Compare with Current in commonBranchMenu for multi-repo branches", async () => {
+    const roots = ["/p/repo-a", "/p/repo-b"];
+    useVcs.setState({
+      roots,
+      repo: roots[0],
+      heads: {
+        "/p/repo-a": { head: "main", headCommit: "a1111111" },
+        "/p/repo-b": { head: "main", headCommit: "b1111111" },
+      },
+    });
     const items = commonBranchMenu(
-      { name: "origin/develop", remote: true, current: false, favorite: false },
-      ["/p/repo-a", "/p/repo-b"],
+      { name: "origin/develop", remote: true, current: false, favorite: false, upstream: false },
+      roots,
     );
-    const compareItem = items.find((i) => i.kind !== "separator" && i.label === "Compare with Current");
-    expect(compareItem).toBeDefined();
+    // Upstream's entry (named after the common current branch) runs the Git Log's Compare action.
+    const dispose = registerLogPaneActions();
+    setContext("vcsAvailable", true);
+    onTestFinished(() => {
+      dispose();
+      setContext("vcsAvailable", false);
+    });
 
     render(<VcsDialogHost />);
-    if (compareItem && "run" in compareItem && compareItem.run) {
-      compareItem.run();
-    }
+    run(items, "Compare with 'main'");
     expect(await screen.findByRole("dialog", { name: "Compare: origin/develop and main" })).toBeInTheDocument();
+    // The branch against HEAD in each repository.
+    await waitFor(() =>
+      expect(vcsLog).toHaveBeenCalledWith("/p/repo-a", expect.objectContaining({ range: "HEAD..origin/develop" })),
+    );
+    expect(vcsLog).toHaveBeenCalledWith("/p/repo-b", expect.objectContaining({ range: "HEAD..origin/develop" }));
+    closeDialogs("Compare: origin/develop and main");
+  });
+
+  it("shows every file that differs between the branches, in each compared repository", async () => {
+    vcsLog.mockImplementation(() => ok([]));
+    render(
+      <>
+        <CompareBranchesEditor input={compareBranchesInput("develop", "main", "/p/a", ["/p/a", "/p/b"])} />
+        <VcsDialogHost />
+      </>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Show Diff Between Branches" }));
+    // A Compare tool window tab per compared repository (upstream).
+    await waitFor(() =>
+      expect(comparisons()).toEqual([
+        ["/p/a", "develop", "HEAD"],
+        ["/p/b", "develop", "HEAD"],
+      ]),
+    );
+    expect(screen.getAllByRole("button", { name: "Show Diff Between Branches" })).toHaveLength(1);
   });
 
   it("opens CompareBranchesEditor via showCompareBranches fallback dialog when no editorService is mounted", async () => {
     render(<VcsDialogHost />);
     showCompareBranches("origin/develop");
     expect(await screen.findByRole("dialog", { name: "Compare: origin/develop and main" })).toBeInTheDocument();
+    expect(await screen.findByRole("listbox", { name: "Commits in origin/develop not in main" })).toBeInTheDocument();
+    closeDialogs("Compare: origin/develop and main");
+  });
+
+  it("offers Checkout and Compare with Current for one branch selected in several repositories", async () => {
+    const [a, b] = ["/p/a", "/p/b"];
+    useVcs.setState({
+      roots: [a, b],
+      repo: a,
+      heads: { [a]: { head: "main", headCommit: "a1111111" }, [b]: { head: "main", headCommit: "b1111111" } },
+    });
+    const develop = (repo: string, name = "develop", current = false) => ({
+      repo,
+      branch: {
+        name,
+        remote: false,
+        current,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        lastCommitMs: 0,
+        commit: "d4444444",
+      },
+    });
+    const count = (items: MenuItem[], label: string) => items.filter((i) => "label" in i && i.label === label).length;
+    const item = (items: MenuItem[], label: string) => items.find((i) => "label" in i && i.label === label);
+    const compare = "Compare with 'main'";
+    const dispose = registerLogPaneActions();
+    setContext("vcsAvailable", true);
+    onTestFinished(() => {
+      dispose();
+      setContext("vcsAvailable", false);
+    });
+
+    const common = [develop(a), develop(b)];
+    const items = branchMenu(common[0]!.branch, "main", undefined, { selected: common });
+    expect(count(items, "Checkout")).toBe(1);
+    expect(actsOnSelection(item(items, "Checkout")!)).toBe(true);
+    expect(count(items, compare)).toBe(1);
+    expect(actsOnSelection(item(items, compare)!)).toBe(true);
+    // Different branches: the entries act on the right-clicked branch only.
+    const apart = [develop(a), develop(b, "feature")];
+    const apartItems = branchMenu(apart[0]!.branch, "main", undefined, { selected: apart });
+    expect(actsOnSelection(item(apartItems, "Checkout")!)).toBe(false);
+    expect(actsOnSelection(item(apartItems, compare)!)).toBe(false);
+    // Current in one repository only: still compared in each, but not checked out.
+    const currentInA = develop(a, "develop", true);
+    const partial = branchMenu(currentInA.branch, "develop", undefined, { selected: [currentInA, develop(b)] });
+    expect(count(partial, "Checkout")).toBe(0);
+    expect(actsOnSelection(item(partial, compare)!)).toBe(true);
+    const everywhere = [currentInA, develop(b, "develop", true)];
+    expect(count(branchMenu(currentInA.branch, "develop", undefined, { selected: everywhere }), compare)).toBe(0);
+
+    render(<VcsDialogHost />);
+    run(items, compare);
+    expect(await screen.findByRole("dialog", { name: "Compare: develop and main" })).toBeInTheDocument();
+    await waitFor(() => expect(vcsLog).toHaveBeenCalledWith(b, expect.objectContaining({ range: "HEAD..develop" })));
+    expect(vcsLog).toHaveBeenCalledWith(a, expect.objectContaining({ range: "HEAD..develop" }));
+    closeDialogs("Compare: develop and main");
+  });
+
+  it("offers Push… and Show Diff with Working Tree for each of several selected branches", async () => {
+    const [a, b] = ["/p/a", "/p/b"];
+    useVcs.setState({
+      roots: [a, b],
+      repo: a,
+      heads: { [a]: { head: "main", headCommit: "a1111111" }, [b]: { head: "main", headCommit: "b1111111" } },
+    });
+    const target = (repo: string, name = "develop", current = false) => ({
+      repo,
+      branch: {
+        name,
+        remote: false,
+        current,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        lastCommitMs: 0,
+        commit: "d4444444",
+      },
+    });
+    const count = (items: MenuItem[], label: string) => items.filter((i) => "label" in i && i.label === label).length;
+    const item = (items: MenuItem[], label: string) => items.find((i) => "label" in i && i.label === label)!;
+    const push = vi.fn();
+    const diff = vi.fn();
+    const dispose = registerActions([
+      { id: "vcs.push", title: "Push…", run: ({ arg }) => push(arg) },
+      { id: "vcs.diffWithWorkingTree", title: "Show Diff with Working Tree", run: ({ arg }) => diff(arg) },
+    ]);
+    try {
+      // Two branches of the selected repository: the second does not replace the first.
+      const sameRepo = [target(a), target(a, "feature")];
+      const items = branchMenu(sameRepo[0]!.branch, "main", undefined, { selected: sameRepo });
+      expect(count(items, "Show Diff with Working Tree")).toBe(1);
+      expect(actsOnSelection(item(items, "Show Diff with Working Tree"))).toBe(true);
+      run(items, "Show Diff with Working Tree");
+      await waitFor(() =>
+        expect(comparisons()).toEqual([
+          [a, "refs/heads/develop", null],
+          [a, "refs/heads/feature", null],
+        ]),
+      );
+      useCompareTool.getState().close();
+
+      // Each one against the working tree of its own repository.
+      const twoRepos = [target(a), target(b, "feature")];
+      run(branchMenu(twoRepos[0]!.branch, "main", undefined, { selected: twoRepos }), "Show Diff with Working Tree");
+      await waitFor(() =>
+        expect(comparisons()).toEqual([
+          [a, "refs/heads/develop", null],
+          [b, "refs/heads/feature", null],
+        ]),
+      );
+      useCompareTool.getState().close();
+
+      // One branch selected in two repositories: upstream's comparison of both repositories.
+      const common = [target(a), target(b)];
+      run(branchMenu(common[0]!.branch, "main", undefined, { selected: common }), "Show Diff with Working Tree");
+      await waitFor(() =>
+        expect(diff).toHaveBeenCalledWith({ rev: "refs/heads/develop", label: "develop", repositories: [a, b] }),
+      );
+
+      // Several current branches: one Push… of every selected repository.
+      const currents = [target(a, "main", true), target(b, "dev", true)];
+      const currentItems = branchMenu(currents[0]!.branch, "main", undefined, { selected: currents });
+      expect(count(currentItems, "Push…")).toBe(1);
+      run(currentItems, "Push…");
+      await waitFor(() => expect(push).toHaveBeenCalledWith({ repositories: [a, b] }));
+      // A selection with a non-current branch keeps the right-clicked branch's Push….
+      const mixed = [target(a, "main", true), target(b)];
+      const mixedItems = branchMenu(mixed[0]!.branch, "main", undefined, { selected: mixed });
+      expect(actsOnSelection(item(mixedItems, "Push…"))).toBe(false);
+
+      // A merged row (a branch in several repositories) with another branch selected too.
+      const merged = [target(a), target(b), target(a, "feature")];
+      const mergedItems = mergedBranchMenu(
+        merged[0]!.branch,
+        { name: "develop", remote: false, current: false, favorite: false, upstream: false },
+        [a, b],
+        "main",
+        merged,
+      );
+      expect(count(mergedItems, "Show Diff with Working Tree")).toBe(1);
+      expect(actsOnSelection(item(mergedItems, "Show Diff with Working Tree"))).toBe(true);
+      // Repositories on different branches: the common branch has no diff entry, the selection's is added.
+      useVcs.setState({
+        heads: { [a]: { head: "main", headCommit: "a1111111" }, [b]: { head: "dev", headCommit: "b1111111" } },
+      });
+      const apart = mergedBranchMenu(
+        merged[0]!.branch,
+        { name: "develop", remote: false, current: false, favorite: false, upstream: false },
+        [a, b],
+        null,
+        merged,
+      );
+      expect(count(apart, "Show Diff with Working Tree")).toBe(1);
+      expect(actsOnSelection(item(apart, "Show Diff with Working Tree"))).toBe(true);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("keeps identical SHAs distinct across Compare repositories", async () => {
+    const [a, b] = ["/p/a", "/p/b"];
+    useVcs.setState({
+      root: "/p",
+      roots: [a, b],
+      repo: a,
+      heads: { [a]: { head: "main", headCommit: "a1111111" }, [b]: { head: "main", headCommit: "b1111111" } },
+    });
+    const openInput = vi.fn();
+    editor.current = { openInput };
+    const consoleError = vi.spyOn(console, "error");
+    // The same commit id in both repositories (e.g. one cloned from the other).
+    const sha = "abcdef0123456789abcdef0123456789abcdef01";
+    const inA = { ...makeCommit(sha, "same id in a", ["9999999999"]), commitTimeMs: 2_000 };
+    const inB = { ...makeCommit(sha, "same id in b", ["9999999999"]), commitTimeMs: 1_000 };
+    vcsLog.mockImplementation((repo: string | null, opts: { range?: string }) =>
+      ok(opts.range === "HEAD..develop" ? (repo === a ? [inA] : repo === b ? [inB] : []) : []),
+    );
+    vcsCommitFiles.mockImplementation((repo: string | null) =>
+      ok([{ path: repo === a ? "src/a.ts" : "src/b.ts", oldPath: null, kind: "modified" }]),
+    );
+
+    render(
+      <>
+        <CompareBranchesEditor input={compareBranchesInput("develop", "main", a, [a, b])} />
+        <ContextMenuHost />
+      </>,
+    );
+    const top = screen.getByRole("listbox", { name: "Commits in develop not in main" });
+    await waitFor(() => expect(within(top).getAllByRole("option")).toHaveLength(2));
+    const [rowA, rowB] = within(top).getAllByRole("option");
+
+    // (c) Each repository is asked in its own name.
+    expect(vcsLog).toHaveBeenCalledWith(a, expect.objectContaining({ range: "HEAD..develop" }));
+    expect(vcsLog).toHaveBeenCalledWith(b, expect.objectContaining({ range: "HEAD..develop" }));
+    expect(vcsConfigGet).toHaveBeenCalledWith(a, "user.email");
+    expect(vcsConfigGet).toHaveBeenCalledWith(b, "user.email");
+
+    // (b) The graph links commits by repository-qualified keys.
+    const laid = vi
+      .mocked(computeGraph)
+      .mock.calls.map(([commits]) => commits)
+      .find((commits) => commits.length === 2);
+    expect(laid?.map((c) => c.id)).toEqual([commitKey({ id: sha, repo: a }), commitKey({ id: sha, repo: b })]);
+    expect(laid?.map((c) => c.parents)).toEqual([
+      [commitKey({ id: "9999999999", repo: a })],
+      [commitKey({ id: "9999999999", repo: b })],
+    ]);
+
+    // (a) Rows and selection tell the two apart: one row is selected at a time.
+    expect(rowA).toHaveAttribute("aria-selected", "true");
+    expect(rowB).toHaveAttribute("aria-selected", "false");
+    await waitFor(() => expect(vcsCommitFiles).toHaveBeenCalledWith(a, sha));
+    fireEvent.mouseDown(rowB!, { button: 0 });
+    expect(rowB).toHaveAttribute("aria-selected", "true");
+    expect(rowA).toHaveAttribute("aria-selected", "false");
+    await waitFor(() => expect(vcsCommitFiles).toHaveBeenCalledWith(b, sha));
+    expect(await screen.findByText("b.ts")).toBeInTheDocument();
+    // Ctrl-click in another repository starts a new selection there.
+    fireEvent.mouseDown(rowA!, { button: 0, ctrlKey: true });
+    expect(rowA).toHaveAttribute("aria-selected", "true");
+    expect(rowB).toHaveAttribute("aria-selected", "false");
+    expect(vcsCommitsChanges).not.toHaveBeenCalled();
+    expect(consoleError.mock.calls.some((args) => args.some((x) => String(x).includes("same key")))).toBe(false);
+
+    // (d) The diff reads the file in the commit's own repository.
+    expect(await screen.findByText("a.ts")).toBeInTheDocument();
+    fireEvent.doubleClick(rowA!);
+    await waitFor(() => expect(openInput).toHaveBeenCalled());
+    expect(openInput.mock.calls[0]![0]).toMatchObject({
+      path: `${a}/src/a.ts`,
+      data: { left: { type: "rev", rev: "9999999999" }, right: { type: "rev", rev: sha } },
+    });
+    fireEvent.mouseDown(rowB!, { button: 0 });
+    expect(await screen.findByText("b.ts")).toBeInTheDocument();
+    fireEvent.doubleClick(rowB!);
+    await waitFor(() => expect(openInput).toHaveBeenCalledTimes(2));
+    expect(openInput.mock.calls[1]![0]).toMatchObject({ path: `${b}/src/b.ts` });
+    consoleError.mockRestore();
+  });
+  it("review regression: refresh keeps the lead in the selected repository", async () => {
+    const a = "/p/a",
+      b = "/p/b";
+    useVcs.setState({ roots: [a, b], repo: a });
+    const ca = { ...makeCommit("a0", "in A"), commitTimeMs: 9000 };
+    const bs = ["b1", "b2", "b3"].map((id, i) => ({ ...makeCommit(id, id), commitTimeMs: 8000 - i }));
+    let refreshed = false;
+    vcsLog.mockImplementation((repo, opts) =>
+      ok(opts.range === "HEAD..develop" ? (repo === a ? [ca] : refreshed ? bs.slice(0, 2) : bs) : []),
+    );
+    render(<CompareBranchesEditor input={compareBranchesInput("develop", "main", a, [a, b])} />);
+    const top = screen.getByRole("listbox", { name: "Commits in develop not in main" });
+    await waitFor(() => expect(within(top).getAllByRole("option")).toHaveLength(4));
+    const rows = within(top).getAllByRole("option");
+    fireEvent.mouseDown(rows[1]!, { button: 0 });
+    fireEvent.mouseDown(rows[2]!, { button: 0, ctrlKey: true });
+    fireEvent.mouseDown(rows[3]!, { button: 0, ctrlKey: true });
+    await waitFor(() => expect(vcsCommitsChanges).toHaveBeenCalledWith(b, ["b3", "b2", "b1"]));
+    vcsCommitsChanges.mockClear();
+    refreshed = true;
+    fireEvent.click(
+      within(screen.getByRole("toolbar", { name: "Compare develop with main" })).getByRole("button", {
+        name: "Refresh",
+      }),
+    );
+    await waitFor(() => expect(within(top).getAllByRole("option")).toHaveLength(3));
+    await waitFor(() => expect(vcsCommitsChanges).toHaveBeenCalled());
+    expect(vcsCommitsChanges.mock.calls).toEqual([[b, ["b2", "b1"]]]);
+  });
+
+  it("review regression: late old refresh cannot replace new results", async () => {
+    let resolveOld!: (value: unknown) => void;
+    const old = new Promise((resolve) => {
+      resolveOld = resolve;
+    });
+    let calls = 0;
+    vcsLog.mockImplementation((_repo, opts) =>
+      opts.range !== "HEAD..develop" ? ok([]) : ++calls === 1 ? old : ok([makeCommit("new", "new result")]),
+    );
+    render(<CompareBranchesEditor input={compareBranchesInput("develop", "main", "/p")} />);
+    const top = screen.getByRole("listbox", { name: "Commits in develop not in main" });
+    await waitFor(() => expect(calls).toBe(1));
+    fireEvent.click(
+      within(screen.getByRole("toolbar", { name: "Compare develop with main" })).getByRole("button", {
+        name: "Refresh",
+      }),
+    );
+    await waitFor(() => expect(top).toHaveTextContent("new result"));
+    await act(async () => resolveOld({ status: "ok", data: [makeCommit("old", "old result")] }));
+    expect(top).toHaveTextContent("new result");
+    expect(top).not.toHaveTextContent("old result");
   });
 });

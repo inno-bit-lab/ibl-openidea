@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { _addEditor, _removeEditor, type TextEditorHandle } from "@/editor/api";
-import { useExecutionPoint } from "../state";
+import { adoptSession, useDebug, useExecutionPoint } from "../state";
 import { useOverlays } from "../ui/popoverStore";
 import {
   calleeName,
@@ -19,7 +19,10 @@ vi.mock("@/platform/ipc", async (orig) => {
   return {
     ...real,
     call: (p: Promise<unknown>) => p,
-    commands: { ...real.commands, debugStepInTarget: (...a: unknown[]) => (ipc.debugStepInTarget(...a), Promise.resolve(null)) },
+    commands: {
+      ...real.commands,
+      debugStepInTarget: (...a: unknown[]) => (ipc.debugStepInTarget(...a), Promise.resolve(null)),
+    },
   };
 });
 
@@ -53,11 +56,32 @@ describe("locating Smart Step Into targets", () => {
     expect(locateStepTargets(line, 3, [target(1, "missing()")])).toBeNull();
   });
 
+  it("ends a target at a column on the whole name when it has supplementary-plane letters", () => {
+    expect(locateStepTargets("x = 𠮷f(1)", 3, [target(1, "whatever", 4)])).toEqual([{ id: 1, from: 4, to: 7 }]);
+    expect(locateStepTargets("x = 𠮷f(1)", 3, [target(1, "whatever", 5)])).toBeNull();
+    expect(locateStepTargets("x = 𠮷f(1)", 3, [target(1, "whatever", 1, 5)])).toBeNull();
+  });
+
+  it("rejects identifier suffixes, preserving UTF-16 offsets and nested calls", () => {
+    const line = "𐐀foo() αfoo() $foo() _foo() foo(foo())";
+    const from = line.indexOf("foo(foo");
+    expect(locateStepTargets(line, 0, [target(1, "foo()"), target(2, "foo()")])).toEqual([
+      { id: 1, from, to: from + 3 },
+      { id: 2, from: from + 4, to: from + 7 },
+    ]);
+    expect(targetsOnLine("𐐀foo() bar()", 0, [target(1, "foo()"), target(2, "bar()")]).map((t) => t.id)).toEqual([2]);
+  });
+
   it("keeps only the paused line's calls when the adapter lists the whole function", () => {
     const line = "        total = add(total, square(i))";
     const all = [target(0, "square(i)"), target(1, "add(total, square(i))"), target(2, 'print("total", total)')];
     expect(targetsOnLine(line, 11, all).map((t) => t.id)).toEqual([0, 1]);
-    expect(targetsOnLine(line, 11, [{ ...target(5, "print()"), line: 11 }, { ...target(6, "add()"), line: 12 }]).map((t) => t.id)).toEqual([5]);
+    expect(
+      targetsOnLine(line, 11, [
+        { ...target(5, "print()"), line: 11 },
+        { ...target(6, "add()"), line: 12 },
+      ]).map((t) => t.id),
+    ).toEqual([5]);
     expect(targetsOnLine("pass", 0, all)).toBe(all);
   });
 });
@@ -74,6 +98,8 @@ describe("picking in the editor", () => {
   });
 
   function setup() {
+    useDebug.setState({ sessions: {}, active: null });
+    adoptSession(3, { status: "paused", selectedThread: 1, stoppedThread: 1 });
     const ctx = { doc: 1, path: "/p/app.py", language: "python", uiMode: null, readOnly: false };
     const view = new EditorView({
       state: EditorState.create({ doc: "def f():\n    x = parse(str(i))\n", extensions: [smartStepTargets(ctx)] }),

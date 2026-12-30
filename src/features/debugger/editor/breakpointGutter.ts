@@ -15,6 +15,10 @@ import {
   updateBreakpoint,
   useBreakpoints,
 } from "../breakpoints/store";
+import { classFileBreakpointReason, isClassFile } from "@/platform/classFiles";
+import { tx } from "@/platform/i18n";
+import { showStatusInfo } from "@/workbench/contributions";
+import { lineHasCode } from "../breakpoints/codeLines";
 import { canPlaceBreakpoint } from "../breakpoints/languages";
 import {
   removeSpecial,
@@ -32,6 +36,7 @@ import styles from "./editor.module.css";
 export type BreakpointLook =
   | "normal"
   | "disabled"
+  | "muted"
   | "unverified"
   | "verified"
   | "conditional"
@@ -44,7 +49,9 @@ export type BreakpointLook =
   | "fieldVerified";
 
 export function lookOf(b: BreakpointEntry, status: BreakpointStatus | undefined, muted: boolean, running: boolean) {
-  if (!b.enabled || muted) return "disabled";
+  if (!b.enabled) return "disabled";
+  // Mute Breakpoints: IDEA's grey dot, so it isn't taken for a disabled breakpoint.
+  if (muted) return "muted";
   if (running && status && !status.verified) return "unverified";
   if (!suspends(b)) return "log";
   if (isConditional(b)) return "conditional";
@@ -58,7 +65,8 @@ export function specialLook(
   muted: boolean,
   running: boolean,
 ): BreakpointLook {
-  if (!b.enabled || muted) return b.kind === "method" ? "methodDisabled" : "fieldDisabled";
+  if (!b.enabled) return b.kind === "method" ? "methodDisabled" : "fieldDisabled";
+  if (muted) return "muted";
   if (running && status && !status.verified) return "unverified";
   if (running && status?.verified) return b.kind === "method" ? "methodVerified" : "fieldVerified";
   return b.kind;
@@ -77,8 +85,8 @@ class BreakpointMarker extends GutterMarker {
   }
 }
 
-const bpLine = Decoration.line({ class: styles.bpLine });
-const DISABLED_LOOKS = new Set<BreakpointLook>(["disabled", "methodDisabled", "fieldDisabled"]);
+const bpLine = Decoration.line({ class: `${styles.bpLine} cm-openidea-lineBg` });
+const DISABLED_LOOKS = new Set<BreakpointLook>(["disabled", "muted", "methodDisabled", "fieldDisabled"]);
 
 const setMarkers = StateEffect.define<RangeSet<BreakpointMarker>>();
 
@@ -128,7 +136,37 @@ function inBreakpointArea(e: MouseEvent): boolean {
   return t.classList.contains("cm-gutterElement") && t.childElementCount === 0;
 }
 
+/** Created once: every `EditorView.theme` call mounts new CSS rules into the document. */
+const BREAKPOINT_GUTTER_THEME = EditorView.theme({
+  ".cm-lineNumbers .cm-gutterElement": { cursor: "default" },
+});
+
 export function breakpointGutter(ctx: EditorDocContext): Extension {
+  const staticReason = isClassFile(ctx.path) ? classFileBreakpointReason(ctx.path) : null;
+  if (staticReason) {
+    const message = tx(staticReason);
+    return ViewPlugin.fromClass(
+      class {
+        constructor(readonly view: EditorView) {
+          view.dom.addEventListener("mouseover", this.hover);
+          view.dom.addEventListener("mousedown", this.down, true);
+        }
+        hover = (e: MouseEvent) => {
+          if (inBreakpointArea(e)) (e.target as HTMLElement).closest(".cm-gutters")?.setAttribute("title", message);
+        };
+        down = (e: MouseEvent) => {
+          if (!inBreakpointArea(e)) return;
+          showStatusInfo(message);
+        };
+        destroy() {
+          this.view.dom.removeEventListener("mouseover", this.hover);
+          this.view.dom.removeEventListener("mousedown", this.down, true);
+          const gutters = this.view.dom.querySelector(".cm-gutters");
+          if (gutters?.getAttribute("title") === message) gutters.removeAttribute("title");
+        }
+      },
+    );
+  }
   const path = ctx.path;
   const field = StateField.define<RangeSet<BreakpointMarker>>({
     create: (state) => buildMarkers(state, path),
@@ -153,14 +191,19 @@ export function breakpointGutter(ctx: EditorDocContext): Extension {
       private unsubs: Array<() => void>;
       private pending = false;
       private destroyed = false;
+      private running = sessionsRunning();
       constructor(readonly view: EditorView) {
         this.unsubs = [
           useBreakpoints.subscribe((s, prev) => {
-            if (s.byFile[path] !== prev.byFile[path] || s.status !== prev.status || s.muted !== prev.muted)
-              this.scheduleRebuild();
+            // States arrive per file: another file's don't change this one's markers.
+            const states = (s.byFile[path] ?? []).some((b) => s.status[b.id] !== prev.status[b.id]);
+            if (s.byFile[path] !== prev.byFile[path] || states || s.muted !== prev.muted) this.scheduleRebuild();
           }),
+          // The markers only show whether a session runs, while each step updates `sessions` several times.
           useDebug.subscribe((s, prev) => {
-            if (s.sessions !== prev.sessions) this.scheduleRebuild();
+            if (s.sessions === prev.sessions || sessionsRunning() === this.running) return;
+            this.running = !this.running;
+            this.scheduleRebuild();
           }),
           useSpecialBreakpoints.subscribe((s, prev) => {
             if (s.methods !== prev.methods || s.fields !== prev.fields || s.status !== prev.status)
@@ -168,6 +211,7 @@ export function breakpointGutter(ctx: EditorDocContext): Extension {
           }),
         ];
         view.dom.addEventListener("mousedown", this.onMouseDown);
+        view.dom.addEventListener("mouseover", this.onHover);
         // Inside view.dom, so this runs before the editor's gutter menu listener there.
         view.scrollDOM.addEventListener("contextmenu", this.onContextMenu);
       }
@@ -199,10 +243,28 @@ export function breakpointGutter(ctx: EditorDocContext): Extension {
         }
       }
 
+      /** Hovering a breakpoint the debugger couldn't bind shows the debugger's reason. */
+      onHover = (e: MouseEvent) => {
+        const el = (e.target as HTMLElement | null)?.closest?.<HTMLElement>(".cm-lineNumbers .cm-gutterElement");
+        if (!el) return;
+        const stubReason = classFileBreakpointReason(path);
+        if (stubReason) {
+          el.title = tx(stubReason);
+          return;
+        }
+        const line = lineAtEvent(this.view, e);
+        const bp = line == null ? undefined : breakpointsOf(path).find((b) => b.line === line);
+        const st = bp && useBreakpoints.getState().status[bp.id];
+        const reason = sessionsRunning() && st && !st.verified ? st.message : undefined;
+        if (reason) el.title = tx(reason);
+        else el.removeAttribute("title");
+      };
+
       /**
-       * IDEA's gutter clicks: click toggles; on an empty line ⇧-click adds a non-suspending
-       * logging breakpoint and opens its properties, ⌥-click a temporary one. On an existing
-       * breakpoint only a plain (or ⌘/Ctrl) click removes it; middle-click enables/disables.
+       * IDEA's gutter clicks: click toggles; on a line without a breakpoint ⇧-click adds a
+       * non-suspending logging breakpoint and opens its properties, ⌥-click a temporary one.
+       * Blank and comment-only lines take none. On an existing breakpoint only a plain
+       * (or ⌘/Ctrl) click removes it; middle-click enables/disables.
        */
       onMouseDown = (e: MouseEvent) => {
         if ((e.button !== 0 && e.button !== 1) || !inBreakpointArea(e)) return;
@@ -217,7 +279,12 @@ export function breakpointGutter(ctx: EditorDocContext): Extension {
           else if (bp) updateBreakpoint(path, bp.id, { enabled: !bp.enabled });
           return;
         }
-        if (!canPlaceBreakpoint(ctx.language) && !bp) return;
+        const stubReason = classFileBreakpointReason(path);
+        if (stubReason && !bp) {
+          showStatusInfo(tx(stubReason));
+          return;
+        }
+        if (!canPlaceBreakpoint(ctx.language, path) && !bp) return;
         e.preventDefault();
         // Acts on release over the same line: a drag across the gutter selects lines instead.
         const up = (u: MouseEvent) => {
@@ -239,6 +306,7 @@ export function breakpointGutter(ctx: EditorDocContext): Extension {
           else removeBreakpoint(path, bp!.id);
           return;
         }
+        if (!lineHasCode(this.view.state, line)) return;
         if (e.altKey) {
           addBreakpoint(path, line, { temporary: true });
           return;
@@ -266,16 +334,11 @@ export function breakpointGutter(ctx: EditorDocContext): Extension {
         this.destroyed = true;
         this.unsubs.forEach((u) => u());
         this.view.dom.removeEventListener("mousedown", this.onMouseDown);
+        this.view.dom.removeEventListener("mouseover", this.onHover);
         this.view.scrollDOM.removeEventListener("contextmenu", this.onContextMenu);
       }
     },
   );
 
-  return [
-    field,
-    plugin,
-    EditorView.theme({
-      ".cm-lineNumbers .cm-gutterElement": { cursor: "default" },
-    }),
-  ];
+  return [field, plugin, BREAKPOINT_GUTTER_THEME];
 }

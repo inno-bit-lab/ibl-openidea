@@ -1,30 +1,44 @@
 /** Imperative dialogs for VCS actions, rendered by one overlay contribution. */
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Fragment, useId, useState, type KeyboardEvent, type ReactNode } from "react";
+import clsx from "clsx";
 import { create } from "zustand";
-import { call, commands } from "@/platform/ipc";
-import { Checkbox, Dialog, Icon, Input, Tree, T } from "@/ui";
+import {
+  Checkbox,
+  Dialog,
+  HighlightedText,
+  Input,
+  List,
+  Popup,
+  Select,
+  T,
+  listNavigate,
+  useSanitizedField,
+} from "@/ui";
+import type { SelectOption } from "@/ui/Select";
+import { isImeKey } from "@/platform/ime";
+import { useTx } from "@/platform/i18n";
 import { confirm } from "@/workbench/messages";
-import { baseName, stripSlash } from "./model";
 import styles from "./common.module.css";
 
 interface DialogEntry {
   id: number;
+  key?: string;
   render: (close: () => void) => ReactNode;
 }
 
 const useVcsDialogs = create<{ stack: DialogEntry[] }>(() => ({ stack: [] }));
 let seq = 0;
 
-/** Shows `render(close)` above the workbench; returns `close`. */
-export function openDialog(render: (close: () => void) => ReactNode): () => void {
-  const id = ++seq;
-  const close = () => useVcsDialogs.setState((s) => ({ stack: s.stack.filter((e) => e.id !== id) }));
-  useVcsDialogs.setState((s) => ({ stack: [...s.stack, { id, render }] }));
-  return close;
-}
+const closeEntry = (id: number) => useVcsDialogs.setState((s) => ({ stack: s.stack.filter((e) => e.id !== id) }));
 
-export function closeAllDialogs() {
-  useVcsDialogs.setState({ stack: [] });
+/** Whether a dialog opened with `key` is showing. */
+export const isDialogOpen = (key: string) => useVcsDialogs.getState().stack.some((e) => e.key === key);
+
+/** Shows `render(close)` above the workbench; returns `close`. `key` names it for `isDialogOpen`. */
+export function openDialog(render: (close: () => void) => ReactNode, key?: string): () => void {
+  const id = ++seq;
+  useVcsDialogs.setState((s) => ({ stack: [...s.stack, { id, key, render }] }));
+  return () => closeEntry(id);
 }
 
 export function VcsDialogHost() {
@@ -32,9 +46,7 @@ export function VcsDialogHost() {
   return (
     <>
       {stack.map((e) => (
-        <Fragment key={e.id}>
-          {e.render(() => useVcsDialogs.setState((s) => ({ stack: s.stack.filter((x) => x.id !== e.id) })))}
-        </Fragment>
+        <Fragment key={e.id}>{e.render(() => closeEntry(e.id))}</Fragment>
       ))}
     </>
   );
@@ -43,19 +55,30 @@ export function VcsDialogHost() {
 export interface PromptOptions {
   title: string;
   label?: string;
+  labelPlacement?: "inline";
   initial?: string;
   placeholder?: string;
   okLabel?: string;
   mono?: boolean;
   /** Returns an error message, or null when valid. */
-  validate?: (value: string) => string | null;
+  validate?: (value: string, overwrite: boolean, scope?: string) => string | null;
+  /** Rewrites the field as the user types or pastes (e.g. spaces in a branch name). */
+  sanitize?: (value: string) => string;
+  /** Show the prefilled value's problem (e.g. the branch exists) before it is edited. */
+  validateInitial?: boolean;
   /** Optional checkbox below the field. */
   checkbox?: { label: string; initial: boolean };
+  overwriteBranch?: (value: string, scope?: string) => boolean;
+  scope?: { label: string; initial: string; options: readonly SelectOption[] };
+  /** Branch name prefixes in the order the New Branch dialog should suggest them. */
+  prefixes?: readonly string[] | ((scope?: string) => readonly string[]);
 }
 
 export interface PromptResult {
   value: string;
   checked: boolean;
+  overwrite?: boolean;
+  scope?: string;
 }
 
 export function promptText(opts: PromptOptions): Promise<PromptResult | null> {
@@ -73,48 +96,191 @@ export function promptText(opts: PromptOptions): Promise<PromptResult | null> {
 }
 
 function PromptDialog(props: PromptOptions & { onDone: (r: PromptResult | null) => void }) {
-  const { title, label, initial = "", placeholder, okLabel = "OK", mono, validate, checkbox, onDone } = props;
+  const {
+    title,
+    label,
+    labelPlacement,
+    initial = "",
+    placeholder,
+    okLabel = "OK",
+    mono,
+    validate,
+    sanitize,
+    checkbox,
+    onDone,
+  } = props;
+  const tx = useTx();
+  const fieldId = useId();
+  const scopeId = `${fieldId}-scope`;
+  const listId = `${fieldId}-prefixes`;
+  const inline = !!label && labelPlacement === "inline";
+  const { ref, clean } = useSanitizedField(sanitize);
   const [value, setValue] = useState(initial);
   const [checked, setChecked] = useState(checkbox?.initial ?? false);
-  const [touched, setTouched] = useState(false);
-  const error = validate ? validate(value) : value.trim() ? null : "Value must not be empty";
+  const [scope, setScope] = useState(props.scope?.initial);
+  const [overwrite, setOverwrite] = useState(false);
+  const [touched, setTouched] = useState(!!props.validateInitial && initial !== "");
+  const [completing, setCompleting] = useState(false);
+  const [active, setActive] = useState(-1);
+  const prefixes = typeof props.prefixes === "function" ? props.prefixes(scope) : props.prefixes;
+  const hasPrefixes = !!prefixes?.length;
+  const suggestions =
+    completing && value ? (prefixes?.filter((p) => p.length > value.length && p.startsWith(value)) ?? []) : [];
+  const shown = suggestions.length > 0;
+  const canOverwrite = props.overwriteBranch?.(value, scope) ?? false;
+  const error = validate
+    ? validate(value, canOverwrite && overwrite, scope)
+    : value.trim()
+      ? null
+      : "Value must not be empty";
+  const errorId = touched && error && value ? `${fieldId}-error` : undefined;
   const submit = () => {
     setTouched(true);
-    if (!error) onDone({ value: value.trim(), checked });
+    if (!error)
+      onDone({ value: value.trim(), checked, ...(canOverwrite ? { overwrite } : {}), ...(scope && { scope }) });
   };
+
+  const acceptPrefix = (prefix: string) => {
+    setValue(prefix);
+    setOverwrite(false);
+    // A trailing slash is expected while the user finishes the name.
+    setTouched(false);
+    setCompleting(false);
+  };
+
+  const onPrefixKey = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (!shown || isImeKey(e.nativeEvent) || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const next = listNavigate(e.key, { items: suggestions, active, wrap: true });
+      if (next !== null) {
+        e.preventDefault();
+        setActive(next);
+      }
+      return;
+    }
+    const prefix = suggestions[active];
+    if (e.key === "Enter" || (e.key === "Tab" && prefix)) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (prefix) acceptPrefix(prefix);
+      else submit();
+    }
+  };
+  const options = (checkbox || canOverwrite) && (
+    <>
+      {checkbox && <Checkbox checked={checked} onChange={setChecked} label={checkbox.label} />}
+      {canOverwrite && <Checkbox checked={overwrite} onChange={setOverwrite} label="Overwrite existing branch" />}
+    </>
+  );
   return (
     <Dialog
       open
       title={title}
       onClose={() => onDone(null)}
-      width={420}
+      width={inline ? 520 : 420}
       buttons={[
         { label: okLabel, role: "default", disabled: !!error, onClick: submit },
         { label: "Cancel", role: "cancel" },
       ]}
     >
       <form
-        className={styles.form}
+        className={clsx(styles.form, inline && styles.inlinePrompt)}
         onSubmit={(e) => {
           e.preventDefault();
           submit();
         }}
       >
-        {label && <label className={styles.fieldLabel}>{label}</label>}
+        {label && (
+          <label htmlFor={fieldId} className={styles.fieldLabel}>
+            <T>{label}</T>
+          </label>
+        )}
         <Input
+          ref={ref}
+          id={fieldId}
           data-autofocus
-          aria-label={label ?? title}
+          aria-label={label ? undefined : title}
+          aria-describedby={errorId}
+          role={hasPrefixes ? "combobox" : undefined}
+          aria-autocomplete={hasPrefixes ? "list" : undefined}
+          aria-expanded={hasPrefixes ? shown : undefined}
+          aria-controls={shown ? listId : undefined}
+          aria-activedescendant={shown && suggestions[active] ? `${listId}-${active}` : undefined}
           value={value}
           mono={mono}
           placeholder={placeholder}
           invalid={touched && !!error}
+          autoSelect={initial !== ""}
           onChange={(e) => {
             setTouched(true);
-            setValue(e.target.value);
+            const next = clean(e);
+            if (next.trim() !== value.trim()) setOverwrite(false);
+            setValue(next);
+            if (hasPrefixes) {
+              setActive(-1);
+              setCompleting(true);
+            }
           }}
+          onKeyDown={hasPrefixes ? onPrefixKey : undefined}
+          onBlur={hasPrefixes ? () => setCompleting(false) : undefined}
         />
-        {touched && error && value && <div className={styles.error}>{error}</div>}
-        {checkbox && <Checkbox checked={checked} onChange={setChecked} label={checkbox.label} />}
+        <Popup
+          open={shown}
+          anchor={ref}
+          matchWidth
+          role="presentation"
+          autoFocus={false}
+          restoreFocus={false}
+          onClose={() => setCompleting(false)}
+          className={styles.prefixPopup}
+        >
+          <div style={{ height: Math.min(suggestions.length, 8) * 24 }}>
+            <List
+              id={listId}
+              items={suggestions}
+              getKey={(prefix) => prefix}
+              activeIndex={active}
+              onActivate={acceptPrefix}
+              focusable={false}
+              aria-label={tx("Branch name prefixes")}
+              className={styles.prefixList}
+              renderItem={(prefix, state) => (
+                <span className={styles.targetName} title={prefix}>
+                  <HighlightedText
+                    text={prefix}
+                    indices={Array.from({ length: value.length }, (_, i) => i)}
+                    tone={state.active ? "accent" : "strong"}
+                  />
+                </span>
+              )}
+            />
+          </div>
+        </Popup>
+        {props.scope && (
+          <>
+            <label className={styles.fieldLabel} htmlFor={scopeId}>
+              <T>{props.scope.label}</T>
+            </label>
+            <Select
+              id={scopeId}
+              aria-label={tx(props.scope.label)}
+              value={scope ?? null}
+              options={props.scope.options}
+              onChange={(next) => {
+                setScope(next);
+                setOverwrite(false);
+                setTouched(true);
+                setCompleting(false);
+              }}
+            />
+          </>
+        )}
+        {errorId && (
+          <div id={errorId} className={styles.error}>
+            {error}
+          </div>
+        )}
+        {inline && options ? <div className={styles.inlinePromptOptions}>{options}</div> : options}
       </form>
     </Dialog>
   );
@@ -222,7 +388,9 @@ function ChooseManyDialog(props: ChooseManyOptions & { onDone: (r: string[] | nu
         </div>
         {customLabel && (
           <>
-            <label className={styles.fieldLabel}>{customLabel}</label>
+            <label className={styles.fieldLabel}>
+              <T>{customLabel}</T>
+            </label>
             <Input aria-label={customLabel} value={custom} onChange={(e) => setCustom(e.target.value)} />
           </>
         )}
@@ -295,212 +463,6 @@ function DateRangeDialog({ onDone }: { onDone: (r: { after: number | null; befor
         <Input type="date" aria-label="To" value={to} onChange={(e) => setTo(e.target.value)} />
         {(from || to) && error && <div className={styles.error}>{error}</div>}
       </form>
-    </Dialog>
-  );
-}
-
-export interface ChoosePathInTreeOptions {
-  projectRoot: string | null;
-  roots: readonly string[];
-  initialPath: string | null;
-  initialRoots: readonly string[];
-}
-
-export interface PathTreeChoice {
-  path: string | null;
-  roots: string[];
-}
-
-interface DirNode {
-  path: string;
-  name: string;
-  children?: DirNode[];
-}
-
-/** Paths filter › Select in Tree…: folder tree chooser with checkboxes. */
-export function choosePathInTree(opts: ChoosePathInTreeOptions): Promise<PathTreeChoice | null> {
-  return new Promise((resolve) => {
-    const close = openDialog(() => (
-      <PathTreeDialog
-        {...opts}
-        onDone={(r) => {
-          close();
-          resolve(r);
-        }}
-      />
-    ));
-  });
-}
-
-function ancestorDirs(path: string, base: string | null): string[] {
-  const out: string[] = [];
-  let cur = stripSlash(path);
-  while (cur) {
-    out.push(cur);
-    if (base && cur === base) break;
-    const slash = cur.lastIndexOf("/");
-    if (slash <= 0) break;
-    cur = cur.slice(0, slash);
-  }
-  return out;
-}
-
-function buildDirTree(
-  projectRoot: string | null,
-  vcsRoots: readonly string[],
-  childrenByDir: Readonly<Record<string, readonly string[]>>,
-  extraPaths: readonly string[] = [],
-): DirNode[] {
-  const allKnown = new Set<string>();
-  const base = projectRoot ? stripSlash(projectRoot) : null;
-  const topRoots = base ? [base] : vcsRoots.map(stripSlash);
-  for (const r of topRoots) allKnown.add(r);
-  for (const r of vcsRoots) for (const a of ancestorDirs(r, base)) allKnown.add(a);
-  for (const p of extraPaths) for (const a of ancestorDirs(p, base)) allKnown.add(a);
-  for (const [dir, kids] of Object.entries(childrenByDir)) {
-    allKnown.add(dir);
-    for (const k of kids) allKnown.add(k);
-  }
-
-  const byParent = new Map<string, string[]>();
-  for (const p of allKnown) {
-    if (topRoots.includes(p)) continue;
-    const slash = p.lastIndexOf("/");
-    if (slash <= 0) continue;
-    const parent = p.slice(0, slash);
-    const list = byParent.get(parent) ?? [];
-    if (!list.includes(p)) list.push(p);
-    byParent.set(parent, list);
-  }
-
-  const makeNode = (path: string): DirNode => {
-    const kids = (byParent.get(path) ?? []).sort((a, b) => a.localeCompare(b));
-    const loaded = path in childrenByDir;
-    return {
-      path,
-      name: baseName(path) || path,
-      children: loaded || kids.length > 0 ? kids.map(makeNode) : undefined,
-    };
-  };
-  return topRoots.map(makeNode);
-}
-
-function PathTreeDialog(props: ChoosePathInTreeOptions & { onDone: (r: PathTreeChoice | null) => void }) {
-  const { projectRoot, roots, initialPath, initialRoots, onDone } = props;
-  const base = projectRoot ? stripSlash(projectRoot) : null;
-  const [checked, setChecked] = useState<Set<string>>(() => {
-    const s = new Set<string>(initialRoots.map(stripSlash));
-    if (initialPath) s.add(stripSlash(initialPath));
-    return s;
-  });
-  const [treeSelected, setTreeSelected] = useState<Set<string>>(() => {
-    const first = initialPath ? stripSlash(initialPath) : initialRoots[0] ? stripSlash(initialRoots[0]) : null;
-    return first ? new Set([first]) : new Set();
-  });
-  const [childrenByDir, setChildrenByDir] = useState<Record<string, string[]>>({});
-  const [expanded, setExpanded] = useState<Set<string>>(() => {
-    const init = new Set<string>(base ? [base] : roots.map(stripSlash));
-    if (initialPath) {
-      for (const a of ancestorDirs(initialPath, base).slice(1)) init.add(a);
-    }
-    for (const r of initialRoots) {
-      for (const a of ancestorDirs(r, base).slice(1)) init.add(a);
-    }
-    return init;
-  });
-
-  useEffect(() => {
-    let alive = true;
-    const toLoad = [...expanded].filter((dir) => !(dir in childrenByDir));
-    if (!toLoad.length) return;
-    void Promise.all(
-      toLoad.map((dir) =>
-        call(commands.fsReadDir(dir)).then(
-          (entries) =>
-            [
-              dir,
-              entries
-                .filter((e) => (e.kind === "dir" || (e.kind === "symlink" && e.targetKind === "dir")) && !e.hidden)
-                .map((e) => stripSlash(e.path)),
-            ] as const,
-          () => [dir, [] as string[]] as const,
-        ),
-      ),
-    ).then((loaded) => {
-      if (!alive) return;
-      setChildrenByDir((prev) => ({ ...prev, ...Object.fromEntries(loaded) }));
-    });
-    return () => {
-      alive = false;
-    };
-  }, [expanded, childrenByDir]);
-
-  const extraPaths = initialPath ? [stripSlash(initialPath), ...initialRoots] : initialRoots;
-  const tree = buildDirTree(projectRoot, roots, childrenByDir, extraPaths);
-  const togglePath = (path: string) => {
-    setChecked((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  };
-  const submit = () => {
-    const effective = checked.size ? checked : treeSelected;
-    const list = [...effective];
-    if (!list.length) return onDone({ path: null, roots: [] });
-    const rootSet = new Set(roots.map(stripSlash));
-    const chosenRoots = roots.filter((r) => effective.has(stripSlash(r)));
-    const otherPaths = list.filter((p) => !rootSet.has(p));
-    if (chosenRoots.length && !otherPaths.length) {
-      onDone({ path: null, roots: chosenRoots.length >= roots.length && roots.length > 1 ? [] : chosenRoots });
-    } else {
-      onDone({ path: otherPaths[0] ?? chosenRoots[0] ?? null, roots: [] });
-    }
-  };
-
-  return (
-    <Dialog
-      open
-      title="Select Paths in Tree"
-      onClose={() => onDone(null)}
-      width={440}
-      buttons={[
-        { label: "OK", role: "default", onClick: submit },
-        { label: "Cancel", role: "cancel" },
-      ]}
-    >
-      <div
-        className={styles.choiceList}
-        style={{ height: 280 }}
-        onKeyDown={(e) => {
-          if (e.key === " " && treeSelected.size) {
-            e.preventDefault();
-            for (const p of treeSelected) togglePath(p);
-          }
-        }}
-      >
-        <Tree<DirNode>
-          roots={tree}
-          getKey={(n) => n.path}
-          getLabel={(n) => n.name}
-          getChildren={(n) => n.children}
-          isExpandable={(n) => n.children === undefined || n.children.length > 0}
-          expanded={expanded}
-          onExpandedChange={setExpanded}
-          selected={treeSelected}
-          onSelectionChange={(sel) => setTreeSelected(new Set(sel))}
-          multiSelect={false}
-          aria-label="Project folders"
-          renderNode={(n) => (
-            <span className={styles.fileRow}>
-              <Checkbox checked={checked.has(n.path)} onChange={() => togglePath(n.path)} />
-              <Icon name="folder" size={15} />
-              <span>{n.name}</span>
-            </span>
-          )}
-        />
-      </div>
     </Dialog>
   );
 }

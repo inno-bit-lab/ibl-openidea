@@ -4,9 +4,14 @@
  */
 import { executeAction } from "@/platform/actions";
 import { call, commands, isTauri, type InstallCommand, type RunConfig } from "@/platform/ipc";
-import { notifications, toolWindowService, type ExecutorLaunch, type RunExecutorContribution } from "@/workbench/contributions";
+import {
+  notifications,
+  toolWindowService,
+  type ExecutorLaunch,
+  type RunExecutorContribution,
+} from "@/workbench/contributions";
 import { coverageSupports, formatPercent } from "./model";
-import { addSuite } from "./store";
+import { addSuite, captureCoverageProject } from "./store";
 import { tx } from "@/platform/i18n";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -35,7 +40,8 @@ export function notifyMissingTool(
   const { tool, install } = missing;
   const line = install ? [install.command, ...install.args].join(" ") : null;
   const actions = [];
-  if (install) actions.push({ label: "Install", run: () => void executeAction("run.runConfig", installConfig(tool, install)) });
+  if (install)
+    actions.push({ label: "Install", run: () => void executeAction("run.runConfig", installConfig(tool, install)) });
   if (missing.homepage) {
     const url = missing.homepage;
     actions.push({
@@ -48,20 +54,43 @@ export function notifyMissingTool(
     level: "warning",
     key: `${group}-missing-${tool}`,
     title: `${tool} is not installed`,
-    body: line ? tx`${missing.message} Install it with: ${line}` : missing.homepage ? `${missing.message} ${missing.homepage}` : missing.message,
+    body: line
+      ? tx`${missing.message} Install it with: ${line}`
+      : missing.homepage
+        ? `${missing.message} ${missing.homepage}`
+        : missing.message,
     sticky: true,
+    userInitiated: true,
     actions,
   });
 }
 
 async function prepare(config: RunConfig): Promise<ExecutorLaunch | null> {
   if (!isTauri()) {
-    notifications().notify({ group: "run", level: "warning", title: "Coverage needs the desktop app" });
+    notifications().notify({
+      group: "run",
+      level: "warning",
+      title: "Coverage needs the desktop app",
+      userInitiated: true,
+    });
     return null;
   }
-  const plan = await call(commands.coveragePrepare(config));
+  const project = captureCoverageProject();
+  if (!project) return null;
+  const plan = await call(commands.coveragePrepare(config)).catch((e: unknown) => {
+    if (project.isCurrent()) throw e;
+    return null;
+  });
+  if (!plan || !project.isCurrent()) return null;
   if (plan.status === "unsupported") {
-    notifications().notify({ group: "run", level: "info", key: "coverage-unsupported", title: `Cannot run '${config.name}' with coverage`, body: plan.reason });
+    notifications().notify({
+      group: "run",
+      level: "info",
+      key: "coverage-unsupported",
+      title: `Cannot run '${config.name}' with coverage`,
+      body: plan.reason,
+      userInitiated: true,
+    });
     return null;
   }
   if (plan.status === "missingTool") {
@@ -72,10 +101,11 @@ async function prepare(config: RunConfig): Promise<ExecutorLaunch | null> {
   return {
     launch: plan.launch,
     finished: ({ stopped }) => {
-      if (stopped) return;
+      if (stopped || !project.isCurrent()) return;
       void (async () => {
         try {
           const data = await call(commands.coverageCollect(report));
+          if (!project.isCurrent()) return;
           const suite = addSuite(config.name, data);
           const totals = data.files.reduce((a, f) => [a[0]! + f.linesCovered, a[1]! + f.linesTotal], [0, 0]);
           try {
@@ -90,7 +120,14 @@ async function prepare(config: RunConfig): Promise<ExecutorLaunch | null> {
             title: `Coverage of '${suite.name}': ${formatPercent(totals[0]!, totals[1]!)} lines`,
           });
         } catch (e) {
-          notifications().notify({ group: "run", level: "error", key: "coverage-done", title: `No coverage data for '${config.name}'`, body: errorText(e) });
+          if (!project.isCurrent()) return;
+          notifications().notify({
+            group: "run",
+            level: "error",
+            key: "coverage-done",
+            title: `No coverage data for '${config.name}'`,
+            body: errorText(e),
+          });
         }
       })();
     },
@@ -99,7 +136,7 @@ async function prepare(config: RunConfig): Promise<ExecutorLaunch | null> {
 
 export const coverageExecutor: RunExecutorContribution = {
   id: "coverage",
-  label: (name) => `Run '${name}' with Coverage`,
+  label: (name) => tx`Run '${name}' with Coverage`,
   icon: "run-coverage",
   action: "run.coverage",
   order: 10,

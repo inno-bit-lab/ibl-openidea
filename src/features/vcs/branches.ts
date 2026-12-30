@@ -1,30 +1,208 @@
-/** Branches popup model: grouping, ordering and filtering (pure). */
+/** Branch protection and the Branches popup model. */
 import type { Branch } from "@/bindings";
+import { getAction, isActionVisible } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
-import { fuzzyMatch } from "@/ui/match";
+import { workflowSettings } from "@/platform/workflowSettings";
+import { wordMatch } from "@/ui/match";
+import { isFavoriteBranch, sortTags, type BranchTreeNode } from "./log/branchTree";
+export {
+  favoritesInAny,
+  isFavoriteBranch,
+  shortRemoteName,
+  sortTags,
+  buildBranchTree,
+  buildRepositoryBranchTree,
+  buildMergedBranchTree,
+  type BranchTreeNode,
+} from "./log/branchTree";
+
+export function isProtectedBranch(branch: string, patterns = workflowSettings().vcs.git.protectedBranches): boolean {
+  return patterns
+    .split(/[;,\s]+/)
+    .filter(Boolean)
+    .some((p) =>
+      new RegExp(
+        `^${p
+          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+          .replace(/\*/g, ".*")
+          .replace(/\?/g, ".")}$`,
+      ).test(branch),
+    );
+}
+
+export function isProtectedRemoteBranch(branch: Pick<Branch, "name" | "remote">): boolean {
+  return branch.remote && isProtectedBranch(branch.name.slice(branch.name.indexOf("/") + 1));
+}
 
 export interface PopupAction {
   id: string;
   label: string;
   icon?: string;
+  verbatim?: boolean;
+  disabled?: boolean;
   /** Action argument passed to `executeAction`. */
   arg?: unknown;
+  /** A separator goes between actions of different groups (Update / Commit / Push | New Branch / Checkout…). */
+  group?: string;
+  /** A toggle: shown with a check mark when on. */
+  checked?: boolean;
 }
+
+export const popupActionLabel = (action: PopupAction): string => (action.verbatim ? action.label : tx(action.label));
 
 export type BranchGroup = "recent" | "local" | "remote";
 
 export type BranchRow =
+  /** Section header; an empty label draws a separator. */
   | { type: "section"; key: string; label: string }
   | { type: "action"; key: string; action: PopupAction; matches: number[] | null }
+  /** Collapsible node: Recent / Local / Remote / Tags (depth 0) or a prefix folder (`feat`). */
+  | { type: "group"; key: string; label: string; expanded: boolean; depth: number }
   | {
       type: "branch";
       key: string;
       branch: Branch;
       group: BranchGroup;
+      /** Shown name: the last segment inside a prefix folder. */
+      label: string;
+      depth: number;
       matches: number[] | null;
       favorite: boolean;
     }
-  | { type: "tag"; key: string; tag: string; matches: number[] | null };
+  | { type: "tag"; key: string; tag: string; depth: number; matches: number[] | null };
+
+/** Branches popup options (the popup's gear menu). */
+export interface BranchTreeOptions {
+  /** Groups and folders the user expanded (true) or collapsed (false); the others use their defaults. */
+  expanded?: ReadonlyMap<string, boolean>;
+  /** `feat/x` under a `feat` folder; remote branches under their remote. */
+  groupByPrefix?: boolean;
+  showRecent?: boolean;
+  showTags?: boolean;
+}
+
+/** The entries of `all` under `prefix` (without it); unprefixed entries when `prefix` is empty. */
+export function scopedExpansion(all: ReadonlyMap<string, boolean>, prefix: string): ReadonlyMap<string, boolean> {
+  const out = new Map<string, boolean>();
+  for (const [key, open] of all) {
+    const scoped = key.indexOf("\u0000");
+    if (prefix ? key.startsWith(prefix) : scoped < 0) out.set(key.slice(prefix.length), open);
+  }
+  return out;
+}
+
+/** Copy of `expanded` with `key` set to `open`. */
+export function withExpanded(expanded: ReadonlyMap<string, boolean>, key: string, open: boolean): Map<string, boolean> {
+  return new Map(expanded).set(key, open);
+}
+
+export interface PrefixItem<T> {
+  item: T;
+  /** Full name, split into folders at `/`. */
+  name: string;
+  /** Highlighted characters of `name`. */
+  matches: number[] | null;
+  /** Listed before the folders of its level (current branch, favorites). */
+  pinned: boolean;
+}
+
+/** A row of a prefix tree: a folder, or an item shown by the rest of its name. */
+export type PrefixRow<T> =
+  | { type: "folder"; key: string; label: string; depth: number; expanded: boolean }
+  | { type: "leaf"; item: T; label: string; depth: number; matches: number[] | null };
+
+/**
+ * Rows of `items` grouped by name prefix (`feat/x` → feat › x), as in IDEA's Branches popup:
+ * at each level pinned items, then folders by name, then the other items in their order.
+ * `isOpen(key, path, items)` decides whether the folder `key` (prefix `path`) shows its items.
+ * Ungrouped: the items as they are, by full name.
+ */
+export function prefixTreeRows<T>(
+  items: readonly PrefixItem<T>[],
+  opts: {
+    keyPrefix: string;
+    depth: number;
+    grouped: boolean;
+    isOpen: (key: string, path: string, items: readonly PrefixItem<T>[]) => boolean;
+  },
+): PrefixRow<T>[] {
+  if (!opts.grouped)
+    return items.map((i) => ({ type: "leaf", item: i.item, label: i.name, depth: opts.depth, matches: i.matches }));
+  interface Entry {
+    it: PrefixItem<T>;
+    rest: string;
+    offset: number;
+  }
+  const level = (list: readonly Entry[], path: string, depth: number): PrefixRow<T>[] => {
+    const folders = new Map<string, Entry[]>();
+    const leaves: Entry[] = [];
+    for (const e of list) {
+      const i = e.rest.indexOf("/");
+      if (i > 0 && i < e.rest.length - 1) {
+        const seg = e.rest.slice(0, i);
+        const inner = folders.get(seg) ?? [];
+        folders.set(seg, inner);
+        inner.push({ it: e.it, rest: e.rest.slice(i + 1), offset: e.offset + i + 1 });
+      } else leaves.push(e);
+    }
+    const leaf = (e: Entry): PrefixRow<T> => ({
+      type: "leaf",
+      item: e.it.item,
+      label: e.rest,
+      depth,
+      // Highlights are of the full name: shift them onto the shown part.
+      matches: e.it.matches && e.it.matches.map((m) => m - e.offset).filter((m) => m >= 0),
+    });
+    const out = leaves.filter((e) => e.it.pinned).map(leaf);
+    for (const [seg, inner] of [...folders].sort(([a], [b]) => a.localeCompare(b))) {
+      const folderPath = `${path}${seg}`;
+      const key = `${opts.keyPrefix}${folderPath}`;
+      const expanded = opts.isOpen(
+        key,
+        folderPath,
+        inner.map((e) => e.it),
+      );
+      out.push({ type: "folder", key, label: seg, depth, expanded });
+      if (expanded) out.push(...level(inner, `${folderPath}/`, depth + 1));
+    }
+    out.push(...leaves.filter((e) => !e.it.pinned).map(leaf));
+    return out;
+  };
+  return level(
+    items.map((it) => ({ it, rest: it.name, offset: 0 })),
+    "",
+    opts.depth,
+  );
+}
+
+/** Default expansion of a prefix folder: in Recent, a remote (`origin`), or holding the current branch. */
+export function defaultFolderOpen(group: BranchGroup, path: string, hasCurrent: boolean): boolean {
+  return group === "recent" || (group === "remote" && !path.includes("/")) || hasCurrent;
+}
+
+type ActionRow = Extract<BranchRow, { type: "section" | "action" }>;
+
+/** Action rows; with `separators`, a separator between actions of different groups. */
+export function actionRows(
+  actions: readonly PopupAction[],
+  match: (text: string) => number[] | null | false,
+  separators: boolean,
+): ActionRow[] {
+  const rows: ActionRow[] = [];
+  let last: string | undefined;
+  for (const a of actions) {
+    // An action the root's version control system does not have (Push for Subversion).
+    const registered = getAction(a.id);
+    if (registered && !isActionVisible(registered, undefined, a.arg)) continue;
+    const m = match(popupActionLabel(a));
+    if (m === false) continue;
+    if (separators && rows.length && a.group !== last)
+      rows.push({ type: "section", key: `separator:action:${a.id}`, label: "" });
+    last = a.group;
+    rows.push({ type: "action", key: `action:${a.id}`, action: a, matches: m });
+  }
+  return rows;
+}
 
 /** Current branch first, then favorites, then the rest; by name within each. */
 function byRank(favorites: readonly string[] | null) {
@@ -40,19 +218,102 @@ export function sortRemote(branches: readonly Branch[], favorites: readonly stri
   return branches.filter((b) => b.remote && !b.name.endsWith("/HEAD")).sort(byRank(favorites));
 }
 
-/** `origin/feature/x` → `feature/x`. */
-export function shortRemoteName(name: string): string {
-  const i = name.indexOf("/");
-  return i < 0 ? name : name.slice(i + 1);
+/**
+ * The folders of local branch names, shallowest first (`feat/ui/login` contributes `feat/` and
+ * `feat/ui/`): what the New Branch dialog suggests while typing. Remote branches are left out.
+ */
+export function branchNamePrefixes(branches: readonly Branch[]): string[] {
+  const prefixes = new Map<string, number>();
+  for (const branch of branches) {
+    if (branch.remote) continue;
+    const name = branch.name;
+    let depth = 1;
+    for (let slash = name.indexOf("/"); slash !== -1; slash = name.indexOf("/", slash + 1)) {
+      prefixes.set(name.slice(0, slash + 1), depth++);
+    }
+  }
+  return [...prefixes.keys()].sort((a, b) => prefixes.get(a)! - prefixes.get(b)! || a.localeCompare(b));
 }
 
 export const MAX_RECENT = 5;
 
 /**
- * Rows for the Branches popup. Without a query: actions, Recent (recently
- * checked-out local branches other than the current one), Local, Remote, Tags.
- * With a query: matching actions, branches and tags; the Recent group is dropped
- * so each branch appears once. Favorites (★) come right after the current branch.
+ * Recently checked-out local branches, newest first, led by the current branch (the last one
+ * checked out), as IntelliJ IDEA's Recent group is; none while no other branch was checked out.
+ */
+export function recentLocal(local: readonly Branch[], recent: readonly string[]): Branch[] {
+  const byName = new Map(local.map((b) => [b.name, b]));
+  const others = recent.map((n) => byName.get(n)).filter((b): b is Branch => !!b && !b.current);
+  if (!others.length) return [];
+  const current = local.find((b) => b.current);
+  return [...(current ? [current] : []), ...others].slice(0, MAX_RECENT);
+}
+
+/**
+ * How well `name` matches `query`: at the start of its last segment, at a word start, matching the
+ * segment to its end, then nearer the segment's start.
+ */
+function matchDegree(name: string, query: string): number {
+  const match = wordMatch(name, query);
+  const at = match?.[0];
+  if (at === undefined) return -Infinity;
+  const segment = name.lastIndexOf("/") + 1;
+  const wordStart = at === 0 || /[\s_\-./\\:]/.test(name[at - 1]!);
+  const toEnd = match!.at(-1) === name.length - 1;
+  return (at === segment ? 4 : 0) + (wordStart ? 2 : 0) + (toEnd ? 1 : 0) - Math.abs(at - segment) / (name.length + 1);
+}
+
+/**
+ * The row to select while filtering, as IDEA's branches popup does: the best match of the
+ * lowest-ranked kind that has one (matching actions, then local branches, remote ones, tags).
+ * -1 without a query or a candidate.
+ */
+export function preferredMatch<R>(
+  rows: readonly R[],
+  query: string,
+  candidate: (row: R) => { rank: number; name: string } | null,
+): number {
+  const q = query.trim();
+  if (!q) return -1;
+  let best = -1;
+  let bestRank = Infinity;
+  let bestDegree = -Infinity;
+  rows.forEach((row, i) => {
+    const c = candidate(row);
+    if (!c || c.rank > bestRank) return;
+    const degree = matchDegree(c.name, q);
+    if (c.rank < bestRank || degree > bestDegree) {
+      best = i;
+      bestRank = c.rank;
+      bestDegree = degree;
+    }
+  });
+  return best;
+}
+
+const GROUP_RANK: Record<BranchGroup, number> = { recent: 1, local: 2, remote: 3 };
+
+/** `preferredMatch` for the branches popup of one repository. */
+export function preferredBranchRow(rows: readonly BranchRow[], query: string): number {
+  return preferredMatch(rows, query, (r) =>
+    r.type === "action"
+      ? { rank: 0, name: popupActionLabel(r.action) }
+      : r.type === "branch"
+        ? { rank: GROUP_RANK[r.group], name: r.branch.name }
+        : r.type === "tag"
+          ? { rank: 4, name: r.tag }
+          : null,
+  );
+}
+
+/**
+ * Rows for the Branches popup: actions (separated by group), then the collapsible
+ * Recent (recently checked-out local branches, the current one first), Local,
+ * Remote and Tags groups. Recent is open by default, Local only without Recent,
+ * Remote and Tags closed; `options.expanded` holds the user's choices. Names are
+ * grouped by prefix into folders unless `groupByPrefix` is off. With a query:
+ * matching actions, branches and tags with every group open; the Recent group is
+ * dropped so each branch appears once. Favorites (★) come right after the current branch.
  */
 export function buildBranchRows(
   branches: readonly Branch[],
@@ -61,55 +322,80 @@ export function buildBranchRows(
   actions: readonly PopupAction[],
   favorites: readonly string[] | null = null,
   tags: readonly string[] = [],
+  options: BranchTreeOptions = {},
 ): BranchRow[] {
-  const rows: BranchRow[] = [];
+  const { expanded = new Map<string, boolean>(), groupByPrefix = true, showRecent = true, showTags = true } = options;
   const q = query.trim();
   const match = (text: string): number[] | null | false => {
     if (!q) return null;
-    return fuzzyMatch(text, q) ?? false;
+    return wordMatch(text, q) ?? false;
   };
+  const open = (key: string, byDefault: boolean) => !!q || (expanded.get(key) ?? byDefault);
+  const rows: BranchRow[] = actionRows(actions, match, !q);
 
-  for (const a of actions) {
-    const m = match(tx(a.label));
-    if (m === false) continue;
-    rows.push({ type: "action", key: `action:${a.id}`, action: a, matches: m });
-  }
+  const tree: BranchRow[] = [];
+  const pushGroup = (group: BranchGroup, label: string, list: readonly Branch[], byDefault: boolean) => {
+    const items = list.flatMap((b): PrefixItem<Branch>[] => {
+      const m = match(b.name);
+      return m === false
+        ? []
+        : [{ item: b, name: b.name, matches: m, pinned: b.current || isFavoriteBranch(b, favorites) }];
+    });
+    if (!items.length) return;
+    const key = `group:${group}`;
+    const expandedNow = open(key, byDefault);
+    tree.push({ type: "group", key, label, expanded: expandedNow, depth: 0 });
+    if (!expandedNow) return;
+    const children = prefixTreeRows(items, {
+      keyPrefix: `folder:${group}:`,
+      depth: 1,
+      // Recent is a few full names; folders would hide the current branch that leads it.
+      grouped: groupByPrefix && group !== "recent",
+      isOpen: (k, path, inner) =>
+        open(
+          k,
+          defaultFolderOpen(
+            group,
+            path,
+            inner.some((i) => i.item.current),
+          ),
+        ),
+    });
+    for (const r of children)
+      tree.push(
+        r.type === "folder"
+          ? { type: "group", key: r.key, label: r.label, expanded: r.expanded, depth: r.depth }
+          : {
+              type: "branch",
+              key: `${group}:${r.item.name}`,
+              branch: r.item,
+              group,
+              label: r.label,
+              depth: r.depth,
+              matches: r.matches,
+              favorite: isFavoriteBranch(r.item, favorites),
+            },
+      );
+  };
 
   const local = sortLocal(branches, favorites);
-  const pushGroup = (group: BranchGroup, label: string, list: readonly Branch[]) => {
-    const items: BranchRow[] = [];
-    for (const b of list) {
-      const m = match(b.name);
-      if (m === false) continue;
-      items.push({
-        type: "branch",
-        key: `${group}:${b.name}`,
-        branch: b,
-        group,
-        matches: m,
-        favorite: isFavoriteBranch(b, favorites),
-      });
+  const rec = q || !showRecent ? [] : recentLocal(local, recent);
+  pushGroup("recent", "Recent", rec, true);
+  pushGroup("local", "Local", local, !rec.length);
+  pushGroup("remote", "Remote", sortRemote(branches, favorites), false);
+  if (showTags) {
+    const tagRows = sortTags(tags).flatMap((t): BranchRow[] => {
+      const m = match(t);
+      return m === false ? [] : [{ type: "tag", key: `tag:${t}`, tag: t, depth: 1, matches: m }];
+    });
+    if (tagRows.length) {
+      const expandedNow = open("group:tags", false);
+      tree.push({ type: "group", key: "group:tags", label: "Tags", expanded: expandedNow, depth: 0 });
+      if (expandedNow) tree.push(...tagRows);
     }
-    if (!items.length) return;
-    rows.push({ type: "section", key: `section:${group}`, label }, ...items);
-  };
-
-  if (!q) {
-    const byName = new Map(local.map((b) => [b.name, b]));
-    const rec = recent
-      .map((n) => byName.get(n))
-      .filter((b): b is Branch => !!b && !b.current)
-      .slice(0, MAX_RECENT);
-    pushGroup("recent", "Recent", rec);
   }
-  pushGroup("local", "Local", local);
-  pushGroup("remote", "Remote", sortRemote(branches, favorites));
-  const tagRows: BranchRow[] = [];
-  for (const t of [...tags].sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))) {
-    const m = match(t);
-    if (m !== false) tagRows.push({ type: "tag", key: `tag:${t}`, tag: t, matches: m });
-  }
-  if (tagRows.length) rows.push({ type: "section", key: "section:tags", label: "Tags" }, ...tagRows);
+  if (tree.length && rows.length) rows.push({ type: "section", key: "separator:tree", label: "" });
+  rows.push(...tree);
   return rows;
 }
 
@@ -118,211 +404,85 @@ export function pushRecent(list: readonly string[], name: string, max = 20): str
   return [name, ...list.filter((n) => n !== name)].slice(0, max);
 }
 
-const DEFAULT_FAVORITES = ["main", "master"];
-
-/** Favorite branches (★): the user's list, or `main` / `master` (local and remote) until they edit it. */
-export function isFavoriteBranch(b: Pick<Branch, "name" | "remote">, stored: readonly string[] | null): boolean {
-  if (stored) return stored.includes(b.name);
-  return DEFAULT_FAVORITES.includes(b.remote ? shortRemoteName(b.name) : b.name);
-}
-
-export interface BranchTreeNode {
-  key: string;
-  label: string;
-  kind: "head" | "group" | "remote" | "folder" | "branch";
-  /** Branch name for `branch` / `head` (`HEAD`). */
-  ref: string | null;
-  branch?: Branch;
-  favorite?: boolean;
-  /** Repository names shown in parentheses in a multi-repository branch tree. */
-  repos?: string[];
-  /** Repository roots that have this branch in a multi-repository branch tree. */
-  repoRoots?: string[];
-  /** Repository roots where this branch is currently checked out (`HEAD`). */
-  currentRoots?: string[];
-  children?: BranchTreeNode[];
-}
-
-export interface RepoBranches {
-  root: string;
-  name: string;
-  /** Current branch of this repository (when known from `heads`), overriding `Branch.current`. */
-  head?: string | null;
-  branches: readonly Branch[];
-}
-
-interface BranchLeafEntry {
-  b: Branch;
-  repos?: string[];
-  repoRoots?: string[];
-  currentRoots?: string[];
-}
-
-function buildBranchTreeFromEntries(
-  entries: readonly BranchLeafEntry[],
-  favorites: readonly string[] | null,
-): BranchTreeNode[] {
-  const level = (list: (BranchLeafEntry & { rest: string })[], keyPrefix: string): BranchTreeNode[] => {
-    const folders = new Map<string, (BranchLeafEntry & { rest: string })[]>();
-    const leaves: BranchTreeNode[] = [];
-    for (const item of list) {
-      const i = item.rest.indexOf("/");
-      if (i > 0 && i < item.rest.length - 1) {
-        const seg = item.rest.slice(0, i);
-        folders.set(seg, [...(folders.get(seg) ?? []), { ...item, rest: item.rest.slice(i + 1) }]);
-      } else {
-        leaves.push({
-          key: `b:${item.b.name}`,
-          label: item.rest,
-          kind: "branch",
-          ref: item.b.name,
-          branch: item.b,
-          favorite: isFavoriteBranch(item.b, favorites),
-          ...(item.repos ? { repos: item.repos } : {}),
-          ...(item.repoRoots ? { repoRoots: item.repoRoots } : {}),
-          ...(item.currentRoots ? { currentRoots: item.currentRoots } : {}),
-        });
-      }
-    }
-    const byName = (a: BranchTreeNode, b: BranchTreeNode) => a.label.localeCompare(b.label);
-    const folderNodes = [...folders]
-      .map(([seg, items]): BranchTreeNode => {
-        const key = `${keyPrefix}/${seg}`;
-        return { key, label: seg, kind: "folder", ref: null, children: level(items, key) };
-      })
-      .sort(byName);
-    // IDEA: current branch, favorites, folders, the rest.
-    const rank = (n: BranchTreeNode) => (n.branch?.current ? 0 : n.favorite ? 1 : 2);
-    const top = leaves.filter((n) => rank(n) < 2).sort((a, b) => rank(a) - rank(b) || byName(a, b));
-    return [...top, ...folderNodes, ...leaves.filter((n) => rank(n) === 2).sort(byName)];
+/**
+ * The Log's Branches pane for a Subversion root: its lines of development as they are in the
+ * repository, `trunk` first, then the `branches` and `tags` folders. There is no HEAD, no
+ * Local or Remote group: a working copy is on one line, which the pane marks current.
+ */
+export function buildLineTree(lines: readonly Branch[], favorites: readonly string[] | null): BranchTreeNode[] {
+  const leaf = (b: Branch, label: string): BranchTreeNode => ({
+    key: `b:${b.name}`,
+    label,
+    kind: "branch",
+    ref: b.name,
+    branch: b,
+    favorite: isFavoriteBranch(b, favorites),
+  });
+  const folder = (name: string): BranchTreeNode[] => {
+    const inside = lines
+      .filter((b) => b.name.startsWith(`${name}/`))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (!inside.length) return [];
+    const children = inside.map((b) => leaf(b, b.name.slice(name.length + 1)));
+    return [{ key: `f:${name}`, label: name, kind: "folder", ref: null, children }];
   };
-  const local = entries.filter((e) => !e.b.remote);
-  const byRemote = new Map<string, BranchLeafEntry[]>();
-  for (const e of entries) {
-    if (!e.b.remote || e.b.name.endsWith("/HEAD")) continue;
-    const i = e.b.name.indexOf("/");
-    const r = i > 0 ? e.b.name.slice(0, i) : e.b.name;
-    byRemote.set(r, [...(byRemote.get(r) ?? []), e]);
-  }
-  const out: BranchTreeNode[] = [{ key: "head", label: "HEAD (Current Branch)", kind: "head", ref: "HEAD" }];
-  if (local.length)
-    out.push({
-      key: "g:local",
-      label: "Local",
-      kind: "group",
-      ref: null,
-      children: level(
-        local.map((e) => ({ ...e, rest: e.b.name })),
-        "f:local",
-      ),
-    });
-  if (byRemote.size)
-    out.push({
-      key: "g:remote",
-      label: "Remote",
-      kind: "group",
-      ref: null,
-      children: [...byRemote].map(([r, list]) => ({
-        key: `r:${r}`,
-        label: r,
-        kind: "remote",
-        ref: null,
-        children: level(
-          list.map((e) => ({ ...e, rest: e.b.name.slice(r.length + 1) })),
-          `f:r:${r}`,
-        ),
-      })),
-    });
-  return out;
+  const top = lines.filter((b) => !b.name.startsWith("branches/") && !b.name.startsWith("tags/"));
+  return [...top.map((b) => leaf(b, b.name)), ...folder("branches"), ...folder("tags")];
+}
+
+// git's rules for a short ref name, in the order `git rev-parse` tries them after a full ref name
+// (its `%s` rule, which also reads files such as HEAD).
+const REF_RULES: readonly [string, string][] = [
+  ["refs/", ""],
+  ["refs/tags/", ""],
+  ["refs/heads/", ""],
+  ["refs/remotes/", ""],
+  ["refs/remotes/", "/HEAD"],
+];
+
+/** The full ref the short name `name` resolves to among `refs` (full names), as `git rev-parse` does. */
+export function resolveRefName(name: string, refs: { has(name: string): boolean }): string | undefined {
+  if (name.startsWith("refs/") && refs.has(name)) return name;
+  for (const [prefix, suffix] of REF_RULES) if (refs.has(prefix + name + suffix)) return prefix + name + suffix;
+  return undefined;
 }
 
 /**
- * Git Log Branches pane: HEAD, Local and Remote › <remote>. Names with `/` are
- * grouped into folders (`feat/x` → feat › x); at each level the current branch and
- * favorites come first, then folders, then the other branches.
+ * git's shortest name for the full ref `full` that no other ref of `refs` takes
+ * (`git rev-parse --abbrev-ref=strict`): `main`, or `tags/release` beside a branch `release`.
  */
-export function buildBranchTree(branches: readonly Branch[], favorites: readonly string[] | null): BranchTreeNode[] {
-  return buildBranchTreeFromEntries(
-    branches.map((b) => ({ b })),
-    favorites,
-  );
+export function shortRefName(full: string, refs: { has(name: string): boolean }): string {
+  for (let i = REF_RULES.length - 1; i >= 0; i--) {
+    const [prefix, suffix] = REF_RULES[i]!;
+    if (!full.startsWith(prefix) || !full.endsWith(suffix) || full.length <= prefix.length + suffix.length) continue;
+    const short = full.slice(prefix.length, full.length - suffix.length);
+    // A short name that is itself a full ref (a tag `refs/heads/x`) resolves to that ref first.
+    if (!refs.has(short) && REF_RULES.every(([p, s], j) => j === i || !refs.has(p + short + s))) return short;
+  }
+  return full;
+}
+
+/** A Subversion line that is a tag (`tags/…`): shown with the tag icon. */
+export function isTagLine(name: string | null | undefined): boolean {
+  return !!name?.startsWith("tags/");
 }
 
 /**
- * Git Log Branches pane across multiple repositories (IDEA): aggregates local and remote
- * branches by name. A branch checked out (`current`) in one or more repositories gets
- * `current: true` (yellow tag icon, sorted to the top of its folder) and lists those
- * checked-out repositories in `repos`; a branch not checked out anywhere lists every
- * repository where it exists in `repos`, with incoming / outgoing counts summed.
+ * Tooltip of a merged-tree ref in several repositories: one line per repository, sorted by
+ * name; a local branch also shows the branch it tracks there.
  */
-export function buildMultiRepoBranchTree(
-  repos: readonly RepoBranches[],
-  favorites: readonly string[] | null = null,
-): BranchTreeNode[] {
-  interface RepoHit {
-    root: string;
-    name: string;
-    branch: Branch;
-  }
-  const groups = new Map<string, { sample: Branch; current: RepoHit[]; other: RepoHit[]; seen: Set<string> }>();
-  for (const r of repos) {
-    for (const b of r.branches) {
-      if (b.remote && b.name.endsWith("/HEAD")) continue;
-      const key = `${b.remote ? "r" : "l"}:${b.name}`;
-      let g = groups.get(key);
-      if (!g) {
-        g = { sample: b, current: [], other: [], seen: new Set() };
-        groups.set(key, g);
-      }
-      if (g.seen.has(r.root)) continue;
-      g.seen.add(r.root);
-      const isCurrent = !b.remote && (r.head !== undefined ? b.name === r.head : b.current);
-      (isCurrent ? g.current : g.other).push({ root: r.root, name: r.name, branch: b });
-    }
-  }
-  const entries: BranchLeafEntry[] = [];
-  for (const g of groups.values()) {
-    const isCurrent = g.current.length > 0;
-    const active = isCurrent ? g.current : g.other;
-    const all = [...g.current, ...g.other];
-    const ahead = active.reduce((sum, e) => sum + e.branch.ahead, 0);
-    const behind = active.reduce((sum, e) => sum + e.branch.behind, 0);
-    const commitTimes = all.map((e) => e.branch.lastCommitMs).filter((t): t is number => t != null);
-    const lastCommitMs = commitTimes.length ? Math.max(0, ...commitTimes) : null;
-    const upstream =
-      active.find((e) => e.branch.upstream)?.branch.upstream ??
-      all.find((e) => e.branch.upstream)?.branch.upstream ??
-      null;
-    const commit =
-      active.find((e) => e.branch.commit)?.branch.commit ??
-      all.find((e) => e.branch.commit)?.branch.commit ??
-      "";
-    entries.push({
-      b: {
-        name: g.sample.name,
-        remote: g.sample.remote,
-        current: isCurrent,
-        upstream,
-        ahead,
-        behind,
-        lastCommitMs,
-        commit,
-      },
-      repos: active.map((e) => e.name),
-      repoRoots: all.map((e) => e.root),
-      currentRoots: g.current.map((e) => e.root),
-    });
-  }
-  return buildBranchTreeFromEntries(entries, favorites);
-}
-
-/** Trailing detail for a node in the Git Log Branches tree (`current` or `(repo1, repo2)` + `↓behind ↑ahead`). */
-export function branchDetail(n: BranchTreeNode): string | undefined {
-  const b = n.branch;
-  if (!b) return undefined;
-  const sync = [b.behind > 0 ? `↓${b.behind}` : "", b.ahead > 0 ? `↑${b.ahead}` : ""].filter(Boolean).join(" ");
-  const where = n.repos?.length ? `(${n.repos.join(", ")})` : b.current ? tx("current") : "";
-  return [where, sync].filter(Boolean).join("  ") || undefined;
+export function mergedRefTooltip(n: BranchTreeNode, nameOf: (root: string) => string): string | undefined {
+  if (!n.repos || n.repos.length < 2) return undefined;
+  const local = n.branch && !n.branch.remote;
+  return n.repos
+    .map((root) => {
+      const name = nameOf(root);
+      if (!local) return name;
+      const upstream = n.branchesByRoot?.get(root)?.upstream;
+      return `${name}: ${n.ref} ${upstream ? `→ ${upstream}` : tx("(no tracking branch)")}`;
+    })
+    .sort((a, b) => a.localeCompare(b))
+    .join("\n");
 }
 
 /** Keys of the nodes on the way to branch `name` (to reveal it). */
@@ -338,13 +498,42 @@ export function branchFolderKeys(nodes: readonly BranchTreeNode[], name: string)
   return walk(nodes) ?? [];
 }
 
-/** Keys of all folder / group nodes containing at least one checked-out (`current`) branch. */
+/** Branches pane search: keeps branches and tags whose full name contains `query` (case-insensitive) and their folders. */
+export function filterBranchTree(nodes: readonly BranchTreeNode[], query: string): BranchTreeNode[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...nodes];
+  return nodes.flatMap((n): BranchTreeNode[] => {
+    if (n.kind === "head") return [];
+    if (n.kind === "branch" || n.kind === "tag") return n.ref?.toLowerCase().includes(q) ? [n] : [];
+    const children = filterBranchTree(n.children ?? [], q);
+    return children.length ? [{ ...n, children }] : [];
+  });
+}
+
+/** Fork: Show Only Favorites keeps `HEAD`, current and favorite branches, and their folders. */
+export function filterFavoriteBranchTree(nodes: readonly BranchTreeNode[]): BranchTreeNode[] {
+  return nodes.flatMap((n): BranchTreeNode[] => {
+    if (n.kind === "head") return [n];
+    if (n.kind === "branch") return n.favorite || n.branch?.current ? [n] : [];
+    const children = filterFavoriteBranchTree(n.children ?? []);
+    return children.length ? [{ ...n, children }] : [];
+  });
+}
+
+const isCurrentBranch = (n: BranchTreeNode) => n.kind === "branch" && !n.branch?.remote && !!n.branch?.current;
+
+/** Fork: Select Current. Keys of the current (checked-out) branch rows, in tree order. */
+export function currentBranchKeys(nodes: readonly BranchTreeNode[]): string[] {
+  return nodes.flatMap((n) => [...(isCurrentBranch(n) ? [n.key] : []), ...currentBranchKeys(n.children ?? [])]);
+}
+
+/** Fork: Select Current. Keys of every group and folder holding a current branch, to reveal it. */
 export function currentBranchFolderKeys(nodes: readonly BranchTreeNode[]): string[] {
   const out: string[] = [];
   const walk = (list: readonly BranchTreeNode[]): boolean => {
     let hasCurrent = false;
     for (const n of list) {
-      if (n.kind === "branch" && n.branch?.current) hasCurrent = true;
+      if (isCurrentBranch(n)) hasCurrent = true;
       if (n.children && walk(n.children)) {
         out.push(n.key);
         hasCurrent = true;
@@ -354,28 +543,6 @@ export function currentBranchFolderKeys(nodes: readonly BranchTreeNode[]): strin
   };
   walk(nodes);
   return out;
-}
-
-/** Branches pane search: keeps branches whose full name contains `query` (case-insensitive) and their folders. */
-export function filterBranchTree(nodes: readonly BranchTreeNode[], query: string): BranchTreeNode[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return [...nodes];
-  return nodes.flatMap((n): BranchTreeNode[] => {
-    if (n.kind === "head") return [];
-    if (n.kind === "branch") return n.ref?.toLowerCase().includes(q) ? [n] : [];
-    const children = filterBranchTree(n.children ?? [], q);
-    return children.length ? [{ ...n, children }] : [];
-  });
-}
-
-/** Filters the branch tree to `HEAD`, current branches, and favorite branches. */
-export function filterFavoriteBranchTree(nodes: readonly BranchTreeNode[]): BranchTreeNode[] {
-  return nodes.flatMap((n): BranchTreeNode[] => {
-    if (n.kind === "head") return [n];
-    if (n.kind === "branch") return n.favorite || n.branch?.current ? [n] : [];
-    const children = filterFavoriteBranchTree(n.children ?? []);
-    return children.length ? [{ ...n, children }] : [];
-  });
 }
 
 /** Keys of every expandable node. */

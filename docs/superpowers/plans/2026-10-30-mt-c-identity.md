@@ -68,14 +68,14 @@ All files live in the config base, outside every `<to>` directory, so they never
 
 Under the lock, in this order:
 
-| State at start | Action | Outcome |
-|---|---|---|
-| no journal, `<to>` exists in any base | none | `NotNeeded` |
-| no journal, no `<from>` in any base | none, writes nothing | `NotNeeded` |
-| no journal, otherwise | write journal `copying` with participating bases (the bases that have `<from>`), then copy each into `<base>/<to>.partial`; write journal `renaming` with `copied` and `skipped`; rename each `.partial` to `<to>`; write marker `seeded`; delete journal | `Seeded` |
-| journal `copying` or malformed | delete every `<to>.partial` of the participating bases, run the copy phase again | `Resumed` |
-| journal `renaming` | for each participating base: `.partial` present and `<to>` absent: rename; `.partial` absent and `<to>` present: already done; both present: delete `.partial` and record it in `skipped` (never merge into a target the app may have written). Then marker, then delete journal | `Resumed` |
-| journal `failed` | finish the failure cleanup (delete remaining `.partial`, write marker `failed` if missing, delete journal) | `Failed` |
+| State at start                        | Action                                                                                                                                                                                                                                                                           | Outcome     |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| no journal, `<to>` exists in any base | none                                                                                                                                                                                                                                                                             | `NotNeeded` |
+| no journal, no `<from>` in any base   | none, writes nothing                                                                                                                                                                                                                                                             | `NotNeeded` |
+| no journal, otherwise                 | write journal `copying` with participating bases (the bases that have `<from>`), then copy each into `<base>/<to>.partial`; write journal `renaming` with `copied` and `skipped`; rename each `.partial` to `<to>`; write marker `seeded`; delete journal                        | `Seeded`    |
+| journal `copying` or malformed        | delete every `<to>.partial` of the participating bases, run the copy phase again                                                                                                                                                                                                 | `Resumed`   |
+| journal `renaming`                    | for each participating base: `.partial` present and `<to>` absent: rename; `.partial` absent and `<to>` present: already done; both present: delete `.partial` and record it in `skipped` (never merge into a target the app may have written). Then marker, then delete journal | `Resumed`   |
+| journal `failed`                      | finish the failure cleanup (delete remaining `.partial`, write marker `failed` if missing, delete journal)                                                                                                                                                                       | `Failed`    |
 
 Error paths:
 
@@ -167,13 +167,13 @@ Run each cargo line through `scripts/local/cargo-slot.ps1 --` once it is availab
 
 ## 8. Acceptance criteria
 
-| Criterion | Verified by |
-|---|---|
-| Existing data is copied once, caches are not, nested folders and links survive | Task 1 copy tests |
+| Criterion                                                                         | Verified by                                                     |
+| --------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Existing data is copied once, caches are not, nested folders and links survive    | Task 1 copy tests                                               |
 | No crash, error or concurrent start leaves a broken profile or changes the source | `crash_at_every_step_converges`, failure, rename and lock tests |
-| A locked WebView profile does not block startup and the user is told once | WebView and notification tests; message in `run()` |
-| The new identifier and publisher are in the bundle | Task 2 diff; spec B1 on the release candidate |
-| Upgrade from v0.2.2 through the real updater keeps the data | spec B1 in Windows Sandbox (reviewer or integrator) |
+| A locked WebView profile does not block startup and the user is told once         | WebView and notification tests; message in `run()`              |
+| The new identifier and publisher are in the bundle                                | Task 2 diff; spec B1 on the release candidate                   |
+| Upgrade from v0.2.2 through the real updater keeps the data                       | spec B1 in Windows Sandbox (reviewer or integrator)             |
 
 ## 9. Risks and NOT_VERIFIED
 

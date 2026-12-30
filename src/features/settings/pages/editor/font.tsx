@@ -2,99 +2,38 @@
  * Editor › Font: family (installed fonts, monospaced filter), size, line height,
  * ligatures, Typography Settings (main / bold weight, fallback font), editable preview.
  */
-import { useMemo, useState } from "react";
-import { Checkbox, type SelectOption, T } from "@/ui";
+
+import { FontPicker } from "../../components/FontPicker";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { Checkbox, type SelectOption, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
 import { monoFontFamily } from "@/platform/fonts";
 import { NumberInput, Row, SearchLabel, Select } from "../../components/Form";
 import { useLabelMatch, usePageContext, useSetting } from "../../components/context";
 import { FONT_WEIGHTS, fontWeightOf, fontWeightVars } from "@/platform/editorSettings";
-import { LIMITS } from "../../model/schema";
-import { editorPage } from "./kit";
+import { DEFAULT_SETTINGS, LIMITS } from "../../model/schema";
+import type { PageSpec } from "../spec";
+import { EditorSections, type EditorSection, sectionLabels } from "./kit";
 import styles from "./Editor.module.css";
-import { tx } from "@/platform/i18n";
-
-const CANDIDATES = [
-  "JetBrains Mono",
-  "SF Mono",
-  "Menlo",
-  "Monaco",
-  "Fira Code",
-  "Fira Mono",
-  "Source Code Pro",
-  "Cascadia Code",
-  "Cascadia Mono",
-  "IBM Plex Mono",
-  "Hack",
-  "Inconsolata",
-  "Roboto Mono",
-  "Ubuntu Mono",
-  "DejaVu Sans Mono",
-  "Consolas",
-  "Courier New",
-  "PT Mono",
-  "Andale Mono",
-  "Victor Mono",
-  "Iosevka",
-  "Sarasa Mono SC",
-  "Noto Sans Mono",
-  "Noto Sans Mono CJK SC",
-  "PingFang SC",
-  "Hiragino Sans GB",
-  "Microsoft YaHei",
-  "Helvetica Neue",
-  "Arial",
-  "Inter",
-  "Georgia",
-];
-
-interface FontInfo {
-  name: string;
-  mono: boolean;
-}
-
-let detected: FontInfo[] | null = null;
-
-/** Installed candidates, detected by comparing glyph widths against generic fallbacks. */
-export function installedFonts(): FontInfo[] {
-  if (detected) return detected;
-  const canvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
-  const ctx = canvas?.getContext?.("2d");
-  if (!ctx) return (detected = CANDIDATES.map((name) => ({ name, mono: true })));
-  const width = (font: string, text: string) => {
-    ctx.font = `32px ${font}`;
-    return ctx.measureText(text).width;
-  };
-  const sample = "mmmmmmmmmmlli1WQ@";
-  const out: FontInfo[] = [];
-  for (const name of CANDIDATES) {
-    const quoted = `"${name}"`;
-    const present = ["monospace", "serif", "sans-serif"].some(
-      (base) => width(`${quoted}, ${base}`, sample) !== width(base, sample),
-    );
-    if (!present && name !== "JetBrains Mono") continue;
-    out.push({
-      name,
-      mono: Math.abs(width(`${quoted}, monospace`, "iiiiiiiiii") - width(`${quoted}, monospace`, "WWWWWWWWWW")) < 0.5,
-    });
-  }
-  return (detected = out);
-}
+import { tx, txPart } from "@/platform/i18n";
 
 function FontRow() {
   const [family, setFamily] = useSetting<string>("editor.fontFamily");
-  const [monoOnly, setMonoOnly] = useState(true);
+  const [monoSetting, setMonoOnly] = useSetting<boolean>("editor.onlyMonospacedFonts");
+  const monoOnly = monoSetting !== false;
   const matched = useLabelMatch("Show only monospaced fonts");
-  const options = useMemo<SelectOption[]>(() => {
-    const list = installedFonts().filter((f) => !monoOnly || f.mono);
-    const names = list.map((f) => f.name);
-    if (!names.includes(family)) names.unshift(family);
-    return names.map((n) => ({ value: n, label: n }));
-  }, [family, monoOnly]);
+  const id = useId();
   return (
-    <Row label="Font">
+    <Row label="Font" htmlFor={id} className={styles.fontRow}>
       <span className={styles.fontFamily}>
         <span className={styles.fontSelect}>
-          <Select value={family} options={options} onChange={setFamily} aria-label="Font" />
+          <FontPicker
+            id={id}
+            value={family}
+            onChange={setFamily}
+            label="Font"
+            monoOnly={monoOnly}
+            defaultFamily={DEFAULT_SETTINGS.editor.fontFamily}
+          />
         </span>
         <span className={matched ? styles.matched : undefined}>
           <Checkbox
@@ -111,27 +50,41 @@ function FontRow() {
 function SizeRow() {
   const [size, setSize] = useSetting<number>("editor.fontSize");
   const [line, setLine] = useSetting<number>("editor.lineHeight");
+  const sizeId = useId();
+  const lineId = useId();
   return (
-    <>
-      <Row label="Size">
-        <NumberInput value={size} onChange={setSize} {...LIMITS.fontSize} aria-label="Size" unit="px" />
-      </Row>
-      <Row label="Line height">
-        <NumberInput value={line} onChange={setLine} {...LIMITS.lineHeight} aria-label="Line height" unit="px" />
-      </Row>
-    </>
+    <Row label="Size" htmlFor={sizeId} className={styles.fontRow}>
+      <NumberInput id={sizeId} value={size} onChange={setSize} {...LIMITS.fontSize} aria-label="Size" unit="px" />
+      <span className={styles.inline}>
+        <label htmlFor={lineId} className={styles.inlineLabel}>
+          <SearchLabel text="Line height" />
+        </label>
+        <NumberInput
+          id={lineId}
+          value={line}
+          onChange={setLine}
+          {...LIMITS.lineHeight}
+          aria-label="Line height"
+          unit="px"
+        />
+      </span>
+    </Row>
   );
 }
 
 function FallbackRow() {
   const [fallback, setFallback] = useSetting<string>("editor.fallbackFont");
-  const options = useMemo<SelectOption[]>(
-    () => [{ value: "", label: "None" }, ...installedFonts().map((f) => ({ value: f.name, label: f.name }))],
-    [],
-  );
+  const id = useId();
   return (
-    <Row label="Fallback font" hint="For symbols not supported by the main font">
-      <Select value={fallback} options={options} onChange={setFallback} aria-label="Fallback font" />
+    <Row
+      label="Fallback font"
+      htmlFor={id}
+      hint="For symbols not supported by the main font"
+      className={styles.fontRow}
+    >
+      <span className={styles.fontSelect}>
+        <FontPicker id={id} value={fallback} onChange={setFallback} label="Fallback font" allowEmpty />
+      </span>
     </Row>
   );
 }
@@ -141,13 +94,26 @@ const WEIGHT_OPTIONS: SelectOption[] = [
   { value: "custom", label: "Custom" },
 ];
 
-function WeightRow({ label, value, onChange, defaultWeight, hint }: { label: string; value: number; onChange: (value: number) => void; defaultWeight: number; hint?: string }) {
+function WeightRow({
+  label,
+  value,
+  onChange,
+  defaultWeight,
+  hint,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+  defaultWeight: number;
+  hint?: string;
+}) {
   const [customSelected, setCustomSelected] = useState(false);
   const weight = fontWeightOf(value, defaultWeight);
   const custom = customSelected || !FONT_WEIGHTS.some(([w]) => w === weight);
   return (
-    <Row label={label} hint={hint}>
+    <Row label={label} hint={hint} className={styles.fontRow}>
       <Select
+        className={styles.fontWeight}
         value={custom ? "custom" : String(weight)}
         options={WEIGHT_OPTIONS}
         onChange={(v) => {
@@ -157,7 +123,15 @@ function WeightRow({ label, value, onChange, defaultWeight, hint }: { label: str
         aria-label={label}
       />
       {custom && (
-        <NumberInput value={weight} onChange={(n) => onChange(fontWeightOf(n, defaultWeight))} min={100} max={900} step={50} integer aria-label={tx`${label} custom value`} />
+        <NumberInput
+          value={weight}
+          onChange={(n) => onChange(fontWeightOf(n, defaultWeight))}
+          min={100}
+          max={900}
+          step={50}
+          integer
+          aria-label={tx`${txPart(label)} custom value`}
+        />
       )}
     </Row>
   );
@@ -175,12 +149,19 @@ function WeightRows() {
   return (
     <>
       <WeightRow key={`${scope}-main`} label="Main font weight" value={main} onChange={setMain} defaultWeight={400} />
-      <WeightRow key={`${scope}-bold`} label="Bold font weight" value={bold} onChange={setBold} defaultWeight={700} hint="Used wherever the color scheme shows text in bold" />
+      <WeightRow
+        key={`${scope}-bold`}
+        label="Bold font weight"
+        value={bold}
+        onChange={setBold}
+        defaultWeight={700}
+        hint="Used wherever the color scheme shows text in bold"
+      />
     </>
   );
 }
 
-const SAMPLE = `OpenIDEA is a full-featured IDE
+const SAMPLE = `IBLOpenIdea is a full-featured IDE
 with a high level of usability and outstanding
 advanced code editing and refactoring support.
 
@@ -225,27 +206,60 @@ function Preview() {
   );
 }
 
-export const FONT_PAGE = editorPage({
+const FONT_SECTIONS: EditorSection[] = [
+  {
+    items: [
+      { t: "custom", label: "Font", keywords: ["font family", "Show only monospaced fonts"], component: FontRow },
+      { t: "custom", label: "Size", keywords: ["Line height"], component: SizeRow },
+      { t: "check", key: "editor.ligatures", label: "Enable ligatures" },
+    ],
+  },
+  {
+    title: "Typography Settings",
+    items: [
+      { t: "custom", label: "Main font weight", keywords: ["Bold font weight"], component: WeightRows },
+      { t: "custom", label: "Fallback font", component: FallbackRow },
+    ],
+  },
+];
+
+function FontPage() {
+  const page = useRef<HTMLDivElement>(null);
+  const [stacked, setStacked] = useState(true);
+  useLayoutEffect(() => {
+    const el = page.current;
+    if (!el) return;
+    const measure = () => setStacked(el.clientWidth < 620);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div className={styles.fontPage} ref={page}>
+      <SplitGroup orientation={stacked ? "vertical" : "horizontal"} className={styles.fontSplit}>
+        <SplitPanel defaultSize={stacked ? "52%" : "45%"} minSize={stacked ? "96px" : "220px"}>
+          <section className={styles.fontOptions} aria-label={tx("Font options")}>
+            <EditorSections sections={FONT_SECTIONS} />
+          </section>
+        </SplitPanel>
+        <SplitHandle aria-label={tx("Resize font preview")} />
+        <SplitPanel defaultSize={stacked ? "48%" : "55%"} minSize={stacked ? "96px" : "200px"}>
+          <Preview />
+        </SplitPanel>
+      </SplitGroup>
+    </div>
+  );
+}
+
+export const FONT_PAGE: PageSpec = {
   id: "editor.font",
   title: "Font",
+  group: "Editor",
   order: 22,
   projectScope: true,
   keywords: ["typeface", "monospace", "ligatures", "font size", "line spacing", "font weight", "bold"],
-  sections: [
-    {
-      items: [
-        { t: "custom", label: "Font", keywords: ["font family", "Show only monospaced fonts"], component: FontRow },
-        { t: "custom", label: "Size", keywords: ["Line height"], component: SizeRow },
-        { t: "check", key: "editor.ligatures", label: "Enable ligatures" },
-      ],
-    },
-    {
-      title: "Typography Settings",
-      items: [
-        { t: "custom", label: "Main font weight", keywords: ["Bold font weight"], component: WeightRows },
-        { t: "custom", label: "Fallback font", component: FallbackRow },
-      ],
-    },
-  ],
-  footer: Preview,
-});
+  component: FontPage,
+  dynamicLabels: () => sectionLabels(FONT_SECTIONS),
+};

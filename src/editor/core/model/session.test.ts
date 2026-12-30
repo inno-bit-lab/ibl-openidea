@@ -1,6 +1,24 @@
-import { describe, expect, it } from "vitest";
-import { initialTabsState, moveTabToNewSplit, openTab, paneIds, splitAtEdge, splitPane, togglePin, type TabsState } from "./tabs";
-import { loadSession, parseSession, restoreTabsState, serializeSession, slashPath } from "./session";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  initialTabsState,
+  moveTabToNewSplit,
+  openTab,
+  paneIds,
+  splitAtEdge,
+  splitPane,
+  togglePin,
+  type TabsState,
+} from "./tabs";
+import {
+  loadSession,
+  parseSession,
+  restoreTabsState,
+  serializeSession,
+  sessionLibraryFiles,
+  slashPath,
+  storeSession,
+  type EditorSession,
+} from "./session";
 
 const file = (path: string) => ({ kind: "file", key: `file:${path}`, path });
 const fileKey = (p: string) => `file:${p}`;
@@ -19,7 +37,10 @@ describe("editor session", () => {
     const first = s.activePane;
     s = splitPane(s, first, "column").state;
     s = open(s, "/p/d.ts");
-    const session = serializeSession(s, { "/p/a.ts": { anchor: 3, head: 5, topLine: 10 }, "/p/zzz.ts": { anchor: 0, head: 0 } })!;
+    const session = serializeSession(s, {
+      "/p/a.ts": { anchor: 3, head: 5, topLine: 10 },
+      "/p/zzz.ts": { anchor: 0, head: 0 },
+    })!;
     expect(session.layout.kind).toBe("split");
     expect(session.activePane).toBe(1);
     expect(Object.keys(session.files)).toEqual(["/p/a.ts"]);
@@ -39,6 +60,17 @@ describe("editor session", () => {
     expect(r.layout).toMatchObject({ kind: "split", dir: "column" });
   });
 
+  it("remembers which file tabs are library sources", () => {
+    let s = initialTabsState();
+    s = open(s, "/p/main.swift");
+    s = open(s, "/tmp/sk/Swift.String.swiftinterface");
+    const library = (path: string) => path.endsWith(".swiftinterface");
+    const session = serializeSession(s, {}, undefined, library)!;
+    const parsed = parseSession(JSON.parse(JSON.stringify(session)))!;
+    expect(sessionLibraryFiles(parsed)).toEqual(["/tmp/sk/Swift.String.swiftinterface"]);
+    expect(sessionLibraryFiles(parseSession(JSON.parse(JSON.stringify(serializeSession(s, {})!)))!)).toEqual([]);
+  });
+
   it("saves tabs of restorable editor kinds with their input", () => {
     let s = initialTabsState();
     s = open(s, "/p/a.ts");
@@ -50,7 +82,10 @@ describe("editor session", () => {
     expect(session.layout).toMatchObject({ kind: "pane", active: 1 });
     const r = restoreTabsState(parseSession(JSON.parse(JSON.stringify(session)))!, fileKey);
     const pane = r.panes[paneIds(r)[0]!]!;
-    expect(pane.tabs.map((t) => t.input)).toEqual([file("/p/a.ts"), { kind: "agent-session", key: "agent:1", data: { task: "1" } }]);
+    expect(pane.tabs.map((t) => t.input)).toEqual([
+      file("/p/a.ts"),
+      { kind: "agent-session", key: "agent:1", data: { task: "1" } },
+    ]);
     expect(pane.active).toBe(pane.tabs[1]!.id);
     // Only restorable tabs: still a session. Junk inputs (file kind, no key) are dropped.
     const empty = initialTabsState();
@@ -59,9 +94,64 @@ describe("editor session", () => {
     expect(serializeSession(only, {})).toBeNull();
     const junk = parseSession({
       version: 1,
-      layout: { kind: "pane", tabs: [{ input: { kind: "file", key: "k" } }, { input: { kind: "x" } }, { input: { kind: "x", key: "y" } }], active: 0 },
+      layout: {
+        kind: "pane",
+        tabs: [{ input: { kind: "file", key: "k" } }, { input: { kind: "x" } }, { input: { kind: "x", key: "y" } }],
+        active: 0,
+      },
     })!;
     expect(junk.layout).toEqual({ kind: "pane", tabs: [{ input: { kind: "x", key: "y" } }], active: 0 });
+  });
+
+  it("remembers the view state of files whose tab is not open", () => {
+    let s = initialTabsState();
+    s = open(s, "/p/a.ts");
+    const session = serializeSession(
+      s,
+      {
+        "/p/a.ts": { anchor: 3, head: 5, topLine: 10 },
+        // No open tab any more: kept as a closed-file record, not a live one.
+        "/p/closed.md": { anchor: 40, head: 40, topLine: 90 },
+        "/p/gone.ts": { anchor: 1, head: 2 },
+      },
+      undefined,
+      () => false,
+    )!;
+    expect(Object.keys(session.files)).toEqual(["/p/a.ts"]);
+    expect(session.closed).toEqual({
+      "/p/closed.md": { anchor: 40, head: 40, topLine: 90 },
+      "/p/gone.ts": { anchor: 1, head: 2 },
+    });
+
+    const parsed = parseSession(JSON.parse(JSON.stringify(session)))!;
+    expect(parsed.closed).toEqual(session.closed);
+    // An open tab wins: its path never moves into `closed`.
+    expect(parsed.files).toEqual({ "/p/a.ts": { anchor: 3, head: 5, topLine: 10 } });
+
+    // A file that becomes open again loses its closed-file record.
+    const reopened = initialTabsState();
+    const withTab = open(open(reopened, "/p/a.ts"), "/p/closed.md");
+    const saved = serializeSession(withTab, {
+      "/p/a.ts": { anchor: 0, head: 0 },
+      "/p/closed.md": { anchor: 1, head: 1 },
+    })!;
+    expect(saved.closed).toBeUndefined();
+    expect(Object.keys(saved.files).sort()).toEqual(["/p/a.ts", "/p/closed.md"]);
+  });
+
+  it("loads an older session file without closed-file records", () => {
+    const raw = {
+      version: 1,
+      layout: { kind: "pane", tabs: [{ path: "/p/a.ts" }], active: 0 },
+      activePane: 0,
+      files: { "/p/a.ts": { anchor: 1, head: 2 } },
+    };
+    const parsed = parseSession(JSON.parse(JSON.stringify(raw)))!;
+    expect(parsed.files).toEqual(raw.files);
+    expect(parsed.closed).toBeUndefined();
+    // Junk closed entries are dropped, and none are invented.
+    expect(parseSession({ ...raw, closed: { "/p/b.ts": { anchor: -1, head: 0 } } })!.closed).toBeUndefined();
+    expect(parseSession({ ...raw, closed: "nope" })!.closed).toBeUndefined();
   });
 
   it("returns null for sessions without file tabs and rejects junk", () => {
@@ -71,12 +161,54 @@ describe("editor session", () => {
     const ok = parseSession({
       version: 1,
       activePane: 7,
-      layout: { kind: "split", dir: "row", children: [{ kind: "pane", tabs: [{ path: "/x" }], active: 9 }, { kind: "bogus" }] },
+      layout: {
+        kind: "split",
+        dir: "row",
+        children: [{ kind: "pane", tabs: [{ path: "/x" }], active: 9 }, { kind: "bogus" }],
+      },
       files: { "/x": { anchor: 1, head: -1 } },
     })!;
     expect(ok.layout).toEqual({ kind: "pane", tabs: [{ path: "/x" }], active: 0 });
     expect(ok.files).toEqual({});
     expect(paneIds(restoreTabsState(ok, fileKey))).toHaveLength(1);
+  });
+});
+
+describe("loading a session with malformed JSON", () => {
+  const root = "/malformed-session";
+  const key = `openidea.editorSession.v1:${root}`;
+  const malformed = '{"version":1,"layout":{"kind":"pane","tabs":[';
+
+  beforeEach(() => localStorage.setItem(key, malformed));
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.removeItem(key);
+  });
+
+  it("returns null without writing to storage or changing the saved bytes", () => {
+    const before = localStorage.getItem(key);
+    expect(before).toBe(malformed);
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+
+    expect(loadSession(root)).toBeNull();
+    expect(localStorage.getItem(key)).toBe(before);
+    expect(setItem).not.toHaveBeenCalled();
+  });
+
+  it("loads a valid session after an explicit save replaces malformed JSON", () => {
+    expect(loadSession(root)).toBeNull();
+    const path = `${root}/recovered.ts`;
+    const recovered: EditorSession = {
+      version: 1,
+      layout: { kind: "pane", tabs: [{ path }], active: 0 },
+      activePane: 0,
+      files: { [path]: { anchor: 1, head: 2 } },
+    };
+
+    storeSession(root, recovered);
+
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(recovered);
+    expect(loadSession(root)).toEqual(recovered);
   });
 });
 
@@ -109,7 +241,13 @@ describe("moveTabToNewSplit", () => {
     const split = splitPane(s, first, "row");
     s = open(split.state, "/b");
     const bTab = s.panes[split.paneId]!.tabs.find((t) => t.input.path === "/b")!;
-    s = { ...s, panes: { ...s.panes, [split.paneId]: { ...s.panes[split.paneId]!, tabs: [bTab], active: bTab.id, mru: [bTab.id] } } };
+    s = {
+      ...s,
+      panes: {
+        ...s.panes,
+        [split.paneId]: { ...s.panes[split.paneId]!, tabs: [bTab], active: bTab.id, mru: [bTab.id] },
+      },
+    };
     const r = moveTabToNewSplit(s, split.paneId, bTab.id, first, "bottom")!;
     expect(r.state.panes[split.paneId]).toBeUndefined();
     expect(r.state.layout).toMatchObject({ kind: "split", dir: "column" });

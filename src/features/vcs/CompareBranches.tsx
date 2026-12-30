@@ -1,8 +1,7 @@
 /**
- * Compare Branches editor tab (`Compare: <branch> and <current>`) — IntelliJ IDEA style
- * two-pane comparison view showing commits in `<branch>` not in `<current>` (top) and
- * commits in `<current>` not in `<branch>` (bottom), each with its own filter bar,
- * warning banner, commit graph/list, changed-files tree, and commit message viewer.
+ * "Compare with current": commits on either side of two branches, in IDEA's `Compare: <branch>
+ * and <current>` editor tab. Its top pane lists the commits in `<branch>` not in the current
+ * branch, the bottom one the reverse; each has its own filters, graph, changed files and message.
  */
 import {
   useCallback,
@@ -15,13 +14,14 @@ import {
 } from "react";
 import clsx from "clsx";
 import type { ChangedFile, Commit, RevisionChange } from "@/bindings";
-import { tx } from "@/platform/i18n";
+import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
 import {
   Dialog,
   EmptyState,
   Icon,
   IconButton,
+  List,
   SearchField,
   Spinner,
   SplitGroup,
@@ -30,116 +30,67 @@ import {
   T,
   Tree,
   showContextMenu,
+  tooltipAttrs,
   type MenuItem,
 } from "@/ui";
-import {
-  maybeEditorService,
-  toolWindowService,
-  type EditorInput,
-} from "@/workbench/contributions";
-import {
-  chooseDateRange,
-  chooseMany,
-  choosePathInTree,
-  openDialog,
-  promptText,
-} from "./dialogs";
+import { useRowHeight } from "@/ui/density";
+import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
+import { compareBranchesInput, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
+import { chooseDateRange, chooseMany, openDialog, promptText } from "./dialogs";
 import { commitFileDiffData, openDiff, revisionChangeDiffData, withChain } from "./diffInput";
 import { buildFileTree, dirKeys, type FileTreeNode } from "./fileTree";
-import { computeGraph, computeMultiRepoGraph } from "./graph";
-import {
-  dateRangeLabel,
-  inDateRange,
-  logRepoOf,
-  ME,
-  openFileHistory,
-  pathsFilterLabel,
-  resolveAuthors,
-  toggleRootFilter,
-  type LogCommit,
-  type LogDateFilter,
-  type LogFilters,
-} from "./logStore";
+import { computeGraph } from "./graph";
+import { absolutePath } from "./logChanges";
+import { dateRangeLabel, inDateRange, ME, resolveAuthors, type LogDateFilter } from "./logStore";
 import { fileCount, formatTime, relTo } from "./model";
-import { cherryPick } from "./operations";
+import { commitKey, commitRepo, graphCommit, mergeRepoLogs, type RepoCommit } from "./multiRoot";
+import { cherryPick, showCompareRevisions } from "./operations";
 import { errorMessage } from "./ops";
-import { repoColorIndex } from "./repoBranches";
-import { currentRepo, repoName, useVcs } from "./store";
-import {
-  ChangedFileRow,
-  CommitMessage,
-  commitMenu,
-  DATE_OPTIONS,
-  DAY,
-  FilterButton,
-  GraphCell,
-  menuBelow,
-  RefLabels,
-} from "./GitLog";
-import styles from "./GitLog.module.css";
+import { currentRepo, repoName, repoOf, useVcs } from "./store";
+import { ChangedFileRow } from "./log/CommitDetails";
+import { CommitMessage, RefLabels } from "./log/CommitMessage";
+import { commitMenu } from "./log/commitMenu";
+import { DATE_OPTIONS, DAY, FilterButton } from "./log/FilterBar";
+import { GraphCell } from "./log/GraphCell";
+import styles from "./common.module.css";
+import logStyles from "./GitLog.module.css";
+import { tx } from "@/platform/i18n";
 
+/** A filter button's menu, under it (the Git log uses an anchored dropdown; these panes keep a context menu). */
+function menuBelow(anchor: HTMLElement, items: MenuItem[]) {
+  const r = anchor.getBoundingClientRect();
+  showContextMenu({ x: r.left, y: r.bottom + 2 }, items);
+}
 const COMPARE_LIMIT = 500;
 
-export const COMPARE_BRANCHES_KIND = "vcs.compareBranches";
-
-export interface CompareBranchesData {
-  branch: string;
-  current: string;
-  repo: string | null;
-  repos?: readonly string[];
-  title?: string;
-}
-
-export function compareBranchesTitle(data: CompareBranchesData): string {
-  if (data.title) return data.title;
-  return tx`Compare: ${data.branch} and ${data.current}`;
-}
-
-export function compareBranchesInput(
-  branch: string,
-  current: string,
-  repo: string | null = currentRepo(),
-  repos?: readonly string[],
-  title?: string,
-): EditorInput {
-  const repoKey = repos && repos.length > 1 ? repos.join("|") : (repo ?? "");
-  const data: CompareBranchesData = { branch, current, repo, repos, title };
-  return {
-    kind: COMPARE_BRANCHES_KIND,
-    key: `compareBranches:${repoKey}:${branch}:${current}`,
-    path: "",
-    data,
-  };
-}
-
 /**
- * Opens the `Compare: <branch> and <current>` editor tab.
- * Accepts an optional single repo path or list of repo paths for multi-root projects.
+ * Opens the `Compare: <branch> and <current>` editor tab (a dialog when there is no editor
+ * area): `branch` against the current branch of `repo`, or of each of several repositories.
  */
-export function showCompareBranches(branch: string, repoOrRepos?: string | readonly string[] | null) {
-  const state = useVcs.getState();
-  const repos = Array.isArray(repoOrRepos) ? repoOrRepos : undefined;
-  const repo = typeof repoOrRepos === "string" ? repoOrRepos : (repos?.[0] ?? currentRepo());
-
-  let cur = state.branch?.head ?? "HEAD";
-  if (repo && state.heads[repo]?.head) {
-    cur = state.heads[repo]!.head;
-  } else if (repos && repos.length > 0) {
-    const headNames = [...new Set(repos.map((r) => state.heads[r]?.head).filter((h): h is string => !!h))];
-    if (headNames.length === 1) cur = headNames[0]!;
-  }
-
-  const input = compareBranchesInput(branch, cur, repo, repos);
-  const svc = maybeEditorService();
-  if (svc) {
-    void svc.openInput(input, { focus: true });
+export function showCompareBranches(target: string | BranchComparisonTarget, repo?: string | readonly string[]) {
+  // Upstream's callers (`vcs.log.compareBranches`) pass a target; the fork's editor compares by name.
+  const branch = typeof target === "string" ? target : target.name;
+  const named = typeof target === "string" ? repo : target.repositories;
+  const repos = typeof named === "string" ? [named] : named?.length ? named : null;
+  const { heads, branch: info } = useVcs.getState();
+  // Named after the current branch when every repository has the same one checked out.
+  const names = new Set(repos ? repos.map((r) => heads[r]?.head ?? "HEAD") : [info?.head ?? "HEAD"]);
+  const current = names.size === 1 ? [...names][0]! : "HEAD";
+  const input = compareBranchesInput(
+    branch,
+    current,
+    repos?.[0] ?? currentRepo(),
+    repos && repos.length > 1 ? repos : undefined,
+  );
+  const editor = maybeEditorService();
+  if (editor) {
+    void editor.openInput(input, { focus: true });
     return;
   }
-  const data = input.data as CompareBranchesData;
   openDialog((close) => (
     <Dialog
       open
-      title={compareBranchesTitle(data)}
+      title={compareBranchesTitle(input.data as CompareBranchesData)}
       onClose={close}
       width={1040}
       buttons={[{ label: "Close", role: "cancel" }]}
@@ -152,47 +103,166 @@ export function showCompareBranches(branch: string, repoOrRepos?: string | reado
 }
 
 /**
- * Shows commits in range `from..to` (used by "View Commits" after branch deletion or update).
+ * Upstream's branch comparison editor kind and data (`BranchComparisonEditor.tsx`). Fork: kept so restored
+ * tabs and upstream callers compile; Compare with Current opens the fork's two-pane editor below instead.
  */
-export function showCommitRange(
-  title: string,
-  from: string,
-  to: string,
-  repo: string | null = currentRepo(),
-) {
-  openDialog((close) => (
+export const BRANCH_COMPARISON_KIND = "git-branch-comparison";
+
+interface ComparisonRef {
+  name: string;
+  rev: string;
+}
+
+export interface BranchComparisonTarget extends ComparisonRef {
+  repositories?: readonly string[];
+}
+
+export interface BranchComparisonData {
+  branch: ComparisonRef;
+  current: ComparisonRef;
+  repositories: string[];
+}
+
+export function branchComparisonTitle({ branch, current }: BranchComparisonData) {
+  return tx`Compare ${current.name} with ${branch.name}`;
+}
+
+export function comparisonPaneIds(key: string): [string, string] {
+  return [`${key}:incoming`, `${key}:outgoing`];
+}
+
+interface CommitRange {
+  repo: string | null;
+  from: string;
+  to: string;
+}
+
+/** Reviews unmerged commits from the branch-deleted notification. */
+export function showCommitRanges(title: string, ranges: readonly CommitRange[], restore: () => void) {
+  openDialog((close) => <RangeDialog title={title} ranges={ranges} restore={restore} onClose={close} />);
+}
+
+function RangeDialog({
+  title,
+  ranges,
+  restore,
+  onClose,
+}: {
+  title: string;
+  ranges: readonly CommitRange[];
+  restore: () => void;
+  onClose: () => void;
+}) {
+  const [commits, setCommits] = useState<(Commit & { repo: string | null })[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const rowHeight = useRowHeight(22);
+  useEffect(() => {
+    let alive = true;
+    void Promise.all(
+      ranges.map(async ({ repo, from, to }) => {
+        const entries = await call(
+          commands.vcsLog(repo, {
+            branch: null,
+            path: null,
+            author: null,
+            text: null,
+            range: `${from}..${to}`,
+            skip: 0,
+            limit: 2000,
+          }),
+        );
+        return entries.map((commit) => ({ ...commit, repo }));
+      }),
+    )
+      .then((entries) => alive && setCommits(entries.flat()))
+      .catch((e) => alive && setError(e instanceof Error ? e.message : String(e)));
+    return () => {
+      alive = false;
+    };
+  }, [ranges]);
+  return (
     <Dialog
       open
-      title={tx(title)}
-      onClose={close}
-      width={980}
-      buttons={[{ label: "Close", role: "cancel" }]}
+      title={title}
+      onClose={onClose}
+      width={640}
+      minWidth={420}
+      resizable="both"
+      className={styles.listDialog}
+      buttons={[
+        {
+          label: "Restore",
+          onClick: () => {
+            onClose();
+            restore();
+          },
+        },
+        { label: "Close", role: "cancel" },
+      ]}
     >
-      <div style={{ height: 460, display: "flex", flexDirection: "column" }}>
-        <BranchComparisonPane paneId="range" fromBranch={from} toBranch={to} repo={repo} />
+      <div className={styles.commitListBody}>
+        {error ? (
+          <div className={styles.error} style={{ padding: 14 }}>
+            {error}
+          </div>
+        ) : !commits ? (
+          <div className={styles.empty}>
+            <Spinner size={14} />
+          </div>
+        ) : (
+          <List
+            items={commits}
+            getKey={(commit) => `${commit.repo}:${commit.id}`}
+            rowHeight={rowHeight}
+            aria-label="Commits"
+            className={styles.grow}
+            empty={
+              <span>
+                <T>No commits</T>
+              </span>
+            }
+            onActivate={(commit) => {
+              onClose();
+              void executeAction("vcs.showCommit", commit);
+            }}
+            renderItem={(commit) => (
+              <span className={styles.commitRow} style={{ flex: 1, minWidth: 0, padding: 0 }}>
+                <span className={styles.commitHash}>{commit.shortId}</span>
+                <span
+                  className={styles.commitSubject}
+                  {...tooltipAttrs(commit.message || commit.summary, undefined, true)}
+                >
+                  {commit.summary}
+                </span>
+                <span className={styles.commitMeta}>{commit.author}</span>
+                {ranges.length > 1 && commit.repo && <span className={styles.commitMeta}>{repoName(commit.repo)}</span>}
+                <span className={styles.commitMeta}>{formatTime(commit.timeMs)}</span>
+              </span>
+            )}
+          />
+        )}
       </div>
     </Dialog>
-  ));
+  );
 }
 
 export function CompareBranchesEditor({ input }: { input: EditorInput }) {
-  const data = (input.data ?? {
+  const { branch, current, repo, repos } = (input.data ?? {
     branch: "HEAD",
-    current: useVcs.getState().branch?.head ?? "HEAD",
+    current: "HEAD",
     repo: currentRepo(),
   }) as CompareBranchesData;
-  const { branch, current, repo, repos } = data;
-
+  const targets = useMemo(() => (repos?.length ? repos : [repo]), [repos, repo]);
   return (
-    <div className={styles.compareRoot}>
-      <SplitGroup orientation="vertical" id="vcs-compare-branches" className={styles.split}>
+    <div className={logStyles.compareRoot}>
+      <SplitGroup orientation="vertical" id="vcs-compare-branches" className={logStyles.split}>
         <SplitPanel id="top" defaultSize="50%" minSize="140px">
           <BranchComparisonPane
             paneId="top"
             fromBranch={current}
             toBranch={branch}
-            repo={repo}
-            repos={repos}
+            range={`HEAD..${branch}`}
+            repos={targets}
           />
         </SplitPanel>
         <SplitHandle />
@@ -201,8 +271,8 @@ export function CompareBranchesEditor({ input }: { input: EditorInput }) {
             paneId="bottom"
             fromBranch={branch}
             toBranch={current}
-            repo={repo}
-            repos={repos}
+            range={`${branch}..HEAD`}
+            repos={targets}
           />
         </SplitPanel>
       </SplitGroup>
@@ -210,36 +280,27 @@ export function CompareBranchesEditor({ input }: { input: EditorInput }) {
   );
 }
 
-type DetailFile = (ChangedFile | RevisionChange) & { _repo?: string | null };
+type ChangedFiles = (ChangedFile | RevisionChange)[];
 
-interface PaneFilterState {
+interface PaneFilters {
   text: string;
   regex: boolean;
   matchCase: boolean;
   authors: string[];
   date: LogDateFilter | null;
   path: string | null;
-  roots: string[];
 }
 
-function emptyPaneFilters(): PaneFilterState {
-  return {
-    text: "",
-    regex: false,
-    matchCase: false,
-    authors: [],
-    date: null,
-    path: null,
-    roots: [],
-  };
-}
+const emptyPaneFilters = (): PaneFilters => ({
+  text: "",
+  regex: false,
+  matchCase: false,
+  authors: [],
+  date: null,
+  path: null,
+});
 
-function matchesCommitQuery(
-  c: Commit,
-  rawQuery: string,
-  regex: boolean,
-  matchCase: boolean,
-): boolean {
+function matchesCommitQuery(c: Commit, rawQuery: string, regex: boolean, matchCase: boolean): boolean {
   const q = rawQuery.trim();
   if (!q) return true;
   const haystacks = [c.summary, c.message, c.id, c.shortId];
@@ -255,57 +316,39 @@ function matchesCommitQuery(
   return haystacks.some((h) => (matchCase ? h : h.toLowerCase()).includes(needle));
 }
 
+/** One side of the comparison: the commits of `range` in each of `repos`. */
 function BranchComparisonPane({
   paneId,
   fromBranch,
   toBranch,
-  repo,
+  range,
   repos,
 }: {
   paneId: string;
   fromBranch: string;
   toBranch: string;
-  repo: string | null;
-  repos?: readonly string[];
+  range: string;
+  repos: readonly (string | null)[];
 }) {
   const version = useVcs((s) => s.version);
   const root = useVcs((s) => s.root);
-  const vcsRoots = useVcs((s) => s.roots);
   const branches = useVcs((s) => s.branches);
-  const remoteNames = useMemo(
-    () => new Set(branches.filter((b) => b.remote).map((b) => b.name)),
-    [branches],
-  );
+  const remoteNames = useMemo(() => new Set(branches.filter((b) => b.remote).map((b) => b.name)), [branches]);
+  const multiRepo = repos.length > 1;
 
-  const effectiveRoots = useMemo(
-    () => (vcsRoots.length > 1 ? vcsRoots : repos && repos.length > 1 ? repos : []),
-    [vcsRoots, repos],
-  );
-  const multiRepo = effectiveRoots.length > 1;
-
-  const initialRoots = useMemo(() => {
-    if (effectiveRoots.length <= 1) return [];
-    if (repos && repos.length > 0 && repos.length < effectiveRoots.length) {
-      return [...repos];
-    }
-    if (!repos && repo && effectiveRoots.includes(repo)) {
-      return [repo];
-    }
-    return [];
-  }, [effectiveRoots, repos, repo]);
-
-  const [filters, setFilters] = useState<PaneFilterState>(() => ({
-    ...emptyPaneFilters(),
-    roots: initialRoots,
-  }));
+  const [filters, setFilters] = useState<PaneFilters>(emptyPaneFilters);
   const [searchInput, setSearchInput] = useState("");
-  const [commits, setCommits] = useState<LogCommit[]>([]);
+  const [commits, setCommits] = useState<RepoCommit[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
-  const [selection, setSelection] = useState<string[]>([]);
+  // Lead selection and every selected commit (`commitKey`s, all of one repository).
+  const [{ selected, selection }, setPicked] = useState<{ selected: string | null; selection: string[] }>({
+    selected: null,
+    selection: [],
+  });
   const anchorRef = useRef<string | null>(null);
-  const [meUser, setMeUser] = useState<string | null>(null);
+  // Bumped by every load: only the latest load's answer updates the pane.
+  const generation = useRef(0);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -314,176 +357,109 @@ function BranchComparisonPane({
     return () => clearTimeout(t);
   }, [searchInput]);
 
-  useEffect(() => {
-    const targetRepo = repo ?? effectiveRoots[0] ?? currentRepo();
-    call(commands.vcsConfigGet(targetRepo, "user.email"))
-      .catch(() => null)
-      .then(
-        async (email) =>
-          email || (await call(commands.vcsConfigGet(targetRepo, "user.name")).catch(() => null)),
-      )
-      .then((u) => setMeUser(u));
-  }, [repo, effectiveRoots]);
-
   const load = useCallback(() => {
-    const resolvedAuthors = resolveAuthors(
-      filters.authors,
-      filters.authors.includes(ME) ? meUser : null,
-    );
-    const baseOpts = {
-      branch: null,
-      branches: [] as string[],
-      authors: resolvedAuthors,
-      author: resolvedAuthors[0] ?? null,
-      text: filters.text.trim() || null,
-      textRegex: filters.regex,
-      textMatchCase: filters.matchCase,
-      range: `${fromBranch}..${toBranch}`,
-      sinceMs: filters.date?.after ?? null,
-      untilMs: filters.date?.before ?? null,
-      skip: 0,
-      limit: COMPARE_LIMIT,
-    };
-
-    const targetRepos = multiRepo
-      ? filters.roots.length
-        ? effectiveRoots.filter((r) => filters.roots.includes(r))
-        : effectiveRoots
-      : [repo ?? currentRepo()];
-
-    Promise.all(
-      targetRepos.map(async (r) => {
-        const pathForRepo =
-          filters.path && (!r || !multiRepo || logRepoOf(filters.path, effectiveRoots) === r)
-            ? filters.path
-            : multiRepo
-              ? null
-              : filters.path;
-        if (multiRepo && filters.path && !pathForRepo) return [] as LogCommit[];
-        try {
-          const list = await call(
-            commands.vcsLog(r, {
-              ...baseOpts,
-              path: pathForRepo,
-            }),
-          );
-          return r ? list.map((c) => ({ ...c, repo: r })) : list;
-        } catch (e) {
-          if (!multiRepo || targetRepos.length === 1) throw e;
-          return [] as LogCommit[];
-        }
+    // A path filter: the log of the repository holding it.
+    const targets = multiRepo && filters.path ? repos.filter((r) => r === repoOf(filters.path!)) : repos;
+    const gen = ++generation.current;
+    void Promise.allSettled(
+      targets.map(async (repo) => {
+        const config = (key: string) => call(commands.vcsConfigGet(repo, key)).catch(() => null);
+        const user = (await config("user.email")) || (await config("user.name"));
+        const authors = resolveAuthors(filters.authors, user);
+        if (filters.authors.length && !authors.length) return [];
+        const page = await call(
+          commands.vcsLog(repo, {
+            branch: null,
+            authors,
+            path: filters.path,
+            author: null,
+            text: filters.text.trim() || null,
+            textRegex: filters.regex,
+            textMatchCase: filters.matchCase,
+            range,
+            skip: 0,
+            limit: COMPARE_LIMIT,
+            sinceMs: filters.date?.after ?? null,
+            untilMs: filters.date?.before ?? null,
+          }),
+        );
+        return page.map((c): RepoCommit => ({ ...c, repo, user }));
       }),
-    )
-      .then((batches) => {
-        const merged = batches.flat();
-        if (multiRepo) merged.sort((a, b) => (b.timeMs ?? 0) - (a.timeMs ?? 0));
-        setCommits(merged);
-        setError(null);
-        setSelected((prev) => {
-          const keep = prev && merged.some((c) => c.id === prev) ? prev : (merged[0]?.id ?? null);
-          setSelection((prevSel) => {
-            const valid = prevSel.filter((id) => merged.some((c) => c.id === id));
-            return valid.length ? valid : keep ? [keep] : [];
-          });
-          return keep;
-        });
-      })
-      .catch((e) => setError(errorMessage(e)))
-      .finally(() => setLoading(false));
+    ).then((results) => {
+      // A later load (Refresh, other filters or range) superseded this one.
+      if (gen !== generation.current) return;
+      const streams = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+      const failures = results.flatMap((r, i) =>
+        r.status === "rejected" ? [`${targets[i] ? repoName(targets[i]!) : "Git"}: ${errorMessage(r.reason)}`] : [],
+      );
+      const merged = mergeRepoLogs(streams, COMPARE_LIMIT * targets.length);
+      setCommits(merged);
+      setError(failures.join("\n") || null);
+      setLoading(false);
+      // Keep the selected commits still listed, else select the first. A lead that is gone moves to
+      // the first surviving selected commit, so lead and selection stay in one repository.
+      const keys = new Set(merged.map(commitKey));
+      setPicked((p) => {
+        const kept = p.selection.filter((k) => keys.has(k));
+        const keptSet = new Set(kept);
+        const lead =
+          p.selected && keys.has(p.selected)
+            ? p.selected
+            : kept.length
+              ? commitKey(merged.find((c) => keptSet.has(commitKey(c)))!)
+              : merged[0]
+                ? commitKey(merged[0])
+                : null;
+        return { selected: lead, selection: kept.length ? kept : lead ? [lead] : [] };
+      });
+    });
   }, [
-    fromBranch,
-    toBranch,
-    repo,
+    range,
+    repos,
     multiRepo,
-    effectiveRoots,
     filters.authors,
     filters.text,
     filters.regex,
     filters.matchCase,
     filters.date,
     filters.path,
-    filters.roots,
-    meUser,
   ]);
 
   useEffect(() => {
     load();
   }, [load, version]);
 
-  // Also apply client-side filtering so search/author/date filters respond immediately
-  // and work seamlessly with mocked IPC responses in tests.
+  // Also filtered here, so the list follows the text field before the backend answers.
   const visibleCommits = useMemo(() => {
-    const resolvedAuthors = resolveAuthors(
-      filters.authors,
-      filters.authors.includes(ME) ? meUser : null,
-    );
-    const activeText = searchInput.trim() || filters.text.trim();
+    const text = searchInput.trim() || filters.text.trim();
     return commits.filter((c) => {
-      if (activeText && !matchesCommitQuery(c, activeText, filters.regex, filters.matchCase)) {
-        return false;
-      }
-      if (resolvedAuthors.length > 0) {
+      if (text && !matchesCommitQuery(c, text, filters.regex, filters.matchCase)) return false;
+      const authors = resolveAuthors(filters.authors, c.user ?? null);
+      if (authors.length) {
         const hay = `${c.author} <${c.email}>`.toLowerCase();
-        if (!resolvedAuthors.some((a) => hay.includes(a.toLowerCase()))) return false;
+        if (!authors.some((a) => hay.includes(a.toLowerCase()))) return false;
       }
-      if (filters.date && !inDateRange(c.timeMs ?? 0, filters.date)) return false;
-      return true;
+      return inDateRange(c.commitTimeMs ?? c.timeMs ?? 0, filters.date);
     });
-  }, [
-    commits,
-    searchInput,
-    filters.text,
-    filters.regex,
-    filters.matchCase,
-    filters.authors,
-    filters.date,
-    meUser,
-  ]);
+  }, [commits, searchInput, filters.text, filters.regex, filters.matchCase, filters.authors, filters.date]);
 
-  const rows = useMemo(
-    () =>
-      multiRepo
-        ? computeMultiRepoGraph(visibleCommits, effectiveRoots)
-        : computeGraph(visibleCommits).rows,
-    [visibleCommits, multiRepo, effectiveRoots],
-  );
-
+  const rows = useMemo(() => computeGraph(visibleCommits.map(graphCommit)).rows, [visibleCommits]);
+  const byKey = useMemo(() => new Map(commits.map((c) => [commitKey(c), c])), [commits]);
   const selectedSet = useMemo(() => new Set(selection), [selection]);
   const chosen = useMemo(
-    () => visibleCommits.filter((c) => selectedSet.has(c.id)),
+    () => visibleCommits.filter((c) => selectedSet.has(commitKey(c))),
     [visibleCommits, selectedSet],
   );
-  const activeCommit = useMemo(
-    () => (selected ? visibleCommits.find((c) => c.id === selected) : visibleCommits[0]) ?? null,
-    [visibleCommits, selected],
-  );
+  const activeCommit = (selected ? visibleCommits.find((c) => commitKey(c) === selected) : visibleCommits[0]) ?? null;
   const many = chosen.length > 1;
+  const commitRoot = activeCommit ? commitRepo(activeCommit) : null;
+  const idsKey = many ? chosen.map(commitKey).join(" ") : activeCommit ? commitKey(activeCommit) : "";
 
-  // Changed files for the selected commit(s)
-  const commitRepo = activeCommit?.repo ?? repo ?? currentRepo();
-  const repoGroups = useMemo(() => {
-    const groups = new Map<string | null, LogCommit[]>();
-    for (const c of chosen) {
-      const r = c.repo ?? repo ?? currentRepo();
-      const list = groups.get(r) ?? [];
-      list.push(c);
-      groups.set(r, list);
-    }
-    return groups;
-  }, [chosen, repo]);
-  const multiRepoSelection = repoGroups.size > 1;
-
-  const idsKey = many
-    ? chosen.map((c) => (c.repo ? `${c.repo}:${c.id}` : c.id)).join(" ")
-    : activeCommit
-      ? (activeCommit.repo ? `${activeCommit.repo}:${activeCommit.id}` : activeCommit.id)
-      : "";
-
-  const [filesState, setFilesState] = useState<{
-    key: string;
-    files: DetailFile[] | null;
-    error: string | null;
-  }>({ key: "", files: null, error: null });
+  const [filesState, setFilesState] = useState<{ key: string; files: ChangedFiles | null; error: string | null }>({
+    key: "",
+    files: null,
+    error: null,
+  });
   const [expanded, setExpanded] = useState<Set<string> | null>(null);
 
   const files = filesState.key === idsKey ? filesState.files : null;
@@ -492,101 +468,80 @@ function BranchComparisonPane({
   useEffect(() => {
     if (!idsKey || !activeCommit) return;
     let alive = true;
-    const req: Promise<DetailFile[]> = multiRepoSelection
-      ? Promise.all(
-          [...repoGroups.entries()].map(async ([r, list]) => {
-            const ids = list.map((c) => c.id).reverse();
-            const changes = await call(commands.vcsCommitsChanges(r, ids));
-            return changes.map((f) => ({ ...f, _repo: r }));
-          }),
-        ).then((batches) => batches.flat())
-      : many
-        ? call(
-            commands.vcsCommitsChanges(
-              commitRepo,
-              chosen.map((c) => c.id).reverse(),
-            ),
-          ).then((list) => list.map((f) => ({ ...f, _repo: commitRepo })))
-        : call(commands.vcsCommitFiles(commitRepo, activeCommit.id)).then((list) =>
-            list.map((f) => ({ ...f, _repo: commitRepo })),
-          );
+    const repo = commitRoot ?? currentRepo();
+    // Several commits: their combined changes, oldest first.
+    const req: Promise<ChangedFiles> = many
+      ? call(commands.vcsCommitsChanges(repo, chosen.map((c) => c.id).reverse()))
+      : call(commands.vcsCommitFiles(repo, activeCommit.id));
     req
-      .then((list) => {
-        if (alive) setFilesState({ key: idsKey, files: list, error: null });
-      })
-      .catch((e) => {
-        if (alive) setFilesState({ key: idsKey, files: null, error: errorMessage(e) });
-      });
+      .then((list) => alive && setFilesState({ key: idsKey, files: list, error: null }))
+      .catch((e) => alive && setFilesState({ key: idsKey, files: null, error: errorMessage(e) }));
     return () => {
       alive = false;
     };
-  }, [idsKey, commitRepo, multiRepoSelection, repoGroups, many, chosen, activeCommit]);
+  }, [idsKey]);
 
-  const detailRoot = activeCommit?.repo ?? repo ?? root ?? "";
   const tree = useMemo(
-    () =>
-      buildFileTree(files ?? [], (f) => {
-        const d = f as DetailFile;
-        const fileRepo = d._repo ?? detailRoot;
-        const rel = relTo(fileRepo, d.path);
-        if ((multiRepo || multiRepoSelection) && fileRepo) {
-          return `${repoName(fileRepo)}/${rel}`;
-        }
-        return rel;
-      }),
-    [files, detailRoot, multiRepo, multiRepoSelection],
+    () => buildFileTree(files ?? [], (f) => (multiRepo && commitRoot ? `${repoName(commitRoot)}/${f.path}` : f.path)),
+    [files, multiRepo, commitRoot],
   );
   const allDirs = useMemo(() => dirKeys(tree), [tree]);
 
   const openFileDiff = useCallback(
-    (target?: DetailFile) => {
+    (target?: ChangedFile | RevisionChange) => {
       if (!activeCommit) return;
       const list = files ?? (target ? [target] : []);
       if (!list.length) return;
       const chosenFile = target ?? list[0]!;
       void openDiff(
         withChain(
-          list.map((x) =>
+          list.map((f) =>
             many
-              ? revisionChangeDiffData(x as RevisionChange, x._repo ?? activeCommit.repo ?? repo)
-              : commitFileDiffData(activeCommit, x),
+              ? revisionChangeDiffData(f as RevisionChange, commitRoot ?? undefined)
+              : commitFileDiffData(activeCommit, f),
           ),
           Math.max(0, list.indexOf(chosenFile)),
         ),
       );
     },
-    [activeCommit, files, many, repo],
+    [activeCommit, files, many, commitRoot],
   );
 
-  const pickCommit = (id: string, e?: ReactMouseEvent) => {
-    if (e?.shiftKey && anchorRef.current) {
-      const a = visibleCommits.findIndex((c) => c.id === anchorRef.current);
-      const b = visibleCommits.findIndex((c) => c.id === id);
+  // Several selected commits are of one repository, as in the Git log.
+  const pickCommit = (key: string, e?: ReactMouseEvent) => {
+    const repo = commitRepo(byKey.get(key));
+    const anchor = anchorRef.current;
+    if (e?.shiftKey && anchor) {
+      const a = visibleCommits.findIndex((c) => commitKey(c) === anchor);
+      const b = visibleCommits.findIndex((c) => commitKey(c) === key);
       if (a >= 0 && b >= 0) {
         const [from, to] = a <= b ? [a, b] : [b, a];
-        const range = visibleCommits.slice(from, to + 1).map((c) => c.id);
-        setSelected(id);
-        setSelection([anchorRef.current, ...range.filter((x) => x !== anchorRef.current)]);
+        const between = visibleCommits
+          .slice(from, to + 1)
+          .filter((c) => commitRepo(c) === repo)
+          .map(commitKey);
+        setPicked({
+          selected: key,
+          selection: between.includes(anchor) ? [anchor, ...between.filter((x) => x !== anchor)] : between,
+        });
         return;
       }
     }
     if (e && (e.metaKey || e.ctrlKey)) {
-      setSelection((prev) => {
-        const has = prev.includes(id);
-        const next = has ? prev.filter((x) => x !== id) : [...prev, id];
-        const nextLead = has ? (next[next.length - 1] ?? null) : id;
-        setSelected(nextLead);
-        return next;
+      setPicked((p) => {
+        const same = p.selection.filter((k) => commitRepo(byKey.get(k)) === repo);
+        const on = same.includes(key);
+        const next = on ? same.filter((x) => x !== key) : [...same, key];
+        return { selected: on ? (next[next.length - 1] ?? null) : key, selection: next };
       });
-      anchorRef.current = id;
+      anchorRef.current = key;
       return;
     }
-    anchorRef.current = id;
-    setSelected(id);
-    setSelection([id]);
+    anchorRef.current = key;
+    setPicked({ selected: key, selection: [key] });
   };
 
-  const selectedIndex = selected ? visibleCommits.findIndex((c) => c.id === selected) : -1;
+  const selectedIndex = selected ? visibleCommits.findIndex((c) => commitKey(c) === selected) : -1;
   const onKeyDown = (e: KeyboardEvent) => {
     if (!visibleCommits.length) return;
     if (e.key === "Enter" && files?.length) {
@@ -602,19 +557,13 @@ function BranchComparisonPane({
     else return;
     e.preventDefault();
     const target = visibleCommits[next];
-    if (target) pickCommit(target.id);
+    if (target) pickCommit(commitKey(target));
   };
 
-  const openUserMenu = (e: ReactMouseEvent<HTMLElement>) => {
-    const authors = [...new Set(commits.map((c) => c.author))]
-      .sort((a, b) => a.localeCompare(b))
-      .slice(0, 30);
-    menuBelow(e, [
-      {
-        label: ME,
-        checked: filters.authors.includes(ME),
-        run: () => setFilters((f) => ({ ...f, authors: [ME] })),
-      },
+  const openUserMenu = (anchor: HTMLElement) => {
+    const authors = [...new Set(commits.map((c) => c.author))].sort((a, b) => a.localeCompare(b)).slice(0, 30);
+    menuBelow(anchor, [
+      { label: ME, checked: filters.authors.includes(ME), run: () => setFilters((f) => ({ ...f, authors: [ME] })) },
       ...(authors.length ? [{ kind: "separator" as const }] : []),
       ...authors.map((a) => ({
         label: a,
@@ -637,121 +586,49 @@ function BranchComparisonPane({
     ]);
   };
 
-  const openDateMenu = (e: ReactMouseEvent<HTMLElement>) =>
-    menuBelow(e, [
+  const openDateMenu = (anchor: HTMLElement) =>
+    menuBelow(anchor, [
       ...DATE_OPTIONS.map((o) => ({
         label: o.label,
         checked: filters.date?.label === o.label,
         run: () =>
-          setFilters((f) => ({
-            ...f,
-            date: { after: Date.now() - o.days * DAY, before: null, label: o.label },
-          })),
+          setFilters((f) => ({ ...f, date: { after: Date.now() - o.days * DAY, before: null, label: o.label } })),
       })),
       { kind: "separator" },
       {
         label: "Select…",
         run: async () => {
           const r = await chooseDateRange();
-          if (r) {
-            setFilters((f) => ({
-              ...f,
-              date: { ...r, label: dateRangeLabel(r.after, r.before) },
-            }));
-          }
+          if (r) setFilters((f) => ({ ...f, date: { ...r, label: dateRangeLabel(r.after, r.before) } }));
         },
       },
     ]);
 
-  const openPathsMenu = (e: ReactMouseEvent<HTMLElement>) => {
-    const baseRoot = repo ?? root;
-    const items: MenuItem[] = [
+  // Paths are relative to the compared repository (to the project, for several).
+  const pathRoot = multiRepo ? root : (repos[0] ?? root);
+  const openPathsMenu = (anchor: HTMLElement) =>
+    menuBelow(anchor, [
       {
-        label: "Select…",
+        label: "Select Folders…",
         run: async () => {
-          const cur = filters.path && baseRoot ? relTo(baseRoot, filters.path) : (filters.path ?? "");
-          const r = await promptText({
-            title: "Filter by Path",
-            label: "File or folder",
-            initial: cur,
-            mono: true,
-          });
+          const cur = filters.path && pathRoot ? relTo(pathRoot, filters.path) : (filters.path ?? "");
+          const r = await promptText({ title: "Filter by Path", label: "File or folder", initial: cur, mono: true });
           if (!r) return;
           const v = r.value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-          if (!v) {
-            setFilters((f) => ({ ...f, path: null, roots: [] }));
-            return;
-          }
-          const full =
-            v.startsWith("/") || /^[A-Za-z]:\//.test(v) || !baseRoot ? v : `${baseRoot}/${v}`;
-          setFilters((f) => ({ ...f, path: full, roots: [] }));
+          const absolute = v.startsWith("/") || /^[A-Za-z]:\//.test(v) || !pathRoot;
+          setFilters((f) => ({ ...f, path: v ? (absolute ? v : `${pathRoot}/${v}`) : null }));
         },
       },
-      {
-        label: "Select in Tree…",
-        run: async () => {
-          const choice = await choosePathInTree({
-            projectRoot: baseRoot,
-            roots: multiRepo ? effectiveRoots : repo ? [repo] : vcsRoots,
-            initialPath: filters.path,
-            initialRoots: filters.roots,
-          });
-          if (choice) {
-            setFilters((f) => ({
-              ...f,
-              path: choice.path ?? null,
-              roots: choice.roots ?? [],
-            }));
-          }
-        },
-      },
-    ];
-    if (multiRepo) {
-      items.push({ kind: "separator" }, { kind: "header", label: "Roots" });
-      for (const r of effectiveRoots) {
-        const checked = !filters.path && (filters.roots.length === 0 || filters.roots.includes(r));
-        items.push({
-          label: repoName(r),
-          checked,
-          run: () =>
-            setFilters((f) => ({
-              ...f,
-              path: null,
-              roots: f.path ? [r] : toggleRootFilter(f.roots, effectiveRoots, r),
-            })),
-        });
-      }
-    }
-    menuBelow(e, items);
-  };
-
-  const pathFilterObj = useMemo(
-    (): LogFilters => ({
-      branches: [],
-      authors: filters.authors,
-      text: filters.text,
-      regex: filters.regex,
-      matchCase: filters.matchCase,
-      date: filters.date,
-      path: filters.path,
-      roots: filters.roots,
-    }),
-    [filters],
-  );
-  const pathValue = pathsFilterLabel(pathFilterObj, repo ?? root, multiRepo ? effectiveRoots : vcsRoots);
+    ]);
 
   return (
-    <div className={styles.comparePane}>
-      <SplitGroup orientation="horizontal" id={`vcs-compare-pane-${paneId}`} className={styles.split}>
+    <div className={logStyles.comparePane}>
+      <SplitGroup orientation="horizontal" id={`vcs-compare-pane-${paneId}`} className={logStyles.split}>
         <SplitPanel id="commits" defaultSize="58%" minSize="240px">
-          <div className={styles.log}>
-            <div
-              className={styles.filters}
-              role="toolbar"
-              aria-label={tx`Compare ${toBranch} with ${fromBranch}`}
-            >
+          <div className={logStyles.log}>
+            <div className={logStyles.filters} role="toolbar" aria-label={tx`Compare ${toBranch} with ${fromBranch}`}>
               <SearchField
-                className={styles.textFilter}
+                className={logStyles.textFilter}
                 value={searchInput}
                 onChange={setSearchInput}
                 placeholder="Text or hash"
@@ -787,12 +664,23 @@ function BranchComparisonPane({
               />
               <FilterButton
                 label="Paths"
-                value={pathValue}
+                value={filters.path ? (pathRoot ? relTo(pathRoot, filters.path) : filters.path) || "." : null}
                 onOpen={openPathsMenu}
-                onClear={() => setFilters((f) => ({ ...f, path: null, roots: [] }))}
+                onClear={() => setFilters((f) => ({ ...f, path: null }))}
               />
-              <span className={styles.grow} />
+              <span className={logStyles.grow} />
               <IconButton icon="refresh" title="Refresh" size="small" onClick={load} />
+              {paneId === "top" && (
+                // Every file that differs between the branches, in each repository (#369's Show Diff).
+                <IconButton
+                  icon="branch"
+                  title="Show Diff Between Branches"
+                  size="small"
+                  onClick={() => {
+                    for (const r of repos) showCompareRevisions(toBranch, "HEAD", toBranch, fromBranch, r ?? undefined);
+                  }}
+                />
+              )}
               <IconButton
                 icon="cherry-pick"
                 title="Cherry-Pick"
@@ -809,56 +697,51 @@ function BranchComparisonPane({
               />
             </div>
 
-            <div className={styles.compareBanner} role="status">
-              <Icon name="warning" size={14} className={styles.compareBannerIcon} />
+            <div className={logStyles.compareBanner} role="status">
+              <Icon name="warning" size={14} className={logStyles.compareBannerIcon} />
               <span>{tx`Commits that exist in ${toBranch} but don't exist in ${fromBranch}`}</span>
             </div>
 
-            <div className={styles.listWrap}>
+            <div className={logStyles.listWrap}>
               <div
-                className={styles.list}
+                className={logStyles.list}
                 role="listbox"
                 aria-label={tx`Commits in ${toBranch} not in ${fromBranch}`}
                 aria-multiselectable
                 tabIndex={0}
                 onKeyDown={onKeyDown}
               >
-                {error && !visibleCommits.length && <div className={styles.message}>{error}</div>}
+                {error && !visibleCommits.length && <div className={logStyles.message}>{error}</div>}
                 {loading && !visibleCommits.length && (
-                  <div className={styles.message}>
+                  <div className={logStyles.message}>
                     <Spinner size={12} />{" "}
-                    <span className={styles.muted}>
+                    <span className={logStyles.muted}>
                       <T>Loading…</T>
                     </span>
                   </div>
                 )}
                 {!loading && !error && !visibleCommits.length && (
-                  <div className={styles.message}>
+                  <div className={logStyles.message}>
                     <T>No commits</T>
                   </div>
                 )}
                 {visibleCommits.map((c, idx) => {
-                  const isSel = selectedSet.has(c.id);
-                  const repoIdx = multiRepo && c.repo ? effectiveRoots.indexOf(c.repo) : -1;
-                  const repoColor = repoIdx >= 0 ? repoColorIndex(repoIdx) : null;
-                  const repoTitle = multiRepo && c.repo ? repoName(c.repo) : undefined;
+                  const key = commitKey(c);
+                  const repo = commitRepo(c);
+                  const isSel = selectedSet.has(key);
                   return (
                     <div
-                      key={c.repo ? `${c.repo}:${c.id}` : c.id}
+                      key={key}
                       role="option"
                       aria-selected={isSel}
-                      className={clsx(
-                        styles.row,
-                        repoColor !== null && styles.rowMultiRepo,
-                        isSel && styles.selected,
-                      )}
+                      className={clsx(logStyles.row, isSel && logStyles.selected)}
                       style={{ position: "relative" }}
                       onMouseDown={(e) => {
-                        if (e.button === 2 && !selectedSet.has(c.id)) {
-                          pickCommit(c.id);
+                        if (e.button === 2 && !isSel) {
+                          pickCommit(key);
                         } else if (e.button === 0) {
                           if (e.shiftKey) e.preventDefault();
-                          pickCommit(c.id, e);
+                          pickCommit(key, e);
                         }
                       }}
                       onDoubleClick={() => openFileDiff()}
@@ -867,28 +750,22 @@ function BranchComparisonPane({
                         showContextMenu(e, commitMenu(c, chosen.length ? chosen : [c]));
                       }}
                     >
-                      {repoColor !== null && (
-                        <span
-                          className={styles.repoStripe}
-                          style={{ background: `var(--project-color-${repoColor})` }}
-                          title={repoTitle}
-                          aria-hidden
-                        />
+                      {multiRepo && repo && (
+                        <span className={logStyles.colRepository} title={repo}>
+                          {repoName(repo)}
+                        </span>
                       )}
-                      <span className={styles.colSubject}>
+                      <span className={logStyles.colSubject}>
                         {rows[idx] && <GraphCell row={rows[idx]!} head={false} />}
-                        <span className={styles.subject} title={c.message}>
+                        <span className={logStyles.subject} title={c.message}>
                           {c.summary}
                         </span>
                         {c.refs.length > 0 && <RefLabels refs={c.refs} remoteNames={remoteNames} />}
                       </span>
-                      <span
-                        className={clsx(styles.colAuthor, styles.muted)}
-                        title={`${c.author} <${c.email}>`}
-                      >
+                      <span className={clsx(logStyles.colAuthor, logStyles.muted)} title={`${c.author} <${c.email}>`}>
                         {c.author}
                       </span>
-                      <span className={clsx(styles.colDate, styles.muted)}>{formatTime(c.timeMs)}</span>
+                      <span className={clsx(logStyles.colDate, logStyles.muted)}>{formatTime(c.timeMs)}</span>
                     </div>
                   );
                 })}
@@ -899,23 +776,23 @@ function BranchComparisonPane({
         <SplitHandle />
         <SplitPanel id="details" defaultSize="42%" minSize="180px">
           {!activeCommit ? (
-            <div className={styles.details}>
+            <div className={logStyles.details}>
               <EmptyState>
-                <T>Select commit to view changes</T>
+                <T>Select a commit to view changes</T>
               </EmptyState>
             </div>
           ) : (
-            <div className={styles.details}>
+            <div className={logStyles.details}>
               <SplitGroup orientation="vertical" id={`vcs-compare-details-${paneId}`}>
                 <SplitPanel id="files" defaultSize="62%" minSize="60px">
-                  <div className={styles.filesPane}>
-                    <div className={styles.detailsBar} role="toolbar" aria-label={tx("Changed files")}>
-                      <span className={styles.detailsCount} title={many ? undefined : activeCommit.summary}>
+                  <div className={logStyles.filesPane}>
+                    <div className={logStyles.detailsBar} role="toolbar" aria-label={tx("Changed files")}>
+                      <span className={logStyles.detailsCount} title={many ? undefined : activeCommit.summary}>
                         {many
                           ? `${files ? fileCount(files.length) : ""} ${tx`in ${chosen.length} commits`}`
                           : tx`Changes to ${activeCommit.shortId} ${activeCommit.summary}`}
                       </span>
-                      <span className={styles.grow} />
+                      <span className={logStyles.grow} />
                       <IconButton
                         icon="diff"
                         title="Show Diff"
@@ -936,14 +813,14 @@ function BranchComparisonPane({
                         onClick={() => setExpanded(new Set())}
                       />
                     </div>
-                    {filesError && <div className={styles.message}>{filesError}</div>}
+                    {filesError && <div className={logStyles.message}>{filesError}</div>}
                     {!files && !filesError && (
-                      <div className={styles.message}>
+                      <div className={logStyles.message}>
                         <Spinner size={12} />
                       </div>
                     )}
                     {files && (
-                      <Tree<FileTreeNode<ChangedFile>>
+                      <Tree<FileTreeNode<ChangedFile | RevisionChange>>
                         roots={tree}
                         getKey={(n) => n.key}
                         getLabel={(n) => n.name}
@@ -957,46 +834,28 @@ function BranchComparisonPane({
                         onContextMenu={(n, _sel, e) => {
                           if (!n?.file) return;
                           e.preventDefault();
-                          const file = n.file as DetailFile;
-                          const fileRepo = file._repo ?? activeCommit.repo ?? repo ?? root ?? "";
-                          const normPath = file.path.replace(/\\/g, "/");
-                          const absPath =
-                            normPath.startsWith("/") || /^[A-Za-z]:\//.test(normPath) || !fileRepo
-                              ? file.path
-                              : `${fileRepo.replace(/\/+$/, "")}/${normPath}`;
+                          const file = n.file;
                           showContextMenu(e, [
+                            { label: "Show Diff", icon: "diff", run: () => openFileDiff(file) },
                             {
-                              label: "Show Diff",
-                              icon: "diff",
-                              run: () => openFileDiff(file),
-                            },
-                            {
+                              kind: "action",
+                              action: "vcs.showHistory",
+                              arg: absolutePath(file.path, commitRoot ?? undefined),
                               label: "Show History",
-                              icon: "history",
-                              run: () => {
-                                openFileHistory(absPath);
-                                try {
-                                  toolWindowService().show("git");
-                                } catch {
-                                  /* toolWindowService not mounted in standalone tests */
-                                }
-                              },
                             },
                           ]);
                         }}
                         aria-label="Changed files"
-                        className={styles.fileTree}
+                        className={logStyles.fileTree}
                       />
                     )}
                   </div>
                 </SplitPanel>
                 <SplitHandle />
                 <SplitPanel id="message" defaultSize="38%" minSize="60px">
-                  <div className={styles.messageBox}>
+                  <div className={logStyles.messageBox}>
                     {many ? (
-                      chosen.map((c: Commit) => (
-                        <CommitMessage key={c.id} commit={c} compact />
-                      ))
+                      chosen.map((c) => <CommitMessage key={commitKey(c)} commit={c} compact />)
                     ) : (
                       <CommitMessage commit={activeCommit} />
                     )}

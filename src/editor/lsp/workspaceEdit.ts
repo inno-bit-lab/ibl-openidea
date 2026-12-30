@@ -1,6 +1,7 @@
 /** Summaries of workspace edits for rename / refactoring previews, and the intention preview diff. */
 import { ChangeSet, type Text } from "@codemirror/state";
 import type { TextEdit, WorkspaceEdit } from "@/bindings";
+import { tx } from "@/platform/i18n";
 import type { DiffLine } from "./popupStore";
 import { textEditsToChanges } from "./positions";
 
@@ -63,10 +64,9 @@ export function summarizeWorkspaceEdit(edit: WorkspaceEdit): WorkspaceEditSummar
 }
 
 /** "3 occurrences in 2 files". */
-export function describeSummary(s: WorkspaceEditSummary): string {
-  const occ = `${s.occurrences} ${s.occurrences === 1 ? "occurrence" : "occurrences"}`;
-  const files = `${s.files} ${s.files === 1 ? "file" : "files"}`;
-  return `${occ} in ${files}`;
+export function describeSummary({ occurrences, files }: WorkspaceEditSummary): string {
+  if (occurrences === 1) return files === 1 ? tx("1 occurrence in 1 file") : tx`1 occurrence in ${files} files`;
+  return files === 1 ? tx`${occurrences} occurrences in 1 file` : tx`${occurrences} occurrences in ${files} files`;
 }
 
 /** Whether applying needs confirmation (IDEA previews multi-file refactorings). */
@@ -78,10 +78,15 @@ export function needsPreview(s: WorkspaceEditSummary): boolean {
 function lineDiff(a: readonly string[], b: readonly string[]): DiffLine[] {
   const n = a.length;
   const m = b.length;
-  if (n * m > 250_000) return [...a.map((text) => ({ kind: "removed" as const, text })), ...b.map((text) => ({ kind: "added" as const, text }))];
+  if (n * m > 250_000)
+    return [
+      ...a.map((text) => ({ kind: "removed" as const, text })),
+      ...b.map((text) => ({ kind: "added" as const, text })),
+    ];
   const lcs: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
   for (let i = n - 1; i >= 0; i--)
-    for (let j = m - 1; j >= 0; j--) lcs[i]![j] = a[i] === b[j] ? lcs[i + 1]![j + 1]! + 1 : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!);
+    for (let j = m - 1; j >= 0; j--)
+      lcs[i]![j] = a[i] === b[j] ? lcs[i + 1]![j + 1]! + 1 : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!);
   const out: DiffLine[] = [];
   let i = 0;
   let j = 0;

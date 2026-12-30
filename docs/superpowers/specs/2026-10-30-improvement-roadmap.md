@@ -6,13 +6,13 @@
 
 ## Progress on 2026-10-31
 
-| Release | Where the code is | Candidate | Left before the final tag |
-|---|---|---|---|
-| v0.2.2 | MT-A (#2) and MT-B (#3) merged; `main` = `3ef089a` | `v0.2.2-2`, published as a prerelease; A1 passed | Nothing: A3 and A4 passed on the owner's PC and A5 in the team's run, on 2026-10-31 |
-| v0.2.3 | MT-C (#4) merged into `fix/release-hardening` | `v0.2.3-2`, published as a prerelease; A1 passed | B1 under way on the owner's PC (update installed, profile copied), then B2; B3 passed |
-| v0.3.0 | `port/v0.3.0` = `2847c42` (PRs #5 to #12), integrated CI green; `port/release-v0.3.0` = `904af48` | `v0.3.0-1`, published as a prerelease; C1 and C2 passed | C3, C4 and C5 on the owner's PC |
-| v0.3.1 | Under way on `next/v0.3.1`: small fixes (#13) merged, process-tree teardown (#14) in review, upstream tranches MT-1 to MT-7 planned and MT-1 in development (section "v0.3.x follow-ups") | none | All of it |
-| v0.4 to v0.6 | Not started | none | A design session with the owner |
+| Release      | Where the code is                                                                                                                                                                         | Candidate                                               | Left before the final tag                                                             |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| v0.2.2       | MT-A (#2) and MT-B (#3) merged; `main` = `3ef089a`                                                                                                                                        | `v0.2.2-2`, published as a prerelease; A1 passed        | Nothing: A3 and A4 passed on the owner's PC and A5 in the team's run, on 2026-10-31   |
+| v0.2.3       | MT-C (#4) merged into `fix/release-hardening`                                                                                                                                             | `v0.2.3-2`, published as a prerelease; A1 passed        | B1 under way on the owner's PC (update installed, profile copied), then B2; B3 passed |
+| v0.3.0       | `port/v0.3.0` = `2847c42` (PRs #5 to #12), integrated CI green; `port/release-v0.3.0` = `904af48`                                                                                         | `v0.3.0-1`, published as a prerelease; C1 and C2 passed | C3, C4 and C5 on the owner's PC                                                       |
+| v0.3.1       | Under way on `next/v0.3.1`: small fixes (#13) merged, process-tree teardown (#14) in review, upstream tranches MT-1 to MT-7 planned and MT-1 in development (section "v0.3.x follow-ups") | none                                                    | All of it                                                                             |
+| v0.4 to v0.6 | Not started                                                                                                                                                                               | none                                                    | A design session with the owner                                                       |
 
 `releases/latest` is still `v0.2.1`, so the updater does not offer the candidates to anyone.
 
@@ -41,11 +41,11 @@ Checked against the repository, GitHub and a local test run on that date:
 
 Three independent pieces of work, each with its own spec, plan and implementation cycle.
 
-| # | Sub-project | Outcome | Spec |
-|---|---|---|---|
-| 1 | Release and hardening | CI green on the fork, complete release assets, blocking fixes, new identifier with migration, a fast local loop for parallel development; shipped by CI as v0.2.2 and v0.2.3 | [`2026-10-30-release-hardening-design.md`](2026-10-30-release-hardening-design.md) |
-| 2 | Upstream sync | The fork rebuilt on current upstream, released as v0.3.0 | [`2026-10-31-upstream-sync-design.md`](2026-10-31-upstream-sync-design.md), with the [port map](2026-10-31-upstream-sync-port-map.md) and the [`PATH` budget design](2026-10-31-path-budget-design.md) |
-| 3 | Remote web IDE | Per-user `openidea-server` instances on a shared host, used from the browser and from the desktop app | to write |
+| #   | Sub-project           | Outcome                                                                                                                                                                      | Spec                                                                                                                                                                                                   |
+| --- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Release and hardening | CI green on the fork, complete release assets, blocking fixes, new identifier with migration, a fast local loop for parallel development; shipped by CI as v0.2.2 and v0.2.3 | [`2026-10-30-release-hardening-design.md`](2026-10-30-release-hardening-design.md)                                                                                                                     |
+| 2   | Upstream sync         | The fork rebuilt on current upstream, released as v0.3.0                                                                                                                     | [`2026-10-31-upstream-sync-design.md`](2026-10-31-upstream-sync-design.md), with the [port map](2026-10-31-upstream-sync-port-map.md) and the [`PATH` budget design](2026-10-31-path-budget-design.md) |
+| 3   | Remote web IDE        | Per-user `openidea-server` instances on a shared host, used from the browser and from the desktop app                                                                        | to write                                                                                                                                                                                               |
 
 ### Order and dependencies
 
@@ -62,15 +62,15 @@ A release ships as soon as a coherent set of features is consolidated, rather th
 - the acceptance tests for that set pass on a release candidate;
 - the team has used the candidate and no blocking defect is open. The owner decides when that point is reached.
 
-| Release | Content | Sub-project |
-|---|---|---|
-| v0.2.2 | CI working on the fork; release pipeline with every platform, the `openidea-server` assets and one `latest.json`; the blocking fixes (agent discovery, read-only commit suggestion, ignored files out of analysis scopes, single confirmation for batch branch delete, custom agent arguments, multi-repo cherry-pick); the local loop for parallel development | 1 |
-| v0.2.3 | New bundle identifier with migration of existing data | 1 |
-| v0.3.0 | Fork rebuilt on current upstream | 2 |
-| v0.3.x | Periodic re-syncs with upstream, when upstream ships fixes or features worth taking | 2 |
-| v0.4.0 | Web IDE phase 1 (proposed): `openidea-server --http` with a browser client, one user, token authentication | 3 |
-| v0.5.0 | Web IDE phase 2 (proposed): the desktop app over WebSocket, first batch of latency work | 3 |
-| v0.6.0 | Web IDE phase 3 (proposed): gateway for many users on a shared host (authentication, per-user instances, isolation, packaging) | 3 |
+| Release | Content                                                                                                                                                                                                                                                                                                                                                         | Sub-project |
+| ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| v0.2.2  | CI working on the fork; release pipeline with every platform, the `openidea-server` assets and one `latest.json`; the blocking fixes (agent discovery, read-only commit suggestion, ignored files out of analysis scopes, single confirmation for batch branch delete, custom agent arguments, multi-repo cherry-pick); the local loop for parallel development | 1           |
+| v0.2.3  | New bundle identifier with migration of existing data                                                                                                                                                                                                                                                                                                           | 1           |
+| v0.3.0  | Fork rebuilt on current upstream                                                                                                                                                                                                                                                                                                                                | 2           |
+| v0.3.x  | Periodic re-syncs with upstream, when upstream ships fixes or features worth taking                                                                                                                                                                                                                                                                             | 2           |
+| v0.4.0  | Web IDE phase 1 (proposed): `openidea-server --http` with a browser client, one user, token authentication                                                                                                                                                                                                                                                      | 3           |
+| v0.5.0  | Web IDE phase 2 (proposed): the desktop app over WebSocket, first batch of latency work                                                                                                                                                                                                                                                                         | 3           |
+| v0.6.0  | Web IDE phase 3 (proposed): gateway for many users on a shared host (authentication, per-user instances, isolation, packaging)                                                                                                                                                                                                                                  | 3           |
 
 The sub-project 3 phases are a proposal; its spec confirms or changes them.
 

@@ -33,6 +33,19 @@ interface CoverageState {
 
 export const useCoverage = create<CoverageState>(() => ({ suites: [], activeId: null, visible: false }));
 
+export function captureCoverageProject() {
+  const { project, opening } = useProject.getState();
+  if (!project || opening) return null;
+  const root = project.root;
+  return {
+    root,
+    isCurrent: () => {
+      const current = useProject.getState();
+      return !current.opening && current.project?.root === root;
+    },
+  };
+}
+
 let seq = 0;
 
 export function activeSuite(s: CoverageState = useCoverage.getState()): Suite | null {
@@ -92,7 +105,8 @@ export function syncCoverageViews(): () => void {
     const root = useProject.getState().project?.root;
     const decorations = new Map<string, FileDecoration>();
     if (suite && root) {
-      for (const [path, badge] of coverageBadges(coverageTree(suite.data, root, false))) decorations.set(path, { badge });
+      for (const [path, badge] of coverageBadges(coverageTree(suite.data, root, false)))
+        decorations.set(path, { badge });
     }
     setFileDecorations("coverage", decorations);
   };
@@ -141,14 +155,17 @@ function saveImported(root: string, reports: ImportedReport[]) {
   }
 }
 
-export function rememberImport(report: ImportedReport) {
-  const root = useProject.getState().project?.root;
-  if (root) saveImported(root, [report, ...importedReports(root).filter((r) => r.path !== report.path)]);
+export function rememberImport(root: string, report: ImportedReport) {
+  saveImported(root, [report, ...importedReports(root).filter((r) => r.path !== report.path)]);
 }
 
 export function forgetImport(path: string) {
   const root = useProject.getState().project?.root;
-  if (root) saveImported(root, importedReports(root).filter((r) => r.path !== path));
+  if (root)
+    saveImported(
+      root,
+      importedReports(root).filter((r) => r.path !== path),
+    );
 }
 
 /** A row of "Manage Coverage Reports": a loaded suite, or an imported report not loaded now. */

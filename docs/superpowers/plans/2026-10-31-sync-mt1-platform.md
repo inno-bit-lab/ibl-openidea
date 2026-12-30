@@ -181,15 +181,15 @@ gh run watch <run id> --repo inno-bit-lab/ibl-openidea --exit-status
 
 ## 8. Acceptance criteria
 
-| Criterion | Verified by |
-|---|---|
-| App builds and starts as IBLOpenIdea on the upstream base | Task 5 run, CI build and e2e |
-| Seeding targets the configured identifier, debug only on request | `cargo test -p openidea migrate`, Task 5 marker check |
-| Secrets keep owner-only permissions after the copy | `keeps_owner_only_permissions` (Linux and macOS CI) |
-| Build slots and env work on the upstream base | `cargo-slot.tests.ps1`, `env-bootstrap.tests.ps1` |
-| Dev launcher identity matches the fork prefix | `dev.rs` test, `dev-session.test.ts`, `dev-profile.tests.ps1` |
-| Release pipeline equals upstream plus fork guards | Task 6 diff |
-| All upstream CI gates pass | dispatched `ci.yml` run |
+| Criterion                                                        | Verified by                                                   |
+| ---------------------------------------------------------------- | ------------------------------------------------------------- |
+| App builds and starts as IBLOpenIdea on the upstream base        | Task 5 run, CI build and e2e                                  |
+| Seeding targets the configured identifier, debug only on request | `cargo test -p openidea migrate`, Task 5 marker check         |
+| Secrets keep owner-only permissions after the copy               | `keeps_owner_only_permissions` (Linux and macOS CI)           |
+| Build slots and env work on the upstream base                    | `cargo-slot.tests.ps1`, `env-bootstrap.tests.ps1`             |
+| Dev launcher identity matches the fork prefix                    | `dev.rs` test, `dev-session.test.ts`, `dev-profile.tests.ps1` |
+| Release pipeline equals upstream plus fork guards                | Task 6 diff                                                   |
+| All upstream CI gates pass                                       | dispatched `ci.yml` run                                       |
 
 ## 9. Risks and NOT_VERIFIED
 

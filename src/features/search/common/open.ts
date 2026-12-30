@@ -14,18 +14,32 @@ export async function openLocation(
   pos?: Position | null,
   options: Omit<OpenOptions, "selection"> = {},
 ): Promise<void> {
-  const service = maybeEditorService();
-  if (!service) {
-    notifications().notify({ group: "search", level: "warning", title: "No editor available", body: path, key: "search.noEditor" });
+  if (path.startsWith("git-log:")) {
+    const { executeAction } = await import("@/platform/actions");
+    await executeAction("vcs.log.revealBookmark", path);
     return;
   }
-  const selection = pos
-    ? { line: pos.line, col: pos.col ?? 0, endLine: pos.endLine, endCol: pos.endCol }
-    : undefined;
+  const service = maybeEditorService();
+  if (!service) {
+    notifications().notify({
+      group: "search",
+      level: "warning",
+      title: "No editor available",
+      body: path,
+      key: "search.noEditor",
+    });
+    return;
+  }
+  const selection = pos ? { line: pos.line, col: pos.col ?? 0, endLine: pos.endLine, endCol: pos.endCol } : undefined;
   try {
     await service.openFile(path, { focus: true, ...options, selection });
   } catch (e) {
-    notifications().notify({ group: "search", level: "error", title: `Cannot open ${basename(path)}`, body: String(e) });
+    notifications().notify({
+      group: "search",
+      level: "error",
+      title: `Cannot open ${basename(path)}`,
+      body: String(e),
+    });
   }
 }
 
@@ -72,4 +86,19 @@ export function saveJson(key: string, value: unknown) {
   } catch {
     /* storage unavailable */
   }
+}
+
+/** Open persistent tabs in list order, then restore the lead's focus and position. */
+export async function openInListOrder<T>(
+  items: readonly T[],
+  lead: T | undefined,
+  open: (item: T, options: Omit<OpenOptions, "selection">) => Promise<void>,
+  side = false,
+  afterOpen?: () => Promise<void>,
+): Promise<void> {
+  // oxlint-disable-next-line no-await-in-loop -- tabs must open in list order before the lead's focus and position are restored
+  for (const item of items) await open(item, { preview: false, focus: false, side });
+  await afterOpen?.();
+  const target = lead && items.includes(lead) ? lead : items.at(-1);
+  if (target) await open(target, { preview: false, focus: true, side });
 }

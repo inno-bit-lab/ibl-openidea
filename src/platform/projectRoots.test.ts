@@ -13,7 +13,7 @@ import {
   type RootFolder,
 } from "./languageSettings";
 import { useProject } from "./project";
-import { currentRoots, inFileSet, isTestFile, rootOfPath, useProjectRoots } from "./projectRoots";
+import { currentRoots, inFileSet, isTestFile, projectModules, rootOfPath, useProjectRoots } from "./projectRoots";
 
 const pom = (path: string, kind: RootFolder["kind"]): RootFolder => ({ path, kind, detectedFrom: "pom.xml" });
 const DETECTED: RootFolder[] = [
@@ -55,6 +55,18 @@ describe("effective roots", () => {
     expect(markFolder(ps, "docs", null, DETECTED).testResourceRoots).toEqual([]);
   });
 
+  it("marks a folder of a module outside the project by its absolute path", () => {
+    const sdk: RootFolder[] = [{ path: "w/sdk/src/main/java", kind: "source", detectedFrom: "/w/sdk/pom.xml" }];
+    let ps = markFolder(validateProjectStructure({}), "/w/sdk/src/main", "resources", sdk);
+    expect(ps.resourceRoots).toEqual(["/w/sdk/src/main"]);
+    expect(folderRole(ps, "/w/sdk/src/main")).toBe("resources");
+    expect(rootRole(effectiveRoots(sdk, ps), "/w/sdk/src/main")).toBe("resources");
+    ps = markFolder(ps, "/w/sdk/src/main/java", null, sdk);
+    expect(ps.unmarked).toEqual(["/w/sdk/src/main/java"]);
+    expect(rootRole(effectiveRoots(sdk, ps), "/w/sdk/src/main/java")).toBeNull();
+    expect(restoreDetected(ps, sdk).unmarked).toEqual([]);
+  });
+
   it("stores the content root as '.'", () => {
     const go: RootFolder[] = [{ path: "", kind: "source", detectedFrom: "go.mod" }];
     const ps = markFolder(validateProjectStructure({}), "", null, go);
@@ -66,7 +78,10 @@ describe("effective roots", () => {
   });
 
   it("finds the innermost root and recognises test files", () => {
-    const roots = effectiveRoots([...DETECTED, { path: "", kind: "source", detectedFrom: "go.mod" }], validateProjectStructure({}));
+    const roots = effectiveRoots(
+      [...DETECTED, { path: "", kind: "source", detectedFrom: "go.mod" }],
+      validateProjectStructure({}),
+    );
     expect(rootFor(roots, "src/test/java/a/B.java")?.path).toBe("src/test/java");
     expect(rootFor(roots, "src/test/javax/B.java")?.path).toBe("");
     expect(isTestPath(roots, "src/test/java/a/B.java")).toBe(true);
@@ -83,7 +98,7 @@ describe("effective roots", () => {
 describe("project roots store", () => {
   beforeEach(() => {
     useProject.setState({
-      project: { name: "p", root: "/p", isGit: false, settings: {} } as never,
+      project: { name: "p", root: "/p", trusted: true, isGit: false, settings: {} } as never,
       settings: { projectStructure: { excluded: ["out"] } } as never,
     });
     useProjectRoots.setState({ root: "/p", detected: DETECTED });
@@ -109,4 +124,46 @@ describe("project roots store", () => {
     useProjectRoots.setState({ root: "/other", detected: DETECTED });
     expect(currentRoots().map((r) => r.path)).toEqual(["out"]);
   });
+
+  it("omits standalone excluded roots (linked worktrees, venvs) from projectModules", () => {
+    const modules = projectModules(
+      [
+        { path: "openidea/src", kind: "source", detectedFrom: "openidea/Cargo.toml" },
+        { path: "core/target", kind: "excluded", detectedFrom: "core/pom.xml" },
+        { path: "kubernetes-services-style", kind: "excluded", detectedFrom: "kubernetes-services-style/.git" },
+        { path: ".venv", kind: "excluded", detectedFrom: ".venv/pyvenv.cfg" },
+      ],
+      "openidea_all",
+    );
+    expect(modules).toEqual([
+      { path: "", name: "openidea_all" },
+      { path: "core", name: "core" },
+      { path: "openidea", name: "openidea" },
+    ]);
+  });
+});
+
+it("lists workspace members as scopes and admits their files without admitting workspace state", async () => {
+  const { renderHook } = await import("@testing-library/react");
+  const { useProjectModules } = await import("./projectRoots");
+  useProject.setState({
+    project: {
+      root: "/workspace",
+      name: "Workspace",
+      settings: {},
+      trusted: true,
+      isGit: false,
+      workspace: { version: 1, name: "Workspace", projects: ["/z", "/a"] },
+    },
+    settings: {} as never,
+  });
+  const hook = renderHook(() => useProjectModules());
+  expect(hook.result.current).toEqual([
+    { name: "z", path: "/z" },
+    { name: "a", path: "/a" },
+  ]);
+  expect(inFileSet("all", "/z/src/main.ts")).toBe(true);
+  expect(inFileSet("all", "/workspace/.openidea/workspace.json")).toBe(false);
+  hook.unmount();
+  useProject.setState({ project: null });
 });
