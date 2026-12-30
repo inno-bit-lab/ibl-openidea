@@ -1,8 +1,9 @@
 /**
  * IBLOpenIdea fork: what a release builds (the `plan` job of release.yml). The fork is for
- * private use, so by default a release builds only Windows x64 and Linux x86_64 (an AppImage,
- * which runs on Arch-based Omarchy where .deb and .rpm do not fit), plus the Linux x86_64
- * remote development server. Every other target is opt-in.
+ * private use, so by default a release builds only Windows x64, Linux x86_64 (an AppImage,
+ * which runs on Arch-based Omarchy where .deb and .rpm do not fit) and macOS arm64, plus the
+ * Linux remote development servers (aarch64 for the dev containers of an Apple Silicon Mac).
+ * Every other target is opt-in.
  *
  * - A manual run (workflow_dispatch) builds what its inputs tick: `WINDOWS_X64`, `LINUX_X64`,
  *   `WINDOWS_ARM64`, `LINUX_ARM64`, `MACOS_ARM64`, `MACOS_X64` ("true"/"false") and `SERVERS`
@@ -88,9 +89,12 @@ export const SERVERS: Record<string, ServerBuild> = {
   "macos-x86_64": { runner: "macos-latest", target: "x86_64-apple-darwin", os: "macos", arch: "x86_64" },
 };
 
-export const DEFAULT_TARGETS = ["windows-x64", "linux-x64"];
-/** Remote development to Linux x86_64 hosts. The owner can drop it (RELEASE_SERVERS=none). */
-export const DEFAULT_SERVERS = ["linux-x86_64"];
+export const DEFAULT_TARGETS = ["windows-x64", "linux-x64", "macos-arm64"];
+/**
+ * Remote development to Linux hosts. Docker on an Apple Silicon Mac runs aarch64 containers, so
+ * Reopen in Container needs that server there. The owner can drop them (RELEASE_SERVERS=none).
+ */
+export const DEFAULT_SERVERS = ["linux-x86_64", "linux-aarch64"];
 
 /** A list of names ("a,b", "a b", "all", "none"); blank or unset gives `defaults`. */
 export function parseList(

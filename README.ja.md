@@ -35,7 +35,8 @@ OpenIDEA は、キーマップ、ツールウィンドウ、すべてを検索�
 エディター、コードインサイト、デバッガー、Git、ターミナル、データベースおよび HTTP クライアントを備え、
 60 以上の言語に対応。macOS、Windows、Linux 向けビルドを提供しています。
 
-IBLOpenIdea のリリースには Windows x64 インストーラーと Linux x86_64 AppImage が含まれます。他のプラットフォームは必要なときだけビルドします。
+IBLOpenIdea のリリースには Windows x64 インストーラー、Linux x86_64 AppImage、Apple Silicon 向けの macOS DMG が含まれます。他のプラットフォームは必要なときだけビルドします。
+macOS アプリは公証されていないため、初回の起動は macOS にブロックされます。「システム設定」>「プライバシーとセキュリティ」の「このまま開く」で許可してください。
 Homebrew の `l0ng-ai/tap/openidea` でインストールされるのは、このフォークではなくアップストリームの OpenIDEA です。
 
 ## スポンサー

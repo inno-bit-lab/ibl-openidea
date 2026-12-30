@@ -32,7 +32,7 @@ pub(crate) fn prepare(
         let version = ide_sdk::node_version(node, Some(cwd), env)?;
         Version::parse(&version).ok()
     };
-    let current = node_on_path.as_deref().and_then(&version_of);
+    let current = node_on_path.as_deref().and_then(version_of);
     let adjacent = program.with_file_name("node.exe");
     let adjacent = (package.shim && adjacent.is_file()).then_some(adjacent);
     let node = if let Some(node) = node_on_path.as_ref().filter(|_| current.as_ref().is_some_and(matches)) {

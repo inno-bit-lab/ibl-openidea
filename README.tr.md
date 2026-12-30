@@ -35,8 +35,10 @@ her şeyi arama alışkanlığını) çekirdeği Rust ile yazılmış yerel bir 
 Editör, kod analizi, hata ayıklayıcı (debugger), Git, terminal, veritabanı ve HTTP istemcileri;
 60'tan fazla dil için. macOS, Windows ve Linux sürümleri var.
 
-IBLOpenIdea sürümleri Windows x64 yükleyicilerini ve Linux x86_64 AppImage dosyasını içerir;
-diğer platformlar yalnızca istek üzerine derlenir. Homebrew cask'ı `l0ng-ai/tap/openidea`
+IBLOpenIdea sürümleri Windows x64 yükleyicilerini, Linux x86_64 AppImage dosyasını ve Apple
+Silicon için macOS DMG dosyasını içerir; diğer platformlar yalnızca istek üzerine derlenir.
+macOS uygulaması Apple tarafından onaylanmış (notarized) değildir: ilk açılışta macOS onu
+engeller; Sistem Ayarları > Gizlilik ve Güvenlik bölümündeki Yine de Aç düğmesiyle izin verin. Homebrew cask'ı `l0ng-ai/tap/openidea`
 bu çatalı değil, asıl OpenIDEA'yı kurar.
 
 ## Performans karşılaştırması
