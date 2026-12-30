@@ -125,6 +125,8 @@ async function generate(tag: string, assets: Asset[], updater: string[] | undefi
 const tagPush = selection({});
 const defaults = releasePlan(tagPush.targets, tagPush.servers);
 const defaultKeys = [
+  "darwin-aarch64",
+  "darwin-aarch64-app",
   "linux-x86_64",
   "linux-x86_64-appimage",
   "windows-x86_64",
@@ -136,7 +138,7 @@ const defaultKeys = [
 describe("release updater manifest", () => {
   it.each(["v0.3.2", "v0.3.2-1"])("writes exactly the default platforms for %s", async (tag) => {
     const version = tag.slice(1);
-    const names = ["windows-x64", "linux-x64"].flatMap((target) => bundlesFor(target, version));
+    const names = tagPush.targets.flatMap((target) => bundlesFor(target, version));
     const result = await generate(tag, assetsFor(names), defaults.updater);
     expect(result.core.setFailed).not.toHaveBeenCalled();
     expect(result.upload).toHaveBeenCalledTimes(1);
@@ -153,7 +155,7 @@ describe("release updater manifest", () => {
   });
 
   it("fails an enabled platform's missing signature without deleting or uploading latest.json", async () => {
-    const names = ["windows-x64", "linux-x64"].flatMap((target) => bundlesFor(target, "0.3.2"));
+    const names = tagPush.targets.flatMap((target) => bundlesFor(target, "0.3.2"));
     const assets = assetsFor(names).filter(({ name }) => name !== "IBLOpenIdea_0.3.2_amd64.AppImage.sig");
     const result = await generate("v0.3.2", assets, defaults.updater);
     expect(result.core.setFailed).toHaveBeenCalledWith("latest.json would miss linux-x86_64, linux-x86_64-appimage");
@@ -162,26 +164,26 @@ describe("release updater manifest", () => {
   });
 
   it("requires an opt-in target once it is enabled", async () => {
-    const plan = releasePlan(["windows-x64", "linux-x64", "macos-arm64"], []);
-    const names = ["windows-x64", "linux-x64"].flatMap((target) => bundlesFor(target, "0.3.2"));
+    const plan = releasePlan([...tagPush.targets, "macos-x64"], []);
+    const names = tagPush.targets.flatMap((target) => bundlesFor(target, "0.3.2"));
     const result = await generate("v0.3.2", assetsFor(names), plan.updater);
-    expect(result.core.setFailed).toHaveBeenCalledWith("latest.json would miss darwin-aarch64, darwin-aarch64-app");
+    expect(result.core.setFailed).toHaveBeenCalledWith("latest.json would miss darwin-x86_64, darwin-x86_64-app");
     expect(result.upload).not.toHaveBeenCalled();
   });
 
   it("keeps the signed bundles of an earlier run when a target is added to a published release", async () => {
-    const plan = releasePlan(["macos-arm64"], []);
-    const names = ["windows-x64", "linux-x64", "macos-arm64"].flatMap((target) => bundlesFor(target, "0.3.2"));
+    const plan = releasePlan(["macos-x64"], []);
+    const names = [...tagPush.targets, "macos-x64"].flatMap((target) => bundlesFor(target, "0.3.2"));
     const result = await generate("v0.3.2", assetsFor(names), plan.updater);
     expect(result.core.setFailed).not.toHaveBeenCalled();
     const manifest = JSON.parse(result.upload.mock.calls[0]![0].data) as Manifest;
     expect(Object.keys(manifest.platforms).sort()).toEqual(
-      [...defaultKeys, "darwin-aarch64", "darwin-aarch64-app"].sort(),
+      [...defaultKeys, "darwin-x86_64", "darwin-x86_64-app"].sort(),
     );
   });
 
   it("keeps the zero-signature skip policy without uploading or deleting a manifest", async () => {
-    const names = ["windows-x64", "linux-x64"].flatMap((target) => bundlesFor(target, "0.3.2"));
+    const names = tagPush.targets.flatMap((target) => bundlesFor(target, "0.3.2"));
     const assets = assetsFor(names).filter(({ name }) => !name.endsWith(".sig"));
     const result = await generate("v0.3.2", assets, defaults.updater);
     expect(result.core.notice).toHaveBeenCalledWith(expect.stringContaining("no signed bundles"));
@@ -224,6 +226,14 @@ describe("release workflow", () => {
       .filter((line) => line.trimStart().startsWith("args:"));
     expect(args).toHaveLength(2);
     for (const line of args) expect(line).toContain("format(' --bundles {0}', matrix.bundles)");
+  });
+
+  it("checks the macOS signature after bundling, in the job the publication waits for", () => {
+    const steps = job("build", build);
+    const verify = steps.indexOf("codesign --verify --deep --strict");
+    expect(verify).toBeGreaterThan(steps.indexOf("tauriScript: bash .github/scripts/bundle-built-app.sh"));
+    expect(steps).toContain('release/bundle/macos/IBLOpenIdea.app"');
+    expect(job("updater-manifest", build)).toMatch(/^ {4}needs: build$/m);
   });
 
   it("keeps one manifest writer, notarization and the mobile config hidden", () => {

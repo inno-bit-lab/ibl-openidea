@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SERVERS,
@@ -20,17 +21,22 @@ const off = {
 };
 
 describe("release plan", () => {
-  it("builds Windows x64, the Linux x64 AppImage and the Linux x86_64 server on a tag push", () => {
-    expect(selection({})).toEqual({ targets: ["windows-x64", "linux-x64"], servers: ["linux-x86_64"] });
-    expect(DEFAULT_TARGETS).toEqual(["windows-x64", "linux-x64"]);
-    expect(DEFAULT_SERVERS).toEqual(["linux-x86_64"]);
+  it("builds Windows x64, the Linux x64 AppImage, macOS arm64 and the Linux servers on a tag push", () => {
+    expect(selection({})).toEqual({
+      targets: ["windows-x64", "linux-x64", "macos-arm64"],
+      servers: ["linux-x86_64", "linux-aarch64"],
+    });
+    expect(DEFAULT_TARGETS).toEqual(["windows-x64", "linux-x64", "macos-arm64"]);
+    expect(DEFAULT_SERVERS).toEqual(["linux-x86_64", "linux-aarch64"]);
     const plan = releasePlan(DEFAULT_TARGETS, DEFAULT_SERVERS);
     expect(plan.desktop).toEqual([
       { name: "Windows x64", os: "windows-latest", target: "x86_64-pc-windows-msvc", bundles: "" },
       { name: "Linux x64", os: "ubuntu-22.04", target: "x86_64-unknown-linux-gnu", bundles: "appimage" },
+      { name: "macOS arm64", os: "macos-latest", target: "aarch64-apple-darwin", bundles: "" },
     ]);
     expect(plan.servers).toEqual([
       { runner: "ubuntu-22.04", target: "x86_64-unknown-linux-musl", os: "linux", arch: "x86_64" },
+      { runner: "ubuntu-24.04-arm", target: "aarch64-unknown-linux-musl", os: "linux", arch: "aarch64" },
     ]);
     expect(plan.updater).toEqual([
       "windows-x86_64",
@@ -39,7 +45,18 @@ describe("release plan", () => {
       "windows-x86_64-portable",
       "linux-x86_64",
       "linux-x86_64-appimage",
+      "darwin-aarch64",
+      "darwin-aarch64-app",
     ]);
+  });
+
+  it("ticks the same defaults on a manual run", () => {
+    const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+    const ticked = Object.keys(DESKTOP).filter((name) =>
+      new RegExp(`^ +${DESKTOP[name]!.toggle.toLowerCase()}: .*default: true`, "m").test(workflow),
+    );
+    expect(ticked).toEqual(DEFAULT_TARGETS);
+    expect(workflow).toMatch(new RegExp(`^ +default: ${DEFAULT_SERVERS.join(",")}\\r?$`, "m"));
   });
 
   it("keeps every other target and server available but off by default", () => {

@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows x64 and Linux x64 by default; see scripts/release-plan.ts for the rest.
+        # Windows x64, Linux x64 and macOS arm64 by default; see scripts/release-plan.ts for the rest.
         include: ${{ fromJSON(inputs.desktop) }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -111,6 +111,7 @@ jobs:
         run: pnpm exec tauri build --no-bundle --target ${{ matrix.target }}
       # IBLOpenIdea fork: Linux bundles only the AppImage (matrix.bundles); .deb and .rpm do not
       # fit Omarchy (Arch), and the AppImage is the Linux bundle the updater replaces in place.
+      # The fork has no Apple certificate, so bundle-built-app.sh signs the macOS app ad hoc.
       - name: Bundle and sign
         if: steps.signing.outputs.updater == 'true'
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
@@ -141,6 +142,11 @@ jobs:
           tagName: ${{ env.TAG }}
           args: --target ${{ matrix.target }}${{ matrix.bundles != '' && format(' --bundles {0}', matrix.bundles) || '' }}
           uploadUpdaterJson: false
+      # IBLOpenIdea fork: a downloaded app whose signature does not verify is "damaged" to macOS,
+      # with no way to open it. Fail here, before the release is published.
+      - name: Verify the macOS signature
+        if: runner.os == 'macOS' && steps.signing.outputs.updater == 'true'
+        run: codesign --verify --deep --strict --verbose=2 "target/${{ matrix.target }}/release/bundle/macos/IBLOpenIdea.app"
       # tauri-action notarizes the .app but not the DMG around it; notarize and
       # staple the DMG too, then replace the uploaded asset.
       - name: Notarize DMG
@@ -195,7 +201,7 @@ jobs:
   # The remote development server, per host platform it can run on. The desktop
   # app downloads the one for the host (ide-tools `server`) and installs it over SSH.
   # Linux builds are static (musl), so they run whatever the host's glibc.
-  # IBLOpenIdea fork: Linux x86_64 by default; the others are opt-in (release.yml `servers`).
+  # IBLOpenIdea fork: Linux by default; the macOS hosts are opt-in (release.yml `servers`).
   server:
     permissions:
       contents: write
