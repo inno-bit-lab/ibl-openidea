@@ -35,9 +35,11 @@ its search-everything habits — to a native app with a Rust core.
 Editor, code insight, debugger, Git, terminal, database and HTTP clients,
 for 60+ languages. Builds for macOS, Windows and Linux.
 
-IBLOpenIdea releases ship the Windows x64 installers and a Linux x86_64 AppImage; other
-platforms are built only on request. The Homebrew cask `l0ng-ai/tap/openidea` installs
-upstream OpenIDEA, not this fork.
+IBLOpenIdea releases ship the Windows x64 installers, a Linux x86_64 AppImage and a macOS
+DMG for Apple Silicon; other platforms are built only on request. The macOS app is not
+notarized: the first time, macOS blocks it, and you allow it with Open Anyway in System
+Settings > Privacy & Security. The Homebrew cask `l0ng-ai/tap/openidea` installs upstream
+OpenIDEA, not this fork.
 
 ## Sponsors
 
