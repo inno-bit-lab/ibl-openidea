@@ -160,12 +160,34 @@ impl TrustStore {
     }
 
     pub fn trusted(&self, path: &Path) -> IdeResult<bool> {
-        let root = dunce::canonicalize(path)?;
+        let root = project_folder(path)?;
         let decisions = self.decisions()?;
         Ok(!decisions.restricted.contains(&root)
             && (decisions.projects.contains(&root)
                 || decisions.locations.iter().any(|p| root.starts_with(p))
                 || self.inherited.lock().contains(&root)))
+    }
+
+    /// Nearest trusted root enclosing `path` (`projects`, `inherited`, then `locations`),
+    /// returning `None` if `path` or any intermediate ancestor is explicitly restricted.
+    /// For a `locations` match, returns `canon` itself so workspace tool lookups stay inside
+    /// `path` instead of walking into a broad trusted folder like `~/`.
+    pub(crate) fn trusted_enclosing_root(&self, path: &Path) -> IdeResult<Option<PathBuf>> {
+        let canon = project_folder(path)?;
+        let decisions = self.decisions()?;
+        let inherited = self.inherited.lock();
+        for ancestor in canon.ancestors() {
+            if decisions.restricted.iter().any(|r| r == ancestor) {
+                return Ok(None);
+            }
+            if decisions.projects.iter().any(|p| p == ancestor) || inherited.iter().any(|p| p == ancestor) {
+                return Ok(Some(ancestor.to_path_buf()));
+            }
+            if decisions.locations.iter().any(|p| p == ancestor) {
+                return Ok(Some(canon));
+            }
+        }
+        Ok(None)
     }
 
     pub fn window_trusted(&self, root: &Path) -> IdeResult<bool> {
@@ -177,17 +199,22 @@ impl TrustStore {
         // inside the container's own folder is part of the tree the user trusted, unless it was
         // restricted on its own; a member elsewhere needs its own trust.
         if let Some(workspace) = ide_workspace::workspace::Workspace::load(root)? {
-            let container = dunce::canonicalize(root)?;
-            let restricted = self.decisions()?.restricted;
             for member in workspace.projects.iter().filter(|p| *p != root && p.exists()) {
-                let inside =
-                    dunce::canonicalize(member).is_ok_and(|m| m.starts_with(&container) && !restricted.contains(&m));
-                if !inside && !self.trusted(member)? {
+                if !self.member_trusted(root, member)? {
                     return Ok(false);
                 }
             }
         }
         Ok(true)
+    }
+
+    /// Fork (trust): whether `member` is trusted in the window of the trusted workspace `root`:
+    /// the rule of [`Self::window_trusted`], for the code that decides on one member.
+    pub(crate) fn member_trusted(&self, root: &Path, member: &Path) -> IdeResult<bool> {
+        let container = dunce::canonicalize(root)?;
+        let restricted = self.decisions()?.restricted;
+        let inside = dunce::canonicalize(member).is_ok_and(|m| m.starts_with(&container) && !restricted.contains(&m));
+        Ok(inside || self.trusted(member)?)
     }
 
     /// Trusts `path` for this process without recording a decision (see [`TRUSTED_ROOT_ENV`]).
@@ -249,6 +276,16 @@ impl TrustStore {
         *state = Ok(next);
         Ok(())
     }
+}
+
+/// `path` without symlinks. The error for a missing folder names it.
+fn project_folder(path: &Path) -> IdeResult<PathBuf> {
+    dunce::canonicalize(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            IdeError::not_found(format!("Project folder does not exist: {}", path.display()))
+        }
+        _ => e.into(),
+    })
 }
 
 fn persist<T: Serialize>(file: &Path, state: &T) -> IdeResult<()> {
@@ -431,6 +468,7 @@ impl crate::Host {
             }
             // Upstream: notify workspace windows when an attached-only member's trust changes, even
             // if the container window's own `window_trusted` boolean did not flip.
+            let mut member_trust_changed = false;
             if let Ok(Some(workspace)) = Self::in_place(|| ide_workspace::workspace::Workspace::load(&project.root)) {
                 let mut known = project.member_trust.write();
                 let current_members: std::collections::BTreeSet<PathBuf> =
@@ -439,6 +477,7 @@ impl crate::Host {
                 for member in current_members {
                     let member_trusted = self.trust.trusted(&member).unwrap_or(false);
                     if known.insert(member.clone(), member_trusted) != Some(member_trusted) {
+                        member_trust_changed = true;
                         project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged {
                             root: member.into(),
                             trusted: member_trusted,
@@ -447,6 +486,12 @@ impl crate::Host {
                 }
             }
             if !changed {
+                // Upstream: reconfigure running LSP servers when an attached member or external content
+                // root's trust may have flipped so servers switch between project and bundled SDKs.
+                // Fork: not after a grant that lost to a close or a later decision (see above).
+                if grant.is_none() && (member_trust_changed || roots.iter().any(|r| r != &project.root)) {
+                    project.lsp.reconfigure().await;
+                }
                 continue;
             }
             // Fork (trust races): the revoked agents and the project's processes stop first, as in
@@ -462,6 +507,7 @@ impl crate::Host {
                 project.flutter.stop();
                 project.devtools.stop();
                 project.widget_preview.stop();
+                project.android_preview.stop();
                 self.processes.kill_project(&project.root);
                 project.notebooks.restrict().await;
                 let windows: Vec<_> = self
@@ -471,6 +517,7 @@ impl crate::Host {
                     .filter(|(_, current)| std::sync::Arc::ptr_eq(current, &project))
                     .map(|(window, _)| window.clone())
                     .collect();
+                crate::pause::point(&project.root, "refresh:before-cancel").await;
                 for window in windows {
                     self.mcp_requests.withdraw(&window);
                     let requests = self.project_requests.write().remove(&window).unwrap_or_default();
@@ -479,6 +526,9 @@ impl crate::Host {
                     }
                     self.debugger.stop_key(&window).await;
                 }
+                // Again: a render that waited for the stopped one may have started a new worker
+                // before its request was cancelled.
+                project.android_preview.stop();
             }
             // Maven reactor modules outside the project are content roots of a trusted project only.
             if project.content_roots() != roots {
@@ -563,8 +613,9 @@ impl crate::Host {
             return Ok(());
         }
         match self.project(window) {
+            Ok(project) if project.light && trust == TrustClass::OutsideProject => Ok(()),
             Ok(project) => project.require_trust(),
-            Err(_) if trust == TrustClass::OutsideRestricted => Ok(()),
+            Err(_) if matches!(trust, TrustClass::OutsideRestricted | TrustClass::OutsideProject) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -579,7 +630,7 @@ pub struct TrustStatus {
 }
 impl TrustStore {
     pub fn status(&self, path: &Path) -> IdeResult<TrustStatus> {
-        let root = dunce::canonicalize(path)?;
+        let root = project_folder(path)?;
         let trusted = self.trusted(&root)?;
         let state = self.decisions()?;
         Ok(TrustStatus { decided: trusted || state.restricted.contains(&root), root: root.into(), trusted })
@@ -749,6 +800,68 @@ mod races {
         host.shutdown().await;
     }
 
+    /// A render that waited for the one the revocation stopped can start a preview worker of its
+    /// own before its request is cancelled: that worker is stopped too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation_stops_a_preview_worker_started_after_the_first_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        // In place of the JVM: answers one request, then waits for the next.
+        let (java, script) = if cfg!(windows) {
+            (base.join("java.cmd"), "@echo off\r\nset /p line=\r\necho {\"id\":-1,\"ok\":true}\r\nset /p line=\r\n")
+        } else {
+            (base.join("java"), "#!/bin/sh\nread -r line\necho '{\"id\":-1,\"ok\":true}'\nread -r line\n")
+        };
+        std::fs::write(&java, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let spec = ide_android_preview::worker::WorkerLaunchSpec {
+            java,
+            helper_jar: base.join("helper.jar"),
+            engine_dir: base.join("engine"),
+            res_dirs: vec![],
+            aar_res_dirs: vec![],
+            asset_dirs: vec![],
+            classpath: vec![],
+            classpath_fingerprint: String::new(),
+            application_id: String::new(),
+        };
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+        host.set_project_trust(&root, true, false).await.unwrap();
+
+        // 1. The revocation has stopped the worker and has not cancelled the requests yet
+        let arm = crate::pause::arm(&root, "refresh:before-cancel");
+        let revoke = tokio::spawn({
+            let (host, root) = (host.clone(), root.clone());
+            async move { host.set_project_trust(&root, false, false).await }
+        });
+        arm.wait_reached().await;
+
+        // 2. The waiting render starts a worker, finishes and leaves it ready for the next one
+        let worker = project.android_preview.clone();
+        let rendered = tokio::task::spawn_blocking(move || {
+            worker.list_compose_previews(&spec, &[], None, None, false, &ide_core::CancellationToken::new())
+        })
+        .await
+        .unwrap();
+        let started = project.android_preview.is_running();
+
+        // 3. The revocation goes on
+        arm.release();
+        revoke.await.unwrap().unwrap();
+        let left_running = project.android_preview.is_running();
+        host.shutdown().await;
+        rendered.unwrap();
+        assert!(started, "the late render must have started a worker");
+        assert!(!left_running, "a preview worker of the revoked project is still running");
+    }
+
     /// A grant sets the project environment (Gradle build reads) outside the trust gate: a close
     /// meanwhile doesn't wait for it, and the grant then opens no execution in the closed project.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -875,16 +988,21 @@ mod races {
         }
         let host = test_host(&base);
         host.set_project_trust(&a, true, false).await.unwrap();
-        let refused =
-            crate::ops::project::workspace_create(&host, base.join("new"), "New".into(), vec![a.clone(), b.clone()])
-                .await;
+        let refused = crate::ops::project::workspace_create(
+            &host,
+            base.join("new"),
+            "New".into(),
+            vec![a.clone(), b.clone()],
+            None,
+        )
+        .await;
         assert!(refused.is_err(), "an untrusted member must be refused");
         ide_workspace::workspace::Workspace::save(&ws, "Ws", vec![a.clone(), b.clone()], true).unwrap();
         host.set_project_trust(&ws, true, false).await.unwrap();
         assert!(!host.trust.window_trusted(&ws).unwrap(), "a container with an untrusted member is restricted");
         host.set_project_trust(&b, true, false).await.unwrap();
         assert!(host.trust.window_trusted(&ws).unwrap());
-        crate::ops::project::workspace_create(&host, base.join("new"), "New".into(), vec![a, b]).await.unwrap();
+        crate::ops::project::workspace_create(&host, base.join("new"), "New".into(), vec![a, b], None).await.unwrap();
 
         // Members inside the container's folder come with the container's trust, unless one was
         // restricted on its own.

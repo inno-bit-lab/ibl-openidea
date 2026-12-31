@@ -2937,6 +2937,7 @@ mod tests {
             commands: Vec::new(),
             usage: Some(AgentUsage { used: 42_000, size: 200_000, cost: None }),
             queue: Vec::new(),
+            steering: Vec::new(),
             capabilities: AgentCapabilities::default(),
             resets_ms: None,
             retry: None,
@@ -3154,6 +3155,7 @@ mod tests {
                     recovery: None,
                     retry_attempt: None,
                     turn_tokens: Some(AgentTokens { input: 2000, cached: 500, output: 800 }),
+                    turn_diffs: Vec::new(),
                 },
                 AgentEntry::Tool {
                     id: "c1".into(),
@@ -3379,6 +3381,7 @@ mod tests {
             recovery: None,
             retry_attempt: None,
             turn_tokens: None,
+            turn_diffs: Vec::new(),
         }];
         for i in 0..20 {
             entries_a.push(AgentEntry::Tool {
@@ -3416,6 +3419,7 @@ mod tests {
                 recovery: None,
                 retry_attempt: None,
                 turn_tokens: None,
+                turn_diffs: Vec::new(),
             },
             AgentEntry::Tool {
                 id: "b_0".into(),
@@ -3487,6 +3491,7 @@ mod tests {
                     recovery: None,
                     retry_attempt: None,
                     turn_tokens: None,
+                    turn_diffs: Vec::new(),
                 },
                 AgentEntry::Tool {
                     id: "t1_c1".into(),
@@ -3513,6 +3518,7 @@ mod tests {
                     recovery: None,
                     retry_attempt: None,
                     turn_tokens: None,
+                    turn_diffs: Vec::new(),
                 },
                 AgentEntry::Subagent {
                     id: "sub_1".into(),
@@ -3608,6 +3614,7 @@ mod tests {
                     recovery: None,
                     retry_attempt: None,
                     turn_tokens: None,
+                    turn_diffs: Vec::new(),
                 },
                 AgentEntry::Tool {
                     id: "c_a".into(),
@@ -3671,6 +3678,7 @@ mod tests {
                     recovery: None,
                     retry_attempt: None,
                     turn_tokens: None,
+                    turn_diffs: Vec::new(),
                 },
             ],
             subagents: vec![
@@ -3765,6 +3773,7 @@ mod tests {
                     recovery: None,
                     retry_attempt: None,
                     turn_tokens: None,
+                    turn_diffs: Vec::new(),
                 },
                 // Two same-name openidea calls A (starts at 1100) and B (starts at 1500);
                 // B completes first so ide_mcp_invocations stores B before A.

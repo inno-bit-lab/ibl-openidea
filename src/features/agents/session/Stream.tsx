@@ -17,6 +17,7 @@ import {
 import { usePaneShown } from "@/workbench/contributions";
 import clsx from "clsx";
 import {
+  memo,
   startTransition,
   useCallback,
   useEffect,
@@ -24,36 +25,48 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
   type RefObject,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
 import { useAgentSettings } from "@/platform/agentSettings";
 import { clampSelectionToRow } from "./clampSelection";
-import { userMessageText } from "../conversation";
 import { ImageStrip } from "../ImageStrip";
-import { entriesKey, isBusy, replyTimes, replyTurns, subagentWorking, turnNumbers, type SubagentEntry } from "../model";
+import {
+  entriesKey,
+  isBusy,
+  replyTimes,
+  replyTurns,
+  subagentWorking,
+  turnNumbers,
+  type ReplyTimes,
+  type ReplyTurn,
+  type SubagentEntry,
+} from "../model";
+import { isHiddenPermission } from "../permission";
 import { selectionIn } from "../selection";
 import styles from "../Session.module.css";
+import { useObservabilityUi } from "../observabilityModel";
 import { agentIcon, loadEarlierEntries, useAgents } from "../store";
-import { loadBoard, swarmBriefReply, swarmNotice, useBoard, useSwarm } from "../swarm";
+import { loadBoard, swarmBriefReply, useBoard, useSwarm } from "../swarm";
 import { thoughtDurations } from "../timeline";
 import {
   conversationRows,
   isProcessEntry,
   rowEntries,
+  sameRow,
   streamedRow,
   type ConversationRow,
-  type EntryRow,
 } from "./conversationRows";
-import { firstEntry, firstTurn, historyPage } from "../historyPage";
+import { firstEntry, firstTurn } from "../historyPage";
+import { useActiveWorkspace } from "@/platform/phoneWorkspace";
 import { FindBar } from "./FindBar";
 import { KeepFoldHeader, OpenFolds } from "./Folds";
 import { Entry, UserMessage } from "./messages";
 import { ProcessRun } from "./ProcessRows";
 import { type QuestionAnswer } from "./QuestionForm";
-import { useRowTask } from "./shared";
+import { samePropsExcept, useRowTask, type RowTask } from "./shared";
 import { createStreamFollow } from "./streamFollow";
+import { buildUserTurns, isVisibleUserMessage, PRELOAD_TURNS, TurnRail } from "./TurnRail";
+import { EditCards } from "./toolEntries";
 import { WorkingRow } from "./WorkingRow";
 
 /**
@@ -92,6 +105,20 @@ function markUnmeasuredRows(el: HTMLElement) {
   }
 }
 
+/**
+ * Effective inline width that conversation rows lay out to. In capped mode (`!fitWindowWidth`),
+ * resizing a wide pane only shifts horizontal margins while every row stays at the same capped
+ * width; comparing the row width avoids unmarking and synchronously re-laying out the whole
+ * history on every resize settle.
+ */
+function effectiveRowWidth(el: HTMLElement): number {
+  const row =
+    el.querySelector<HTMLElement>(`:scope > .${styles.conversationRow}[data-near]`) ??
+    el.querySelector<HTMLElement>(`:scope > .${styles.conversationRow}`);
+  const rowWidth = row ? Math.round(row.getBoundingClientRect().width) : 0;
+  return rowWidth > 0 ? rowWidth : el.clientWidth;
+}
+
 function useOffscreenRows(
   ref: RefObject<HTMLElement | null>,
   visible: boolean,
@@ -100,7 +127,7 @@ function useOffscreenRows(
   fontZoom: number,
   onRemeasure?: () => void,
 ) {
-  // The container width, column mode and font zoom the marked rows were laid out at.
+  // The row layout width, column mode and font zoom the marked rows were laid out at.
   const measured = useRef<{ width: number; fitWindowWidth: boolean; fontZoom: number } | null>(null);
   const onRemeasureRef = useRef(onRemeasure);
   useLayoutEffect(() => {
@@ -115,13 +142,14 @@ function useOffscreenRows(
       return;
     }
     if (!visible) return;
+    const width = effectiveRowWidth(el);
     if (
-      measured.current?.width === el.clientWidth &&
+      measured.current?.width === width &&
       measured.current.fitWindowWidth === fitWindowWidth &&
       measured.current.fontZoom === fontZoom
     )
       return;
-    measured.current = { width: el.clientWidth, fitWindowWidth, fontZoom };
+    measured.current = { width, fitWindowWidth, fontZoom };
     unmarkMeasuredRows(el);
   }, [ref, visible, enabled, fitWindowWidth, fontZoom]);
   const visibleRef = useRef(visible);
@@ -147,13 +175,14 @@ function useOffscreenRows(
     };
     const remeasure = () => {
       if (!visibleRef.current || el.ownerDocument.visibilityState === "hidden") return false;
+      const width = effectiveRowWidth(el);
       if (
-        measured.current?.width === el.clientWidth &&
+        measured.current?.width === width &&
         measured.current.fitWindowWidth === fitWindowWidth &&
         measured.current.fontZoom === fontZoom
       )
         return false;
-      measured.current = { width: el.clientWidth, fitWindowWidth, fontZoom };
+      measured.current = { width, fitWindowWidth, fontZoom };
       unmarkMeasuredRows(el);
       return true;
     };
@@ -310,10 +339,12 @@ interface StreamProps {
   subagent: SubagentEntry | null;
   rootCardIndex?: number;
   onOpenSubagent: (id: string) => void;
-  onInspectTurn?: (turn: number) => void;
+  traceEntry?: number;
   finding: boolean;
   /** Bumped by Find in Conversation: focus the find field again. */
   findFocus: number;
+  /** Bumped by Go to Turn…: open and focus the conversation turn outline. */
+  turnsRequest?: number;
   fontZoom: number;
   onCloseFind: () => void;
   /** Answers in flight, kept across entry reloads so a refresh doesn't lose what was typed. */
@@ -373,11 +404,13 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
+const isProcessOrHidden = (entry: AgentEntry) => isProcessEntry(entry) || isHiddenPermission(entry);
+
 /** First entry index painted for a `shown` tail cap, keeping a leading process run intact. */
 function historyStart(entries: readonly AgentEntry[], shown: number): number {
   let start = Math.max(0, entries.length - shown);
   // Keep a process run intact so prepending never replaces the anchored row.
-  while (start > 0 && isProcessEntry(entries[start]!) && isProcessEntry(entries[start - 1]!)) start--;
+  while (start > 0 && isProcessOrHidden(entries[start]!) && isProcessOrHidden(entries[start - 1]!)) start--;
   return start;
 }
 
@@ -399,9 +432,10 @@ export function Stream({
   subagent,
   rootCardIndex,
   onOpenSubagent,
-  onInspectTurn,
+  traceEntry,
   finding: findOpen,
   findFocus,
+  turnsRequest,
   fontZoom,
   onCloseFind,
   drafts,
@@ -416,6 +450,7 @@ export function Stream({
   const offset = firstEntry(entries);
   const child = subagent?.id ?? null;
   const positions = useAgents.getState().scrollPositions;
+  const phone = useActiveWorkspace((s) => !!s.current);
   const [follow] = useState(() => createStreamFollow(key, positions, entries === null));
   const restored = useRef(false);
   const pending = useAgents((s) => (subagent ? undefined : s.pendingPrompts.get(task.id)));
@@ -761,7 +796,9 @@ export function Stream({
         const content = el.scrollHeight - slack.current;
         if (slack.current === 0 || content - el.clientHeight > el.scrollTop) {
           if (slack.current !== 0) setSlack(0);
-          pinEnd(el);
+          // Already at the end: skip the write, which costs a layout on every streamed chunk.
+          if (Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop) > 1) pinEnd(el);
+          else follow.save(el.scrollTop, true);
         } else {
           trimSlack();
         }
@@ -876,10 +913,11 @@ export function Stream({
       if (restored.current) {
         const top =
           latest.current.visible && el.ownerDocument.visibilityState !== "hidden" ? el.scrollTop : follow.position.top;
-        follow.save(top);
+        // Restore the same suffix after a phone workspace switch, not this offset in a newer tail.
+        follow.save(top, follow.position.stick, phone ? firstEntry(latest.current.entries) : undefined);
       }
     };
-  }, [follow, loadWhenStill, pinEnd, trimSlack, updateJumpVisibility]);
+  }, [follow, loadWhenStill, pinEnd, trimSlack, updateJumpVisibility, phone]);
   /**
    * The wheel scrolls the innermost container under the pointer, and only that one: a run of
    * calls from its headers, a tool output from its text, the conversation elsewhere. A container
@@ -952,13 +990,23 @@ export function Stream({
     if (slack.current !== 0) setSlack(0);
     shownRow.current = null;
     follow.resume(el);
-    revealRowsAt(el, el.scrollHeight);
-    if (typeof el.scrollTo === "function") el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    else el.scrollTop = el.scrollHeight;
+    const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+    if (gap > el.clientHeight) {
+      pinEnd(el);
+      // Zoomed WebKit can leave the composited viewport blank after jumping over
+      // skipped rows. Invalidate the scroll layer once they have been laid out.
+      requestAnimationFrame(() => {
+        if (ref.current !== el || !follow.position.stick || el.scrollTop !== follow.position.top) return;
+        const top = el.scrollTop;
+        el.scrollTop = top - 1;
+        el.scrollTop = top;
+      });
+    } else if (typeof el.scrollTo === "function") el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    else pinEnd(el);
     setAway(false);
     setActiveTurnRow(null);
     el.focus({ preventScroll: true });
-  }, [follow, setSlack]);
+  }, [follow, pinEnd, setSlack]);
   // Forks and undo apply to the task's own turns, not a subagent's conversation.
   // Streaming appends only change agent text, thoughts and tool output.
   const turns = useMemo(() => (entries && !subagent ? turnNumbers(entries) : null), [entries, subagent]);
@@ -1000,41 +1048,7 @@ export function Stream({
     });
     return headers;
   }, [rows]);
-  const renderRow = useCallback(
-    (row: EntryRow) => (
-      <Entry
-        key={offset + row.index}
-        index={row.index}
-        task={rowTask}
-        sessionKey={key}
-        entry={row.entry}
-        turn={turns?.get(row.index) ?? null}
-        turnCount={turnCount}
-        reply={replies?.get(row.index)}
-        time={times?.get(row.index) ?? null}
-        thoughtMs={thinking?.get(row.index) ?? null}
-        working={row.index === lastIndex && busy}
-        drafts={drafts}
-        onOpenSubagent={onOpenSubagent}
-        onDiagramDrawn={onDiagramDrawn}
-      />
-    ),
-    [
-      rowTask,
-      key,
-      turns,
-      replies,
-      times,
-      thinking,
-      lastIndex,
-      busy,
-      drafts,
-      onOpenSubagent,
-      onDiagramDrawn,
-      turnCount,
-      offset,
-    ],
-  );
+  const providers = useAgents((s) => s.providers);
   // Latest plan progress and 1-based turn index for each process row.
   const { runPlans, runTurns } = useMemo(() => {
     const plans = new Map<number, { done: number; total: number }>();
@@ -1044,7 +1058,7 @@ export function Stream({
     const pendingRuns: number[] = [];
     // Seed currentTurn from the latest non-steered prompt before the rendered slice so a
     // ProcessRun whose prompt is scrolled out of the initial window still maps to its real turn.
-    let currentTurn = 0;
+    let currentTurn = firstTurn(entries);
     const firstRowIndex = rows[0]?.index ?? 0;
     for (let i = firstRowIndex - 1; i >= 0; i--) {
       const e = entries[i];
@@ -1083,66 +1097,14 @@ export function Stream({
     flushTurn();
     return { runPlans: plans, runTurns: turnMap };
   }, [entries, rows, turns]);
-  const renderConversationRow = useCallback(
-    (row: ConversationRow): ReactNode =>
-      row.kind === "process" ? (
-        <ProcessRun
-          row={row}
-          task={rowTask}
-          sessionKey={key}
-          lastIndex={lastIndex}
-          busy={busy}
-          thinking={thinking}
-          planSteps={runPlans.get(row.index) ?? null}
-          turnIndex={runTurns.get(row.index) ?? 1}
-          onInspectTurn={onInspectTurn}
-          onDiagramDrawn={onDiagramDrawn}
-        />
-      ) : (
-        renderRow(row)
-      ),
-    [rowTask, key, lastIndex, busy, thinking, runPlans, runTurns, onInspectTurn, onDiagramDrawn, renderRow],
-  );
-  const providers = useAgents((s) => s.providers);
   // Build markers from all entries so the turn rail still represents the whole conversation
   // when background preloading stops before entry 0.
-  const userTurns = useMemo<TurnMarker[]>(() => {
-    if (!entries) return [];
-    const list: TurnMarker[] = [];
-    let turnNumber = 0;
-    let subIndex = 0;
-    for (const [rowIndex, preview] of historyPage(entries)?.earlier ?? []) {
-      if (swarmNotice(preview) !== null) continue;
-      turnNumber += 1;
-      list.push({
-        rowIndex,
-        turnNumber,
-        preview: formatTurnPreview(preview),
-      });
-    }
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i]!;
-      if (!isVisibleUserMessage(entry)) continue;
-      if (!entry.steered) {
-        turnNumber += 1;
-        subIndex = 0;
-      } else {
-        subIndex += 1;
-      }
-      list.push({
-        rowIndex: offset + i,
-        turnNumber: Math.max(1, turnNumber),
-        preview: formatTurnPreview(entry.text),
-        ...(entry.steered ? { steered: true, subIndex } : {}),
-      });
-    }
-    return list;
-  }, [entries, offset]);
+  const userTurns = useMemo(() => buildUserTurns(entries, offset), [entries, offset]);
   // When even the prompts and answers exceed the row budget, preload one window of
   // navigation targets. Older turns still load on scroll, jump or find.
   useLayoutEffect(() => {
     preloadStart.current =
-      userTurns.length * 2 > BACKGROUND_LOAD_MAX_ROWS ? (userTurns.at(-RAIL_WINDOW)?.rowIndex ?? 0) - offset : 0;
+      userTurns.length * 2 > BACKGROUND_LOAD_MAX_ROWS ? (userTurns.at(-PRELOAD_TURNS)?.rowIndex ?? 0) - offset : 0;
   }, [userTurns, offset]);
   const pendingTurnJump = useRef<number | null>(null);
   const effectiveActiveTurn =
@@ -1151,7 +1113,7 @@ export function Stream({
       : (userTurns[userTurns.length - 1]?.rowIndex ?? null);
   const syncActiveTurn = useCallback(
     (el: HTMLElement) => {
-      if (userTurns.length < 3) return;
+      if (!userTurns.length) return;
       if (el.scrollHeight > el.clientHeight && el.scrollTop + el.clientHeight >= el.scrollHeight - 4) {
         setActiveTurnRow((prev) => (prev === null ? prev : null));
         return;
@@ -1225,58 +1187,104 @@ export function Stream({
       jumpToTurn(target);
     }
   }, [jumpToTurn, start, offset]);
+  // A trace can target a folded tool in a page that hasn't been mounted yet.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !entries || traceEntry == null) return;
+    if (traceEntry < offset) {
+      void loadEarlierEntries(task.id, null, traceEntry);
+      return;
+    }
+    const index = traceEntry - offset;
+    if (index < start) {
+      setShown((n) => Math.max(n, entries.length - index + ENTRY_BATCH));
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      useObservabilityUi.setState({ jump: undefined });
+      const group = [...el.querySelectorAll<HTMLElement>(":scope > [data-entry-index]")].find(
+        (row) =>
+          Number(row.dataset.entryIndex) <= traceEntry &&
+          Number(row.dataset.entryEnd ?? row.dataset.entryIndex) >= traceEntry,
+      );
+      if (!group) return;
+      follow.release(el.scrollTop);
+      shownRow.current = null;
+      const fold = group.querySelector<HTMLDetailsElement>("details");
+      if (fold && !fold.open) fold.querySelector<HTMLElement>(":scope > summary")?.click();
+      const target = group.querySelector<HTMLElement>(`[data-entry-index="${index}"]`) ?? group;
+      target.scrollIntoView({ block: "center" });
+      follow.release(el.scrollTop);
+      updateJumpVisibility(el);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [traceEntry, task.id, entries, offset, start, follow, updateJumpVisibility]);
   const paintRow = useCallback(
     (row: ConversationRow) => {
       const index = subagent ? (rootCardIndex ?? -1) : offset + row.index;
       const author =
         (index >= 0 && task.previousAgents?.find((segment) => index < segment.endEntry)?.provider) || task.provider;
-      const images = toolImages(row);
-      const isUserTurn = row.kind === "entry" && isVisibleUserMessage(row.entry);
-      const entryEnd =
-        row.kind === "process" ? offset + (row.entries[row.entries.length - 1]?.index ?? row.index) : undefined;
+      const provider = providers.find((p) => p.id === author);
+      const rowWorking =
+        busy &&
+        (row.kind === "process" ? row.entries.some((item) => item.index === lastIndex) : row.index === lastIndex);
       return (
-        <div
+        <StreamRow
           key={offset + row.index}
-          className={styles.conversationRow}
-          data-entry-index={offset + row.index}
-          data-entry-end={entryEnd}
-          data-turn-row={isUserTurn ? offset + row.index : undefined}
-          data-message={
-            (row.kind === "entry" && (row.entry.type === "user" || row.entry.type === "agent")) || undefined
-          }
-          data-process={row.kind !== "entry" || row.entry.type !== "user" || undefined}
-          data-author={authorHeaders.has(row.index) || undefined}
-        >
-          {authorHeaders.has(row.index) && (
-            <div className={styles.agentAuthor}>
-              <div className={styles.role}>
-                <Icon name={agentIcon(author, providers)} size={13} />
-                <span>{providers.find((p) => p.id === author)?.name ?? author}</span>
-              </div>
-            </div>
-          )}
-          {renderConversationRow(row)}
-          {swarmId && row.index === briefReply && <SwarmReplyLink swarmId={swarmId} members={members} />}
-          {images.length > 0 && (
-            <div className={styles.toolImages}>
-              <ImageStrip images={images} />
-            </div>
-          )}
-        </div>
+          row={row}
+          offset={offset}
+          task={rowTask}
+          sessionKey={key}
+          authorName={provider?.name ?? author}
+          authorIcon={agentIcon(author, providers)}
+          authorBase={row.kind === "entry" && row.entry.type === "error" ? (provider?.base ?? author) : undefined}
+          showAuthor={authorHeaders.has(row.index)}
+          turn={row.kind === "entry" ? (turns?.get(row.index) ?? null) : null}
+          turnCount={turnCount}
+          reply={row.kind === "entry" ? replies?.get(row.index) : undefined}
+          time={row.kind === "entry" ? (times?.get(row.index) ?? null) : null}
+          thoughtMs={row.kind === "entry" ? (thinking?.get(row.index) ?? null) : null}
+          thinking={row.kind === "process" ? thinking : null}
+          planSteps={row.kind === "process" ? (runPlans.get(row.index) ?? null) : null}
+          turnIndex={row.kind === "process" && !subagent ? runTurns.get(row.index) : undefined}
+          lastIndex={lastIndex}
+          busy={busy}
+          working={rowWorking}
+          editCardIndex={index}
+          swarmId={swarmId}
+          showSwarmLink={!!swarmId && row.index === briefReply}
+          members={members}
+          drafts={drafts}
+          onOpenSubagent={onOpenSubagent}
+          onDiagramDrawn={onDiagramDrawn}
+        />
       );
     },
     [
       authorHeaders,
+      rowTask,
+      key,
       subagent,
       rootCardIndex,
       offset,
       task.previousAgents,
       task.provider,
       providers,
-      renderConversationRow,
+      turns,
+      turnCount,
+      replies,
+      times,
+      thinking,
+      runPlans,
+      runTurns,
+      lastIndex,
+      busy,
       swarmId,
       briefReply,
       members,
+      drafts,
+      onOpenSubagent,
+      onDiagramDrawn,
     ],
   );
   // Keep the JSX for unchanged history. Multiple entries may have streamed since the
@@ -1298,7 +1306,7 @@ export function Stream({
           <div
             ref={ref}
             // The conversation is read and copied like a document; focusable so ⌘F reaches it.
-            className={clsx(styles.stream, selectableText)}
+            className={clsx(styles.stream, !visible && styles.streamHidden, selectableText)}
             tabIndex={-1}
             onFocusCapture={() => {
               follow.resetInput();
@@ -1428,157 +1436,19 @@ export function Stream({
             )}
             <WorkingRow task={task} entries={entries} subagent={subagent} />
           </div>
-          {userTurns.length >= 3 && <TurnRail turns={userTurns} activeRow={effectiveActiveTurn} onJump={jumpToTurn} />}
+          {userTurns.length > 0 && (
+            <TurnRail
+              turns={userTurns}
+              activeRow={effectiveActiveTurn}
+              onJump={jumpToTurn}
+              openRequest={turnsRequest}
+              onReturnFocus={() => ref.current?.focus({ preventScroll: true })}
+            />
+          )}
           {away && !!entries?.length && <JumpToLatest onJump={jumpToLatest} />}
         </div>
       </KeepFoldHeader.Provider>
     </OpenFolds.Provider>
-  );
-}
-
-interface TurnMarker {
-  rowIndex: number;
-  turnNumber: number;
-  preview: string;
-  steered?: boolean;
-  subIndex?: number;
-}
-
-/** Whether an entry renders as a user-authored prompt in the conversation stream. */
-function isVisibleUserMessage(entry: AgentEntry): entry is Extract<AgentEntry, { type: "user" }> {
-  return entry.type === "user" && !entry.recovery && swarmNotice(entry.text) === null;
-}
-
-function formatTurnPreview(text: string): string {
-  const clean = userMessageText(text).trim().replace(/\s+/g, " ");
-  return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean;
-}
-
-function formatTurnTag(turn: Pick<TurnMarker, "turnNumber" | "steered" | "subIndex">): string {
-  return turn.steered && turn.subIndex ? `#${turn.turnNumber}.${turn.subIndex}` : `#${turn.turnNumber}`;
-}
-
-/** Most ticks the turn rail shows at once; longer conversations scroll a window over them. */
-const RAIL_WINDOW = 24;
-/** Ticks kept between the active turn and a window edge while the window follows it. */
-const RAIL_MARGIN = 2;
-/** Wheel distance that moves the rail window by one tick. */
-const RAIL_WHEEL_STEP = 24;
-
-function clampRailStart(start: number, count: number) {
-  return Math.max(0, Math.min(start, count - RAIL_WINDOW));
-}
-
-/** The window start that keeps `active` at least {@link RAIL_MARGIN} ticks inside it. */
-function railStartShowing(start: number, active: number, count: number) {
-  if (active < 0) return clampRailStart(start, count);
-  if (active < start + RAIL_MARGIN) return clampRailStart(active - RAIL_MARGIN, count);
-  if (active > start + RAIL_WINDOW - 1 - RAIL_MARGIN)
-    return clampRailStart(active - RAIL_WINDOW + 1 + RAIL_MARGIN, count);
-  return clampRailStart(start, count);
-}
-
-/**
- * Minimal right-edge turn navigation ticks for long multi-turn conversations. Past
- * {@link RAIL_WINDOW} turns it shows a window that follows the active turn, scrolls
- * with the wheel, and counts the turns hidden above and below.
- */
-function TurnRail({
-  turns,
-  activeRow,
-  onJump,
-}: {
-  turns: readonly TurnMarker[];
-  activeRow: number | null;
-  onJump: (rowIndex: number) => void;
-}) {
-  const tx = useTx();
-  const [previewRow, setPreviewRow] = useState<number | null>(null);
-  const count = turns.length;
-  const activeIndex = turns.findIndex((t) => t.rowIndex === activeRow);
-  const [start, setStart] = useState(() => railStartShowing(count, activeIndex, count));
-  const [followed, setFollowed] = useState({ activeIndex, count });
-  const wheel = useRef(0);
-  // The window follows the conversation: scrolling the stream to another turn, or a new
-  // turn arriving, brings the active tick back into view after the rail was scrolled away.
-  if (followed.activeIndex !== activeIndex || followed.count !== count) {
-    setFollowed({ activeIndex, count });
-    setStart(railStartShowing(start, activeIndex, count));
-  }
-  const first = clampRailStart(start, count);
-  const visible = turns.slice(first, first + RAIL_WINDOW);
-  const above = first;
-  const below = count - first - visible.length;
-  const shift = (by: number) => setStart((s) => clampRailStart(clampRailStart(s, count) + by, count));
-  const onWheel = (event: ReactWheelEvent) => {
-    if (count <= RAIL_WINDOW) return;
-    wheel.current += event.deltaY;
-    const steps = Math.trunc(wheel.current / RAIL_WHEEL_STEP);
-    if (!steps) return;
-    wheel.current -= steps * RAIL_WHEEL_STEP;
-    shift(steps);
-  };
-  const page = RAIL_WINDOW - RAIL_MARGIN;
-  return (
-    <nav className={styles.turnRail} aria-label={tx("Conversation turns")} onWheel={onWheel}>
-      {above > 0 && (
-        <button
-          type="button"
-          className={styles.turnRailMore}
-          aria-label={tx`${above} more above`}
-          title={tx`${above} more above`}
-          onClick={() => shift(-page)}
-        >
-          +{above}
-        </button>
-      )}
-      {visible.map((turn, i) => {
-        const active = turn.rowIndex === activeRow;
-        const showingPreview = turn.rowIndex === previewRow;
-        const tag = formatTurnTag(turn);
-        const label = turn.preview ? `${tag} ${turn.preview}` : tx`Turn ${turn.turnNumber}`;
-        // The ticks next to a hidden stretch fade out so the window reads as continuing.
-        const edge =
-          (above > 0 && i < RAIL_MARGIN) || (below > 0 && i >= visible.length - RAIL_MARGIN)
-            ? Math.min(i, visible.length - 1 - i) + 1
-            : undefined;
-        return (
-          <button
-            key={turn.rowIndex}
-            type="button"
-            className={clsx(styles.turnRailTick, active && styles.turnRailTickActive)}
-            data-edge={edge}
-            data-steered={turn.steered ? "" : undefined}
-            aria-label={label}
-            aria-current={active ? "location" : undefined}
-            onClick={() => onJump(turn.rowIndex)}
-            onMouseEnter={() => setPreviewRow(turn.rowIndex)}
-            onMouseLeave={() => setPreviewRow((prev) => (prev === turn.rowIndex ? null : prev))}
-            onFocus={() => setPreviewRow(turn.rowIndex)}
-            onBlur={() => setPreviewRow((prev) => (prev === turn.rowIndex ? null : prev))}
-          >
-            <span className={styles.turnRailBar} aria-hidden="true" />
-            {showingPreview && (
-              <span className={styles.turnRailLabel} aria-hidden="true">
-                <span className={styles.turnRailNum}>{tag}</span>
-                {turn.preview && <span className={styles.turnRailPreview}>{turn.preview}</span>}
-              </span>
-            )}
-          </button>
-        );
-      })}
-      {below > 0 && (
-        <button
-          type="button"
-          className={styles.turnRailMore}
-          aria-label={tx`${below} more below`}
-          title={tx`${below} more below`}
-          onClick={() => shift(page)}
-        >
-          +{below}
-        </button>
-      )}
-    </nav>
   );
 }
 
@@ -1588,7 +1458,7 @@ function JumpToLatest({ onJump }: { onJump: () => void }) {
     <IconButton
       className={styles.jumpToLatest}
       title="Jump to Latest"
-      icon="arrow-down"
+      icon="scroll-to-end"
       action="agents.jumpToLatest"
       actionArg={{ onJump }}
     />
@@ -1610,3 +1480,149 @@ function SwarmReplyLink({ swarmId, members }: { swarmId: string; members: number
     </Button>
   );
 }
+
+interface StreamRowProps {
+  row: ConversationRow;
+  offset: number;
+  task: RowTask;
+  sessionKey: string;
+  authorName: string;
+  authorIcon: string;
+  authorBase?: string;
+  showAuthor: boolean;
+  turn: number | null;
+  turnCount: number;
+  reply?: ReplyTurn;
+  time: ReplyTimes | null;
+  thoughtMs: number | null;
+  thinking: ReadonlyMap<number, number> | null;
+  planSteps: { done: number; total: number } | null;
+  turnIndex?: number;
+  lastIndex: number;
+  busy: boolean;
+  working: boolean;
+  editCardIndex: number;
+  swarmId?: string;
+  showSwarmLink: boolean;
+  members: number;
+  drafts: RefObject<Map<string, QuestionAnswer[]>>;
+  onOpenSubagent: (id: string) => void;
+  onDiagramDrawn: () => void;
+}
+
+const sameStreamRow = samePropsExcept<StreamRowProps>({
+  row: (a, b) => sameRow(a.row, b.row),
+  busy: (a, b) => a.working === b.working && (!a.working || a.busy === b.busy),
+  lastIndex: (a, b) => a.working === b.working && (!a.working || a.lastIndex === b.lastIndex),
+  reply: (a, b) =>
+    a.reply === b.reply ||
+    (!!a.reply &&
+      !!b.reply &&
+      a.reply.turn === b.reply.turn &&
+      a.reply.steered === b.reply.steered &&
+      a.reply.prompt === b.reply.prompt),
+  time: (a, b) =>
+    a.time === b.time || (!!a.time && !!b.time && a.time.sentMs === b.time.sentMs && a.time.doneMs === b.time.doneMs),
+  planSteps: (a, b) => a.planSteps?.done === b.planSteps?.done && a.planSteps?.total === b.planSteps?.total,
+  thinking: (a, b) =>
+    a.row.kind !== "process" ||
+    a.row.entries.every(
+      ({ index, entry }) => entry.type !== "thought" || a.thinking?.get(index) === b.thinking?.get(index),
+    ),
+});
+
+/**
+ * One row of the conversation, memoized so appending a new tool call or thought does not
+ * rebuild or reconcile earlier rows.
+ */
+const StreamRow = memo(function StreamRow({
+  row,
+  offset,
+  task,
+  sessionKey,
+  authorName,
+  authorIcon,
+  authorBase,
+  showAuthor,
+  turn,
+  turnCount,
+  reply,
+  time,
+  thoughtMs,
+  thinking,
+  planSteps,
+  turnIndex,
+  lastIndex,
+  busy,
+  working,
+  editCardIndex,
+  swarmId,
+  showSwarmLink,
+  members,
+  drafts,
+  onOpenSubagent,
+  onDiagramDrawn,
+}: StreamRowProps) {
+  const images = toolImages(row);
+  const isUserTurn = row.kind === "entry" && isVisibleUserMessage(row.entry);
+  const entryEnd =
+    row.kind === "process" ? offset + (row.entries[row.entries.length - 1]?.index ?? row.index) : undefined;
+  return (
+    <div
+      className={styles.conversationRow}
+      data-entry-index={offset + row.index}
+      data-entry-end={entryEnd}
+      data-turn-row={isUserTurn ? offset + row.index : undefined}
+      data-message={(row.kind === "entry" && (row.entry.type === "user" || row.entry.type === "agent")) || undefined}
+      data-process={row.kind !== "entry" || row.entry.type !== "user" || undefined}
+      data-author={showAuthor || undefined}
+    >
+      {showAuthor && (
+        <div className={styles.agentAuthor}>
+          <div className={styles.role}>
+            <Icon name={authorIcon} size={13} />
+            <span>{authorName}</span>
+          </div>
+        </div>
+      )}
+      {row.kind === "process" ? (
+        <ProcessRun
+          row={row}
+          task={task}
+          sessionKey={sessionKey}
+          lastIndex={lastIndex}
+          busy={busy}
+          thinking={thinking}
+          planSteps={planSteps}
+          turnIndex={turnIndex}
+          offset={offset}
+          onDiagramDrawn={onDiagramDrawn}
+        />
+      ) : (
+        <Entry
+          index={row.index}
+          authorBase={authorBase}
+          task={task}
+          sessionKey={sessionKey}
+          entry={row.entry}
+          turn={turn}
+          turnCount={turnCount}
+          reply={reply}
+          time={time}
+          thoughtMs={thoughtMs}
+          working={working}
+          drafts={drafts}
+          onOpenSubagent={onOpenSubagent}
+          onDiagramDrawn={onDiagramDrawn}
+        />
+      )}
+      {row.previews && <EditCards task={task} diffs={row.previews} entryIndex={entryEnd ?? editCardIndex} />}
+      {showSwarmLink && swarmId && <SwarmReplyLink swarmId={swarmId} members={members} />}
+      {images.length > 0 && (
+        <div className={styles.toolImages}>
+          <ImageStrip images={images} />
+        </div>
+      )}
+    </div>
+  );
+}, sameStreamRow);

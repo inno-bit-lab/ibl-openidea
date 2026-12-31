@@ -63,25 +63,40 @@ function menuBelow(anchor: HTMLElement, items: MenuItem[]) {
 }
 const COMPARE_LIMIT = 500;
 
+/** Two branches compared with each other by revision, instead of `branch` with each repository's `HEAD`. */
+interface ComparedRevisions extends CompareBranchesData {
+  revs?: { branch: string; current: string };
+}
+
 /**
  * Opens the `Compare: <branch> and <current>` editor tab (a dialog when there is no editor
  * area): `branch` against the current branch of `repo`, or of each of several repositories.
+ * A target with a `base` (Compare Branches of two selected branches) is compared with that instead.
  */
 export function showCompareBranches(target: string | BranchComparisonTarget, repo?: string | readonly string[]) {
   // Upstream's callers (`vcs.log.compareBranches`) pass a target; the fork's editor compares by name.
   const branch = typeof target === "string" ? target : target.name;
+  const base = typeof target === "string" ? undefined : target.base;
   const named = typeof target === "string" ? repo : target.repositories;
   const repos = typeof named === "string" ? [named] : named?.length ? named : null;
   const { heads, branch: info } = useVcs.getState();
   // Named after the current branch when every repository has the same one checked out.
   const names = new Set(repos ? repos.map((r) => heads[r]?.head ?? "HEAD") : [info?.head ?? "HEAD"]);
-  const current = names.size === 1 ? [...names][0]! : "HEAD";
-  const input = compareBranchesInput(
+  const current = base?.name ?? (names.size === 1 ? [...names][0]! : "HEAD");
+  const byName = compareBranchesInput(
     branch,
     current,
     repos?.[0] ?? currentRepo(),
     repos && repos.length > 1 ? repos : undefined,
   );
+  const revs = typeof target !== "string" && base ? { branch: target.rev, current: base.rev } : undefined;
+  const input: EditorInput = revs
+    ? {
+        ...byName,
+        key: `${byName.key}:${revs.current}..${revs.branch}`,
+        data: { ...(byName.data as CompareBranchesData), revs } satisfies ComparedRevisions,
+      }
+    : byName;
   const editor = maybeEditorService();
   if (editor) {
     void editor.openInput(input, { focus: true });
@@ -115,6 +130,8 @@ interface ComparisonRef {
 
 export interface BranchComparisonTarget extends ComparisonRef {
   repositories?: readonly string[];
+  /** What `rev` is compared with instead of the current branch (Compare Branches). */
+  base?: ComparisonRef;
 }
 
 export interface BranchComparisonData {
@@ -247,11 +264,13 @@ function RangeDialog({
 }
 
 export function CompareBranchesEditor({ input }: { input: EditorInput }) {
-  const { branch, current, repo, repos } = (input.data ?? {
+  const { branch, current, repo, repos, revs } = (input.data ?? {
     branch: "HEAD",
     current: "HEAD",
     repo: currentRepo(),
-  }) as CompareBranchesData;
+  }) as ComparedRevisions;
+  const branchRev = revs?.branch ?? branch;
+  const currentRev = revs?.current ?? "HEAD";
   const targets = useMemo(() => (repos?.length ? repos : [repo]), [repos, repo]);
   return (
     <div className={logStyles.compareRoot}>
@@ -261,7 +280,8 @@ export function CompareBranchesEditor({ input }: { input: EditorInput }) {
             paneId="top"
             fromBranch={current}
             toBranch={branch}
-            range={`HEAD..${branch}`}
+            fromRev={currentRev}
+            toRev={branchRev}
             repos={targets}
           />
         </SplitPanel>
@@ -271,7 +291,8 @@ export function CompareBranchesEditor({ input }: { input: EditorInput }) {
             paneId="bottom"
             fromBranch={branch}
             toBranch={current}
-            range={`${branch}..HEAD`}
+            fromRev={branchRev}
+            toRev={currentRev}
             repos={targets}
           />
         </SplitPanel>
@@ -316,20 +337,23 @@ function matchesCommitQuery(c: Commit, rawQuery: string, regex: boolean, matchCa
   return haystacks.some((h) => (matchCase ? h : h.toLowerCase()).includes(needle));
 }
 
-/** One side of the comparison: the commits of `range` in each of `repos`. */
+/** One side of the comparison: the commits of `toRev` not in `fromRev`, in each of `repos`. */
 function BranchComparisonPane({
   paneId,
   fromBranch,
   toBranch,
-  range,
+  fromRev,
+  toRev,
   repos,
 }: {
   paneId: string;
   fromBranch: string;
   toBranch: string;
-  range: string;
+  fromRev: string;
+  toRev: string;
   repos: readonly (string | null)[];
 }) {
+  const range = `${fromRev}..${toRev}`;
   const version = useVcs((s) => s.version);
   const root = useVcs((s) => s.root);
   const branches = useVcs((s) => s.branches);
@@ -677,7 +701,7 @@ function BranchComparisonPane({
                   title="Show Diff Between Branches"
                   size="small"
                   onClick={() => {
-                    for (const r of repos) showCompareRevisions(toBranch, "HEAD", toBranch, fromBranch, r ?? undefined);
+                    for (const r of repos) showCompareRevisions(toRev, fromRev, toBranch, fromBranch, r ?? undefined);
                   }}
                 />
               )}

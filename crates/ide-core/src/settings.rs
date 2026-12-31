@@ -9,6 +9,7 @@ pub use crate::editor_settings::*;
 pub use crate::inspection_settings::*;
 pub use crate::proxy_settings::{ProxyKind, ProxyMode, ProxySettings};
 pub use crate::remote_settings::*;
+pub use crate::web_server_settings::*;
 pub use crate::workflow_settings::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -86,6 +87,8 @@ pub struct Settings {
     pub settings_sync: SettingsSyncSettings,
     /// Tools › Mobile Pairing: the relay servers phones pair through.
     pub mobile: MobileSettings,
+    /// Settings › Tools › Web Server (global only): the web IDE server's sign-in and listener.
+    pub web_server: WebServerSettings,
     /// Plugin settings (`[contributes.settings]`): plugin id → its values by key.
     #[specta(type = BTreeMap<String, BTreeMap<String, specta_typescript::Unknown>>)]
     pub plugins: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
@@ -107,6 +110,8 @@ pub struct AgentSettings {
     pub smooth_text: bool,
     /// Conversations and the composer expand to the full width of the pane instead of staying in a centred column.
     pub fit_window_width: bool,
+    /// The prompt shows the Optimize Prompt button left of Send.
+    pub optimize_prompt_button: bool,
     /// The prompt shows a microphone that starts the system's dictation (Edit › Start Dictation).
     pub dictation_button: bool,
     /// Read Aloud voice by name, as the system lists it; empty picks one for each passage's language.
@@ -146,6 +151,8 @@ pub struct AgentSettings {
     #[serde(deserialize_with = "or_default")]
     #[specta(type = WhileRunning)]
     pub while_running: WhileRunning,
+    /// Show the open editor file in the composer and include its path with prompts.
+    pub attach_open_file: bool,
     /// Whether new tasks start in the agent's mode that approves everything (Claude Code's
     /// bypass permissions, Codex's full access) or in one that asks. User settings only.
     #[serde(deserialize_with = "or_default")]
@@ -164,10 +171,19 @@ pub struct AgentSettings {
     /// Warn before closing a local window whose project still has running agent tasks.
     /// User settings only.
     pub confirm_terminate_on_close: bool,
+    /// Minutes an idle resumable agent stays alive after its turn before being stopped (at most
+    /// 1440); 0 disables automatic idle release (the agent still stops on archive, window close,
+    /// or quit). User settings only.
+    pub idle_release_minutes: u32,
     /// Settings new tasks of an agent start with: agent id → option id → value.
     #[serde(deserialize_with = "agent_defaults")]
     #[specta(type = BTreeMap<String, BTreeMap<String, String>>)]
     pub defaults: BTreeMap<String, BTreeMap<String, String>>,
+    /// Model IDs typed in for an agent that doesn't list them (relay services): agent id → IDs.
+    /// User settings only.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = BTreeMap<String, Vec<String>>)]
+    pub custom_models: BTreeMap<String, Vec<String>>,
     /// MCP servers passed to coding agents in `session/new`, `session/load` and `session/fork`,
     /// keyed by server name (`[agents.mcpServers.<name>]`).
     #[serde(deserialize_with = "or_default")]
@@ -213,6 +229,7 @@ impl Default for AgentSettings {
             show_cost: false,
             smooth_text: true,
             fit_window_width: false,
+            optimize_prompt_button: true,
             dictation_button: true,
             read_aloud_voice: String::new(),
             read_aloud_speed: ReadAloudSpeed::Normal,
@@ -230,11 +247,14 @@ impl Default for AgentSettings {
             expand_tool_output: false,
             send_with: SendKey::Enter,
             while_running: WhileRunning::Queue,
+            attach_open_file: true,
             new_task_approvals: NewTaskApprovals::Bypass,
             network_retry_window: NetworkRetryWindow::Hour1,
             resume_interrupted: ResumeInterruptedPolicy::Ask,
             confirm_terminate_on_close: true,
+            idle_release_minutes: DEFAULT_AGENT_IDLE_RELEASE_MINUTES,
             defaults: BTreeMap::new(),
+            custom_models: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             mcp_registry_url: String::new(),
             skills: BTreeMap::new(),
@@ -245,6 +265,16 @@ impl Default for AgentSettings {
             observability: AgentObservabilitySettings::default(),
         }
     }
+}
+
+/// Default for [`AgentSettings::idle_release_minutes`]: stop idle resumable agents after 5 minutes.
+pub const DEFAULT_AGENT_IDLE_RELEASE_MINUTES: u32 = 5;
+/// Upper bound for [`AgentSettings::idle_release_minutes`]: 24 hours (0 disables idle release).
+pub const MAX_AGENT_IDLE_RELEASE_MINUTES: u32 = 24 * 60;
+
+/// Duration an idle resumable agent stays alive; `None` when `minutes` is 0 (idle release off).
+pub fn agent_idle_release_delay(minutes: u32) -> Option<std::time::Duration> {
+    (minutes > 0).then(|| std::time::Duration::from_secs(u64::from(minutes.min(MAX_AGENT_IDLE_RELEASE_MINUTES)) * 60))
 }
 
 /// Returns `true` when an HTTP header name looks like it carries credentials or secrets and must
@@ -822,7 +852,7 @@ impl Default for McpServerSettings {
 /// public GitHub proxies speak. Only `github.com` downloads are affected — those proxies
 /// hard-code that host, so Eclipse JDT LS and Open VSX keep their official addresses. Empty by
 /// default, so every download stays on its official host until the user opts in.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolDownloadSettings {
     /// Proxy prefixes prepended to `https://github.com/…` archive addresses only, separated by
@@ -837,6 +867,23 @@ pub struct ToolDownloadSettings {
     pub configured_registries_only: bool,
     /// The managed Vue Language Server release. Empty selects it from the project's Vue dependency.
     pub vue_language_server_version: String,
+    /// System Settings › Updates: look for newer versions of the language servers and debuggers
+    /// the IDE installed, once a day.
+    pub auto_check_updates: bool,
+    /// Download release archives for installation at the next startup. npm updates stay manual.
+    pub auto_download_updates: bool,
+}
+
+impl Default for ToolDownloadSettings {
+    fn default() -> Self {
+        Self {
+            github_mirror: String::new(),
+            configured_registries_only: false,
+            vue_language_server_version: String::new(),
+            auto_check_updates: true,
+            auto_download_updates: false,
+        }
+    }
 }
 
 /// Tools › Mobile Pairing: how phones pair with this machine (`[mobile]`).
@@ -874,6 +921,8 @@ pub struct SettingsSyncSettings {
     /// Clone URL (a secret GitHub Gist's works too, though anyone with its link can read it);
     /// empty = sync off.
     pub repository: String,
+    /// Folder of the Git repository the settings files live in; empty = its root.
+    pub repository_folder: String,
     /// WebDAV collection URL (Jianguoyun, Nextcloud, Alist…); empty = sync off.
     pub webdav_url: String,
     /// WebDAV user; the password lives in the OS credential store, never here.
@@ -903,6 +952,7 @@ impl Default for SettingsSyncSettings {
         Self {
             backend: SettingsSyncBackend::Git,
             repository: String::new(),
+            repository_folder: String::new(),
             webdav_url: String::new(),
             webdav_username: String::new(),
             webdav_password: String::new(),
@@ -1043,6 +1093,9 @@ pub struct Toolchain {
     pub c_compiler: String,
     pub cxx_compiler: String,
     pub debugger: String,
+    /// A script (`.sh`, or `.bat` / `.cmd` on Windows) run before the toolchain's tools; the
+    /// variables it sets reach CMake, the build, and the programs it runs. Empty = none.
+    pub environment_file: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -1166,6 +1219,7 @@ impl Default for Settings {
             database: DatabaseSettings::default(),
             settings_sync: SettingsSyncSettings::default(),
             mobile: MobileSettings::default(),
+            web_server: WebServerSettings::default(),
             plugins: BTreeMap::new(),
         }
     }
@@ -1249,6 +1303,8 @@ pub struct GeneralSettings {
     pub close_tabs_with_window: bool,
     /// Where Open… puts a project while one is open: `ask` | `new` | `same` | `attach`.
     pub open_project_in: String,
+    /// macOS: Next / Previous Window skip windows on other desktops (Spaces).
+    pub cycle_windows_on_current_desktop: bool,
     /// What closing a remote development window does with its backend: `ask` | `keep` | `stop`.
     pub close_remote_window: String,
     /// Initial folder of the Open / Clone dialogs; empty = the OS default.
@@ -1256,6 +1312,9 @@ pub struct GeneralSettings {
     /// Save all files after `idle_seconds` without input.
     pub save_on_idle: bool,
     pub idle_seconds: u32,
+    /// Hibernate background project tabs that have not been focused for `hibernate_inactive_tabs_minutes`.
+    pub hibernate_inactive_tabs: bool,
+    pub hibernate_inactive_tabs_minutes: u32,
     pub date_format: DateFormatSettings,
     /// File › Power Save Mode: no automatic popups (completion, parameter info,
     /// quick documentation) or background highlighting (usages, code vision).
@@ -1281,10 +1340,13 @@ impl Default for GeneralSettings {
             close_without_welcome: false,
             close_tabs_with_window: false,
             open_project_in: "ask".into(),
+            cycle_windows_on_current_desktop: false,
             close_remote_window: "ask".into(),
             default_project_directory: String::new(),
             save_on_idle: false,
             idle_seconds: 15,
+            hibernate_inactive_tabs: false,
+            hibernate_inactive_tabs_minutes: 30,
             date_format: DateFormatSettings::default(),
             power_save_mode: false,
             project_name: String::new(),
@@ -1325,6 +1387,9 @@ pub struct NotificationSettings {
     /// Mirror balloon notifications to the OS when no OpenIDEA window is focused.
     #[serde(default = "default_true")]
     pub system_notifications: bool,
+    /// Flash the taskbar or Dock icon when an agent waits for an answer and no OpenIDEA window is focused.
+    #[serde(default = "default_true")]
+    pub flash_taskbar_on_agent_request: bool,
     /// Terminal command completions (#3712): `off` | `longRunning` | `all`.
     pub terminal_completion: String,
     /// `longRunning`: the run time a finished command must reach, in seconds.
@@ -1351,6 +1416,7 @@ impl Default for NotificationSettings {
             balloons: true,
             sound: false,
             system_notifications: true,
+            flash_taskbar_on_agent_request: true,
             terminal_completion: default_terminal_completion(),
             terminal_threshold_seconds: default_terminal_threshold_seconds(),
             groups: BTreeMap::new(),
@@ -1436,6 +1502,8 @@ pub struct AppearanceSettings {
     /// Project tabs of a window group take the width of their names instead of sharing the row.
     pub project_tabs_fit_names: bool,
     pub project_colors_in_toolbar: bool,
+    /// Spread the project colour across the toolbar instead of centring it on the project icon.
+    pub project_color_full_width: bool,
     /// Strength of the project colour tint in the window header, in percent (10–70).
     pub project_color_strength: u8,
     pub dnd_with_alt_only: bool,
@@ -1478,8 +1546,32 @@ pub struct AppearanceSettings {
     pub main_toolbar: Option<MainToolbarSettings>,
     /// Appearance › Background Image: an image shown through the IDE window.
     pub background_image: BackgroundImageSettings,
+    /// Translucent, blurred surfaces over the background image. `None` follows the
+    /// selected theme: its `glass` defaults, or off.
+    pub glass: Option<GlassSettings>,
     /// Appearance › Presentation Assistant: the name and shortcut of each action run.
     pub presentation_assistant: PresentationAssistantSettings,
+}
+
+/// Appearance › Glass: translucent, blurred surfaces that let the background image show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GlassSettings {
+    pub enabled: bool,
+    /// Percent, 0–100: how opaque the workbench surfaces stay (100 is opaque).
+    pub ui_solidity: u8,
+    /// Percent, 0–100: how opaque menus, popups and dialogs stay.
+    pub popup_solidity: u8,
+    /// Blur radius in pixels, 0–40.
+    pub blur: u8,
+    /// Percent, 100–300.
+    pub saturation: u16,
+}
+
+impl Default for GlassSettings {
+    fn default() -> Self {
+        Self { enabled: false, ui_solidity: 30, popup_solidity: 50, blur: 24, saturation: 180 }
+    }
 }
 
 /// Appearance › Presentation Assistant: shows the name and shortcut of each action the user runs.
@@ -1560,6 +1652,8 @@ pub struct MainToolbarSettings {
     pub right: Vec<String>,
     /// Widgets the user removed.
     pub hidden: Vec<String>,
+    /// Icons the user chose, by entry: a built-in icon name or the path of an SVG or PNG file.
+    pub icons: BTreeMap<String, String>,
 }
 
 /// IDEA's antialiasing default: Subpixel (ClearType) on Windows, Greyscale elsewhere.
@@ -1595,6 +1689,7 @@ impl Default for AppearanceSettings {
             full_path_in_title: false,
             project_tabs_fit_names: false,
             project_colors_in_toolbar: true,
+            project_color_full_width: false,
             project_color_strength: 22,
             dnd_with_alt_only: false,
             menu_icons: true,
@@ -1619,6 +1714,7 @@ impl Default for AppearanceSettings {
             status_bar_widgets: BTreeMap::new(),
             main_toolbar: None,
             background_image: BackgroundImageSettings::default(),
+            glass: None,
             presentation_assistant: PresentationAssistantSettings::default(),
         }
     }
@@ -1852,6 +1948,8 @@ impl Default for FileSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LanguagesSettings {
+    /// User-registered installations by SDK kind. JDK and Python keep their existing lists.
+    pub sdks: BTreeMap<String, Vec<String>>,
     /// Explicit plugin formatter, by language id. Empty entries use the normal formatter policy.
     pub plugin_formatters: BTreeMap<String, String>,
     pub python: PythonSettings,
@@ -1883,6 +1981,7 @@ pub struct LanguagesSettings {
 impl Default for LanguagesSettings {
     fn default() -> Self {
         Self {
+            sdks: BTreeMap::new(),
             plugin_formatters: BTreeMap::new(),
             python: PythonSettings::default(),
             node: NodeSettings::default(),
@@ -2184,6 +2283,10 @@ pub struct PhpSettings {
     /// Intelephense stub sets loaded on top of its defaults and the `ext-*` entries of
     /// `composer.json` (`wordpress`).
     pub stubs: Vec<String>,
+    /// `composer.json` file (or its folder) used for the Composer install check, Auto PHP
+    /// language level, and Intelephense `ext-*` stubs; empty = automatic discovery. Absolute,
+    /// `~/`, or relative to the project.
+    pub composer_json: String,
     /// PHPStan configuration file for checking saved files; empty = the `phpstan.neon`,
     /// `phpstan.neon.dist` or `phpstan.dist.neon` PHPStan finds in the project root. Absolute,
     /// `~/`, or relative to the project.
@@ -2287,7 +2390,7 @@ impl SwiftSettings {
     }
 }
 
-/// Android Studio's "Android SDK Location" and build variants.
+/// Android Studio's "Android SDK Location", build variants, and layout preview defaults.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AndroidSettings {
@@ -2298,6 +2401,10 @@ pub struct AndroidSettings {
     /// The build variant of each Android module, by Gradle path (`":app": "freeDebug"`); a
     /// module missing here uses its first `debug` variant.
     pub build_variants: BTreeMap<String, String>,
+    /// Default device preset id for Android Layout Preview (empty = `"pixel_8"`).
+    pub preview_device: String,
+    /// Default theme for Android Layout Preview (empty = `"auto"`, from `AndroidManifest.xml`).
+    pub preview_theme: String,
 }
 
 /// The Flutter plugin's "Flutter SDK path".
@@ -2526,6 +2633,8 @@ impl MavenSettings {
     pub fn profiles(&self, choices: &[String]) -> Vec<String> {
         let mut profiles = Vec::new();
         for profile in self.active_profiles.split(',').chain(choices.iter().map(String::as_str)).map(str::trim) {
+            // Maven's explicit activation marker is not part of the profile ID in settings.xml.
+            let profile = profile.strip_prefix('+').unwrap_or(profile);
             if !profile.is_empty() && !profiles.iter().any(|p| p == profile) {
                 profiles.push(profile.to_owned());
             }
@@ -2553,6 +2662,7 @@ impl MavenSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TypeScriptSettings {
+    /// `auto` (`node_modules/typescript` in trusted projects, else bundled),
     /// `bundled` (the server's own TypeScript), `workspace` (`node_modules/typescript`),
     /// or a path to a TypeScript `lib` directory.
     pub version: String,
@@ -2571,12 +2681,7 @@ pub struct TypeScriptSettings {
 
 impl Default for TypeScriptSettings {
     fn default() -> Self {
-        Self {
-            version: "bundled".into(),
-            tsserver_max_memory: 0,
-            tsserver_log: TsServerLog::Off,
-            watch_problems: false,
-        }
+        Self { version: "auto".into(), tsserver_max_memory: 0, tsserver_log: TsServerLog::Off, watch_problems: false }
     }
 }
 
@@ -2847,6 +2952,14 @@ mod tests {
             serde_json::from_str(r#"{"languages":{"php":{"phpstanConfig":"build/phpstan.neon"}}}"#).unwrap();
         assert_eq!(old.languages.php.formatter, PhpFormatterChoice::Auto);
         assert_eq!(old.languages.php.pint_config, "");
+        assert_eq!(old.languages.php.composer_json, "");
+        let composer: Settings =
+            serde_json::from_str(r#"{"languages":{"php":{"composerJson":"www/local/composer.json"}}}"#).unwrap();
+        assert_eq!(composer.languages.php.composer_json, "www/local/composer.json");
+        assert_eq!(
+            serde_json::to_value(&composer).unwrap()["languages"]["php"]["composerJson"],
+            "www/local/composer.json"
+        );
         let pint: Settings =
             serde_json::from_str(r#"{"languages":{"php":{"formatter":"pint","pintConfig":"build/pint.json"}}}"#)
                 .unwrap();
@@ -2926,6 +3039,17 @@ mod tests {
         assert!(!off.appearance.smooth_scrolling);
         let json = serde_json::to_value(&off).unwrap();
         assert_eq!(json["appearance"]["smoothScrolling"], false);
+    }
+
+    #[test]
+    fn alternate_row_colors_is_off_in_older_settings_and_round_trips() {
+        let old: Settings = serde_json::from_str(r#"{"database":{"inEditorResults":true}}"#).unwrap();
+        assert!(!old.database.alternate_row_colors);
+
+        let on: Settings = serde_json::from_str(r#"{"database":{"alternateRowColors":true}}"#).unwrap();
+        assert!(on.database.alternate_row_colors);
+        let saved = serde_json::to_value(&on).unwrap();
+        assert_eq!(saved["database"]["alternateRowColors"], true);
     }
 
     #[test]
@@ -3243,7 +3367,8 @@ mod tests {
     fn hand_edited_agent_values_it_does_not_know_keep_the_rest() {
         let settings: Settings = serde_json::from_str(
             r#"{"editor":{"fontSize":17},"agents":{"thinking":"open","sendWith":"modEnter",
-                "defaults":{"claude":{"model":"opus","effort":3},"codex":"x"}}}"#,
+                "defaults":{"claude":{"model":"opus","effort":3},"codex":"x"},
+                "customModels":{"codex":["relay/glm-6"]}}}"#,
         )
         .unwrap();
         assert_eq!(settings.editor.font_size, 17.0);
@@ -3253,6 +3378,7 @@ mod tests {
             settings.agents.defaults,
             BTreeMap::from([("claude".into(), BTreeMap::from([("model".into(), "opus".into())]))])
         );
+        assert_eq!(settings.agents.custom_models, BTreeMap::from([("codex".into(), vec!["relay/glm-6".into()])]));
     }
 
     #[test]
@@ -3473,6 +3599,29 @@ mod tests {
             assert_eq!(restored.mcp_server, settings.mcp_server);
         }
     }
+
+    #[test]
+    fn agent_idle_release_minutes_defaults_to_5_round_trips_and_clamps_delay() {
+        for settings in [Settings::default(), serde_json::from_str(r#"{"agents":{}}"#).unwrap()] {
+            assert_eq!(settings.agents.idle_release_minutes, DEFAULT_AGENT_IDLE_RELEASE_MINUTES);
+            assert_eq!(settings.agents.idle_release_minutes, 5);
+        }
+        for minutes in [0, 5, 30, MAX_AGENT_IDLE_RELEASE_MINUTES] {
+            let mut settings = Settings::default();
+            settings.agents.idle_release_minutes = minutes;
+            let json = serde_json::to_string(&settings).unwrap();
+            assert!(json.contains(&format!(r#""idleReleaseMinutes":{minutes}"#)), "{json}");
+            let restored: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.agents.idle_release_minutes, minutes);
+        }
+        assert_eq!(agent_idle_release_delay(0), None);
+        assert_eq!(agent_idle_release_delay(5), Some(std::time::Duration::from_secs(5 * 60)));
+        assert_eq!(agent_idle_release_delay(60), Some(std::time::Duration::from_secs(60 * 60)));
+        assert_eq!(
+            agent_idle_release_delay(MAX_AGENT_IDLE_RELEASE_MINUTES + 500),
+            Some(std::time::Duration::from_secs(u64::from(MAX_AGENT_IDLE_RELEASE_MINUTES) * 60))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3545,6 +3694,8 @@ mod maven_linkage_tests {
         assert_eq!(settings.profiles(&["!b".into(), "c".into(), "a".into()]), ["a", "!b", "c"]);
         let settings = MavenSettings { active_profiles: "!a".into(), ..Default::default() };
         assert_eq!(settings.profiles(&["a".into()]), ["!a"]);
+        let settings = MavenSettings { active_profiles: "+ci,+slow,+native".into(), ..Default::default() };
+        assert_eq!(settings.profiles(&["ci".into(), "!slow".into(), "-native".into()]), ["ci", "!slow", "-native"]);
     }
 
     #[test]

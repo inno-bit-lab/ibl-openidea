@@ -218,6 +218,44 @@ function selectionCompareItem(b: Branch, common: ReturnType<typeof commonSelecti
   });
 }
 
+/**
+ * IDEA's Compare Branches: exactly two branches selected in the Branches pane, compared with each other in the
+ * repositories both were picked in; the upper one in the pane takes the place of the current branch.
+ */
+function compareSelectedItems(
+  selected: readonly BranchUpdateTarget[],
+  run: Run,
+  fallbackRepo?: string | null,
+): MenuItem[] {
+  if (selected.some((target) => !target.branch)) return [];
+  const refs = new Map<string, { name: string; rev: string; repos: Set<string | null> }>();
+  for (const { branch, repo } of selected) {
+    const rev = branchRef(branch!.name, branch!.remote);
+    const entry = refs.get(rev) ?? { name: branch!.name, rev, repos: new Set() };
+    entry.repos.add(repo ?? fallbackRepo ?? currentRepoRoot());
+    refs.set(rev, entry);
+  }
+  const [base, other, ...rest] = refs.values();
+  if (!base || !other || rest.length) return [];
+  const repositories = [...base.repos].filter((repo): repo is string => !!repo && other.repos.has(repo));
+  return [
+    {
+      label: "Compare Branches",
+      icon: "diff",
+      disabled: !repositories.length,
+      hint: repositories.length ? undefined : tx("Select branches from the same repository"),
+      run: run(() =>
+        executeAction("vcs.log.compareBranches", {
+          name: other.name,
+          rev: other.rev,
+          base: { name: base.name, rev: base.rev },
+          repositories,
+        }),
+      ),
+    },
+  ];
+}
+
 function worktreeMenuItem(branch: Pick<Branch, "name" | "remote" | "current">, run: Run, repo?: string): MenuItem {
   return {
     label: tx`New Worktree from '${branch.name}'…`,
@@ -283,6 +321,7 @@ export function branchMenu(
   const worktreeDiff = selectionDiffItem(selected, run) ?? worktreeDiffItem(branchRef(b.name, b.remote), b.name, run);
   const common = commonSelection(selected, b);
   const selectionCompare = selectionCompareItem(b, common, run);
+  const compareSelected = compareSelectedItems(selected, run, repo);
   const upstream = !b.remote && b.upstream ? branches.find((ref) => ref.remote && ref.name === b.upstream) : undefined;
   const trackedActions: MenuItem[] = upstream
     ? [
@@ -299,6 +338,7 @@ export function branchMenu(
       newWorktree,
       { kind: "separator" },
       ...(selectionCompare ? [selectionCompare] : []),
+      ...compareSelected,
       worktreeDiff,
       { kind: "separator" },
       update,
@@ -343,6 +383,7 @@ export function branchMenu(
       icon: "diff",
       run: run(() => executeAction("vcs.log.compareBranches", { name: b.name, rev: branchRef(b.name, b.remote) })),
     },
+    ...compareSelected,
     worktreeDiff,
     history,
     { kind: "separator" },
@@ -481,6 +522,7 @@ export function commonBranchMenu(
       newFrom,
       worktree,
       { kind: "separator" },
+      ...compareSelectedItems(selected, run),
       worktreeDiff,
       { kind: "separator" },
       update,
@@ -535,6 +577,7 @@ export function commonBranchMenu(
         }),
       ),
     },
+    ...compareSelectedItems(selected, run),
     // Fork: a local branch diffs with every repository's working tree even when they are on different branches.
     ...(current || roots.length === 1 || !b.remote ? [worktreeDiff] : []),
     // Fork: Show History of the common branch (the Branches pane's merged menu adds its own).
@@ -649,7 +692,10 @@ export function mergedBranchMenu(
     );
   // Repositories on different current branches offer no diff of the common branch: the selection's goes after Compare.
   if (selectionDiff && !own.includes(selectionDiff)) {
-    const compare = own.findIndex((item) => "icon" in item && item.icon === "diff");
+    const compare = Math.max(
+      own.findIndex((item) => "icon" in item && item.icon === "diff"),
+      own.findIndex((item) => "label" in item && item.label === "Compare Branches"),
+    );
     own.splice(compare < 0 ? own.length : compare + 1, 0, selectionDiff);
   }
   const selection: MenuItem[] = several

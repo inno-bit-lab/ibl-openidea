@@ -182,20 +182,22 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
         // status, deterministic on every OS (an unreadable directory, the other way to reach
         // `cli_status`, depends on the platform's permissions).
         call!("vcs_status", "git CLI", async {
-            let cli = |on: bool| {
+            let cli = async |on: bool| {
                 let scope = ide_workspace::settings::SettingsScope::Global;
-                ops::project::settings_set(&shared, w, scope, "vcs.git.cliStatus".into(), on.to_string()).unwrap();
+                let key = "vcs.git.cliStatus".to_owned();
+                ops::project::settings_set(&shared, w, scope, key, on.to_string()).await.unwrap();
                 assert_eq!(host.project(w).unwrap().settings.effective().vcs.git.cli_status, on);
             };
-            cli(true);
+            cli(true).await;
             let result = ops::vcs::vcs_status(host, w).await;
-            cli(false);
+            cli(false).await;
             let listed = result.as_ref().is_ok_and(|files| files.iter().any(|f| f.rel_path == "src/a.txt"));
             assert!(listed, "git status lists the changed file: {result:?}");
             result
         }),
         call!("vcs_status_paths", "", ops::vcs::vcs_status_paths(host, w, vec![file.clone()])),
         call!("vcs_roots", "", vcs::vcs_roots(host, w)),
+        call!("vcs_refresh_roots", "", vcs::vcs_refresh_roots(host, w)),
         call!("vcs_project_update_plan", "", vcs::vcs_project_update_plan(host, w, vec![root()])),
         call!("vcs_detected_roots", "", vcs::vcs_detected_roots(host, w)),
         call!("vcs_branch_info", "", vcs::vcs_branch_info(host, w, root())),
@@ -203,6 +205,11 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
         call!("vcs_linked_file_has_history", "", vcs::vcs_linked_file_has_history(host, w, history_path)),
         call!("vcs_staging_line_hunks", "", vcs::vcs_staging_line_hunks(host, w, file.clone(), None)),
         call!("vcs_file_at", "", vcs::vcs_file_at(host, w, file.clone(), None)),
+        // With the file open at HEAD as a diff's revision pane, so the refresh reads its blob.
+        call!("vcs_refresh_revision_documents", "", async {
+            ops::doc::doc_open_virtual(host, w, common::revision_uri(&project.root, "HEAD", &file)).await?;
+            vcs::vcs_refresh_revision_documents(host, w).await
+        }),
         call!("vcs_image_at", "", vcs::vcs_image_at(host, w, project.root.join("asset.jpg"), ":0".into())),
         call!(
             "vcs_diff_entries",
@@ -398,6 +405,10 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
             }),
         ),
         // Last: it rewrites nothing of an existing repository, but it does touch it.
+        call!("vcs_refs_version", "project", vcs::vcs_refs_version(host, w, root())),
+        call!("vcs_refs_version", "external", vcs::vcs_refs_version(host, w, log())),
+        call!("vcs_commit_refs", "project", vcs::vcs_commit_refs(host, w, root(), vec![project.head.clone()])),
+        call!("vcs_commit_refs", "external", vcs::vcs_commit_refs(host, w, log(), vec![external.head.clone()])),
         call!("vcs_init", "", vcs::vcs_init(host, w, project.root.clone())),
     ];
 

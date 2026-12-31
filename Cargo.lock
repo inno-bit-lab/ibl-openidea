@@ -228,7 +228,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
- "zbus 5.19.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -559,7 +559,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -2030,7 +2030,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.7.4",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -4399,6 +4399,7 @@ dependencies = [
  "encoding_rs",
  "ide-ai",
  "ide-core",
+ "ide-http",
  "ide-jsonrpc",
  "ide-mcp",
  "ide-sdk",
@@ -4408,6 +4409,7 @@ dependencies = [
  "ide-vfs",
  "jiff",
  "parking_lot 0.12.5",
+ "reqwest",
  "rustix",
  "semver",
  "serde",
@@ -4463,6 +4465,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ide-android-preview"
+version = "0.5.0"
+dependencies = [
+ "dunce",
+ "hex",
+ "ide-build",
+ "ide-core",
+ "ide-sdk",
+ "ide-tools",
+ "parking_lot 0.12.5",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "specta",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
 name = "ide-build"
 version = "0.5.0"
 dependencies = [
@@ -4475,6 +4499,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "simd_cesu8",
  "specta",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
@@ -4522,6 +4547,7 @@ dependencies = [
 name = "ide-core"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "dirs 6.0.0",
  "dunce",
@@ -4574,6 +4600,8 @@ dependencies = [
  "ide-run",
  "libc",
  "memchr",
+ "memmap2",
+ "object",
  "parking_lot 0.12.5",
  "percent-encoding",
  "portable-pty",
@@ -4756,6 +4784,7 @@ dependencies = [
  "ide-ai",
  "ide-analysis",
  "ide-android",
+ "ide-android-preview",
  "ide-build",
  "ide-command",
  "ide-core",
@@ -4803,6 +4832,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "qrcode",
  "quick-xml 0.42.0",
+ "rayon",
  "regex-lite",
  "regex-syntax",
  "reqwest",
@@ -4937,6 +4967,7 @@ dependencies = [
  "ide-core",
  "ide-extension",
  "ide-text",
+ "ide-unity",
  "memchr",
  "parking_lot 0.12.5",
  "regex-lite",
@@ -5002,12 +5033,16 @@ dependencies = [
  "ide-jsonrpc",
  "ide-jvm-inspect",
  "ide-language",
+ "ide-notebook",
  "ide-sdk",
  "ide-text",
+ "ide-unity",
  "ide-vfs",
  "ide-workspace",
  "ignore",
+ "jiff",
  "lsp-types",
+ "memchr",
  "parking_lot 0.12.5",
  "percent-encoding",
  "roxmltree",
@@ -5087,6 +5122,7 @@ name = "ide-pair"
 version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
+ "dirs 6.0.0",
  "getrandom 0.3.4",
  "iroh",
  "parking_lot 0.12.5",
@@ -5095,6 +5131,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -5104,6 +5141,7 @@ version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "bytes",
  "dunce",
  "ide-core",
  "ide-extension",
@@ -5180,6 +5218,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "toml_edit",
  "tracing",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -5197,6 +5236,7 @@ dependencies = [
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -5385,6 +5425,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ide-unity"
+version = "0.5.0"
+dependencies = [
+ "ide-core",
+ "ide-vfs",
+ "ignore",
+ "serde",
+ "serde_json",
+ "specta",
+ "tempfile",
+]
+
+[[package]]
 name = "ide-vcs"
 version = "0.5.0"
 dependencies = [
@@ -5454,15 +5507,19 @@ dependencies = [
 name = "ide-workspace"
 version = "0.5.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "dunce",
  "encoding_rs",
  "globset",
  "ide-core",
  "ide-text",
+ "ide-unity",
  "ide-vfs",
+ "ignore",
  "parking_lot 0.12.5",
  "quick-xml 0.42.0",
+ "regex",
  "semver",
  "serde",
  "serde_json",
@@ -6309,16 +6366,6 @@ dependencies = [
 
 [[package]]
 name = "libloading"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67380fd3b2fbe7527a606e18729d21c6f3951633d0500574c4dc22d2d638b9f"
-dependencies = [
- "cfg-if",
- "winapi",
-]
-
-[[package]]
-name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
@@ -7016,7 +7063,7 @@ dependencies = [
  "mac-notification-sys",
  "serde",
  "tauri-winrt-notification",
- "zbus 6.11.1",
+ "zbus 6.3.0",
 ]
 
 [[package]]
@@ -7678,8 +7725,11 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "block2 0.6.2",
+ "brotli",
+ "brotli-decompressor",
  "dirs 6.0.0",
  "dunce",
+ "flate2",
  "gtk",
  "ide-agent",
  "ide-android",
@@ -9439,7 +9489,7 @@ dependencies = [
  "once_cell",
  "serde",
  "sha2 0.11.1",
- "zbus 5.19.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -10598,6 +10648,7 @@ dependencies = [
  "gtk",
  "heck",
  "http",
+ "image",
  "jni 0.21.1",
  "libc",
  "log",
@@ -10796,7 +10847,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "url",
- "zbus 5.19.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -10818,7 +10869,7 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "windows",
- "zbus 5.19.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -10834,7 +10885,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
- "zbus 5.19.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -12642,9 +12693,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-wasi"
-version = "51.0.2"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb8978b83085c49866e6801e28e4edde0dbd30867688958dfc14314302a066c6"
+checksum = "a5099e3b95d50c5c7998da4ca0c9c25402dd865e45386690a9a40add3f575011"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -12665,9 +12716,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-wasi-io"
-version = "51.0.2"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53b91abca384dbe1db43099a8d07d1d3af761b83bb46196a820b24c193975a6f"
+checksum = "ad8ac873113e37bf22bbd58523ea82d45591eeb4f71e06809534d3950345718c"
 dependencies = [
  "async-trait",
  "bytes",
@@ -13107,12 +13158,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
-name = "windows-link"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
-
-[[package]]
 name = "windows-native-keyring-store"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13216,15 +13261,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
-dependencies = [
- "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -13675,9 +13711,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.2"
+version = "5.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
+checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -13704,16 +13740,16 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "winnow 1.0.4",
- "zbus_macros 5.19.2",
+ "zbus_macros 5.19.0",
  "zbus_names",
  "zvariant",
 ]
 
 [[package]]
 name = "zbus"
-version = "6.11.1"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f5d46d7b6e3404f3c333cd18f628991141ba5eb5af92f66fd4f358f2135ffca"
+checksum = "6b4aae740b23927ceabed962431abab2cdefb9f7f885e5bbab062da09bf580e4"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -13722,16 +13758,17 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
+ "rustix",
  "serde",
  "serde_repr",
+ "socket2",
  "uds_windows",
  "uuid",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
  "winnow 1.0.4",
- "zbus_macros 6.11.1",
+ "zbus_macros 6.3.0",
  "zbus_utils",
  "zcheapstr",
- "zocket",
  "zruntime",
 ]
 
@@ -13743,14 +13780,14 @@ checksum = "74801d001b9e7729adb4f1825b67b398185fed424749aa3d8bacf70417137d9a"
 dependencies = [
  "keyring-core",
  "secret-service",
- "zbus 5.19.2",
+ "zbus 5.19.0",
 ]
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.2"
+version = "5.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
+checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -13763,9 +13800,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "6.11.1"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "681247bdd0bae41f81cf1de7e53b4560b9d561fc9e40864ddab890b4f2cf1ba4"
+checksum = "37c9dd4beaf145c16fcb2902862f50da86e54aed13dd368ddf64a1d17e6b8529"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -13786,9 +13823,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_utils"
-version = "6.2.2"
+version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5b2310dfa134c532b09cb7449ff9ffa9eae99b4bbfb405dc65d8a9e1dce0e9b"
+checksum = "af55e52da295311b368c45bcae221f020e28e97a2420360170ce389218e76ec7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -13799,9 +13836,9 @@ dependencies = [
 
 [[package]]
 name = "zcheapstr"
-version = "1.4.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
+checksum = "d1afec51604565183aeb5c54c20aeab286120d4e4460f7f76e3e8bb8c0d99473"
 dependencies = [
  "serde",
 ]
@@ -13956,16 +13993,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
-name = "zocket"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
-dependencies = [
- "libc",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "zopfli"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13979,15 +14006,15 @@ dependencies = [
 
 [[package]]
 name = "zruntime"
-version = "0.3.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"
+checksum = "ce6a55d4f521760475a30f7b96779508fe8c40dc834478709454dd1d5f0ebc72"
 dependencies = [
  "futures-core",
  "futures-io",
- "libc",
- "windows-sys 0.101.0",
- "zocket",
+ "rustix",
+ "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -14007,9 +14034,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.15.2"
+version = "5.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
+checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
 dependencies = [
  "endi",
  "enumflags2",
@@ -14036,9 +14063,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.1"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
+checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
 dependencies = [
  "proc-macro2",
  "quote",

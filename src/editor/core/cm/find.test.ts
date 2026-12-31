@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EditorSelection, EditorState, Prec, StateEffect } from "@codemirror/state";
+import { EditorSelection, EditorState, type Extension, Prec, StateEffect } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType } from "@codemirror/view";
 import { getSearchQuery, searchPanelOpen, setSearchQuery } from "@codemirror/search";
 import { StreamLanguage } from "@codemirror/language";
+import { javascript } from "@codemirror/lang-javascript";
+import { markdown } from "@codemirror/lang-markdown";
+import { languages as cmLanguages } from "@codemirror/language-data";
 import { literalKindAt } from "./literals";
 import { selectionMarks } from "./selectionMarks";
 import { findStyles, markWidgetStyles } from "./theme";
@@ -161,6 +164,17 @@ describe("whole-file regex navigation", () => {
       expect(findPrevious(v)).toBe(true);
       expect(sel(v)).toEqual([pos, pos]);
     }
+  });
+
+  it.each([
+    ["$", "a", "a;\n", 2],
+    ["^$", "a\n", "a\n;\n", 4],
+  ] as const)("keeps the caret in bounds when replacing %s with CRLF at EOF", (search, doc, expected, caret) => {
+    const v = make(doc, { search, regexp: true, replace: ";\\r\\n" });
+    expect(findNext(v, { includeCurrent: true })).toBe(true);
+    expect(replaceNext(v)).toBe(true);
+    expect(v.state.doc.toString()).toBe(expected);
+    expect(sel(v)).toEqual([caret, caret]);
   });
 
   it("stops as soon as the previous match ends at the caret", () => {
@@ -338,6 +352,23 @@ describe("find in selection", () => {
       expect(sel(v)).toEqual([4, 4]);
       findPrevious(v);
       expect(sel(v)).toEqual([2, 2]);
+    });
+
+    it("whole-file replace next advances past a zero-width match at a line start", () => {
+      const v = make("a\nb\nc", { search: "^", regexp: true, replace: "> " });
+      v.dispatch({ selection: EditorSelection.cursor(0) });
+      expect(replaceNext(v)).toBe(true);
+      expect(replaceNext(v)).toBe(true);
+      expect(replaceNext(v)).toBe(true);
+      expect(v.state.doc.toString()).toBe("> a\n> b\n> c");
+      // Wraps to the first line's `^`.
+      expect(sel(v)).toEqual([0, 0]);
+
+      const ends = make("a\nb\nc", { search: "$", regexp: true, replace: ";" });
+      ends.dispatch({ selection: EditorSelection.cursor(0) });
+      // The caret starts off a match, so the first click only selects one.
+      for (let i = 0; i < 4; i++) expect(replaceNext(ends)).toBe(true);
+      expect(ends.state.doc.toString()).toBe("a;\nb;\nc;");
     });
 
     it("replace next inserts at the caret's match and moves to the next one", () => {
@@ -549,6 +580,32 @@ describe("search context, exclude and preserve case", () => {
     expect(starts(makeCode({ context: "exceptComments" }))).toEqual([0, 5, 18]);
     expect(starts(makeCode({ context: "exceptCommentsAndStringLiterals" }))).toEqual([0, 18]);
     expect(literalKindAt(makeCode({}).state, 14)).toBe("comment");
+  });
+
+  it("counts escape sequences as part of their string literal", async () => {
+    const view = (doc: string, ext: Extension, o: Partial<FindOptions>) => {
+      const v = new EditorView({
+        state: EditorState.create({ doc, extensions: [ext, findExtension()] }),
+        parent: document.body,
+      });
+      views.push(v);
+      v.dispatch({ effects: setSearchQuery.of(makeQuery({ ...base, ...o })) });
+      return countMatches(v.state).starts;
+    };
+    const js = 'let n = "\\n\\t" + `${n}\\n`; // n';
+    expect(view(js, javascript(), { search: "n", context: "exceptCommentsAndStringLiterals" })).toEqual([4, 20]);
+    expect(view(js, javascript(), { search: "n", context: "inStringLiterals" })).toEqual([10, 23]);
+    expect(view(js, javascript(), { search: "\\t", context: "inStringLiterals" })).toEqual([11]);
+    // Between two interpolations.
+    expect(view("`${a}\\n${b}`", javascript(), { search: "n", context: "inStringLiterals" })).toEqual([6]);
+    // After an interpolation holding a string or a comment.
+    expect(view('`${f("a")}\\n`', javascript(), { search: "n", context: "inStringLiterals" })).toEqual([11]);
+    expect(view("`${/*c*/a}\\n`", javascript(), { search: "n", context: "inStringLiterals" })).toEqual([11]);
+    // Rust's escapes have no highlight tag.
+    const rust = (await cmLanguages.find((l) => l.name === "Rust")!.load()) as Extension;
+    expect(view('let n = "\\n\\t";', rust, { search: "n", context: "exceptCommentsAndStringLiterals" })).toEqual([4]);
+    // An escape outside a string (Markdown's `\*`) stays plain text.
+    expect(literalKindAt(EditorState.create({ doc: "a \\* b", extensions: [markdown()] }), 3)).toBeNull();
   });
 
   it("excluded matches are skipped by next and replace all, until the query changes", () => {

@@ -42,7 +42,6 @@ import {
   interruptionBannerText,
   isInterrupted,
   isWaitingForNetwork,
-  providerIcon,
   sessionKey,
   taskDisplayTitle,
   taskAttentionTone,
@@ -593,7 +592,7 @@ function AgentsDesktopView() {
       id: `agent:${p.id}`,
       label: p.name,
       verbatim: true,
-      icon: providerIcon(p.id),
+      icon: agentIcon(p.id, providers),
       checked: !draft.presetId && draft.provider === p.id,
       run: () => {
         updateDraft({ provider: p.id, presetId: null, config: {} });
@@ -607,7 +606,7 @@ function AgentsDesktopView() {
             id: `preset:${preset.id}`,
             label: preset.name,
             verbatim: true,
-            icon: providerIcon(preset.provider),
+            icon: agentIcon(preset.provider, providers),
             checked: draft.presetId === preset.id,
             run: () => {
               applyPreset(preset.id);
@@ -744,6 +743,18 @@ function AgentsDesktopView() {
       }}
       onMouseDown={resetMouseSelecting}
       onKeyDownCapture={resetMouseSelecting}
+      // The context-menu key / Shift+F10 opens the menu of the row the tree is on.
+      onKeyDown={(e) => {
+        if (e.key !== "ContextMenu" && !(e.shiftKey && e.key === "F10")) return;
+        // The search field and the row buttons keep their own menu.
+        if ((e.target as Element).closest("button, input, textarea")) return;
+        const lead = treeRef.current?.leadKey();
+        const row = lead && e.currentTarget.querySelector(`[data-tree-key="${CSS.escape(lead)}"]`);
+        if (!row) return;
+        e.preventDefault();
+        const r = row.getBoundingClientRect();
+        row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: r.left + 24, clientY: r.bottom }));
+      }}
       onClick={(e) => {
         if (suppressClickRef.current) {
           suppressClickRef.current = false;
@@ -857,7 +868,13 @@ function AgentsDesktopView() {
         onContextMenu={(n, sel, e) => {
           if (!n) return;
           if (n.kind === "custom") {
-            showContextMenu(e, groupMenu(n.group));
+            const key = nodeKey(n);
+            showContextMenu(
+              e,
+              groupMenu(n.group, n.tasks, () =>
+                setCollapsed((c) => (c.has(key) ? new Set([...c].filter((k) => k !== key)) : c)),
+              ),
+            );
             return;
           }
           if (n.kind === "group" && n.group.status === "automated") {
@@ -1090,7 +1107,7 @@ function AgentsDesktopView() {
               title={restricted ? tx("Trust the project to start agents.") : undefined}
               onClick={() => openHome()}
             >
-              <Icon name={providerIcon(draft.provider)} size={14} />
+              <Icon name={agentIcon(draft.provider, providers)} size={14} />
               <T>New Session</T>
             </button>
             <button
@@ -1188,7 +1205,7 @@ function AgentsDesktopView() {
                           className={styles.row}
                           {...tooltipAttrs(sessionTooltip(s, tx), undefined, true)}
                         >
-                          <Icon name={providerIcon(s.provider)} size={16} label={providerName(s.provider)} />
+                          <Icon name={agentIcon(s.provider, providers)} size={16} label={providerName(s.provider)} />
                           <span className={styles.title}>{s.title}</span>
                           {s.inUse && (
                             <span className={styles.inUse} title={tx("Open in another app")}>

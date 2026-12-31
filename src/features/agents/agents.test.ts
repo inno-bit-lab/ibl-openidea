@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentConfigOption, AgentEntry, AgentProvider, AgentStatus, AgentTask } from "@/bindings";
+import { iconMarkup } from "@/ui/icons";
+import type { AgentConfigOption, AgentEntry, AgentProvider, AgentStatus, AgentTask, ProjectInfo } from "@/bindings";
 import {
   applyCompletion,
   approvalDefaults,
@@ -51,11 +52,13 @@ import {
   findSubagent,
   groupTasks,
   providerIcon,
+  providerLogo,
   subagentTitle,
   turnNumbers,
   upsertEntry,
   type SubagentEntry,
 } from "./model";
+import { agentIcon } from "./store";
 import { markdownHtml } from "./Markdown";
 
 const argsApi = vi.hoisted(() => ({ agentProviders: vi.fn(), agentSetArgs: vi.fn(), agentCreate: vi.fn() }));
@@ -105,11 +108,73 @@ const option = (category: string, values: string[], current: string | null): Age
   via: "option",
 });
 
+describe("providerLogo", () => {
+  const svg = (name: string) => `data:image/svg+xml;base64,${btoa(name)}`;
+
+  it("is the bundled or generic icon without an image", () => {
+    expect(providerLogo({ id: "claude" })).toBe("agent-claude");
+    expect(providerLogo({ id: "work", base: "claude", icon: null })).toBe("agent-claude");
+    // The file is named but cannot be used.
+    expect(providerLogo({ id: "mine", icon: { url: null, urlDark: null } })).toBe("toolwindow-agents");
+  });
+
+  it("is one name per image, whichever agent shows it", () => {
+    const name = providerLogo({ id: "mine", icon: { url: svg("a") } });
+    expect(name).toBe(providerLogo({ id: "other", icon: { url: svg("a") } }));
+    expect(name).not.toBe(providerLogo({ id: "mine", icon: { url: svg("b") } }));
+    expect(name).not.toBe(providerLogo({ id: "mine", icon: { url: svg("a"), urlDark: svg("b") } }));
+  });
+
+  it("reads an entry's images once, and names the same image alike in a refreshed entry", () => {
+    const entry = () => ({ id: "mine", icon: { url: svg("once"), urlDark: svg("once dark") } });
+    const agent = entry();
+    const name = providerLogo(agent);
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      expect(providerLogo(agent)).toBe(name);
+      expect(providerLogo({ ...agent })).toBe(name);
+      expect(stringify).not.toHaveBeenCalled();
+    } finally {
+      stringify.mockRestore();
+    }
+    expect(providerLogo(entry())).toBe(name);
+  });
+
+  it("keeps each agent's own fallback when agents share an icon object", () => {
+    const icon = { url: svg("shared") };
+    const mine = providerLogo({ id: "mine", icon });
+    const copy = providerLogo({ id: "work", base: "claude", icon });
+    expect(iconMarkup(mine)?.replace(/data-icon="[^"]*"/, "")).toBe(
+      iconMarkup("toolwindow-agents")?.replace(/data-icon="[^"]*"/, ""),
+    );
+    expect(copy).not.toBe(mine);
+    expect(providerLogo({ id: "mine", icon })).toBe(mine);
+    expect(providerLogo({ id: "claude", icon })).toBe(copy);
+  });
+
+  it("uses the registry's icon only for agents without a bundled logo", () => {
+    const icon = { registryUrl: "https://cdn.example.com/x.svg" };
+    expect(providerLogo({ id: "cline", icon })).toBe("agent-cline");
+    expect(providerLogo({ id: "unbundled", icon })).not.toBe("toolwindow-agents");
+  });
+
+  it("follows the agent list for tasks, also for a copy or a removed agent", () => {
+    const providers = [
+      { id: "mine", icon: { url: svg("a") } },
+      { id: "work", base: "claude" },
+    ] as AgentProvider[];
+    expect(agentIcon("mine", providers)).toBe(providerLogo({ id: "mine", icon: { url: svg("a") } }));
+    expect(agentIcon("work", providers)).toBe("agent-claude");
+    expect(agentIcon("gone", providers)).toBe("toolwindow-agents");
+  });
+});
+
 describe("providerIcon", () => {
   it("uses the agent's logo, shared by its legacy and adapter ids", () => {
     expect(providerIcon("devin")).toBe("agent-devin");
     expect(providerIcon("amp-acp")).toBe("agent-amp-acp");
     expect(providerIcon("claude-acp")).toBe("agent-claude");
+    expect(providerIcon("codebuddy")).toBe("agent-codebuddy-code");
     expect(providerIcon("codex-acp")).toBe("agent-codex");
     expect(providerIcon("kimi-code")).toBe("agent-kimi");
     expect(providerIcon("opencode-v2")).toBe("agent-opencode");
@@ -896,7 +961,7 @@ describe("fork agent selections and arguments", () => {
     expect(providerIcon("custom")).toBe("toolwindow-agents");
   });
 
-  it("migrates presets, disabled ids and the selected draft once without touching prompt history", async () => {
+  it("migrates presets and disabled ids once, and reads the draft's legacy agent id without touching prompt history", async () => {
     localStorage.setItem("openidea.agents.presets.v1", JSON.stringify([preset("a", "agy"), preset("p", "pi")]));
     localStorage.setItem("openidea.agents.disabled.v1", JSON.stringify(["agy", "antigravity-acp", "pi"]));
     localStorage.setItem(
@@ -915,20 +980,17 @@ describe("fork agent selections and arguments", () => {
     const { useAgents, applyPreset } = await import("./store");
     expect(useAgents.getState().presets.map((p) => p.provider)).toEqual(["antigravity-acp", "pi-acp"]);
     expect(useAgents.getState().disabledProviders).toEqual(["antigravity-acp", "pi-acp"]);
-    expect(useAgents.getState().draft).toMatchObject({ provider: "pi-acp", presetId: "p", projectRoot: "/member" });
+    // Upstream: only the agent and model follow from the global entry; presets are picked per project.
+    expect(useAgents.getState().draft).toMatchObject({ provider: "pi-acp", config: { model: "saved" } });
     expect(useAgents.getState().history).toEqual(["ask agy about pi"]);
-    expect(saved).toHaveBeenCalledTimes(3);
+    expect(saved).toHaveBeenCalledTimes(2);
     saved.mockClear();
     vi.resetModules();
     await import("./store");
     expect(saved).not.toHaveBeenCalled();
     saved.mockRestore();
     applyPreset("a");
-    expect(useAgents.getState().draft).toMatchObject({
-      provider: "antigravity-acp",
-      presetId: "a",
-      projectRoot: "/member",
-    });
+    expect(useAgents.getState().draft).toMatchObject({ provider: "antigravity-acp", presetId: "a" });
   });
 
   it("parses quoted arguments while preserving Windows paths and formats them losslessly", async () => {
@@ -1098,6 +1160,34 @@ describe("fork agent selections and arguments", () => {
     await refreshProviders();
     expect(argsApi.agentSetArgs).not.toHaveBeenCalled();
     expect(JSON.parse(localStorage.getItem(argsKey)!)).toEqual({ agy: "--keep" });
+  });
+
+  it("brings another project's saved draft up to date when its preset is edited or deleted", async () => {
+    const { useAgents, savePresets, applyPreset, setDraftOption } = await import("./store");
+    const { projectDraftKey } = await import("./storePersistence");
+    const { useProject } = await import("@/platform/project");
+    const open = (root: string) => useProject.setState({ project: { root, trusted: true } as ProjectInfo });
+    const saved = (root: string) => JSON.parse(localStorage.getItem(projectDraftKey(root, null))!);
+    const edited = { ...preset("a", "codex"), mode: "bypass" };
+    const other = preset("b", "codex");
+    savePresets([edited, other]);
+    open("/one");
+    applyPreset("a");
+    open("/unchanged");
+    applyPreset("b");
+    setDraftOption("mode", "manual");
+    open("/two");
+    applyPreset("a");
+
+    savePresets([{ ...edited, mode: "read-only" }, other]);
+    expect(saved("/one")).toMatchObject({ presetId: "a", config: { mode: "read-only" }, thoughtLevels: {} });
+    expect(saved("/two")).toMatchObject({ presetId: "a", config: { mode: "read-only" } });
+    expect(saved("/unchanged")).toMatchObject({ presetId: "b", config: { mode: "manual" } });
+
+    savePresets([other]);
+    expect(saved("/one").presetId).toBeNull();
+    expect(useAgents.getState().draft.presetId).toBeNull();
+    useProject.setState({ project: null });
   });
 
   describe("a preset's effort reaches the created task", () => {

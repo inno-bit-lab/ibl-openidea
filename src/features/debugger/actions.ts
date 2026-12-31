@@ -15,7 +15,7 @@ import {
 } from "@/platform/ipc";
 import { downloadJdkActions } from "@/platform/jdk";
 import { followLaunchBuild } from "@/workbench/contributions";
-import { debugAndroidApp, type AndroidDebugRequest } from "./android";
+import { androidDebuggerReason, debugAndroidApp, type AndroidDebugRequest } from "./android";
 import { useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
 import { openExternalUrl } from "@/platform/openUrl";
@@ -616,9 +616,9 @@ export function registerDebugActions(): () => void {
       hidden: true,
       when: "projectOpen",
       run: async ({ arg }) => {
-        const a = arg as { request: AndroidDebugRequest; config?: RunConfig };
+        const a = arg as { request: AndroidDebugRequest; config?: RunConfig; show?: boolean; retry?: () => void };
         try {
-          await debugAndroidApp(a.request, a.config);
+          await debugAndroidApp(a.request, a.config, { show: a.show, retry: a.retry });
         } catch (e) {
           notifications().notify({
             group: "run",
@@ -840,10 +840,12 @@ export function registerDebugActions(): () => void {
       description:
         "Whether the debugger for a build tool's JVMs is installed, offering the install when not (arg: { module, retry, done(ready) })",
       run: ({ arg }) => {
-        const a = arg as { module: string; retry: () => void; done: (ready: boolean) => void };
+        const a = arg as { module: string; retry: () => void; done: (ready: boolean) => void; android?: boolean };
         const root = useProject.getState().project?.root;
         if (!root) return a.done(true);
-        void jvmAttachDebuggerReady(a.module, root, a.retry).then(a.done, () => a.done(true));
+        // `android`: an Android app's debugger, needed whatever its sources are.
+        const reason = a.android ? androidDebuggerReason() : undefined;
+        void jvmAttachDebuggerReady(a.module, root, a.retry, reason).then(a.done, () => a.done(true));
       },
     },
     {
@@ -1275,6 +1277,41 @@ export function registerDebugActions(): () => void {
       run: () => focusedDebugView()?.setValue?.(),
     },
     {
+      id: "debug.markObject",
+      title: "Mark Object…",
+      category: "Debug",
+      icon: "tag",
+      keyWhen: "debugVariablesFocus",
+      when: paused,
+      run: () => focusedDebugView()?.markObject?.(),
+    },
+    {
+      // IDEA's watches toolbar; they take Move Line Up / Down's shortcut there.
+      id: "debug.moveWatchUp",
+      title: "Move Watch Up",
+      category: "Debug",
+      icon: "arrow-up",
+      keyWhen: "debugVariablesFocus",
+      run: () => focusedDebugView()?.moveWatch?.(-1),
+    },
+    {
+      id: "debug.moveWatchDown",
+      title: "Move Watch Down",
+      category: "Debug",
+      icon: "arrow-down",
+      keyWhen: "debugVariablesFocus",
+      run: () => focusedDebugView()?.moveWatch?.(1),
+    },
+    {
+      // Shift+F4 in IDEA's Variables view, where it takes Edit Source in New Window's shortcut.
+      id: "debug.jumpToTypeSource",
+      title: "Jump to Type Source",
+      category: "Debug",
+      keyWhen: "debugVariablesFocus",
+      when: "debugSessionPaused",
+      run: () => focusedDebugView()?.jumpToTypeSource?.(),
+    },
+    {
       id: "debug.jumpToSource",
       title: "Jump to Source",
       category: "Debug",
@@ -1509,7 +1546,7 @@ export function registerDebugActions(): () => void {
       title: "Evaluate Expression…",
       category: "Debug",
       when: "debugSessionActive",
-      run: () => openEvaluateDialog(evaluateSeed()),
+      run: () => openEvaluateDialog(focusedDebugView()?.evaluateSeed?.() ?? evaluateSeed()),
     },
     {
       id: "debug.traceStreamChain",

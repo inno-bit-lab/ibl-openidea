@@ -8,15 +8,17 @@ import { onPhoneReconnect } from "@/phone/session";
 import { phoneServes } from "@/phone/route";
 import { registerActions } from "@/platform/actions";
 import { useProject } from "@/platform/project";
+import { projectLocation, useRemote } from "@/platform/remote";
 import { tx } from "@/platform/i18n";
 import { clearContext, setContext } from "@/platform/context";
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
 import { executeAction } from "@/platform/actions";
-import { lazyComponent, lazyWhen } from "@/ui";
+import { Badge, lazyComponent, lazyWhen } from "@/ui";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { call, commands } from "@/platform/ipc";
 import {
   maybeEditorService,
+  notifyTabTitlesChanged,
   provideAgentsService,
   registerAgentContextSource,
   registerEditorDropHandler,
@@ -28,6 +30,7 @@ import {
   registerTitleItem,
   registerToolWindow,
   toolWindowService,
+  useWorkbenchSlots,
 } from "@/workbench/contributions";
 import { AgentsStatus } from "./AgentsStatus";
 import { NewTaskTitleItem } from "./NewTaskTitleItem";
@@ -37,6 +40,7 @@ import {
   CATALOG_KIND,
   AUTOMATIONS_KIND,
   CHANGES_KIND,
+  USAGE_KIND,
   COMPARE_KIND,
   HOME_KIND,
   MCP_PAGE,
@@ -51,14 +55,21 @@ import {
 } from "./model";
 import { collectBatchTasks } from "./compareModel";
 import {
+  AUTOMATION_PROMPT_KIND,
+  backToAutomation,
+  closeAutomationDialog,
+  confirmDiscardAutomationPrompt,
+  hasUnsavedAutomationPrompt,
   openAutomationDialog,
+  openAutomationPrompt,
   openAutomations,
   refreshAutomations,
   setAutomatedRunFilter,
   useAutomations,
 } from "./automationsModel";
-import { openWorkspaceObservability, useObservabilityUi } from "./observabilityModel";
-import { sendPaths, sendSelection, trackEditorCopies } from "./references";
+import { openWorkspaceObservability, openSessionUsage, type TurnUsageTarget } from "./observabilityModel";
+import { trackEditorCopies } from "./references";
+import { sendToAgent } from "./terminalAgent";
 import { copyAgentReferenceActions, registerCopyAgentReference } from "./copyReference";
 import { diagnoseTestFailure, isTestFailure } from "./testFailure";
 import {
@@ -80,6 +91,8 @@ import {
   closeAndNewTask,
   connect,
   disconnect,
+  draftAgentIcon,
+  hasUnsentImages,
   openCatalog,
   openHome,
   openTaskWithPrompt,
@@ -90,6 +103,7 @@ import {
   setAutoResumeOnce,
   trackNetworkOnline,
   trackPromptHistory,
+  trackRemovedElsewhere,
   useAgents,
   sessionLocation,
 } from "./store";
@@ -105,10 +119,16 @@ import {
 import { installReadAloud } from "./readAloud";
 import { replyActions } from "./replyActions";
 import { copyImageAction } from "./imageActions";
+import { watchTaskbarFlash } from "./taskbarFlash";
 import { activateTaskWindows, moveTaskToWindow, prepareTaskWindowInput, taskTabClosed } from "./taskWindows";
 import { auxiliaryWindow } from "@/platform/auxWindow";
 
 export { activateSettingsPages } from "./settingsPages";
+
+function AutomationPromptMark() {
+  const changed = useAutomations((s) => s.draftPrompt !== (s.dialog.editing?.prompt.text ?? ""));
+  return changed ? createElement(Badge, { dot: true, tone: "accent", children: tx("Unsaved prompt changes") }) : null;
+}
 
 function trackAgentButtonSetting(): () => void {
   setContext("commitAgentButton", workflowSettings().vcs.commit.agentButton);
@@ -122,6 +142,36 @@ function trackAgentButtonSetting(): () => void {
   };
 }
 
+function trackAutomationPromptDirty(): () => void {
+  const sync = () => setContext("unsavedAutomationPrompt", hasUnsavedAutomationPrompt());
+  sync();
+  const off = useAutomations.subscribe(sync);
+  return () => {
+    off();
+    clearContext("unsavedAutomationPrompt");
+  };
+}
+
+function trackUnsentImages(): () => void {
+  const sync = () => setContext("unsentAgentImages", hasUnsentImages());
+  sync();
+  const off = useAgents.subscribe((s, prev) => {
+    if (s.composers !== prev.composers || s.stashes !== prev.stashes || s.queuedEdits !== prev.queuedEdits) sync();
+  });
+  return () => {
+    off();
+    clearContext("unsentAgentImages");
+  };
+}
+
+function trackTabIcons(): () => void {
+  return useAgents.subscribe((s, prev) => {
+    if (s.providers === prev.providers && s.draft.provider === prev.draft.provider) return;
+    if (draftAgentIcon(s.providers, s.draft.provider) !== draftAgentIcon(prev.providers, prev.draft.provider))
+      notifyTabTitlesChanged();
+  });
+}
+
 /** A lightweight editor window has agents only once it shows a conversation. */
 const agentsHere = () => !auxiliaryWindow() || useAgents.getState().loaded;
 
@@ -133,10 +183,16 @@ export function activate(): () => void {
     if (root) void connect().catch((e: unknown) => console.warn("agents unavailable", e));
     void refreshAutomations();
   };
+  let prevLocation = projectLocation(useProject.getState().project?.root);
+  let prevSession = useRemote.getState().session;
   sync(useProject.getState().project?.root);
   const disposers = [
     activateTaskWindows(),
+    trackAutomationPromptDirty(),
+    trackUnsentImages(),
+    trackTabIcons(),
     trackPromptHistory(),
+    trackRemovedElsewhere(),
     trackNetworkOnline(),
     onPhoneReconnect({
       async resume(signal) {
@@ -156,6 +212,7 @@ export function activate(): () => void {
     trackComparisonAvailability(),
     registerActions(copyAgentReferenceActions),
     registerCopyAgentReference(),
+    watchTaskbarFlash(),
     registerAgentContextSource({
       id: "changes",
       title: "Changes",
@@ -183,9 +240,23 @@ export function activate(): () => void {
         ])
       : () => {},
     useProject.subscribe((s, prev) => {
-      if (s.project?.root !== prev.project?.root || s.project?.trusted !== prev.project?.trusted) sync(s.project?.root);
+      if (s.project !== prev.project) {
+        const nextLocation = projectLocation(s.project?.root);
+        const nextSession = useRemote.getState().session;
+        const locationChanged = nextLocation !== prevLocation;
+        const sessionChanged = nextSession !== prevSession;
+        prevLocation = nextLocation;
+        prevSession = nextSession;
+        if (locationChanged && useAutomations.getState().promptEditor !== "inline") {
+          closeAutomationDialog();
+        }
+        if (locationChanged || sessionChanged || s.project?.trusted !== prev.project?.trusted) {
+          sync(s.project?.root);
+          return;
+        }
+      }
       // What new tasks start with comes from the agents' list.
-      else if (s.settings?.agents?.newTaskApprovals !== prev.settings?.agents?.newTaskApprovals && s.project?.root)
+      if (s.settings?.agents?.newTaskApprovals !== prev.settings?.agents?.newTaskApprovals && s.project?.root)
         void refreshProviders();
     }),
     registerToolWindow({
@@ -228,6 +299,20 @@ export function activate(): () => void {
       icon: () => "clock",
       restorable: true,
       keepAlive: true,
+    }),
+    registerEditorKind({
+      kind: AUTOMATION_PROMPT_KIND,
+      component: lazyComponent(() => import("./AutomationDialog").then((m) => m.AutomationPromptEditor)),
+      title: ({ data }) => (typeof data === "string" && data ? `${data} · ${tx("Prompt")}` : tx("Automation Prompt")),
+      icon: () => "clock",
+      trailing: () => createElement(AutomationPromptMark),
+      standalone: true,
+      singleton: true,
+      keepAlive: true,
+      canNavigate: (_input, open) => open,
+      onClose: () => {
+        if (useAutomations.getState().dialog.open) useAutomations.setState({ promptEditor: "returned" });
+      },
     }),
     registerEditorKind({
       kind: OBSERVABILITY_KIND,
@@ -335,6 +420,17 @@ export function activate(): () => void {
       keepAlive: true,
     }),
     registerEditorKind({
+      kind: USAGE_KIND,
+      component: lazyComponent(() => import("./SessionUsageInspector").then((m) => m.SessionUsageEditor)),
+      title: (input) => {
+        const title = useAgents.getState().tasks.get((input.data as { task: string }).task)?.title;
+        return title ? tx("Usage: {task}").replace("{task}", title) : tx("Session Usage & Trace");
+      },
+      icon: () => "toolwindow-profiler",
+      canNavigate: (input, open) => open || useAgents.getState().tasks.has((input.data as { task: string }).task),
+      onClose: (input) => releaseClosedTaskCache((input.data as { task: string }).task),
+    }),
+    registerEditorKind({
       kind: CHANGES_KIND,
       component: lazyComponent(() => import("./session/ChangesTab").then((m) => m.ChangesTab)),
       title: (input) => {
@@ -356,10 +452,7 @@ export function activate(): () => void {
       kind: HOME_KIND,
       component: lazyComponent(() => import("./HomeEditor").then((m) => m.HomeEditor), { prefetch: true }),
       title: () => "New Agent Task",
-      icon: (input) => {
-        const task = useAgents.getState().tasks.get((input.data as { task: string }).task);
-        return task ? agentIcon(task.provider) : "toolwindow-agents";
-      },
+      icon: () => draftAgentIcon(),
       onTabClose: (tabId) => clearAgentTabFontZoom(tabId),
       restorable: true,
       // Mounting it again on every switch rebuilds the composer and refetches the agent, models and branches.
@@ -461,6 +554,16 @@ export function activate(): () => void {
         run: () => focusedSession()?.openFind(),
       },
       {
+        id: "agents.jumpToTurn",
+        title: "Go to Turn…",
+        description: "Opens the conversation turn outline to filter and jump to any user message.",
+        category: "Agents",
+        icon: "list",
+        when: "agentSessionFocus",
+        keywords: ["turn", "outline", "jump", "navigate", "history", "conversation"],
+        run: () => focusedSession()?.openTurns?.(),
+      },
+      {
         id: "agents.focusInput",
         title: "Focus Agent Input",
         description:
@@ -483,16 +586,21 @@ export function activate(): () => void {
       {
         id: "agents.showUsage",
         title: "Show Agent Session Usage",
-        description: "Toggles the Session Usage & Trace Inspector for the active agent task.",
+        description: "Open session usage and trace in an editor tab.",
         category: "Agents",
         icon: "toolwindow-profiler",
         when: "projectOpen",
         keywords: ["observability", "usage", "trace", "waterfall", "mcp", "skills", "memory", "plugins"],
         enabled: ({ arg }) =>
           typeof arg === "string" ||
+          isTurnUsageTarget(arg) ||
           maybeEditorService()?.activeInput?.()?.kind === SESSION_KIND ||
           !!useAgents.getState().docked,
         run: ({ arg }) => {
+          if (isTurnUsageTarget(arg)) {
+            openSessionUsage(arg.task, arg.facet, { kind: "turn", turn: arg.turn }, arg.focusEntry);
+            return;
+          }
           const input = maybeEditorService()?.activeInput?.();
           const task =
             typeof arg === "string"
@@ -500,7 +608,7 @@ export function activate(): () => void {
               : input?.kind === SESSION_KIND
                 ? (input.data as { task: string }).task
                 : useAgents.getState().docked;
-          if (task) useObservabilityUi.getState().toggleInspector(task);
+          if (task) openSessionUsage(task);
         },
       },
       {
@@ -522,7 +630,10 @@ export function activate(): () => void {
         icon: "plus",
         when: "projectOpen",
         keywords: ["agent", "claude", "codex", "gemini", "ai"],
-        run: ({ arg }) => openHome(typeof arg === "string" ? arg : undefined),
+        run: ({ arg }) => {
+          const group = typeof arg === "object" && arg && "group" in arg ? arg.group : undefined;
+          openHome(typeof arg === "string" ? arg : undefined, typeof group === "string" ? group : undefined);
+        },
       },
       {
         id: "agents.manageAgents",
@@ -625,6 +736,25 @@ export function activate(): () => void {
         run: () => openAutomationDialog(),
       },
       {
+        id: "agents.openAutomationPrompt",
+        title: "Open Automation Prompt in Editor",
+        category: "Agents",
+        icon: "edit-source",
+        enabled: () => {
+          const { dialog, promptEditor } = useAutomations.getState();
+          return dialog.open && promptEditor !== "tab" && !!useWorkbenchSlots.getState().markdownDraftEditor;
+        },
+        run: openAutomationPrompt,
+      },
+      {
+        id: "agents.backToAutomation",
+        title: "Back to Automation",
+        category: "Agents",
+        icon: "arrow-left",
+        enabled: () => useAutomations.getState().promptEditor === "tab",
+        run: backToAutomation,
+      },
+      {
         id: "agents.automatedRunsAttention",
         title: "Show Latest & Active Automated Runs",
         category: "Agents",
@@ -649,16 +779,14 @@ export function activate(): () => void {
         id: "agents.sendToAgent",
         title: "Send to Agent",
         description:
-          "Adds the editor selection (or the file) as an @ reference to the agent message typed last; a string[] `arg` sends those paths.",
+          "Adds the editor selection (or the file) as an @ reference to the agent message typed last, or types it into an agent running in a terminal; a string[] `arg` sends those paths.",
         category: "Agents",
         icon: "toolwindow-agents",
         when: "projectOpen",
         keywords: ["agent", "chat", "context", "reference", "selection"],
         enabled: agentsHere,
-        run: ({ arg }) => {
-          if (Array.isArray(arg)) sendPaths(arg.filter((p): p is string => typeof p === "string"));
-          else sendSelection();
-        },
+        run: ({ arg }) =>
+          sendToAgent(Array.isArray(arg) ? arg.filter((p): p is string => typeof p === "string") : undefined),
       },
       {
         id: "agents.diagnoseTestFailure",
@@ -738,12 +866,23 @@ export function activate(): () => void {
   } catch (error) {
     console.warn("Read Aloud unavailable", error);
   }
-  provideAgentsService({ openTaskWithPrompt });
+  provideAgentsService({ openTaskWithPrompt, confirmDiscardAutomationPrompt });
   return () => {
     provideAgentsService(undefined);
     disposers.reverse().forEach((d) => d());
     disconnect();
   };
+}
+
+function isTurnUsageTarget(arg: unknown): arg is TurnUsageTarget {
+  if (!arg || typeof arg !== "object") return false;
+  const target = arg as Partial<TurnUsageTarget>;
+  return (
+    typeof target.task === "string" &&
+    typeof target.turn === "number" &&
+    ["trace", "mcp", "skills", "memory", "plugins"].includes(target.facet ?? "") &&
+    (target.focusEntry == null || typeof target.focusEntry === "number")
+  );
 }
 
 function swarmTarget(arg: unknown) {

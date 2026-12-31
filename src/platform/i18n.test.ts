@@ -22,6 +22,7 @@ import en from "./locales/en.json";
 /** Technical loanwords and cognates that are spelled identically in English and Italian. */
 const SAME_IN_IT = new Set<string>([
   "(bare)",
+  "{connectedCount} online",
   "1 commit",
   "Account:",
   "Antialiasing",
@@ -53,6 +54,7 @@ const SAME_IN_IT = new Set<string>([
   "Debug",
   "Debugger",
   "Debug…",
+  "Desktop",
   "Dev Containers",
   "Diff",
   "Directory",
@@ -60,8 +62,10 @@ const SAME_IN_IT = new Set<string>([
   "docker.io, ghcr.io, registry.example.com:5000",
   "Driver",
   "Driver:",
+  "EditMode",
   "Editor",
   "Effort",
+  "effort {effort}",
   "Endpoint",
   "Enum",
   "Fetch",
@@ -81,6 +85,7 @@ const SAME_IN_IT = new Set<string>([
   "Host:",
   "Hot Swap",
   "Inline…",
+  "JDK {jdkMajor} ({requiredArch})",
   "JDK:",
   "JRE:",
   "JSON:",
@@ -97,6 +102,7 @@ const SAME_IN_IT = new Set<string>([
   "Microsoft SQL Server",
   "Min",
   "Mouse",
+  "Namespace.Class.Method",
   "No",
   "Offset 0x{hex} ({offset})",
   "OK",
@@ -108,8 +114,10 @@ const SAME_IN_IT = new Set<string>([
   "Password",
   "Password:",
   "PID {pid}",
+  "PlayMode",
   "Plugin",
   "Profiler",
+  "Prompt",
   "Proxy",
   "Pull",
   "Pull…",
@@ -119,6 +127,7 @@ const SAME_IN_IT = new Set<string>([
   "Rebase",
   "Rebase…",
   "Record",
+  "Relay",
   "Repository",
   "Repository:",
   "Repository: {repo}",
@@ -127,11 +136,13 @@ const SAME_IN_IT = new Set<string>([
   "Schema",
   "schema",
   "Schema:",
+  "scratch",
   "Script",
   "sec.",
   "Server",
   "SFTP",
   "Shelf",
+  "Skill: {name}",
   "Soft",
   "sse (Server-Sent Events)",
   "SSH: {name}",
@@ -579,6 +590,8 @@ describe("catalogs", () => {
   const OWN_SCRIPT = new Set(["zh", "ko"]);
   /** Product names intentionally kept as written in every locale. */
   const SAME_AS_ENGLISH = new Set([
+    // The product name (Open In › OpenIDEA).
+    "OpenIDEA",
     // The feature name, as the agents call it.
     "Swarm",
     // Java's term: IDEA's Lambda gutter icon option keeps it untranslated.
@@ -694,6 +707,8 @@ describe("catalogs", () => {
     "Maven",
     "Flutter",
     "Thymeleaf",
+    "DbContext",
+    "EF Core",
     "sbt",
     "Gradle",
     "npm",
@@ -773,7 +788,8 @@ describe("catalogs", () => {
   });
 
   it("keep the placeholders of source-text templates", () => {
-    const names = (m: string) => [...m.matchAll(/\{(\w+)\}/g)].map((x) => x[1]).sort();
+    // `{count}` may become `{count, plural, …}` where the language needs plural forms.
+    const names = (m: string) => [...new Set([...m.matchAll(/\{(\w+)(?:\}|\s*,)/g)].map((x) => x[1]))].sort();
     for (const [locale, catalog] of Object.entries(texts))
       for (const [source, text] of Object.entries(catalog))
         expect(names(text), `${locale}:${source}`).toEqual(names(source));

@@ -6,17 +6,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentEntry, AgentTask, Branch } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
-import { useTx } from "@/platform/i18n";
+import { formatMessage, useTx } from "@/platform/i18n";
 import { basename, useProject } from "@/platform/project";
 import { Icon, IconButton, showContextMenu, T } from "@/ui";
 import { editorService, notifications } from "@/workbench/contributions";
 import clsx from "clsx";
 import { AgentBranchPicker } from "../AgentBranchPicker";
 import { attemptDisplayLabel, collectBatchTasks } from "../compareModel";
-import obsStyles from "../Observability.module.css";
 import { summarizeEntriesUsage } from "../observabilityModel";
 import styles from "../Session.module.css";
-import { SessionAssets } from "../SessionAssets";
+import { LiveSessionAssets } from "../SessionAssets";
 import { formatSentAt } from "../conversation";
 import { branchLabel, hasTaskTerminal, isBusy, sessionKey, statusLabel } from "../model";
 import { agentIcon, openComparison, openTask, useAgents } from "../store";
@@ -27,24 +26,16 @@ export function SessionHeader({
   entries,
   entriesRevision,
   head,
-  usageOpen = false,
-  onToggleUsage,
   onFocusComposer,
 }: {
   task: AgentTask;
   entries: readonly AgentEntry[] | null;
   /** Bumped when `entries` was grown in place. */
-  entriesRevision: number;
+  entriesRevision?: number;
   head: string | null;
-  usageOpen?: boolean;
-  onToggleUsage?: () => void;
   onFocusComposer: () => void;
 }) {
-  const usageSummary = useMemo(
-    () => summarizeEntriesUsage(entries),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `entriesRevision` marks in-place appends
-    [entries, entriesRevision],
-  );
+  const usageSummary = useMemo(() => summarizeEntriesUsage(entries), [entries]);
   const tx = useTx();
   const icon = useAgents((s) => agentIcon(task.provider, s.providers));
   const agentName = useAgents((s) => s.providers.find((p) => p.id === task.provider)?.name ?? task.provider);
@@ -200,7 +191,7 @@ export function SessionHeader({
             ))}
           </>
         )}
-        <SessionAssets
+        <LiveSessionAssets
           task={task}
           entries={entries}
           entriesRevision={entriesRevision}
@@ -208,23 +199,15 @@ export function SessionHeader({
           placement="bottom-end"
           onFocusComposer={onFocusComposer}
         />
-        {onToggleUsage && (
-          <button
-            type="button"
-            className={clsx(obsStyles.usagePill, usageOpen && obsStyles.usagePillActive)}
-            aria-pressed={usageOpen}
-            aria-label={tx("Show Agent Session Usage")}
-            title={tx("Inspect MCP, tool, skill, memory, and plugin usage for this session")}
-            data-testid="session-usage-toggle"
-            onClick={onToggleUsage}
-          >
-            <Icon name="toolwindow-profiler" size={12} />
-            <span>
-              <T>Session Usage</T>
-            </span>
-            {usageSummary.totalCalls > 0 && <span className={obsStyles.usagePillCount}>{usageSummary.totalCalls}</span>}
-          </button>
-        )}
+        <IconButton
+          size="small"
+          icon="toolwindow-profiler"
+          title={`${tx("Session Usage")} · ${formatMessage(tx("{count} calls"), { count: usageSummary.totalCalls })}\n${formatMessage(tx("MCP {mcp} · Skills {skills} · Memory {mem}"), { mcp: usageSummary.mcpCalls, skills: usageSummary.skillUses, mem: usageSummary.memoryOps })}`}
+          aria-label="Show Agent Session Usage"
+          data-testid="session-usage-toggle"
+          action="agents.showUsage"
+          actionArg={task.id}
+        />
         {hasTaskTerminal(task, projectRoot) && (
           <IconButton
             size="small"

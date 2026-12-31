@@ -9,6 +9,8 @@ mod agent_mcp;
 mod agent_model_refresh;
 #[cfg(unix)]
 mod android_problems;
+#[cfg(unix)]
+mod android_resources;
 mod attached_excludes;
 mod binary_args;
 #[cfg(unix)]
@@ -54,12 +56,15 @@ mod plugin_diagnostics;
 mod plugin_hover;
 mod plugin_indexing;
 mod plugin_inlay_hints;
+mod plugin_input_method;
 mod plugin_language_features;
+mod plugin_project_structure;
 mod plugin_project_view;
 mod plugin_refactoring;
 mod plugin_rename;
 mod plugin_run_anything;
 mod plugin_run_output;
+mod plugin_run_refresh;
 mod plugin_semantic_tokens;
 mod plugin_server_commands;
 mod plugin_symbols;
@@ -91,11 +96,13 @@ mod rpc;
 mod run_configs;
 mod sbt_linkage;
 mod search_encoding;
+mod settings_file_watch;
 mod settings_sync;
 mod shared_project;
 mod spell_check;
 mod spell_dictionary;
 mod ssh_terminal;
+mod svg_icons;
 mod svn;
 // Runs the machine's commands with `sh`.
 #[cfg(unix)]
@@ -115,10 +122,12 @@ mod vcs_encoding;
 mod vcs_flow;
 mod vcs_mailmap_watch;
 mod vcs_move;
+mod vcs_revision_documents;
 mod vcs_roots;
 mod vcs_shelf_roots;
 mod vcs_watcher_moved_repository;
 mod vcs_worktrees;
 mod web_content_refs;
 mod workspace_edits;
+mod workspace_framework_modes;
 mod workspaces;
