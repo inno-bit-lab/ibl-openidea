@@ -580,7 +580,7 @@ describe("main menu presentation", () => {
         <MainMenu />
       </>,
     );
-    await act(async () => {});
+    await titlesReady();
     const editor = screen.getByRole("button", { name: "Editor" });
     editor.focus();
     alt();
@@ -609,7 +609,7 @@ describe("main menu presentation", () => {
   it("moves focus from a title that moves into the overflow to a visible title", async () => {
     setStyle("merged");
     render(<MainMenu />);
-    await screen.findByRole("menubar");
+    await titlesReady();
     titles().getByRole("menuitem", { name: "Edit" }).focus();
     act(() => {
       available = 100;
@@ -631,7 +631,7 @@ describe("main menu presentation", () => {
         <MainMenu />
       </>,
     );
-    await screen.findByRole("menubar");
+    await titlesReady();
     const editor = screen.getByRole("button", { name: "Editor" });
     editor.focus();
     act(() => {
@@ -666,7 +666,7 @@ describe("main menu names in Italian", () => {
     ]);
     setStyle("merged");
     render(<MainMenu />);
-    await screen.findByRole("menubar");
+    await titlesReady();
     // The glossary keeps Build as the menu name; the text catalog's "Build" is the action, "Compila".
     fireEvent.click(titles().getByRole("menuitem", { name: "Build" }));
     expect(await screen.findByRole("menu", { name: "Build" })).toBeInTheDocument();
@@ -695,7 +695,7 @@ describe("main menu names in Italian", () => {
       available = 100;
       setStyle("merged");
       render(<MainMenu />);
-      await act(() => new Promise((resolve) => setTimeout(resolve)));
+      await titlesReady();
       // Build sits behind the chevron, so it has no title button of its own.
       expect(titles().queryByRole("menuitem", { name: "Build" })).toBeNull();
       fireEvent.keyDown(document.body, { key: "b", code: "KeyB", altKey: true });
