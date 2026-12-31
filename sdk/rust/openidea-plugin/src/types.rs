@@ -832,49 +832,6 @@ pub struct ProcessOutput {
     pub stderr: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_the_ide_uses() {
-        assert_eq!(EventKind::ActionPerformed.name(), "action-performed");
-        assert_eq!(ActionSource::parse("context-menu"), ActionSource::ContextMenu);
-        assert_eq!(ActionSource::parse("pen"), ActionSource::Other, "a source of a newer IDE");
-        let d = Diagnostic::new(Range::default(), Severity::Hint, "m").code("c");
-        assert_eq!((d.code.as_deref(), d.unnecessary, d.related.len()), (Some("c"), false, 0));
-    }
-
-    #[test]
-    fn decodes_document_and_websocket_events() {
-        let change = Event::from_other(
-            "document-changed".into(),
-            r#"{"path":"/p/a.rs","baseVersion":7,"version":8,"changes":[{"from":1,"to":2,"insert":"x"}]}"#.into(),
-        );
-        assert!(matches!(change, Event::DocumentChanged(DocumentChanged { base_version: 7, project: None, .. })));
-        let change = Event::from_other(
-            "document-changed".into(),
-            r#"{"path":"a.rs","project":"/p","baseVersion":7,"version":8,"changes":[]}"#.into(),
-        );
-        assert!(matches!(change, Event::DocumentChanged(DocumentChanged { project: Some(ref p), .. }) if p == "/p"));
-        let ready = Event::from_other("websocket-ready".into(), r#"{"pluginId":"collab","connection":42}"#.into());
-        assert_eq!(ready, Event::WebSocketReady(WebSocketReady { plugin_id: "collab".into(), connection: 42 }));
-
-        let document = Document { version: 7, text: "a😀b".into() };
-        let change = DocumentChanged {
-            path: "/p/a.rs".into(),
-            project: None,
-            base_version: 7,
-            version: 8,
-            changes: vec![DocumentTextChange { from: 1, to: 3, insert: "x".into() }],
-        };
-        assert_eq!(
-            change.text_edits(&document).unwrap(),
-            [TextEdit { range: Range::new(Position::new(0, 1), Position::new(0, 3)), text: "x".into() }]
-        );
-    }
-}
-
 /// A notification button invoking a command declared by this plugin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationAction {
@@ -1330,4 +1287,47 @@ pub struct DatabaseQueryResult {
     pub affected: Option<u64>,
     pub has_more: bool,
     pub elapsed_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_ide_uses() {
+        assert_eq!(EventKind::ActionPerformed.name(), "action-performed");
+        assert_eq!(ActionSource::parse("context-menu"), ActionSource::ContextMenu);
+        assert_eq!(ActionSource::parse("pen"), ActionSource::Other, "a source of a newer IDE");
+        let d = Diagnostic::new(Range::default(), Severity::Hint, "m").code("c");
+        assert_eq!((d.code.as_deref(), d.unnecessary, d.related.len()), (Some("c"), false, 0));
+    }
+
+    #[test]
+    fn decodes_document_and_websocket_events() {
+        let change = Event::from_other(
+            "document-changed".into(),
+            r#"{"path":"/p/a.rs","baseVersion":7,"version":8,"changes":[{"from":1,"to":2,"insert":"x"}]}"#.into(),
+        );
+        assert!(matches!(change, Event::DocumentChanged(DocumentChanged { base_version: 7, project: None, .. })));
+        let change = Event::from_other(
+            "document-changed".into(),
+            r#"{"path":"a.rs","project":"/p","baseVersion":7,"version":8,"changes":[]}"#.into(),
+        );
+        assert!(matches!(change, Event::DocumentChanged(DocumentChanged { project: Some(ref p), .. }) if p == "/p"));
+        let ready = Event::from_other("websocket-ready".into(), r#"{"pluginId":"collab","connection":42}"#.into());
+        assert_eq!(ready, Event::WebSocketReady(WebSocketReady { plugin_id: "collab".into(), connection: 42 }));
+
+        let document = Document { version: 7, text: "a😀b".into() };
+        let change = DocumentChanged {
+            path: "/p/a.rs".into(),
+            project: None,
+            base_version: 7,
+            version: 8,
+            changes: vec![DocumentTextChange { from: 1, to: 3, insert: "x".into() }],
+        };
+        assert_eq!(
+            change.text_edits(&document).unwrap(),
+            [TextEdit { range: Range::new(Position::new(0, 1), Position::new(0, 3)), text: "x".into() }]
+        );
+    }
 }
