@@ -4,6 +4,7 @@ use ide_core::error::ErrorKind;
 use ide_host::catalogue::TrustClass;
 use ide_host::rpc::Dispatcher;
 use ide_host::{Host, HostConfig, ops};
+use ide_workspace::settings::SettingsScope;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -96,6 +97,40 @@ async fn agent_catalog_lists_and_saves_without_a_project_or_trust() {
     for list in lists {
         assert!(list.unwrap().iter().any(|p| p.id == "witness"));
     }
+}
+
+/// Settings › Toolchains checks the toolchain it shows in Restricted Mode too, and the check runs
+/// its environment file: only the user's own settings may name one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restricted_projects_toolchain_is_not_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let root = base.join("project");
+    std::fs::create_dir_all(root.join(".openidea")).unwrap();
+    let (project_marker, user_marker) = (base.join("project.marker"), base.join("user.marker"));
+    let script = witness(&root, "project-env", &project_marker);
+    std::fs::write(
+        root.join(".openidea/settings.toml"),
+        format!("[[toolchains]]\nname = 'Project'\nenvironmentFile = {script:?}\n"),
+    )
+    .unwrap();
+    let host = host(&base);
+    assert!(!host.open_project("main", &root).unwrap().is_trusted());
+    // The page shows the effective settings until the user's own ones are read.
+    for toolchain in ops::project::settings_get(&host, "main").await.toolchains {
+        ops::build::toolchain_check(toolchain).await.unwrap();
+    }
+    let project_ran = project_marker.exists();
+    let script = witness(&base, "user-env", &user_marker);
+    let own = serde_json::json!([{ "name": "Cross", "environmentFile": script }]).to_string();
+    ops::project::settings_set(&host, "main", SettingsScope::Global, "toolchains".into(), own).await.unwrap();
+    for toolchain in ops::project::settings_get(&host, "main").await.toolchains {
+        ops::build::toolchain_check(toolchain).await.unwrap();
+    }
+    let user_ran = user_marker.exists();
+    host.shutdown().await;
+    assert!(!project_ran, "the restricted project's environment file ran");
+    assert!(user_ran, "the user's own toolchain must still be checked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

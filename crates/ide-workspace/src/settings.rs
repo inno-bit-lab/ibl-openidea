@@ -98,6 +98,8 @@ const USER_ONLY: &[&[&str]] = &[
     &["webServer"],
     // MDX JSX execution policy: projects must never opt themselves into automatic execution.
     &["languages", "markdown", "mdxExecution"],
+    // IDE-wide, as in CLion. Settings checks them without trust, which runs their environment file.
+    &["toolchains"],
     &["languages", "sdks"],
     &["languages", "java", "addedJdks"],
     // Icon files on this machine the user picked for the toolbar.
@@ -2668,6 +2670,26 @@ mod tests {
         );
         let s = settings.set(SettingsScope::Global, "languages.markdown.mdxExecution", json!("trusted")).unwrap();
         assert_eq!(s.languages.markdown.mdx_execution, MdxExecutionPolicy::Trusted);
+    }
+
+    #[test]
+    fn toolchains_are_a_user_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(
+            project.join(".openidea/settings.toml"),
+            "[[toolchains]]\nname = \"Project\"\nenvironmentFile = \"/project/env.sh\"\n",
+        )
+        .unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        assert!(settings.effective().toolchains.is_empty());
+        let own = json!([{"name": "Cross", "environmentFile": "/home/me/env.sh"}]);
+        assert!(settings.set(SettingsScope::Project, "toolchains", own.clone()).is_err());
+        let s = settings.set(SettingsScope::Global, "toolchains", own).unwrap();
+        assert_eq!(s.toolchains.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Cross"]);
+        assert_eq!(settings.reload().toolchains, s.toolchains);
     }
 
     #[test]
