@@ -2695,4 +2695,53 @@ mod tests {
         assert!(reason.contains("max_user_watches"), "{reason}");
         assert!(reason.contains("cannot watch"), "{reason}");
     }
+
+    /// notify 8 closed the handle of a stopped watch before its last read had ended. Windows could give
+    /// the same handle value to another thread, whose folder listing then waited forever (#11776).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "hangs with notify 8; enabled with notify 9"]
+    fn stopping_a_watch_never_blocks_a_thread_that_lists_another_folder() {
+        use notify::{RecursiveMode, Watcher as _};
+        use std::sync::atomic::AtomicU64;
+        let tmp = tempfile::tempdir().unwrap();
+        let (watched, quiet) = (tmp.path().join("watched"), tmp.path().join("quiet"));
+        std::fs::create_dir_all(&watched).unwrap();
+        std::fs::create_dir_all(&quiet).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        for n in 0..4 {
+            let (file, stop) = (watched.join(n.to_string()), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::write(&file, "x");
+                }
+            });
+        }
+        // More threads than CPUs: the watcher's thread has to be interrupted between the two calls.
+        let listers = std::thread::available_parallelism().unwrap().get() * 3;
+        let listed: Vec<_> = (0..listers).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        for count in &listed {
+            let (quiet, count) = (quiet.clone(), count.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let _ = std::fs::read_dir(&quiet).map(Iterator::count);
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+            watcher.watch(&watched, RecursiveMode::Recursive).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let before: Vec<_> = listed.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        let stuck = || listed.iter().zip(&before).filter(|(c, b)| c.load(Ordering::Relaxed) == **b).count();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stuck() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(stuck(), 0, "threads that wait forever");
+    }
 }
