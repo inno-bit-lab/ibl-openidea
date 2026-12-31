@@ -192,6 +192,40 @@ fn antigravity_parser_trims_models_suffix_and_skips_disabled_buckets() {
     assert_eq!(rows[1].resets_ms, None);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn a_dropped_read_ends_the_program_behind_a_cmd_launcher() {
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let at = |name: &str| tmp.path().join(name);
+    std::fs::write(at("launcher.cmd"), "@echo off\r\ncmd /d /c .\\program.cmd\r\n").unwrap();
+    // Waits for `go`, then leaves `ended` and answers.
+    let program = "@echo off\r\ntype nul > started\r\n:wait\r\nif exist go goto answer\r\n\
+        ping -n 1 -w 50 127.0.0.1 > nul\r\ngoto wait\r\n:answer\r\ntype nul > ended\r\necho done\r\n";
+    std::fs::write(at("program.cmd"), program).unwrap();
+    let read = || {
+        let mut command = tokio::process::Command::new(at("launcher.cmd"));
+        command.current_dir(tmp.path());
+        super::output(command)
+    };
+    let started = async {
+        while !at("started").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = read() => panic!("the program waits for `go`"),
+        started = tokio::time::timeout(Duration::from_secs(10), started) => started.expect("the program must start"),
+    }
+    // The read was dropped: a program still running would now end by itself.
+    std::fs::write(at("go"), "").unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!at("ended").exists(), "the launcher's child must end with the read");
+    // Control: a read that is not dropped lets the program answer.
+    assert_eq!(read().await.unwrap().trim_ascii(), b"done");
+    assert!(at("ended").exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn antigravity_usage_falls_back_to_slash_command_for_older_clis() {

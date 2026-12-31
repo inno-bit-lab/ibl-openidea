@@ -136,10 +136,18 @@ async fn file(path: &Path) -> Option<Value> {
 }
 
 async fn output(mut command: tokio::process::Command) -> Option<Vec<u8>> {
+    // Fork (Windows): no window, and a job object that owns the whole tree. A launcher (`omp.cmd`)
+    // runs the real program as a child: a dropped read closes the job, which ends both.
     #[cfg(windows)]
-    command.creation_flags(0x08000000);
+    ide_core::process_tree::ProcessTree::contain(command.as_std_mut());
     let mut child =
         command.kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    #[cfg(windows)]
+    let _tree = {
+        // SAFETY: child remains owned during this temporary handle borrow.
+        let borrowed = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(child.raw_handle()?) };
+        ide_core::process_tree::ProcessTree::adopt(&borrowed).ok()?
+    };
     let mut buf = Vec::new();
     child.stdout.take()?.take(MAX_BODY + 1).read_to_end(&mut buf).await.ok()?;
     if buf.len() as u64 > MAX_BODY || !child.wait().await.ok()?.success() {
