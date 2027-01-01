@@ -7326,8 +7326,8 @@ impl LspManager {
     /// open documents, and stop once no document uses them. So do the servers of a
     /// loose file that is no longer trusted. A document whose project got another instance
     /// (a build left the shared java-analyzer) leaves the former one, which keeps running
-    /// as it does when the document closes.
-    async fn detach_shadowed_fallbacks(&self) {
+    /// as it does when the document closes. Starts no server.
+    pub async fn detach_shadowed_fallbacks(&self) {
         // As in `attach_fallbacks`: no other pass moves a document between the choice and the move.
         let gate = self.injections.gate.lock();
         let open: Vec<(DocId, LanguageId, PathBuf)> = self

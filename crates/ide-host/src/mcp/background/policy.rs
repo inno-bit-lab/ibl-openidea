@@ -31,6 +31,7 @@ pub(crate) fn resolve(
         return None;
     }
     let path = ide_core::canonicalize(path).ok()?;
+    let decisions = &decisions.clone().on_drive_of(&path);
     let within = within.map(|root| (root, ide_core::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())));
     let open = within.as_ref().map(|(_, root)| root.as_path());
     // Only folders strictly inside `within` count. An entry is checked by its text before it
@@ -77,7 +78,7 @@ pub(crate) fn refusal(mode: McpBackgroundProjects, decisions: &TrustDecisions, p
         }
         McpBackgroundProjects::Trusted => {
             let path = ide_core::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            if trusted_here(decisions, &path) {
+            if trusted_here(&decisions.clone().on_drive_of(&path), &path) {
                 "It is trusted but no project (it has no .git, .jj or .openidea): ask the user to open it in OpenIDEA \
                  or to list it there."
             } else {
@@ -223,6 +224,24 @@ mod tests {
             let refusal = refusal(mode, decisions, &base.join(path));
             assert!(refusal.contains(reason) && refusal.contains("ask the user"), "{what}: {refusal}");
         }
+    }
+
+    /// See [`TrustDecisions::on_drive_of`].
+    #[cfg(windows)]
+    #[test]
+    fn a_restriction_saved_under_the_share_name_is_served_to_nobody() {
+        let (_tmp, base) = tree();
+        let Some(drive) = crate::trust::tests::MappedDrive::new(&base) else {
+            eprintln!("skipping: the loopback share of {} can't be opened", base.display());
+            return;
+        };
+        let code = PathBuf::from(format!(r"{}\code", drive.0));
+        let (app, src) = (code.join("app"), code.join("app").join("src"));
+        let mut decisions = TrustDecisions { locations: vec![code], ..Default::default() };
+        assert_eq!(resolve(Trusted, &[], &decisions, &[], None, &src, None).as_ref(), Some(&app));
+        decisions.restricted = vec![dunce::canonicalize(&app).unwrap()];
+        assert_eq!(resolve(Trusted, &[], &decisions, &[], None, &src, None), None);
+        assert!(refusal(Trusted, &decisions, &src).contains("not trusted"));
     }
 
     #[test]

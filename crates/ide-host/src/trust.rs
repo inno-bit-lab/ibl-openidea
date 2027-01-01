@@ -19,6 +19,24 @@ pub struct TrustDecisions {
     pub files: Vec<PathBuf>,
 }
 
+impl TrustDecisions {
+    /// Fork: the decisions for looking up `path`, where a restriction saved under the name of the network
+    /// share behind its drive counts under the drive's letter too. v0.5.0 saved every decision on a mapped
+    /// drive that way: a restriction from then has to hold, a grant is asked about again. For lookups only,
+    /// not to be saved or listed.
+    pub(crate) fn on_drive_of(mut self, path: &Path) -> Self {
+        if let Some(drive) = path.ancestors().last()
+            && let Ok(share) = dunce::canonicalize(drive)
+            && share != drive
+        {
+            let on_drive = |p: &PathBuf| p.strip_prefix(&share).ok().map(|rest| drive.join(rest));
+            let lettered: Vec<PathBuf> = self.restricted.iter().filter_map(on_drive).collect();
+            self.restricted.extend(lettered);
+        }
+        self
+    }
+}
+
 pub struct TrustStore {
     file: PathBuf,
     state: Mutex<IdeResult<TrustDecisions>>,
@@ -173,7 +191,7 @@ impl TrustStore {
     /// around it that is a trusted location or a restricted project.
     pub fn trusted(&self, path: &Path) -> IdeResult<bool> {
         let root = project_folder(path)?;
-        let decisions = self.decisions()?;
+        let decisions = self.decisions()?.on_drive_of(&root);
         if decisions.restricted.contains(&root) {
             return Ok(false);
         }
@@ -197,7 +215,7 @@ impl TrustStore {
     /// `path` instead of walking into a broad trusted folder like `~/`.
     pub(crate) fn trusted_enclosing_root(&self, path: &Path) -> IdeResult<Option<PathBuf>> {
         let canon = project_folder(path)?;
-        let decisions = self.decisions()?;
+        let decisions = self.decisions()?.on_drive_of(&canon);
         let inherited = self.inherited.lock();
         for ancestor in canon.ancestors() {
             if decisions.restricted.iter().any(|r| r == ancestor) {
@@ -213,9 +231,9 @@ impl TrustStore {
         Ok(None)
     }
 
-    /// Whether the window of `root` may run things, which decides for all of its projects. A project
-    /// attached to another one has to be trusted itself. Trusting a workspace folder covers the
-    /// projects inside the folder, except one the user put in Restricted Mode.
+    /// Whether the window of `root` may run things, which decides for all of its projects. Trusting
+    /// `root` covers the projects inside its folder, attached ones too, except one the user put in
+    /// Restricted Mode. A project elsewhere has to be trusted itself.
     pub fn window_trusted(&self, root: &Path) -> IdeResult<bool> {
         if !self.trusted(root)? {
             return Ok(false);
@@ -239,7 +257,7 @@ impl TrustStore {
     /// two was restricted: the nearest decision applies, as in [`Self::trusted`].
     pub(crate) fn member_trusted(&self, root: &Path, member: &Path) -> IdeResult<bool> {
         let container = ide_core::canonicalize(root)?;
-        let restricted = self.decisions()?.restricted;
+        let restricted = self.decisions()?.on_drive_of(&container).restricted;
         let inside = ide_core::canonicalize(member).is_ok_and(|m| {
             m.starts_with(&container)
                 && !m.ancestors().take_while(|p| *p != container).any(|p| restricted.iter().any(|r| r == p))
@@ -263,10 +281,14 @@ impl TrustStore {
             Err(_) if !trusted && path.is_absolute() => path.to_path_buf(),
             Err(error) => return Err(error.into()),
         };
+        // Fork: the folder's name on the network share, where a drive maps one (see `on_drive_of`). A grant
+        // lifts the restriction under that name too. A restriction is saved under both: an old entry in
+        // Recent Projects still opens the project under the share's name.
+        let share = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let mut state = self.state.lock();
         let mut next = state.clone()?;
-        next.projects.retain(|p| p != &root);
-        next.restricted.retain(|p| p != &root);
+        next.projects.retain(|p| p != &root && p != &share);
+        next.restricted.retain(|p| p != &root && p != &share);
         if trusted {
             next.projects.push(root.clone());
             if folder && let Some(parent) = root.parent() {
@@ -276,7 +298,10 @@ impl TrustStore {
                 }
             }
         } else {
-            next.restricted.push(root);
+            next.restricted.push(root.clone());
+            if share != root {
+                next.restricted.push(share);
+            }
         }
         persist(&self.file, &next)?;
         *state = Ok(next);
@@ -310,7 +335,9 @@ impl TrustStore {
             }
             if folder && let Some(parent) = path.parent() {
                 let folders = trust_identity(parent)?;
-                next.restricted.retain(|p| !folders.contains(p));
+                // Fork: under the share's name too, as in `decide`.
+                let share = dunce::canonicalize(parent)?;
+                next.restricted.retain(|p| !folders.contains(p) && p != &share);
                 for folder in folders {
                     if !next.locations.contains(&folder) {
                         next.locations.push(folder);
@@ -361,7 +388,8 @@ fn trust_identity(path: &Path) -> IdeResult<Vec<PathBuf>> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(IdeError::invalid("not a full path"));
     }
-    let real = dunce::canonicalize(path)?;
+    // Fork: spelled as the decisions on projects are, or a restriction on a mapped network drive is missed.
+    let real = ide_core::canonicalize(path)?;
     let mut opened = PathBuf::new();
     let mut linked = false;
     for part in path.components() {
@@ -371,7 +399,7 @@ fn trust_identity(path: &Path) -> IdeResult<Vec<PathBuf>> {
         }
         // On Windows any user may add to the root folder.
         if cfg!(unix) && opened.parent().is_some_and(|dir| dir.parent().is_none()) {
-            opened = dunce::canonicalize(&opened)?;
+            opened = ide_core::canonicalize(&opened)?;
         } else {
             linked = true;
         }
@@ -383,6 +411,7 @@ fn covers_file(decisions: &TrustDecisions, file: &Path) -> bool {
     if decisions.files.iter().any(|f| f == file) {
         return true;
     }
+    let decisions = decisions.clone().on_drive_of(file);
     for folder in file.ancestors().skip(1) {
         let decided = |folders: &[PathBuf]| folders.iter().any(|p| p == folder);
         if decided(&decisions.restricted) {
@@ -522,6 +551,30 @@ impl crate::Host {
         // Fork (trust): agent managers kept for automations are in no window (see
         // `AutomationService::apply_trust_to_headless_agents`).
         self.automations.apply_trust_to_headless_agents(self);
+        // Fork (trust): a revocation waits for debug sessions to stop, and a loose file's language server
+        // must not run on in the revoked folder meanwhile, so the servers of files no longer trusted
+        // leave alongside. The others start at the end, when the project's environment is loading.
+        tokio::join!(self.refresh_projects(), self.refresh_loose_files(false));
+        self.refresh_loose_files(true).await;
+        // Trust decides which projects are served without a window. The step waits for a
+        // background open under way and reads files: not on an async worker.
+        Self::in_place(|| self.apply_background_policy());
+        Ok(())
+    }
+
+    /// Without `start`, only takes away the servers of files that are no longer trusted.
+    async fn refresh_loose_files(&self, start: bool) {
+        for light in self.projects().into_iter().filter(|p| p.light) {
+            if start {
+                light.lsp.reconfigure().await;
+            } else {
+                light.lsp.detach_shadowed_fallbacks().await;
+            }
+            light.sink.emit(ide_core::IdeEvent::FileTrustChanged);
+        }
+    }
+
+    async fn refresh_projects(&self) {
         for project in self.projects().into_iter().filter(|p| !p.light) {
             crate::pause::point(&project.root, "refresh:apply").await;
             // Fork (trust races): the decision is applied under the project's trust gate, so a
@@ -699,14 +752,6 @@ impl crate::Host {
             crate::ops::sdk::container_python::ensure(self, &project);
             project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged { root: project.root.clone().into(), trusted });
         }
-        for light in self.projects().into_iter().filter(|p| p.light) {
-            light.lsp.reconfigure().await;
-            light.sink.emit(ide_core::IdeEvent::FileTrustChanged);
-        }
-        // Trust decides which projects are served without a window. The step waits for a
-        // background open under way and reads files: not on an async worker.
-        Self::in_place(|| self.apply_background_policy());
-        Ok(())
     }
 }
 
@@ -774,7 +819,7 @@ impl TrustStore {
     pub fn status(&self, path: &Path) -> IdeResult<TrustStatus> {
         let root = project_folder(path)?;
         let trusted = self.trusted(&root)?;
-        let state = self.decisions()?;
+        let state = self.decisions()?.on_drive_of(&root);
         Ok(TrustStatus { decided: trusted || state.restricted.contains(&root), root: root.into(), trusted })
     }
 }
@@ -787,13 +832,17 @@ mod races {
     use std::sync::Arc;
 
     fn test_host(base: &Path) -> Arc<Host> {
+        host_with(base, Box::new(|_| Arc::new(NullSink)))
+    }
+
+    fn host_with(base: &Path, sink_for: crate::SinkFactory) -> Arc<Host> {
         Arc::new(Host::new(HostConfig {
             config_dir: base.join("config"),
             data_dir: base.join("data"),
             local_data_dir: base.join("data"),
             languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
             syntax: Arc::default(),
-            sink_for: Box::new(|_| Arc::new(NullSink)),
+            sink_for,
             owner: |w| w,
             runtime: tokio::runtime::Handle::current(),
             project_environment: false,
@@ -940,6 +989,51 @@ mod races {
         assert!(project.lsp.jdtls_import_roots().is_empty());
         assert!(project.content_roots().is_empty());
         host.shutdown().await;
+    }
+
+    /// The loose-file windows hear of a revocation before it waits for anything of the project, and
+    /// once more when it is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation_reaches_loose_files_before_its_first_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.txt"), "notes").unwrap();
+        let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = heard.clone();
+        let host = host_with(
+            &base,
+            Box::new(move |window| {
+                let (counter, light) = (counter.clone(), window == "light");
+                Arc::new(move |event| {
+                    if light && matches!(event, ide_core::IdeEvent::FileTrustChanged) {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            }),
+        );
+        host.open_project("main", &root).unwrap();
+        host.open_light("light", &root.join("notes.txt")).unwrap();
+        host.set_project_trust(&root, true, false).await.unwrap();
+        heard.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let arm = crate::pause::arm(&root, "refresh:after-gate");
+        let revoke = tokio::spawn({
+            let (host, root) = (host.clone(), root.clone());
+            async move { host.set_project_trust(&root, false, false).await }
+        });
+        arm.wait_reached().await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while heard.load(std::sync::atomic::Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let before = heard.load(std::sync::atomic::Ordering::SeqCst);
+        arm.release();
+        revoke.await.unwrap().unwrap();
+        let after = heard.load(std::sync::atomic::Ordering::SeqCst);
+        host.shutdown().await;
+        assert_eq!((before, after), (1, 2), "told during the revocation, told by its end");
     }
 
     /// A render that waited for the one the revocation stopped can start a preview worker of its
@@ -1197,7 +1291,7 @@ mod races {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 
     #[test]
     fn remote_project_decisions_are_kept_on_this_machine() {
@@ -1234,6 +1328,131 @@ mod tests {
         assert_eq!(load().remote_decision(target, "/srv/work/app").unwrap(), Some(true));
         store.decide_remote(target, "/app", true, true).unwrap();
         assert_eq!(store.remote_decision(target, "/anything").unwrap(), Some(true));
+    }
+
+    /// A free drive letter for `dir` through the loopback share of its disk, as a mapped network drive.
+    /// `None` where that share can't be opened: Windows gives it to administrators only. Dropping it
+    /// frees the letter, also when the test fails.
+    #[cfg(windows)]
+    pub(crate) struct MappedDrive(pub(crate) String);
+
+    #[cfg(windows)]
+    impl MappedDrive {
+        pub(crate) fn new(dir: &std::path::Path) -> Option<Self> {
+            // `C:\dir` is `\\localhost\C$\dir`.
+            let share = format!(r"\\localhost\{}", dir.to_str()?.replacen(':', "$", 1));
+            if !std::path::Path::new(&share).is_dir() {
+                return None;
+            }
+            // Two tests at once must not take the same letter.
+            let lock = std::fs::File::create(std::env::temp_dir().join("openidea-host-subst.lock")).unwrap();
+            lock.lock().unwrap();
+            let free = |drive: &String| !std::path::Path::new(&format!(r"{drive}\")).exists();
+            let mut letters = ('G'..='Z').map(|letter| format!("{letter}:"));
+            letters.find(|drive| free(drive) && Self::subst(&[drive, &share])).map(Self)
+        }
+
+        fn subst(args: &[&str]) -> bool {
+            std::process::Command::new("subst").args(args).output().is_ok_and(|out| out.status.success())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for MappedDrive {
+        fn drop(&mut self) {
+            Self::subst(&[&self.0, "/D"]);
+        }
+    }
+
+    /// Projects on a mapped network drive are restricted under its letter. A loose file there has to be
+    /// looked up under the letter too, or a trusted folder around the project covers it.
+    #[cfg(windows)]
+    #[test]
+    fn a_loose_file_on_a_mapped_drive_follows_the_restriction_of_its_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = ide_core::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(base.join("work/app")).unwrap();
+        std::fs::write(base.join("work/a.sql"), "").unwrap();
+        std::fs::write(base.join("work/app/b.py"), "").unwrap();
+        let Some(drive) = MappedDrive::new(&base) else {
+            eprintln!("skipping: the loopback share of {} can't be opened", base.display());
+            return;
+        };
+        let work = std::path::PathBuf::from(format!(r"{}\work", drive.0));
+        assert_ne!(dunce::canonicalize(&work).unwrap(), ide_core::canonicalize(&work).unwrap(), "not a mapped drive");
+
+        let store = super::TrustStore::load(&base.join("config"), &base.join("data"));
+        store.decide_file(&work.join("a.sql"), true, true).unwrap();
+        store.decide(&work.join("app"), false, false).unwrap();
+        assert!(store.file_trusted(&work.join("a.sql")));
+        assert!(!store.file_trusted(&work.join("app").join("b.py")), "in a restricted project");
+    }
+
+    /// v0.5.0 saved the decisions on a mapped drive under the share's name. A restriction from then holds
+    /// for the project, the workspace it is in and its loose files, until the user trusts it. A new one
+    /// holds under both names.
+    #[cfg(windows)]
+    #[test]
+    fn a_restriction_saved_under_the_share_name_holds_until_a_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = ide_core::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(base.join("work/app")).unwrap();
+        std::fs::write(base.join("work/app/b.py"), "").unwrap();
+        let Some(drive) = MappedDrive::new(&base) else {
+            eprintln!("skipping: the loopback share of {} can't be opened", base.display());
+            return;
+        };
+        let work = std::path::PathBuf::from(format!(r"{}\work", drive.0));
+        let (app, file) = (work.join("app"), work.join("app").join("b.py"));
+        ide_workspace::workspace::Workspace::save(&work, "Work", vec![app.clone()], true).unwrap();
+
+        let old = dunce::canonicalize(&app).unwrap();
+        assert_ne!(old, ide_core::canonicalize(&app).unwrap(), "not a mapped drive");
+        let load = || super::TrustStore::load(&base.join("config"), &base.join("data"));
+        let from_v0_5_0 = || {
+            let saved = super::TrustDecisions {
+                restricted: vec![old.clone()],
+                locations: vec![work.clone(), old.parent().unwrap().to_path_buf()],
+                ..Default::default()
+            };
+            super::persist(&base.join("data/project-trust.json"), &saved).unwrap();
+            load()
+        };
+        // The project, the window of the workspace it is a member of, the loose file.
+        let trusted = |store: &super::TrustStore| {
+            (store.trusted(&app).unwrap(), store.window_trusted(&work).unwrap(), store.file_trusted(&file))
+        };
+
+        let store = from_v0_5_0();
+        assert!(store.trusted(&work).unwrap());
+        assert_eq!(trusted(&store), (false, false, false), "restricted by v0.5.0");
+        assert!(store.status(&app).unwrap().decided);
+        assert_eq!(store.trusted_enclosing_root(&app).unwrap(), None);
+        assert_eq!(store.decisions().unwrap().restricted, std::slice::from_ref(&old), "listed as it was saved");
+
+        store.decide(&app, true, false).unwrap();
+        let store = load();
+        assert_eq!(trusted(&store), (true, true, true), "trusted again");
+        assert!(store.trusted(&old).unwrap(), "by the folder v0.5.0 trusted");
+        assert!(store.decisions().unwrap().restricted.is_empty());
+        store.decide(&app, false, false).unwrap();
+        let store = load();
+        assert_eq!(trusted(&store), (false, false, false));
+        assert!(!store.trusted(&old).unwrap(), "opened under the share's name");
+        let both = [app.clone(), old.clone()];
+        assert_eq!(store.decisions().unwrap().restricted, both);
+
+        let store = from_v0_5_0();
+        store.decide(&app, false, false).unwrap();
+        assert_eq!(store.decisions().unwrap().restricted, both, "each name once");
+
+        // A loose file can be trusted on its own, or with its folder.
+        let store = from_v0_5_0();
+        store.decide_file(&file, true, false).unwrap();
+        assert_eq!(trusted(&store), (false, false, true));
+        store.decide_file(&file, true, true).unwrap();
+        assert_eq!(trusted(&store), (true, true, true));
+        assert!(store.decisions().unwrap().restricted.is_empty());
     }
 
     #[test]
