@@ -24,6 +24,10 @@ The prompt, the reply reading and the merge editor button of conflict resolution
 adapted from NDK2509/openidea (https://github.com/NDK2509/openidea, commit c379a21f9), Copyright
 2026 OpenIDEA contributors, licensed under the Apache License 2.0.
 
+The order in which to review the files of a comparison, with its rules for test and generated
+files, is adapted from PromenADE (https://github.com/antoinemairesse/PromenADE, commit 21f447c73),
+Copyright 2026 PromenADE contributors, licensed under the Apache License 2.0.
+
 OpenIDEA is not affiliated with, endorsed by or sponsored by JetBrains s.r.o.
 IntelliJ and IntelliJ IDEA are trademarks of JetBrains s.r.o.
 

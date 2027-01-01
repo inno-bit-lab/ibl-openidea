@@ -7,6 +7,7 @@ import { registerActions } from "@/platform/actions";
 import { choosePath } from "@/platform/choosePath";
 import { getContext } from "@/platform/context";
 import { call, commands, isTauri } from "@/platform/ipc";
+import { useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import {
@@ -420,6 +421,15 @@ export function registerCompareActions(): () => void {
       icon: "refresh",
       when: "vcsCompareOpen",
       run: async () => (await import("./compareTool")).useCompareTool.getState().refresh(),
+    },
+    {
+      id: "vcs.compare.reviewOrder",
+      title: "Order by Risk with Agent",
+      category: "Git",
+      icon: "sort",
+      when: "vcsCompareOpen",
+      enabled: () => useProject.getState().project?.trusted !== false,
+      run: async () => (await import("./compareTool")).toggleReviewOrder(),
     },
     {
       id: "diff.compareWith",

@@ -10,7 +10,7 @@
  */
 import { useCallback, useEffect, useRef } from "react";
 import { create } from "zustand";
-import { IconButton, Tabs, Toolbar, showContextMenu, type MenuItem } from "@/ui";
+import { IconButton, Spinner, Tabs, Toolbar, lazyComponent, showContextMenu, type MenuItem } from "@/ui";
 import { writeClipboardText } from "@/platform/clipboard";
 import { tx } from "@/platform/i18n";
 import { shortcutLabel } from "@/platform/keymap";
@@ -28,6 +28,7 @@ import { COMBINED_DIFF_KIND, type CombinedDiffData } from "./allInOneDiff";
 import { combinedDiffInput, DIFF_KIND, diffInput, openDiff, openVcsDiff, withChain, type DiffData } from "./diffInput";
 import { focusedDiffSource } from "./diffSource";
 import { getFilesFromRevision } from "./logChanges";
+import type { ReviewOrder } from "./reviewOrder/model";
 import {
   ChangesBetweenDialog,
   comparisonDiffData,
@@ -42,6 +43,18 @@ import { baseName } from "./model";
 import { showCreatePatchForComparison } from "./patches";
 import { currentRepo, vcsKindOf } from "./store";
 import styles from "./common.module.css";
+
+const ReviewOrderList = lazyComponent(() => import("./reviewOrder/ReviewOrderList").then((m) => m.ReviewOrderList));
+
+/** The review order of one tab; `status: "off"` with an order shows the tree and keeps the order. */
+interface TabReview {
+  status: "off" | "running" | "ready" | "error";
+  order?: ReviewOrder;
+  error?: string;
+  viewed: string[];
+  /** Which request this is: tab ids are used again after the last tab closes. */
+  run: number;
+}
 
 /** One comparison open in the tool window: IDEA's closable tab of the VCS changes view. */
 export interface CompareTab {
@@ -72,8 +85,12 @@ interface CompareToolState {
   /** The last loaded comparison of each tab, shown again at once when switching back. */
   results: Record<number, ComparisonResults>;
   setResult: (id: number, result: ComparisonResults) => void;
+  reviews: Record<number, TabReview>;
+  setViewed: (id: number, path: string, viewed: boolean) => void;
   /** Bumped by Refresh and Get so the list reloads without leaving the tool window. */
   reloads: number;
+  /** From Refresh until the shown tab's new result is in: the listed files are the old ones. */
+  reloading: boolean;
   show: (
     from: Revision,
     to: Revision | null,
@@ -98,14 +115,26 @@ export const useCompareTool = create<CompareToolState>()((set) => ({
   selection: [],
   files: [],
   results: {},
+  reviews: {},
   reloads: 0,
-  setResult: (id, result) => set((s) => ({ results: { ...s.results, [id]: result } })),
+  reloading: false,
+  // A comparison loaded again may hold other changes than the ones the agent rated.
+  setResult: (id, result) =>
+    set((s) => ({ results: { ...s.results, [id]: result }, reviews: without(s.reviews, id), reloading: false })),
+  setViewed: (id, path, viewed) =>
+    set((s) => {
+      const review = s.reviews[id];
+      if (!review) return s;
+      const others = review.viewed.filter((p) => p !== path);
+      return { reviews: { ...s.reviews, [id]: { ...review, viewed: viewed ? [...others, path] : others } } };
+    }),
   show: (from, to, repositories, scope, repo) =>
     set((s) => {
       const id = (s.tabs.at(-1)?.id ?? 0) + 1;
       return {
         tabs: [...s.tabs, { id, title: comparisonTitle(from, to), from, to, repositories, scope, repo }],
         activeId: id,
+        reloading: false,
         swapped: false,
         current: null,
         selection: [],
@@ -114,27 +143,107 @@ export const useCompareTool = create<CompareToolState>()((set) => ({
     }),
   // The selection belongs to the shown list, which a tab switch remounts.
   activate: (activeId) =>
-    set((s) => (s.activeId === activeId ? s : { activeId, current: null, selection: [], files: [] })),
+    set((s) => (s.activeId === activeId ? s : { activeId, current: null, selection: [], files: [], reloading: false })),
   closeTab: (id) => {
-    const { tabs, activeId, results } = useCompareTool.getState();
+    const { tabs, activeId, results, reviews } = useCompareTool.getState();
     const next = tabs.filter((tab) => tab.id !== id);
-    const keptResults = { ...results };
-    delete keptResults[id];
     set({
       tabs: next,
       activeId: next.length ? (id === activeId ? next.at(-1)!.id : activeId) : null,
-      results: keptResults,
+      results: without(results, id),
+      reviews: without(reviews, id),
+      ...(id === activeId ? { reloading: false } : {}),
       ...(id === activeId ? { current: null, selection: [], files: [] } : {}),
       ...(next.length ? {} : { swapped: false }),
     });
     if (!next.length) disposeCompareWindowNow();
   },
-  close: () => set({ tabs: [], activeId: null, swapped: false, current: null, selection: [], files: [], results: {} }),
-  toggleSwapped: () => set((s) => ({ swapped: !s.swapped })),
+  close: () =>
+    set({
+      tabs: [],
+      activeId: null,
+      swapped: false,
+      current: null,
+      selection: [],
+      files: [],
+      results: {},
+      reviews: {},
+    }),
+  // The sides are swapped for every tab, so no tab keeps its order.
+  toggleSwapped: () => set((s) => ({ swapped: !s.swapped, reviews: {} })),
   select: (current) => set((s) => (s.current === current ? s : { current })),
   choose: (selection) => set({ selection }),
-  refresh: () => set((s) => ({ current: null, selection: [], reloads: s.reloads + 1 })),
+  refresh: () =>
+    set((s) => ({
+      current: null,
+      selection: [],
+      reloads: s.reloads + 1,
+      reloading: s.activeId !== null,
+      reviews: s.activeId === null ? s.reviews : without(s.reviews, s.activeId),
+    })),
 }));
+
+function without<T>(byTab: Record<number, T>, id: number): Record<number, T> {
+  if (!(id in byTab)) return byTab;
+  const kept = { ...byTab };
+  delete kept[id];
+  return kept;
+}
+
+/** The repository whose changes the agent can rate: one Git repository, not a selection of paths. */
+function reviewRepository(tab: CompareTab, files: readonly ComparisonFile[]): string | null {
+  if (tab.scope || (tab.repositories?.length ?? 0) > 1) return null;
+  const root = files[0]?.root || tab.repositories?.[0] || tab.repo || currentRepo();
+  return vcsKindOf(root) === "git" ? root : null;
+}
+
+let reviewRuns = 0;
+
+/** True of a load under way and of one that failed. */
+const NOT_READY = "Wait for the comparison to load, or refresh it";
+
+/** Order by Risk with Agent: the list of the shown comparison, or back to its tree. */
+export async function toggleReviewOrder() {
+  const { activeId, tabs, files, reviews, reloading, results } = useCompareTool.getState();
+  const tab = tabs.find((t) => t.id === activeId);
+  if (!tab || useProject.getState().project?.trusted === false) return;
+  // The palette reaches here while the button is disabled.
+  if (reloading || !results[tab.id]) {
+    notifications().notify({ group: "vcs", level: "info", title: NOT_READY });
+    return;
+  }
+  if (!files.length) return;
+  const repo = reviewRepository(tab, files);
+  if (!repo) {
+    notifications().notify({
+      group: "vcs",
+      level: "info",
+      title: "The agent can order the files of a whole Git repository only",
+    });
+    return;
+  }
+  const put = (review: TabReview) => useCompareTool.setState((s) => ({ reviews: { ...s.reviews, [tab.id]: review } }));
+  const review = reviews[tab.id];
+  if (review?.status === "ready") return put({ ...review, status: "off" });
+  // A request given up: its answer finds no run of its own.
+  if (review?.status === "running") return put({ status: "off", viewed: [], run: ++reviewRuns });
+  if (review?.order) return put({ ...review, status: "ready" });
+  const run = ++reviewRuns;
+  put({ status: "running", viewed: [], run });
+  const wanted = () => useCompareTool.getState().reviews[tab.id]?.run === run;
+  const answer = (done: Pick<TabReview, "status" | "order" | "error">) => {
+    if (wanted()) put({ ...done, viewed: [], run });
+  };
+  try {
+    // Both chunks first: an order that cannot be shown is not asked for.
+    const [{ requestReviewOrder }] = await Promise.all([import("./reviewOrder/request"), ReviewOrderList.preload()]);
+    const [before, after] = [tab.from.rev, tab.to?.rev ?? null];
+    const order = await requestReviewOrder({ repo, before, after, files, wanted });
+    answer({ status: "ready", order });
+  } catch (error) {
+    answer({ status: "error", error: error instanceof Error ? error.message : String(error) });
+  }
+}
 
 export function jumpToComparisonSource() {
   jumpToSource(useCompareTool.getState().current);
@@ -194,6 +303,7 @@ useProject.subscribe((current, previous) => {
       selection: [],
       files: [],
       results: {},
+      reviews: {},
     });
     disposeCompareWindowNow();
   }
@@ -336,6 +446,10 @@ export function CompareToolWindow() {
   const diffRoot = useRef<HTMLDivElement>(null);
   const reloads = useCompareTool((s) => s.reloads);
   const refresh = useCompareTool((s) => s.refresh);
+  const review = useCompareTool((s) => (s.activeId === null ? undefined : s.reviews[s.activeId]));
+  const setViewed = useCompareTool((s) => s.setViewed);
+  const restricted = useProject((s) => s.project?.trusted === false);
+  const reloading = useCompareTool((s) => s.reloading);
   const handleFiles = useCallback((files: readonly ComparisonFile[]) => {
     useCompareTool.setState({ files });
   }, []);
@@ -363,12 +477,35 @@ export function CompareToolWindow() {
     if (!chosen.length || !(await getFilesFromRevision(selectionRevisionFiles(chosen)))) return;
     refresh();
   };
-  const toGet = selection.length ? selection : current ? [current] : [];
+  const reviewed = review?.status === "ready" ? review.order : undefined;
+  // The tree's selection is out of sight behind the review order.
+  const toGet = selection.length && !reviewed ? selection : current ? [current] : [];
   const showDiff = (data: DiffData, tab = false) => {
     void (tab ? openDiff(data) : openVcsDiff(data)).catch((error) =>
       notifications().notify({ level: "error", title: "Could not show diff", body: String(error) }),
     );
   };
+  // The diffs step through the files in the order of the list that opened them.
+  const chainOf = (paths: readonly string[], index: number): DiffData | null => {
+    const byPath = new Map(files.map((file) => [file.path, file]));
+    const listed = paths.map((path) => byPath.get(path)).filter((file) => file !== undefined);
+    const items = listed.map((file) => comparisonDiffData(file, active.from, active.to, swapped));
+    const at = listed.findIndex((file) => file.path === paths[index]);
+    return at < 0 ? null : withChain(items, at);
+  };
+  const showReviewed = (paths: readonly string[], index: number) => {
+    const data = chainOf(paths, index);
+    const file = files.find((f) => f.path === paths[index]);
+    if (!data || !file) return;
+    select(file);
+    showDiff(data);
+  };
+  const notReady = reloading || !results[active.id];
+  const reviewTitle = restricted
+    ? tx("Project is in Restricted Mode. Trust the project to enable execution.")
+    : notReady
+      ? tx(NOT_READY)
+      : tx("Order by Risk with Agent");
   const getItem = (chosen: readonly ComparisonFile[]): MenuItem => ({
     label: "Get",
     icon: "download",
@@ -447,9 +584,43 @@ export function CompareToolWindow() {
           pressed={swapped}
           onClick={swapComparisonSides}
         />
+        {reviewRepository(active, files) && (
+          <IconButton
+            icon="sort"
+            title={reviewTitle}
+            size="small"
+            disabled={restricted || notReady || !files.length}
+            pressed={review?.status === "running" || review?.status === "ready"}
+            onClick={() => void toggleReviewOrder()}
+          />
+        )}
         <IconButton icon="close" title="Close" size="small" onClick={handleClose} />
       </Toolbar>
-      <div className={styles.comparisonWindowBody}>
+      {review?.status === "running" && (
+        <div className={styles.compareNotice} role="status">
+          <Spinner size={14} /> {tx("The agent is ordering the files…")}
+        </div>
+      )}
+      {review?.status === "error" && (
+        <div className={styles.error} role="alert">
+          {review.error}
+        </div>
+      )}
+      {reviewed && (
+        <ReviewOrderList
+          key={review!.run}
+          order={reviewed}
+          files={files}
+          current={current?.path ?? null}
+          viewed={review!.viewed}
+          onViewed={(path, viewed) => setViewed(active.id, path, viewed)}
+          onOpen={showReviewed}
+          diffRoot={diffRoot}
+          diffOf={chainOf}
+        />
+      )}
+      {/* Kept mounted: the tree loads the comparison, and again on Refresh. */}
+      <div className={styles.comparisonWindowBody} hidden={!!reviewed}>
         <ChangesBetweenDialog
           key={active.id}
           from={active.from}
@@ -466,7 +637,8 @@ export function CompareToolWindow() {
           onSelect={select}
           selected={current}
           onFiles={handleFiles}
-          diffRoot={diffRoot}
+          // Behind the list the tree is not the source of Show Diff.
+          diffRoot={reviewed ? undefined : diffRoot}
           onShowDiff={showDiff}
           fileMenu={fileMenu}
           selectionMenu={active.to ? undefined : (chosen) => [getItem(chosen)]}
