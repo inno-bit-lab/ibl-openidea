@@ -8,7 +8,8 @@
  * file keeps its diff editor tab, and Compare with Current keeps the two-pane
  * BranchComparisonEditor.
  */
-import { useCallback, useEffect, useRef } from "react";
+import clsx from "clsx";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { create } from "zustand";
 import { IconButton, Spinner, Tabs, Toolbar, lazyComponent, showContextMenu, type MenuItem } from "@/ui";
 import { writeClipboardText } from "@/platform/clipboard";
@@ -471,13 +472,32 @@ export function CompareToolWindow() {
       setContext("vcsCompareFocus", false);
     };
   }, [active]);
+  const reviewed = review?.status === "ready" ? review.order : undefined;
+  // The review order and the tree hide each other: a focus in the one that goes moves to the other.
+  const treeBody = useRef<HTMLDivElement>(null);
+  const listLostFocus = useRef(false);
+  const listRun = reviewed ? review!.run : null;
+  useLayoutEffect(() => {
+    const body = treeBody.current;
+    const lost = listLostFocus.current;
+    listLostFocus.current = false;
+    if (!body) return;
+    if (listRun === null) {
+      if (lost) body.querySelector<HTMLElement>('[role="tree"]')?.focus();
+    } else if (lost || body.contains(body.ownerDocument.activeElement)) {
+      const list = diffRoot.current;
+      (
+        list?.querySelector<HTMLElement>("[data-review-path][aria-current]") ??
+        list?.querySelector<HTMLElement>("[data-review-path]")
+      )?.focus();
+    }
+  }, [listRun]);
   if (!active) return null;
   // Against the working tree only: the selected files take their content from the compared revision.
   const getFiles = async (chosen: readonly ComparisonFile[]) => {
     if (!chosen.length || !(await getFilesFromRevision(selectionRevisionFiles(chosen)))) return;
     refresh();
   };
-  const reviewed = review?.status === "ready" ? review.order : undefined;
   // The tree's selection is out of sight behind the review order.
   const toGet = selection.length && !reviewed ? selection : current ? [current] : [];
   const showDiff = (data: DiffData, tab = false) => {
@@ -602,49 +622,52 @@ export function CompareToolWindow() {
         </div>
       )}
       {review?.status === "error" && (
-        <div className={styles.error} role="alert">
+        <div className={clsx(styles.error, styles.compareError)} role="alert">
           {review.error}
         </div>
       )}
-      {reviewed && (
-        <ReviewOrderList
-          key={review!.run}
-          order={reviewed}
-          files={files}
-          current={current?.path ?? null}
-          viewed={review!.viewed}
-          onViewed={(path, viewed) => setViewed(active.id, path, viewed)}
-          onOpen={showReviewed}
-          diffRoot={diffRoot}
-          diffOf={chainOf}
-        />
-      )}
-      {/* Kept mounted: the tree loads the comparison, and again on Refresh. */}
-      <div className={styles.comparisonWindowBody} hidden={!!reviewed}>
-        <ChangesBetweenDialog
-          key={active.id}
-          from={active.from}
-          to={active.to}
-          scope={active.scope}
-          repositories={active.repositories}
-          repo={active.repo}
-          native
-          listOnly
-          swapped={swapped}
-          cached={results[active.id] ?? null}
-          onResult={(result) => setResult(active.id, result)}
-          refreshToken={reloads}
-          onSelect={select}
-          selected={current}
-          onFiles={handleFiles}
-          // Behind the list the tree is not the source of Show Diff.
-          diffRoot={reviewed ? undefined : diffRoot}
-          onShowDiff={showDiff}
-          fileMenu={fileMenu}
-          selectionMenu={active.to ? undefined : (chosen) => [getItem(chosen)]}
-          onSelectFiles={choose}
-          onClose={handleClose}
-        />
+      <div className={styles.compareViews}>
+        {reviewed && (
+          <ReviewOrderList
+            key={review!.run}
+            order={reviewed}
+            files={files}
+            current={current?.path ?? null}
+            viewed={review!.viewed}
+            onViewed={(path, viewed) => setViewed(active.id, path, viewed)}
+            onOpen={showReviewed}
+            diffRoot={diffRoot}
+            diffOf={chainOf}
+            onFocusLost={() => (listLostFocus.current = true)}
+          />
+        )}
+        {/* Kept mounted: the tree loads the comparison, and again on Refresh. */}
+        <div ref={treeBody} className={styles.comparisonWindowBody} aria-hidden={!!reviewed}>
+          <ChangesBetweenDialog
+            key={active.id}
+            from={active.from}
+            to={active.to}
+            scope={active.scope}
+            repositories={active.repositories}
+            repo={active.repo}
+            native
+            listOnly
+            swapped={swapped}
+            cached={results[active.id] ?? null}
+            onResult={(result) => setResult(active.id, result)}
+            refreshToken={reloads}
+            onSelect={select}
+            selected={current}
+            onFiles={handleFiles}
+            // Behind the list the tree is not the source of Show Diff.
+            diffRoot={reviewed ? undefined : diffRoot}
+            onShowDiff={showDiff}
+            fileMenu={fileMenu}
+            selectionMenu={active.to ? undefined : (chosen) => [getItem(chosen)]}
+            onSelectFiles={choose}
+            onClose={handleClose}
+          />
+        </div>
       </div>
     </div>
   );

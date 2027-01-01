@@ -1327,6 +1327,121 @@ describe("Review order in the Compare tab", () => {
     expect(chainOf(mocks.openDiff.mock.calls.at(-1)![0] as DiffData)).toEqual(treeOrder);
   });
 
+  it("gives a path a line of its own, the file name first, breaking at separators only", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    const path = row("src/new.ts");
+    expect(path).toHaveAttribute("title", "src/new.ts");
+    expect([...path.children].map((part) => part.textContent)).toEqual(["new.ts", "src"]);
+    // Risk, counts and Viewed are beside the path, not in it nor on its line.
+    const rest = within(path.nextElementSibling as HTMLElement);
+    expect(rest.getByText("High risk")).toBeInTheDocument();
+    expect(rest.getByText("+12")).toBeInTheDocument();
+    expect(rest.getByRole("checkbox", { name: "Viewed: src/new.ts" })).toBeInTheDocument();
+    // A name too long for the line wraps before a dot.
+    expect(path.firstElementChild!.querySelectorAll("wbr")).toHaveLength(1);
+  });
+
+  it("lets a long folder wrap after each separator", async () => {
+    const deep = "src/features/vcs/reviewOrder/model.ts";
+    mocks.worktree.mockResolvedValue({ status: "ok", data: [{ ...listed[0]!, path: deep }] });
+    mocks.review.mockResolvedValue({ ...order, files: [], counts: {}, nameOnly: [] });
+    render(<CompareToolWindow />);
+    await ready();
+    const folder = row(deep).lastElementChild!;
+    expect(folder.textContent).toBe("src/features/vcs/reviewOrder");
+    expect(folder.querySelectorAll("wbr")).toHaveLength(3);
+  });
+
+  const tree = () => screen.getByRole("tree", { hidden: true });
+
+  it("moves the focus from the tree it hides to the list, and back again", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const answer = deferred();
+    fireEvent.click(button());
+    act(() => tree().focus());
+    await act(async () => answer.resolve(order));
+    await screen.findByText("Adds orders.");
+    expect(row("src/new.ts")).toHaveFocus();
+    fireEvent.click(button());
+    expect(tree()).toHaveFocus();
+    // The current row, when there is one.
+    act(() => useCompareTool.getState().select(useCompareTool.getState().files.find((f) => f.path === "src/app.ts")!));
+    fireEvent.click(button());
+    await screen.findByText("Adds orders.");
+    expect(row("src/app.ts")).toHaveFocus();
+    act(() => useCompareTool.getState().refresh());
+    expect(tree()).toHaveFocus();
+  });
+
+  it("moves the focus the same way in a detached window, which has its own document", async () => {
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    const body = frame.contentDocument!.body;
+    const view = render(<CompareToolWindow />, {
+      container: body.appendChild(body.ownerDocument.createElement("div")),
+    });
+    const detached = within(body);
+    const offered = () => detached.getByRole("button", { name: offeredName });
+    await waitFor(() => expect(offered()).toBeEnabled());
+    const answer = deferred();
+    fireEvent.click(offered());
+    act(() => detached.getByRole("tree").focus());
+    await act(async () => answer.resolve(order));
+    await detached.findByText("Adds orders.");
+    expect(detached.getByRole("button", { name: "src/new.ts" })).toHaveFocus();
+    fireEvent.click(offered());
+    expect(detached.getByRole("tree")).toHaveFocus();
+    view.unmount();
+    frame.remove();
+  });
+
+  it("keeps the tree laid out behind the list, out of reach", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    // Shown from display: none, the tree resizes itself while it is measured (ResizeObserver loop).
+    expect(screen.queryByRole("tree")).not.toBeInTheDocument();
+    expect(tree().closest("[hidden]")).toBeNull();
+    expect(tree().closest('[aria-hidden="true"]')).not.toBeNull();
+    fireEvent.click(button());
+    expect(screen.getByRole("tree").closest('[aria-hidden="true"]')).toBeNull();
+  });
+
+  it("leaves the focus alone when it is not in what gets hidden", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const answer = deferred();
+    fireEvent.click(button());
+    act(() => button().focus());
+    await act(async () => answer.resolve(order));
+    await screen.findByText("Adds orders.");
+    expect(button()).toHaveFocus();
+    fireEvent.click(button());
+    expect(button()).toHaveFocus();
+  });
+
+  it("follows Next File: brings the current row into view and unfolds the trivial ones", async () => {
+    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+    render(<CompareToolWindow />);
+    await ready();
+    const select = (path: string) =>
+      act(() => useCompareTool.getState().select(useCompareTool.getState().files.find((f) => f.path === path)!));
+    scrolled.mockClear();
+    select("src/app.test.ts");
+    expect(scrolled).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrolled.mock.contexts.at(-1)).toBe(row("src/app.test.ts").closest("li"));
+    expect(queryRow("a.md")).not.toBeInTheDocument();
+    select("b.md");
+    expect(row("b.md")).toHaveAttribute("aria-current", "true");
+    expect(scrolled.mock.contexts.at(-1)).toBe(row("b.md").closest("li"));
+    // Folded by hand it stays folded, until Next File goes to another of them.
+    fireEvent.click(screen.getByRole("button", { name: "Trivial changes (3)" }));
+    expect(queryRow("b.md")).not.toBeInTheDocument();
+    select("c.md");
+    expect(row("c.md")).toBeInTheDocument();
+    scrolled.mockRestore();
+  });
+
   it("does not call an unrated file rated", async () => {
     mocks.review.mockResolvedValue({ ...order, nameOnly: ["src/app.ts", "src/skipped.ts"] });
     render(<CompareToolWindow />);

@@ -960,6 +960,19 @@
 .comparisonWindowBody[hidden] {
   display: none;
 }
+/* Behind the review order, at its size: a tree shown from nothing resizes itself once more, while it is measured. */
+.comparisonWindowBody[aria-hidden="true"] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+}
+.compareViews {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
 .comparisonWindowBody > .comparisonWindow {
   flex: 1;
 }
@@ -1013,6 +1026,10 @@
 .compareNotice {
   padding: 6px 14px;
   color: var(--fg-subtle);
+  overflow-wrap: anywhere;
+}
+.compareError {
+  padding: 6px 14px;
   overflow-wrap: anywhere;
 }
 .compareHeaderTabs {

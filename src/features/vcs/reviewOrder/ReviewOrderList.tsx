@@ -1,11 +1,12 @@
 /** The files of a comparison in the order an agent proposes to review them, riskiest first. */
 import clsx from "clsx";
-import { memo, useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { Fragment, memo, useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { ChangedFile } from "@/bindings";
 import { tx } from "@/platform/i18n";
 import { Checkbox, Icon } from "@/ui";
 import type { DiffData } from "../diffInput";
 import { useDiffSource } from "../diffSource";
+import { baseName, dirName } from "../model";
 import { groupByReview, type RatedFile, type ReviewOrder, type Risk } from "./model";
 import styles from "./ReviewOrder.module.css";
 
@@ -44,13 +45,49 @@ const Row = memo(function Row({
   onViewed: (path: string, viewed: boolean) => void;
   onOpen: (path: string) => void;
 }) {
+  const folder = dirName(path);
   return (
     <li className={clsx(styles.row, current && styles.current)}>
-      <div className={styles.line}>
+      <button
+        type="button"
+        className={styles.path}
+        data-review-path
+        title={path}
+        aria-label={path}
+        aria-current={current || undefined}
+        onClick={() => onOpen(path)}
+      >
+        <span>
+          {baseName(path)
+            .split(".")
+            .map((part, i, parts) => (
+              <Fragment key={parts.slice(0, i + 1).join(".")}>
+                {i > 0 && (
+                  <>
+                    <wbr />.
+                  </>
+                )}
+                {part}
+              </Fragment>
+            ))}
+        </span>{" "}
+        {folder && (
+          <span className={styles.dir}>
+            {folder.split("/").map((part, i, parts) => (
+              <Fragment key={parts.slice(0, i + 1).join("/")}>
+                {i > 0 && (
+                  <>
+                    /<wbr />
+                  </>
+                )}
+                {part}
+              </Fragment>
+            ))}
+          </span>
+        )}
+      </button>
+      <div className={styles.meta}>
         {rated && <span className={clsx(styles.risk, riskStyle[rated.risk])}>{riskLabel(rated.risk)}</span>}
-        <button type="button" className={styles.path} aria-current={current || undefined} onClick={() => onOpen(path)}>
-          {path}
-        </button>
         {counts && (
           <>
             <span className={styles.added}>+{counts.added}</span>
@@ -58,6 +95,7 @@ const Row = memo(function Row({
           </>
         )}
         <Checkbox
+          className={styles.viewed}
           checked={viewed}
           onChange={(checked) => onViewed(path, checked)}
           label={tx("Viewed")}
@@ -84,6 +122,7 @@ export function ReviewOrderList({
   onOpen,
   diffRoot,
   diffOf,
+  onFocusLost,
 }: {
   order: ReviewOrder;
   files: readonly ChangedFile[];
@@ -96,9 +135,17 @@ export function ReviewOrderList({
   /** The element whose Show Diff actions the list answers while it is up. */
   diffRoot: RefObject<Element | null>;
   diffOf: (paths: string[], index: number) => DiffData | null;
+  /** The list goes away with the focus in it. */
+  onFocusLost: () => void;
 }) {
   const [showTrivial, setShowTrivial] = useState(false);
   const groups = groupByReview(files, order);
+  // The current file moving to a folded one (Next File) unfolds them.
+  const [followed, setFollowed] = useState<string | null>(null);
+  if (current !== followed) {
+    setFollowed(current);
+    if (groups.trivial.some((e) => e.file.path === current)) setShowTrivial(true);
+  }
   const paths = [...groups.code, ...groups.tests, ...groups.unrated, ...groups.trivial].map((e) => e.file.path);
   const nameOnly = new Set(order.nameOnly);
   const seen = new Set(viewed);
@@ -107,10 +154,23 @@ export function ReviewOrderList({
   useDiffSource(diffRoot, { diff: () => diffOf(paths, at()), show: () => onOpen(paths, at()) });
 
   // The same two functions for every render, so that a mark or a Next File redraws its rows only.
-  const latest = useRef({ paths, onViewed, onOpen });
+  const latest = useRef({ paths, onViewed, onOpen, onFocusLost });
   useLayoutEffect(() => {
-    latest.current = { paths, onViewed, onOpen };
+    latest.current = { paths, onViewed, onOpen, onFocusLost };
   });
+  const root = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const list = root.current!;
+    return () => {
+      if (list.contains(list.ownerDocument.activeElement)) latest.current.onFocusLost();
+    };
+  }, []);
+  useLayoutEffect(() => {
+    root.current
+      ?.querySelector("[data-review-path][aria-current]")
+      ?.closest("li")
+      ?.scrollIntoView({ block: "nearest" });
+  }, [current]);
   const view = useCallback((path: string, checked: boolean) => latest.current.onViewed(path, checked), []);
   const open = useCallback(
     (path: string) => latest.current.onOpen(latest.current.paths, latest.current.paths.indexOf(path)),
@@ -139,7 +199,7 @@ export function ReviewOrderList({
     );
 
   return (
-    <div className={styles.root}>
+    <div className={styles.root} ref={root}>
       {order.summary && <p className={styles.overview}>{order.summary}</p>}
       {order.unseen > 0 && (
         <p className={styles.note}>

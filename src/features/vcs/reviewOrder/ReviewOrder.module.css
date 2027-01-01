@@ -23,21 +23,22 @@
 .row {
   padding: var(--space-1) var(--space-1-5);
   border-radius: var(--radius-small);
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 3em;
 }
 .current {
   background: var(--bg-selected);
 }
-.line {
+.meta {
   display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--space-2);
+  font-size: var(--fs-small);
+}
+.viewed {
+  margin-inline-start: auto;
 }
 .risk {
-  flex: none;
   color: var(--fg-secondary);
-  font-size: var(--fs-small);
 }
 .high {
   color: var(--danger);
@@ -56,10 +57,15 @@
   text-align: start;
   cursor: default;
 }
+/* A line of its own: beside anything that does not shrink, a path is squeezed to a letter a line. */
 .path {
-  flex: 1;
-  min-width: 0;
+  display: block;
+  width: 100%;
   overflow-wrap: anywhere;
+}
+.dir {
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
 }
 .fold {
   display: flex;
@@ -74,11 +80,9 @@
 }
 .added {
   color: var(--success);
-  font-size: var(--fs-small);
 }
 .removed {
   color: var(--danger);
-  font-size: var(--fs-small);
 }
 .summary,
 .focus,
@@ -92,4 +96,21 @@
 }
 p.note {
   margin: 0 0 var(--space-2);
+}
+/* On the selection the quiet and the status colours fall under 4.5:1. */
+.current .dir,
+.current .summary,
+.current .note,
+.current .risk {
+  color: var(--fg);
+}
+.current .high,
+.current .removed {
+  color: color-mix(in srgb, var(--danger) 60%, var(--fg));
+}
+.current .medium {
+  color: color-mix(in srgb, var(--warning) 60%, var(--fg));
+}
+.current .added {
+  color: color-mix(in srgb, var(--success) 60%, var(--fg));
 }
