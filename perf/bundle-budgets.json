@@ -14,6 +14,7 @@
       "src/features/agents/AgentsView",
       "src/features/vcs/GitLog.tsx",
       "src/features/vcs/CompareBranches.tsx",
+      "src/features/debugger/parallel/",
       "src/features/settings/pages/registry"
     ]
   },

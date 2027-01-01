@@ -1,0 +1,94 @@
+.root {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.note {
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+}
+
+.canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.graph {
+  position: relative;
+  margin: 0 auto;
+}
+
+.edges {
+  position: absolute;
+  inset: 0;
+}
+
+.edge {
+  fill: none;
+  stroke: var(--border-strong);
+}
+
+.edgeCurrent {
+  stroke: var(--accent);
+}
+
+.box {
+  position: absolute;
+  /* The layout sizes the content: the border must not take a row's pixels. */
+  box-sizing: content-box;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-small);
+  background: var(--bg-elev);
+  font-size: var(--fs-ui);
+}
+
+.current {
+  border-color: var(--accent);
+}
+
+.header,
+.frame {
+  box-sizing: border-box;
+  padding: 0 var(--space-2);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  color: var(--fg-muted);
+}
+
+.frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  text-align: left;
+}
+
+.frame:hover {
+  background: var(--bg-tree-hover);
+}
+
+.frame:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.active {
+  background: var(--bg-selected);
+}

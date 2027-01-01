@@ -24,6 +24,7 @@ import {
   SplitPanel,
   Tabs,
   Toolbar,
+  lazyComponent,
   showContextMenu,
   type MenuItem,
   type TabItem,
@@ -75,6 +76,8 @@ import { useDebugSessionExtensions, usePaneShown } from "@/workbench/contributio
 import { useToolWindowPanelAnchor } from "@/workbench/toolwindows/store";
 import styles from "./DebugToolWindow.module.css";
 import { tx, useTx } from "@/platform/i18n";
+
+const ParallelStacks = lazyComponent(() => import("../parallel/ParallelStacks").then((m) => m.ParallelStacks));
 
 function ToolButton({ action, icon, tone }: { action: string; icon: string; tone?: "danger" }) {
   const enabled = useActionEnabled(action);
@@ -412,6 +415,7 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
           {(
             [
               ["variables", "Threads & Variables"],
+              ["parallelStacks", "Parallel Stacks"],
               ["console", extension?.consoleLabel ?? "Console"],
               ...extraTabs.map((t) => [t.id, t.label] as const),
               ...(hasMemory ? [["memory", "Memory"] as const] : []),
@@ -455,6 +459,8 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
       <div role="tabpanel" id={`debug-panel-${tab}`} aria-labelledby={`debug-tab-${tab}`} className={styles.panel}>
         {tab === "variables" ? (
           <ThreadsAndVariables session={active} sideDocked={sideDocked} />
+        ) : tab === "parallelStacks" ? (
+          <ParallelStacks key={active.id} session={active} />
         ) : tab === "memory" ? (
           memoryPending ? (
             <div className={styles.emptyWrap}>
@@ -494,7 +500,7 @@ function tabExists(
     extraTabs: readonly { id: string }[];
   },
 ): boolean {
-  if (tab === "variables" || tab === "console") return true;
+  if (tab === "variables" || tab === "parallelStacks" || tab === "console") return true;
   if (tab === "memory") return opts.hasMemory;
   if (tab === "memoryView") return opts.hasMemoryView;
   if (tab === "disassembly") return opts.hasDisassembly;

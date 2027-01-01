@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { useProject } from "@/platform/project";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
@@ -11,6 +11,19 @@ const adapterData = vi.hoisted(() => ({
   watch: "Collecting data…",
   /** Adds a `rows` list whose children are debugpy's groups and items. */
   rows: false,
+}));
+
+/** Parallel Stacks answers; null leaves the real command. */
+const stackData = vi.hoisted(() => ({
+  threads: null as { id: number; name: string }[] | null,
+  /** A thread whose stack cannot be read. */
+  unreadable: null as number | null,
+  /** The method a thread is stopped in; `Program.Main` unless set. */
+  method: {} as Record<number, string>,
+  /** Holds back the stacks asked for while it is set. */
+  gate: null as Promise<void> | null,
+  /** Stacks asked for while held back. */
+  held: 0,
 }));
 
 const debugEvaluateIn = vi.hoisted(() =>
@@ -32,6 +45,19 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
         return ok({ status: "unavailable", reason: { kind: "programExited" } });
       },
       debugEvaluateIn,
+      debugThreads: (id: number) => (stackData.threads ? ok(stackData.threads) : real.commands.debugThreads(id)),
+      debugStackTrace: (id: number, threadId: number) => {
+        if (!stackData.threads) return real.commands.debugStackTrace(id, threadId);
+        const name = stackData.method[threadId] ?? "Program.Main";
+        const frame = { id: threadId * 100, name, path: "/p/app/Program.cs", line: 4, column: 0 };
+        const answer =
+          threadId === stackData.unreadable
+            ? { status: "error" as const, error: { kind: "other", message: "thread is running", data: null } }
+            : { status: "ok" as const, data: [{ ...frame, presentationHint: null }] };
+        if (!stackData.gate) return Promise.resolve(answer);
+        stackData.held++;
+        return stackData.gate.then(() => answer);
+      },
       debugSetVariable: () =>
         ok({ name: "count", value: "4", typeName: "int", variablesReference: 0, evaluateName: "count" }),
       debugScopes: () => {
@@ -227,7 +253,7 @@ describe("debug tool window", () => {
     try {
       await act(() => setLocale("zh"));
       const tabs = screen.getAllByRole("tab").map((t) => t.textContent);
-      expect(tabs).toEqual(["线程和变量", "控制台", "内存"]);
+      expect(tabs).toEqual(["线程和变量", "并行堆栈", "控制台", "内存"]);
     } finally {
       await act(() => setLocale("en"));
     }
@@ -403,6 +429,135 @@ describe("debug tool window", () => {
     await act(async () => fireEvent.click(screen.getAllByRole("button", { name: "Close Tab" })[0]!));
     expect(useDebug.getState().active).toBeNull();
     expect(useDebug.getState().sessions).toEqual({});
+  });
+});
+
+describe("parallel stacks tab", () => {
+  const open = (count: number, unreadable: number | null = null, patch: Partial<DebugSession> = {}) => {
+    const threads = Array.from({ length: count }, (_, i) => ({ id: i + 1, name: `Worker ${i + 1}` }));
+    stackData.threads = threads;
+    stackData.unreadable = unreadable;
+    onTestFinished(() => {
+      stackData.threads = null;
+      stackData.unreadable = null;
+      stackData.method = {};
+      stackData.gate = null;
+      stackData.held = 0;
+    });
+    // Away from the other tests' `stopSeq`: locals are cached by it.
+    useDebug.setState({
+      sessions: { 1: { ...session, adapter: "netcoredbg", threads, ...patch } },
+      active: 1,
+      stopSeq: 1000,
+    });
+    render(<DebugToolWindow />);
+    fireEvent.click(screen.getByRole("tab", { name: "Parallel Stacks" }));
+  };
+
+  it("shows Parallel Stacks for a suspended .NET session", async () => {
+    open(2);
+    expect(await screen.findByText("2 Threads")).toBeInTheDocument();
+    expect(screen.queryByText(/^Showing/)).toBeNull();
+  });
+
+  const hold = () => {
+    let release!: () => void;
+    stackData.gate = new Promise<void>((resolve) => (release = resolve));
+    return async () => {
+      stackData.gate = null;
+      await act(async () => release());
+    };
+  };
+  const current = () => useDebug.getState().sessions[1]!;
+  const nextStop = () =>
+    act(() => useDebug.setState({ sessions: { 1: { ...current(), stops: current().stops + 1 } } }));
+
+  it("keeps the graph when one thread's stack cannot be read", async () => {
+    open(2, 2);
+    expect(await screen.findByRole("button", { name: /Program\.Main/ })).toBeInTheDocument();
+    expect(screen.getByText("Showing 1 of 2 threads")).toBeInTheDocument();
+  });
+
+  it("says why when no stack can be read", async () => {
+    open(1, 1);
+    expect(await screen.findByText("Could not load the frames: thread is running")).toBeInTheDocument();
+    expect(screen.queryByText("No threads")).toBeNull();
+  });
+
+  it("names each box after its threads and marks the selected frame", async () => {
+    stackData.method = { 2: "Queue.Wait" };
+    open(2);
+    const box = await screen.findByRole("group", { name: "Worker 2" });
+    expect(box).toContainElement(screen.getByRole("button", { name: "Queue.Wait" }));
+    expect(screen.getByRole("button", { name: "Queue.Wait" })).not.toHaveAttribute("aria-current");
+    fireEvent.click(screen.getByRole("button", { name: "Queue.Wait" }));
+    await waitFor(() => expect(current()).toMatchObject({ selectedThread: 2, selectedFrame: 200 }));
+    expect(screen.getByRole("button", { name: "Queue.Wait" })).toHaveAttribute("aria-current", "true");
+  });
+
+  it("drops a click that the next stop overtakes", async () => {
+    stackData.method = { 2: "Queue.Wait" };
+    open(2);
+    const button = await screen.findByRole("button", { name: "Queue.Wait" });
+    const release = hold();
+    fireEvent.click(button);
+    nextStop();
+    act(() => useDebug.setState({ sessions: { 1: { ...current(), frames: session.frames, selectedFrame: null } } }));
+    // A new stop can reuse the thread the click chose.
+    expect(current().selectedThread).toBe(2);
+    await release();
+    expect(current().selectedFrame).toBeNull();
+  });
+
+  it("ignores the answer for a stop that is over", async () => {
+    stackData.method = { 1: "Old.Method", 2: "Old.Method" };
+    const release = hold();
+    open(2);
+    // The first load asks for the stacks after the thread list: until then it would read the new ones.
+    await waitFor(() => expect(stackData.held).toBe(2));
+    stackData.method = { 1: "New.Method", 2: "New.Method" };
+    stackData.gate = null;
+    nextStop();
+    expect(await screen.findByRole("button", { name: "New.Method" })).toBeInTheDocument();
+    await release();
+    expect(screen.getByRole("button", { name: "New.Method" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Old.Method" })).toBeNull();
+  });
+
+  it.each([
+    ["selected", 1],
+    ["other", 2],
+  ])("reads the stacks again when the %s held thread resumes", async (_which, threadId) => {
+    open(2);
+    const held = (id: number) => ({ id, reason: "breakpoint", description: null });
+    act(() => useDebug.setState({ sessions: { 1: { ...current(), suspendedThreads: [held(2), held(1)] } } }));
+    expect(await screen.findByText("2 Threads")).toBeInTheDocument();
+    stackData.unreadable = threadId;
+    act(() => handleDebugEvent(1, { kind: "continued", threadId, allThreadsContinued: false }));
+    expect(await screen.findByText("Showing 1 of 2 threads")).toBeInTheDocument();
+  });
+
+  it("says how many threads were left out past 64", async () => {
+    open(70);
+    expect(await screen.findByText("Showing 64 of 70 threads")).toBeInTheDocument();
+  });
+
+  it("draws the stopped and the selected thread even when they come after the first 64", async () => {
+    stackData.method = { 69: "Selected.Method", 70: "Stopped.Method" };
+    open(70, null, { stoppedThread: 70, selectedThread: 69 });
+    expect(await screen.findByRole("button", { name: "Stopped.Method" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Selected.Method" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: /^Worker 1, .*Worker 62$/ })).toBeInTheDocument();
+    expect(screen.getByText("Showing 64 of 70 threads")).toBeInTheDocument();
+  });
+
+  it("reads the threads of each new stop, not the last stop's list", async () => {
+    open(2);
+    expect(await screen.findByText("2 Threads")).toBeInTheDocument();
+    stackData.threads = [...stackData.threads!, { id: 3, name: "Worker 3" }];
+    const current = useDebug.getState().sessions[1]!;
+    act(() => useDebug.setState({ sessions: { 1: { ...current, stops: current.stops + 1 } } }));
+    expect(await screen.findByText("3 Threads")).toBeInTheDocument();
   });
 });
 
