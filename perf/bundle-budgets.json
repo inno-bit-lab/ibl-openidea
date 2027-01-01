@@ -15,6 +15,8 @@
       "src/features/vcs/GitLog.tsx",
       "src/features/vcs/CompareBranches.tsx",
       "src/features/debugger/parallel/",
+      "src/features/build/binlog/",
+      "src/features/dotnet/binlog.ts",
       "src/features/settings/pages/registry"
     ]
   },

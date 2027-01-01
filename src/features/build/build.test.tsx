@@ -486,6 +486,30 @@ describe("build feature", () => {
     expect(notes.at(-1)).toMatchObject({ level: "info" });
   });
 
+  it("reruns a dotnet command through the action it names, known from the start", async () => {
+    const asked: unknown[] = [];
+    const dispose = registerActions([
+      { id: "test.again", title: "Again", category: "Build", run: ({ arg }) => void asked.push(arg) },
+    ]);
+    const rerun = { id: "test.again", arg: { file: "/p/App/App.csproj", configuration: "Release" } };
+    const seen: unknown[] = [];
+    const off = useBuildRun.subscribe((s) => seen.push(s.rerunAction));
+    void executeAction("build.dotnetCommand", { file: "/p/App/App.csproj", command: "build", rerun });
+    await act(async () => {});
+    off();
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((r) => r === rerun)).toBe(true);
+    await act(async () => {
+      fake.resolve(result([], true));
+    });
+    const calls = fake.calls.length;
+    void rerunBuild();
+    await act(async () => {});
+    expect(asked).toEqual([rerun.arg]);
+    expect(fake.calls).toHaveLength(calls);
+    dispose();
+  });
+
   it("runs dotnet ef in the Build window, cancels it, and reruns through its action (#8814)", async () => {
     const done: boolean[] = [];
     const asked: unknown[] = [];

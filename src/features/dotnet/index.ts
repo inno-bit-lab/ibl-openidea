@@ -1,5 +1,6 @@
 import { lazyEditorExtension, registerEditorContribution } from "@/editor/api";
 import { executeAction, registerActions } from "@/platform/actions";
+import { lazyFunction } from "@/platform/lazyFunction";
 import { basename, useProject } from "@/platform/project";
 import { fileIconName, lazyComponent } from "@/ui";
 import { call, commands } from "@/platform/ipc";
@@ -57,6 +58,8 @@ import { assemblyActions } from "./assembly/actions";
 import { ASSEMBLY_KIND, assemblyInput, isAssemblyCandidate } from "./assembly/model";
 
 const NUGET = "nuget";
+
+const buildWithBinlog = lazyFunction(() => import("./binlog"), "buildWithBinlog");
 
 /** The title in Find Action, and the shorter one under the project menu's "Entity Framework Core". */
 const EF_ACTIONS: Array<[EfCommand, title: string, menu: string]> = [
@@ -245,6 +248,15 @@ export function activate() {
         when: "projectOpen",
         run: ({ arg }: { arg?: unknown }) => buildDotnet(op, arg, runAudit),
       })),
+      {
+        id: "dotnet.buildWithBinlog",
+        title: "Build with Binary Log",
+        category: "Build",
+        keywords: ["binlog", "msbuild", "structured log"],
+        when: "projectOpen && !build.running",
+        enabled: () => useProject.getState().project?.trusted !== false,
+        run: ({ arg }) => buildWithBinlog(arg),
+      },
       ...[false, true].map((verify) => ({
         id: verify ? "dotnet.formatVerify" : "dotnet.format",
         title: verify ? "Verify dotnet format (No Changes)" : "Run dotnet format",
@@ -417,6 +429,7 @@ export function activate() {
         if (!path || !(isDotnetProjectPath(path) || isDotnetSolutionPath(path))) return [];
         return [
           { kind: "action", action: "dotnet.build", arg: path },
+          { kind: "action", action: "dotnet.buildWithBinlog", arg: path },
           // Restore is the shared install item (`run.installDependencies`).
           { kind: "action", action: "dotnet.clean", arg: path },
           ...(isDotnetFormatPath(path)

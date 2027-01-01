@@ -25,6 +25,7 @@ interface DotnetCommandArg {
 }
 const dotnetCommands: DotnetCommandArg[] = [];
 let buildFails = false;
+let whileBuilding = () => {};
 registerActions([
   {
     id: "build.dotnetCommand",
@@ -32,6 +33,7 @@ registerActions([
     run: async ({ arg }) => {
       const a = arg as DotnetCommandArg;
       dotnetCommands.push(a);
+      whileBuilding();
       await a.onDone(!buildFails);
     },
   },
@@ -43,6 +45,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   dotnetCommands.length = 0;
   buildFails = false;
+  whileBuilding = () => {};
 });
 
 it("recovers a project that failed the initial workspace scan", async () => {
@@ -365,6 +368,14 @@ describe("Build, Clean and Restore run in the Build window (#7853)", () => {
     expect(evaluate).not.toHaveBeenCalled();
     expect(command).not.toHaveBeenCalled();
     expect(useDotnet.getState().output).toBe("");
+  });
+
+  it("evaluates the project with what the build started with, whatever is chosen meanwhile", async () => {
+    const evaluate = vi.spyOn(platform, "evaluateProject").mockResolvedValue(project);
+    whileBuilding = () => useDotnet.setState({ configuration: "Debug", framework: "" });
+    await buildDotnet("build", path);
+    expect(ran()[0]).toMatchObject({ options: ["--configuration", "Release", "--framework", "net9.0"] });
+    expect(evaluate).toHaveBeenCalledExactlyOnceWith(path, "Release", "net9.0", expect.any(AbortSignal));
   });
 
   it("audits after a restore that succeeded, and neither evaluates nor audits after a failure", async () => {

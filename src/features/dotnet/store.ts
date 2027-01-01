@@ -258,29 +258,41 @@ export function selectDotnet(path: string, configuration?: string, framework?: s
   });
 }
 
+/** A solution or project and what it builds with; `framework` is empty for the project's own. */
+export interface DotnetBuild {
+  file: string;
+  configuration: string;
+  framework: string;
+}
+
 /**
- * Build, clean or restore a solution or project in the Build tool window. The selected project
- * keeps its chosen configuration and framework; another project builds with its own defaults.
- * A project is evaluated again afterwards; a solution has no project to re-evaluate.
+ * What a solution or project builds with now. The selected project keeps its chosen configuration
+ * and framework; another project builds with its own defaults.
  */
-export async function buildDotnet(
+export function chosenBuild(file: string): DotnetBuild {
+  const { configuration, framework } = useDotnet.getState();
+  if (isDotnetSolutionPath(file)) return { file, configuration, framework: "" };
+  return selectedProject()?.path === file
+    ? { file, configuration, framework }
+    : { file, configuration: "Debug", framework: "" };
+}
+
+/**
+ * What `build.dotnetCommand` runs for a build. A project is evaluated again afterwards; a solution
+ * has no project to re-evaluate.
+ */
+export function buildCommand(
   operation: "build" | "restore" | "clean",
-  arg?: unknown,
+  { file: target, configuration, framework }: DotnetBuild,
   afterRestore?: (target: string) => Promise<unknown>,
 ) {
-  const target = await contextTarget(arg);
-  if (!target) return;
   const root = useProject.getState().project?.root;
-  const solution = isDotnetSolutionPath(target);
-  const { configuration, framework } = useDotnet.getState();
-  const own = !solution && selectedProject()?.path === target;
-  const chosen = solution || own ? configuration : "Debug";
   const options =
     operation === "restore"
-      ? [`-p:Configuration=${chosen}`]
-      : ["--configuration", chosen, ...(own && framework ? ["--framework", framework] : [])];
+      ? [`-p:Configuration=${configuration}`]
+      : ["--configuration", configuration, ...(framework ? ["--framework", framework] : [])];
   const onDone = async (success: boolean) => {
-    if (!success || solution) return;
+    if (!success || isDotnetSolutionPath(target)) return;
     // A build doesn't make the store busy, so a package change can be running: `task` would abort it.
     // Checked here, not in an async helper: a second finished build must see the task the first one starts.
     // oxlint-disable-next-line no-await-in-loop -- another task can start before this one resumes
@@ -290,11 +302,21 @@ export async function buildDotnet(
     return task(async (signal) => {
       const model = useDotnet.getState().model;
       if (!model.projects.some((p) => p.path === target)) return {};
-      const project = await evaluateProject(target, own ? configuration : "Debug", own ? framework : "", signal);
+      const project = await evaluateProject(target, configuration, framework, signal);
       return { model: { ...model, projects: model.projects.map((item) => (item.path === target ? project : item)) } };
     }, afterSuccess);
   };
-  await executeAction("build.dotnetCommand", { file: target, command: operation, options, onDone });
+  return { file: target, command: operation, options, onDone };
+}
+
+/** Build, clean or restore a solution or project in the Build tool window. */
+export async function buildDotnet(
+  operation: "build" | "restore" | "clean",
+  arg?: unknown,
+  afterRestore?: (target: string) => Promise<unknown>,
+) {
+  const target = await contextTarget(arg);
+  if (target) await executeAction("build.dotnetCommand", buildCommand(operation, chosenBuild(target), afterRestore));
 }
 
 interface PackageJson {

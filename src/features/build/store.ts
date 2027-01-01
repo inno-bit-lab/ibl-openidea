@@ -169,6 +169,12 @@ export function setBuildBackend(b: BuildBackend | null) {
   backend = b ?? tauriBackend;
 }
 
+/** The action a rerun runs instead of the same command, and what it runs with. */
+export interface BuildRerun {
+  id: string;
+  arg: unknown;
+}
+
 export interface BuildState {
   request: RequestId | null;
   kind: BuildKind | null;
@@ -182,8 +188,8 @@ export interface BuildState {
   publishOptions: string[] | null;
   /** Set when the window shows `dotnet build` / `clean` / `restore` of `file`, for Rerun. */
   dotnetCommand: { command: DotnetCommand; options: string[] } | null;
-  /** The EF Core action a rerun invokes again, so it asks again before changing anything. */
-  rerunAction: string | null;
+  /** EF Core asks again before changing anything, and a build with a binary log writes a new one. */
+  rerunAction: BuildRerun | null;
   title: string;
   system: BuildSystem | null;
   status: BuildStatus | null;
@@ -419,29 +425,34 @@ export function startDotnetEf(
   args: string[],
   rerun: string,
 ): Promise<BuildResult | null> {
-  return startDotnetTask("dotnetEf", "dotnet ef", file, { rerunAction: rerun }, (request, files, onEvent) =>
-    backend.dotnetEf(file, startup, framework, args, request, files, onEvent),
+  return startDotnetTask(
+    "dotnetEf",
+    "dotnet ef",
+    file,
+    { rerunAction: { id: rerun, arg: file } },
+    (request, files, onEvent) => backend.dotnetEf(file, startup, framework, args, request, files, onEvent),
   );
 }
 
 /** Render the T4 template `file` with `t4`; `rerun` is the action the Build window's rerun button runs. */
 export function startDotnetT4(file: string, rerun: string): Promise<BuildResult | null> {
-  return startDotnetTask("dotnetT4", "t4", file, { rerunAction: rerun }, (request, files, onEvent) =>
+  return startDotnetTask("dotnetT4", "t4", file, { rerunAction: { id: rerun, arg: file } }, (request, files, onEvent) =>
     backend.dotnetT4(file, request, files, onEvent),
   );
 }
 
-/** Run dotnet build, clean or restore on a solution or project. */
+/** Run dotnet build, clean or restore on a solution or project; Rerun repeats it unless `rerun` names an action. */
 export function startDotnetCommand(
   file: string,
   command: DotnetCommand,
   options: string[],
+  rerun: BuildRerun | null = null,
 ): Promise<BuildResult | null> {
   return startDotnetTask(
     command === "build" ? "dotnetBuild" : command === "clean" ? "dotnetClean" : "dotnetRestore",
     `dotnet ${command}`,
     file,
-    { dotnetCommand: { command, options } },
+    { dotnetCommand: { command, options }, rerunAction: rerun },
     (request, files, onEvent) => backend.dotnetCommand(file, command, options, request, files, onEvent),
   );
 }
@@ -695,8 +706,8 @@ export function stopBuild() {
 /** Runs the last build again (the tool window's rerun button). */
 export function rerunBuild() {
   const { kind, file, cmake, formatVerify, publishOptions, dotnetCommand, rerunAction } = useBuildRun.getState();
-  if (rerunAction && file) {
-    void executeAction(rerunAction, file);
+  if (rerunAction) {
+    void executeAction(rerunAction.id, rerunAction.arg);
     return Promise.resolve(null);
   }
   if (formatVerify !== null && file) return startDotnetFormat(file, formatVerify);

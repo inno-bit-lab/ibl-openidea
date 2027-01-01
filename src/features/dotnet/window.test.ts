@@ -1,7 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
-import { getAction, registerAction } from "@/platform/actions";
+import type { BuildResult, IdeError } from "@/bindings";
+import { activate as activateBuild } from "@/features/build";
+import { rerunBuild, useBuildRun } from "@/features/build/store";
+import { executeAction, getAction, isActionEnabled, registerAction } from "@/platform/actions";
+import { getContext, setContext } from "@/platform/context";
+import * as dotnet from "@/platform/dotnet";
+import { commands } from "@/platform/ipc";
+import { useProject } from "@/platform/project";
 import {
+  provideEditorService,
+  provideNotificationService,
   provideToolWindowService,
+  resolveFileEditor,
+  type EditorService,
+  type NotificationService,
   useContributions,
   menuGroupItems,
   type ToolWindowService,
@@ -133,6 +145,7 @@ describe("standalone .NET tool window removal", () => {
       );
     expect(actions("/repo/src/App/App.csproj")).toEqual([
       "dotnet.build /repo/src/App/App.csproj",
+      "dotnet.buildWithBinlog /repo/src/App/App.csproj",
       "dotnet.clean /repo/src/App/App.csproj",
       "dotnet.format /repo/src/App/App.csproj",
       "dotnet.formatVerify /repo/src/App/App.csproj",
@@ -148,6 +161,7 @@ describe("standalone .NET tool window removal", () => {
     ]);
     expect(actions("/repo/Demo.sln")).toEqual([
       "dotnet.build /repo/Demo.sln",
+      "dotnet.buildWithBinlog /repo/Demo.sln",
       "dotnet.clean /repo/Demo.sln",
       "dotnet.format /repo/Demo.sln",
       "dotnet.formatVerify /repo/Demo.sln",
@@ -187,5 +201,245 @@ describe("standalone .NET tool window removal", () => {
   it("keeps .NET solutions and projects visible in the Project tool window's file tree", () => {
     expect(PROJECT_TYPES.dotnet.markers.some((m) => m instanceof RegExp && m.test("App.csproj"))).toBe(true);
     expect(PROJECT_TYPES.dotnet.markers.some((m) => m instanceof RegExp && m.test("App.sln"))).toBe(true);
+  });
+});
+
+describe("Build with Binary Log", () => {
+  type Note = Parameters<NotificationService["notify"]>[0];
+  const ID = "dotnet.buildWithBinlog";
+  const LOG = "/cache/binlogs/Api-1.binlog";
+  const PROJECT = "/p/Api/Api.csproj";
+  let offBuild: () => void;
+  let notes: Note[];
+  let openFile: Mock;
+  let buildBinlogNew: MockInstance<typeof commands.buildBinlogNew>;
+  let buildDotnetCommand: MockInstance<typeof commands.buildDotnetCommand>;
+  let fsProbe: MockInstance<typeof commands.fsProbe>;
+
+  const built = (success: boolean) =>
+    ({
+      status: "ok",
+      data: {
+        system: "dotnet",
+        title: "dotnet build Api.csproj",
+        success,
+        errors: success ? 0 : 1,
+        warnings: 0,
+        durationMs: 10,
+        messages: [],
+        outputDirs: [],
+      } as unknown as BuildResult,
+    }) as const;
+  const failure = (kind: IdeError["kind"], message: string) =>
+    ({ status: "error", error: { kind, message } as IdeError }) as const;
+  const enabled = () => isActionEnabled(getAction(ID)!, getContext(), PROJECT);
+  const options = (call = 0) => buildDotnetCommand.mock.calls[call]![2];
+  const LIB = "/p/Lib/Lib.csproj";
+  const select = (selected: string, configuration: string, framework: string) =>
+    store.useDotnet.setState({
+      selected,
+      configuration,
+      framework,
+      model: { solutions: [], projects: [{ path: PROJECT }, { path: LIB }] } as never,
+    });
+  const setProject = (over: object = {}) =>
+    useProject.setState({ project: { root: "/p", name: "p", trusted: true, ...over } as never, settings: null });
+
+  beforeEach(() => {
+    vi.stubGlobal("__TAURI_INTERNALS__", { transformCallback: () => 1 });
+    notes = [];
+    openFile = vi.fn(() => Promise.resolve());
+    provideEditorService({
+      openFile,
+      saveAll: () => Promise.resolve(),
+      activePath: () => null,
+    } as unknown as EditorService);
+    provideToolWindowService({ show: vi.fn() } as unknown as ToolWindowService);
+    provideNotificationService({ notify: (n) => void notes.push(n) });
+    buildBinlogNew = vi.spyOn(commands, "buildBinlogNew").mockResolvedValue({ status: "ok", data: LOG });
+    buildDotnetCommand = vi.spyOn(commands, "buildDotnetCommand").mockResolvedValue(built(true));
+    fsProbe = vi
+      .spyOn(commands, "fsProbe")
+      .mockResolvedValue({ status: "ok", data: { size: 1, binary: true, tooLarge: false } as never });
+    setProject();
+    setContext("projectOpen", true);
+    offBuild = activateBuild();
+  });
+  afterEach(() => {
+    offBuild();
+    store.resetDotnet();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    provideEditorService(undefined as unknown as EditorService);
+    useProject.setState({ project: null, settings: null });
+    setContext("projectOpen", false);
+  });
+
+  it("builds with a binary log and opens it when the build ends", async () => {
+    // buildBinlogNew answers "/cache/binlogs/Api-1.binlog"
+    await executeAction(ID, PROJECT);
+    expect(buildBinlogNew).toHaveBeenCalledWith(PROJECT);
+    expect(buildDotnetCommand.mock.calls[0]!.slice(0, 2)).toEqual([PROJECT, "build"]);
+    expect(options()).toEqual(["--configuration", "Debug", `-bl:${LOG}`]);
+    expect(openFile).toHaveBeenCalledWith(LOG, expect.anything());
+  });
+
+  it("builds the selected project as Build does, with its configuration and framework", async () => {
+    vi.spyOn(dotnet, "evaluateProject").mockResolvedValue({ path: PROJECT } as never);
+    select(PROJECT, "Release", "net10.0");
+    await executeAction(ID, PROJECT);
+    expect(options()).toEqual(["--configuration", "Release", "--framework", "net10.0", `-bl:${LOG}`]);
+    await executeAction(ID, "/p/All.slnx");
+    expect(options(1)).toEqual(["--configuration", "Release", `-bl:${LOG}`]);
+  });
+
+  it("builds what was chosen when it started", async () => {
+    vi.spyOn(dotnet, "evaluateProject").mockResolvedValue({ path: PROJECT } as never);
+    select(PROJECT, "Release", "net10.0");
+    buildBinlogNew.mockImplementation(async () => {
+      select(LIB, "Debug", "net9.0");
+      return { status: "ok", data: LOG };
+    });
+    await executeAction(ID, PROJECT);
+    expect(options()).toEqual(["--configuration", "Release", "--framework", "net10.0", `-bl:${LOG}`]);
+  });
+
+  it("builds again what it built, whatever is selected by then, into a new log", async () => {
+    const evaluate = vi
+      .spyOn(dotnet, "evaluateProject")
+      .mockImplementation(async (path) => ({ path, name: "evaluated" }) as never);
+    select(PROJECT, "Release", "net10.0");
+    await executeAction(ID, PROJECT);
+    select(LIB, "Debug", "net9.0");
+    buildBinlogNew.mockResolvedValue({ status: "ok", data: "/cache/binlogs/Api-2.binlog" });
+    void rerunBuild();
+    await vi.waitFor(() => expect(buildDotnetCommand).toHaveBeenCalledTimes(2));
+    expect(buildDotnetCommand.mock.calls[1]!.slice(0, 2)).toEqual([PROJECT, "build"]);
+    const release = ["--configuration", "Release", "--framework", "net10.0"];
+    expect(options(1)).toEqual([...release, "-bl:/cache/binlogs/Api-2.binlog"]);
+    // The project is shown as it is chosen now, and the selection stays.
+    await vi.waitFor(() => expect(evaluate).toHaveBeenLastCalledWith(PROJECT, "Debug", "", expect.anything()));
+    expect(store.useDotnet.getState()).toMatchObject({ selected: LIB, configuration: "Debug", framework: "net9.0" });
+    // And once more after that.
+    await vi.waitFor(() => expect(useBuildRun.getState().status).toBe("success"));
+    void rerunBuild();
+    await vi.waitFor(() => expect(buildDotnetCommand).toHaveBeenCalledTimes(3));
+    expect(options(2).slice(0, 4)).toEqual(release);
+  });
+
+  it("evaluates the project after a success, as Build does", async () => {
+    const evaluate = vi.spyOn(dotnet, "evaluateProject").mockResolvedValue({ path: PROJECT, name: "new" } as never);
+    select(PROJECT, "Release", "net10.0");
+    buildDotnetCommand.mockResolvedValue(built(false));
+    await executeAction(ID, PROJECT);
+    expect(evaluate).not.toHaveBeenCalled();
+    buildDotnetCommand.mockResolvedValue(built(true));
+    await executeAction(ID, PROJECT);
+    expect(evaluate).toHaveBeenCalledExactlyOnceWith(PROJECT, "Release", "net10.0", expect.anything());
+    expect(store.useDotnet.getState().model.projects[0]).toMatchObject({ name: "new" });
+  });
+
+  it("opens the log of a failed build too", async () => {
+    buildDotnetCommand.mockResolvedValue(built(false));
+    await executeAction(ID, PROJECT);
+    expect(openFile).toHaveBeenCalledExactlyOnceWith(LOG, expect.anything());
+  });
+
+  it("opens nothing when the build was cancelled", async () => {
+    buildDotnetCommand.mockResolvedValue(failure("cancelled", "cancelled"));
+    await executeAction(ID, PROJECT);
+    expect(useBuildRun.getState().status).toBe("cancelled");
+    expect(openFile).not.toHaveBeenCalled();
+    expect(notes).toEqual([]);
+  });
+
+  it("shows the usual error, and opens nothing, when the build fails before MSBuild writes a log", async () => {
+    buildDotnetCommand.mockResolvedValue(failure("unavailable", "dotnet was not found"));
+    await executeAction(ID, PROJECT);
+    expect(notes).toMatchObject([{ title: "Build failed", body: "dotnet was not found" }]);
+
+    buildDotnetCommand.mockResolvedValue(built(false));
+    fsProbe.mockResolvedValue(failure("notFound", "no such file"));
+    await executeAction(ID, PROJECT);
+    expect(fsProbe).toHaveBeenCalledWith(LOG);
+    expect(notes).toHaveLength(2);
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("says so when a build that succeeded left no log", async () => {
+    fsProbe.mockResolvedValue(failure("notFound", "no such file"));
+    await executeAction(ID, PROJECT);
+    expect(openFile).not.toHaveBeenCalled();
+    expect(notes.at(-1)).toMatchObject({ level: "error", title: "Cannot create the binary log", body: LOG });
+  });
+
+  it("opens nothing in a project opened meanwhile", async () => {
+    fsProbe.mockImplementation(async () => {
+      setProject({ root: "/other" });
+      return { status: "ok", data: { size: 1, binary: true, tooLarge: false } as never };
+    });
+    await executeAction(ID, PROJECT);
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("passes the path as one argument, as Windows writes it", async () => {
+    const log = "C:/Users/Ada Lovelace/AppData/Local/binlogs/My Api-1.binlog";
+    buildBinlogNew.mockResolvedValue({ status: "ok", data: log });
+    await executeAction(ID, PROJECT);
+    expect(options().at(-1)).toBe("-bl:C:\\Users\\Ada Lovelace\\AppData\\Local\\binlogs\\My Api-1.binlog");
+    expect(openFile).toHaveBeenCalledWith(log, expect.anything());
+  });
+
+  it("does not build where the path has a semicolon, which MSBuild reads as the end of it", async () => {
+    buildBinlogNew.mockResolvedValue({ status: "ok", data: "/cache/a;b/Api-1.binlog" });
+    await executeAction(ID, PROJECT);
+    expect(buildDotnetCommand).not.toHaveBeenCalled();
+    expect(notes).toMatchObject([
+      {
+        level: "error",
+        title: "Cannot create the binary log",
+        body: expect.stringContaining("/cache/a;b/Api-1.binlog"),
+      },
+    ]);
+  });
+
+  it("says why there is no path for the log", async () => {
+    buildBinlogNew.mockResolvedValue(failure("io", "the disk is full"));
+    await executeAction(ID, PROJECT);
+    expect(buildDotnetCommand).not.toHaveBeenCalled();
+    expect(notes).toMatchObject([{ level: "error", title: "Cannot create the binary log", body: "the disk is full" }]);
+  });
+
+  it("writes a new log when the Build window builds again, leaving the open one alone", async () => {
+    await executeAction(ID, PROJECT);
+    buildBinlogNew.mockResolvedValue({ status: "ok", data: "/cache/binlogs/Api-2.binlog" });
+    void rerunBuild();
+    await vi.waitFor(() => expect(buildDotnetCommand).toHaveBeenCalledTimes(2));
+    expect(options(1).at(-1)).toBe("-bl:/cache/binlogs/Api-2.binlog");
+    await vi.waitFor(() => expect(openFile).toHaveBeenLastCalledWith("/cache/binlogs/Api-2.binlog", expect.anything()));
+    // An ordinary build after it is built again as itself.
+    await executeAction("dotnet.build", PROJECT);
+    void rerunBuild();
+    await vi.waitFor(() => expect(buildDotnetCommand).toHaveBeenCalledTimes(4));
+    expect(options(3)).toEqual(["--configuration", "Debug"]);
+  });
+
+  it("is offered where a build is: in a trusted project, one build at a time", async () => {
+    expect(getAction(ID)).toMatchObject({ title: "Build with Binary Log", category: "Build" });
+    expect(enabled()).toBe(true);
+    setContext("build.running", true);
+    expect(enabled()).toBe(false);
+    setContext("build.running", false);
+    setProject({ trusted: false });
+    expect(enabled()).toBe(false);
+    await executeAction(ID, PROJECT);
+    expect(buildBinlogNew).not.toHaveBeenCalled();
+  });
+
+  it("opens .binlog files in the viewer", async () => {
+    const input = async (path: string) => (await resolveFileEditor(path))?.input;
+    expect(await input("/x/msbuild.BinLog")).toMatchObject({ kind: "binlog", path: "/x/msbuild.BinLog" });
+    expect((await input("/x/binlog.txt"))?.kind).not.toBe("binlog");
+    expect(useContributions.getState().editorKinds.get("binlog")).toMatchObject({ restorable: true });
   });
 });

@@ -4,15 +4,18 @@
  * the build system of the project or module: Maven, Gradle, Cargo, Go,
  * TypeScript, CMake or javac.
  */
-import { lazyComponent } from "@/ui";
+import { fileIconName, lazyComponent } from "@/ui";
 import type { DotnetCommand } from "@/bindings";
 import { getContext, type ContextKeys } from "@/platform/context";
 import { registerActions } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
+import { isArchiveEntryPath } from "@/platform/paths";
 import { basename, useProject } from "@/platform/project";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import {
   maybeEditorService,
+  registerEditorKind,
+  registerFileEditorProvider,
   registerLaunchBuildFollower,
   registerMenuGroup,
   registerTitleItem,
@@ -35,11 +38,15 @@ import {
   stopBuild,
   useBuildRun,
   useBuildTab,
+  type BuildRerun,
 } from "./store";
 
 const BuildHeaderActions = lazyComponent(() => import("./BuildView").then((m) => m.BuildHeaderActions));
 const BuildTabs = lazyComponent(() => import("./BuildView").then((m) => m.BuildTabs));
 const BuildView = lazyComponent(() => import("./BuildView").then((m) => m.BuildView));
+
+/** The editor kind of MSBuild binary logs. */
+const BINLOG = "binlog";
 
 const WHEN = `projectOpen && !${BUILD_RUNNING}`;
 
@@ -205,6 +212,7 @@ export function activate(): () => void {
         },
       },
       // The .NET tool window's Build, Clean and Restore run this; `onDone` gets whether it succeeded.
+      // `rerun`: what the Build window's rerun button runs instead of the same command.
       {
         id: "build.dotnetCommand",
         title: "Run dotnet build, clean or restore",
@@ -216,9 +224,10 @@ export function activate(): () => void {
             file: string;
             command: DotnetCommand;
             options?: string[];
+            rerun?: BuildRerun;
             onDone?: (success: boolean) => unknown;
           };
-          const result = await startDotnetCommand(a.file, a.command, a.options ?? []);
+          const result = await startDotnetCommand(a.file, a.command, a.options ?? [], a.rerun);
           if (result) await a.onDone?.(result.success);
         },
       },
@@ -272,6 +281,21 @@ export function activate(): () => void {
         run: () => showSync(true),
       },
     ]),
+    registerEditorKind({
+      kind: BINLOG,
+      component: lazyComponent(() => import("./binlog/BinlogViewer").then((m) => m.BinlogViewer)),
+      title: (input) => basename(input.path ?? input.key),
+      icon: (input) => fileIconName(basename(input.path ?? input.key)),
+      restorable: true,
+      // Switching back keeps the open nodes instead of reading the log again.
+      keepAlive: true,
+    }),
+    registerFileEditorProvider({
+      id: "build.binlog",
+      order: 40,
+      matches: (path) => /\.binlog$/i.test(path) && !isVirtualUri(path) && !isArchiveEntryPath(path),
+      resolve: (path) => ({ kind: BINLOG, key: `${BINLOG}:${path}`, path }),
+    }),
     registerMenuGroup({
       id: "build.module",
       menus: ["projectView"],
