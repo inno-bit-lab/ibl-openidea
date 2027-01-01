@@ -186,3 +186,38 @@ On Windows, on the merged tree with the follow-up commits below.
 - The IDE's MCP tools refuse a workspace member that its window trusts.
 - A review turn can be written just after a revocation, and stays until the next grant.
 - Only CI can check the Unix branches, `plugin.rs` and the Dock tile on macOS, the workflows, and the e2e specs.
+
+## Features from other forks, on top of v0.1.64
+
+They were added before v0.1.65 because that release is not out yet. `NOTICE` names the three sources, and each commit message lists what differs from the original.
+
+### .NET tools, from Bayonet
+
+- Binary logs: `.binlog` files open in a viewer, and "Build with Binary Log" opens the log of the build it ran. The host treats the file as untrusted and stops at 512 MiB or 30 seconds. It reads no log in Restricted Mode.
+- Parallel Stacks: a tab of the Debug window with the stacks of all threads as one graph.
+- Affected tests: the Unit Tests window runs the tests a change reaches. "Rerun Affected Tests on Save" does it after each save. It is off by default and kept per project.
+
+Finding the callers of a change needs a C# language server. While the server starts or loads the project the run waits, a minute at most. Without one, only the tests the change reaches directly run, and the line in the window names the server to install or start. The callers are not searched later either, until the code changes again.
+
+An earlier version kept such a change until a server answered. It ran tests twice, and some tests of later saves never ran, so it was replaced.
+
+### Conflicts and review order, from NDK2509 and PromenADE
+
+- The merge editor can ask the agent for the open conflicts. Its proposals go into Result as one step that Undo reverts, and nothing is saved.
+- Compare can list its files in order of risk, with what to check in each. Large comparisons, or files that are not UTF-8, send only the names of some files, and the list says which.
+- Both use the agent chosen for Suggest. That setting now also takes a model of a configured provider, which is asked directly, without starting an agent. Such an answer is limited to 4,096 tokens, as upstream's are.
+- A revocation of trust ends a direct request. Without this it could have been sent again after an HTTP 429 or 5xx.
+
+### Checks
+
+- `pnpm typecheck`, `pnpm knip` and `pnpm lint` pass.
+- `cargo test --workspace`: 11,863 passed, 75 failed, 328 ignored.
+  - Most of them need Maven, and ran with this machine's own settings. With clean settings and a separate repository all 125 Maven tests pass.
+  - The other 15 were run again alone from PowerShell, and 13 pass.
+  - `workspace_models_use_member_settings_paths_and_caches`: the user's own Maven settings, as before.
+  - `a_recording_dumped_before_the_jvm_is_killed_opens_like_one_written_on_exit` fails with GraalVM 21.0.2, this machine's `JAVA_HOME`, and passes with three other JDKs. The profiler has not changed since Stage 2, when it passed.
+- `pnpm check:bundle` passes. The main window loads 15,959 KB at the start, out of 16,000.
+- Vitest: 46,719 passed, 27 failed. 25 fail in the same way on upstream's own tree and one passes with LF files. `scripts/dogfood.test.ts` took 3.9 s against its limit of 3 s, and passes alone. The last fix to the rerun on save came after that run, and only the tests of `src/features/run` were repeated for it.
+- On Windows the first run of the `dotnet` CLI adds the tools folder of its home to the user's `PATH` in the registry. The tests use temporary homes, so each run left entries for deleted folders. They now set `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false`.
+- The agent automation tests saved agents with an environment, which is a secret, and left entries in the Windows Credential Manager. The shared host configuration of the tests now keeps secrets in memory.
+- The debug app was driven by hand-written scripts with a stand-in for the C# server, the debugger, the agents and the model provider. That found 23 defects, most of them small. 22 are fixed; the viewer of binary logs still breaks its summary labels in a window of 620 px. The last three fixes have tests but were not tried in the app. Nothing has been tried yet with a real C# server, debugger, agent or provider.
