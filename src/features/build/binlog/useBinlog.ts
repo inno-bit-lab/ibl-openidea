@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { Binlog } from "@/bindings";
-import { call, commands, onIdeEvent } from "@/platform/ipc";
+import { call, commands, IpcError, onIdeEvent } from "@/platform/ipc";
 import { insideAnyOf } from "@/platform/paths";
 import { useProject } from "@/platform/project";
 import { usePaneShown } from "@/workbench/contributions";
@@ -15,6 +15,7 @@ export interface BinlogState {
   log: Binlog | null;
   /** Why the last read failed. */
   error: string | null;
+  errorKind?: IpcError["kind"];
   reading: boolean;
 }
 
@@ -69,8 +70,11 @@ export function followBinlog(path: string, show: (state: BinlogState) => void): 
     if (mine !== newest) return;
     stamped = now;
     const patch = await call(commands.buildBinlogRead(path)).then(
-      (log) => ({ log, error: null }),
-      (e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }),
+      (log) => ({ log, error: null, errorKind: undefined }),
+      (e: unknown) => ({
+        error: e instanceof Error ? e.message : String(e),
+        errorKind: e instanceof IpcError ? e.kind : undefined,
+      }),
     );
     if (mine !== newest) return;
     restedAt = performance.now() + REST * (performance.now() - from);
@@ -92,6 +96,10 @@ export function followBinlog(path: string, show: (state: BinlogState) => void): 
   const off = onIdeEvent("fsChanged", (e) => {
     if (insideAnyOf([...e.created, ...e.modified, ...e.removed])(path)) wait();
   });
+  // The host reads no log in Restricted Mode.
+  const offTrust = onIdeEvent("projectTrustChanged", (e) => {
+    if (e.trusted && e.root === useProject.getState().project?.root) void read();
+  });
   void read();
   return {
     reload: () => void read(),
@@ -104,6 +112,7 @@ export function followBinlog(path: string, show: (state: BinlogState) => void): 
     },
     stop: () => {
       off();
+      offTrust();
       endWait();
       newest++;
     },

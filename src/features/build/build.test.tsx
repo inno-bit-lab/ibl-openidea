@@ -4,6 +4,7 @@ import { executeAction, getAction, isActionEnabled, registerActions } from "@/pl
 import { clearContext, getContext, setContext } from "@/platform/context";
 import { bindingsFor, installKeyboardDispatcher } from "@/platform/keymap";
 import { IpcError, type BuildEvent, type BuildMessage, type BuildResult } from "@/platform/ipc";
+import { setLocale, txTemplate } from "@/platform/i18n";
 import { useProject } from "@/platform/project";
 import {
   menuGroupItems,
@@ -126,6 +127,21 @@ describe("build model", () => {
       "Build failed: 1 error, 2 warnings",
     );
     expect(finishSummary({ success: false, errors: 0, warnings: 0, durationMs: 1 })).toBe("Build failed");
+  });
+
+  it("translates the whole summary, also once it is a notification's title", async () => {
+    await setLocale("it");
+    try {
+      const title = (result: Parameters<typeof finishSummary>[0]) => txTemplate(finishSummary(result));
+      const done = { success: true, errors: 0, durationMs: 3000 };
+      expect(title({ ...done, warnings: 0 })).toBe("Compilazione riuscita in 3 s");
+      expect(title({ ...done, warnings: 1 })).toBe("Compilazione riuscita con 1 avviso in 3 s");
+      expect(title({ success: false, errors: 2, warnings: 1, durationMs: 1 })).toBe(
+        "Compilazione non riuscita: 2 errori, 1 avviso",
+      );
+    } finally {
+      await setLocale("en");
+    }
   });
 
   it("splits console output into capped lines", () => {
@@ -1014,6 +1030,30 @@ describe("build feature", () => {
     expect(screen.getByRole("document", { name: "Build message" })).toHaveTextContent("deprecated");
     fireEvent.keyDown(screen.getByRole("tree"), { key: "F4" });
     expect(openFile).toHaveBeenCalledWith("/p/src/B.java", expect.objectContaining({ focus: true }));
+  });
+
+  it("says in the user's language how the build and its files fared", async () => {
+    await setLocale("it");
+    try {
+      const messages = [err("/p/src/A.java", 11), warn("/p/src/A.java", 3), warn("/p/src/A.java", 5)];
+      useBuildRun.setState({ title: "demo", status: "running", message: null, messages: [] });
+      render(<BuildView />);
+      const shown = (name: string) => screen.getByText(name).closest("[role=treeitem]");
+      const end = (patch: Partial<BuildState>) => act(async () => useBuildRun.setState(patch));
+      expect(shown("demo")).toHaveTextContent("demoin corso…");
+      await end({ status: "cancelled" });
+      expect(shown("demo")).toHaveTextContent("demoannullato");
+      await end({ status: "failed" });
+      expect(shown("demo")).toHaveTextContent("demonon riuscito");
+      await end({
+        messages: [...messages, warn("/p/src/B.java", 2), err("/p/src/C.java", 1), err("/p/src/C.java", 2)],
+      });
+      expect(shown("A.java")).toHaveTextContent("src1 errore, 2 avvisi");
+      expect(shown("B.java")).toHaveTextContent("src1 avviso");
+      expect(shown("C.java")).toHaveTextContent("src2 errori");
+    } finally {
+      await setLocale("en");
+    }
   });
 
   it("hides warnings from the tree with Show Warnings off and remembers it", async () => {

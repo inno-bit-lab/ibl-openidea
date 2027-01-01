@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { Binlog } from "@/bindings";
-import { commands } from "@/platform/ipc";
+import { setLocale } from "@/platform/i18n";
+import { commands, emitLocalIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { EditorShownProvider, provideEditorService, type EditorService } from "@/workbench/contributions";
 import { BinlogViewer } from "./BinlogViewer";
@@ -113,6 +114,55 @@ it("shows why a log cannot be read and reads it again", async () => {
   read.mockResolvedValue({ status: "ok", data: failedLog() });
   fireEvent.click(screen.getByRole("button", { name: "Reload" }));
   await screen.findByRole("tree");
+});
+
+it("says in the user's language what is wrong with the file, above the host's reason", async () => {
+  const fail = (kind: string) =>
+    vi
+      .spyOn(commands, "buildBinlogRead")
+      .mockResolvedValue({ status: "error", error: { kind, message: "fake.binlog: invalid gzip header" } as never });
+  fail("invalidInput");
+  render(<BinlogViewer input={{ kind: "binlog", key: `binlog:${PATH}`, path: PATH }} />);
+  const reason = await screen.findByText("fake.binlog: invalid gzip header");
+  const sentence = "The file is damaged, or it is not a binary log this viewer can read.";
+  expect(reason.previousElementSibling?.textContent).toBe(sentence);
+  fail("notFound");
+  fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+  await screen.findByText("File not found");
+  fail("io");
+  fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(screen.queryByText("File not found")).toBeNull());
+  expect(screen.getByText("fake.binlog: invalid gzip header")).toBeTruthy();
+});
+
+it("says in the user's language that the project is restricted, until it is trusted", async () => {
+  const message = "Project is in Restricted Mode. Trust the project to enable execution.";
+  const said = /^Il progetto è in modalità con restrizioni\. Considera attendibile il progetto/;
+  const read = vi
+    .spyOn(commands, "buildBinlogRead")
+    .mockResolvedValue({ status: "error", error: { kind: "unavailable", message } as never });
+  await setLocale("it");
+  try {
+    render(<BinlogViewer input={{ kind: "binlog", key: `binlog:${PATH}`, path: PATH }} />);
+    await screen.findByText(said);
+    expect(screen.queryByText(message)).toBeNull();
+    read.mockResolvedValue({ status: "ok", data: failedLog() });
+    emitLocalIdeEvent({ type: "projectTrustChanged", root: "/s", trusted: true });
+    await screen.findByRole("tree");
+  } finally {
+    await setLocale("en");
+  }
+});
+
+it("marks the errors and warnings by the worst of them", async () => {
+  /** The pictures in a row: a node's icon is the last. */
+  const icon = (name: RegExp) => [...row(name).querySelectorAll("svg")].at(-1)!.innerHTML;
+  const warning = message("unused", { severity: "warning" });
+  const view = await show(binlog({ diagnostics: [warning] }));
+  expect(icon(/^Errors and Warnings/)).toBe(icon(/^unused/));
+  view.unmount();
+  await show(binlog({ diagnostics: [warning, message("missing", { severity: "error" })] }));
+  expect(icon(/^Errors and Warnings/)).toBe(icon(/^missing/));
 });
 
 /** The log of `failedLog` once it is fixed: other ids, and one more target before the others. */
@@ -321,8 +371,11 @@ it("finds text and goes to the node that has it", async () => {
 
   fireEvent.change(field, { target: { value: "no such text" } });
   await screen.findByText("Nothing found");
+  expect(screen.queryByRole("tree")).toBeNull();
+  // Behind the results it keeps its size: shown from nothing, its own observers would resize it in turn.
+  expect(screen.getByRole("tree", { hidden: true }).closest("[hidden]")).toBeNull();
   fireEvent.keyDown(field, { key: "Escape" });
-  expect(screen.getByRole("tree")).toBeTruthy();
+  expect(document.activeElement).toBe(screen.getByRole("tree"));
 });
 
 it("says when there are more results than shown", async () => {

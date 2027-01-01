@@ -8,6 +8,7 @@
 .toolbar {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   flex: none;
@@ -27,11 +28,31 @@
   flex: none;
   color: var(--fg-strong);
 }
+/* The field takes the room left; below its least width what follows goes to a second line. */
 .search {
-  flex: 0 1 360px;
-  min-width: 80px;
+  flex: 1 0 80px;
+  max-width: 360px;
   margin-inline-start: auto;
 }
+.skipped {
+  min-width: 0;
+  white-space: nowrap;
+}
+.skipped > :last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A path has no spaces to wrap at. */
+.unreadable {
+  overflow-wrap: anywhere;
+}
+.unreadable p {
+  margin: 0;
+}
+.unreadable p + p {
+  margin-top: var(--space-1);
+}
+
 .notices {
   display: flex;
   flex-wrap: wrap;
@@ -55,6 +76,7 @@
   min-height: 0;
 }
 .pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -68,8 +90,11 @@
   display: flex;
   flex-direction: column;
 }
-.treeHost[hidden] {
-  display: none;
+/* Behind the results, at its size: a tree shown from nothing resizes itself once more, while it is measured. */
+.treeHost[aria-hidden="true"] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
 }
 .treeHost > * {
   flex: 1;
@@ -168,7 +193,7 @@
 }
 .props {
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-columns: minmax(0, max-content) minmax(72px, 1fr);
   gap: var(--space-1) var(--space-3);
   margin: 0 0 8px;
 }
@@ -232,7 +257,7 @@
 }
 .chartRow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 96px 72px;
+  grid-template-columns: minmax(72px, 1fr) minmax(0, 96px) 72px;
   align-items: center;
   gap: var(--space-2);
   white-space: nowrap;

@@ -16952,9 +16952,15 @@
   "Viewed": "已查看",
   "Wait for the comparison to load, or refresh it": "请等待比较加载完成，或刷新比较",
   "The agent can order the files of a whole Git repository only": "智能体只能为整个 Git 仓库的文件排序",
+  "The file is damaged, or it is not a binary log this viewer can read.": "该文件已损坏，或者不是此查看器能读取的二进制日志。",
+  "Build completed successfully in {duration}": "构建成功，用时 {duration}",
+  "Build completed successfully with {warnings} in {duration}": "构建成功，有 {warnings}，用时 {duration}",
+  "Build failed: {problems}": "构建失败：{problems}",
   "Waiting for the language server {server} to be ready": "正在等待语言服务器 {server} 就绪",
   "the callers of {names} were not searched: install the language server {server}": "未查找 {names} 的调用方：请安装语言服务器 {server}",
   "the callers of {names} were not searched: start the language server {server}": "未查找 {names} 的调用方：请启动语言服务器 {server}",
   "the callers of {names} were not searched: the language server {server} is still loading the project": "未查找 {names} 的调用方：语言服务器 {server} 仍在加载项目",
-  "the callers of {names} were not searched: no language server is turned on for {file}": "未查找 {names} 的调用方：没有为 {file} 启用语言服务器"
+  "the callers of {names} were not searched: no language server is turned on for {file}": "未查找 {names} 的调用方：没有为 {file} 启用语言服务器",
+  "cancelled": "已取消",
+  "running…": "正在运行…"
 }

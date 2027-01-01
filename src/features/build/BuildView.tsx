@@ -31,10 +31,11 @@ import {
   ROOT_KEY,
   fileChildren,
   findNode,
-  finishSummary,
+  failureCounts,
   formatDuration,
   rootChildren,
   rootNode,
+  warningCount,
   type BuildNode,
   type BuildStatus,
   type ConsoleLine,
@@ -66,11 +67,10 @@ function StatusIcon({ status }: { status: BuildStatus }) {
 }
 
 function rootDetail(status: BuildStatus, errors: number, warnings: number, message: string | null): string {
-  if (status === "running") return message || "running…";
-  if (status === "cancelled") return "cancelled";
+  if (status === "running") return message || tx("running…");
+  if (status === "cancelled") return tx("cancelled");
   if (status === "success") return tx("Finished");
-  const summary = finishSummary({ success: false, errors, warnings, durationMs: null });
-  return summary.replace(/^Build failed:?\s*/, "") || "failed";
+  return failureCounts(errors, warnings) || tx("failed");
 }
 
 const FILTERS_KEY = "openidea.build.treeFilters";
@@ -223,12 +223,7 @@ function BuildTree() {
       const directory = relativeDir(root, n.path);
       const errors = n.messages.filter((m) => m.severity === "error").length;
       const warnings = n.messages.filter((m) => m.severity === "warning").length;
-      const counts = [
-        errors && `${errors} error${errors === 1 ? "" : "s"}`,
-        warnings && `${warnings} warning${warnings === 1 ? "" : "s"}`,
-      ]
-        .filter(Boolean)
-        .join(", ");
+      const counts = failureCounts(errors, warnings) || (warnings > 0 && warningCount(warnings));
       return (
         <span className={styles.row} title={n.path}>
           <Icon name={fileIconName(basename(n.path), n.path)} size={16} className={styles.fileIcon} />

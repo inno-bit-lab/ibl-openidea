@@ -2,6 +2,7 @@
  * Pure helpers of the Build tool window: console lines from streamed output,
  * the build → file → message tree, and IDEA's finish summaries.
  */
+import { tx } from "@/platform/i18n";
 import type { BuildMessage, BuildResult, Severity } from "@/platform/ipc";
 
 export type BuildStatus = "running" | "success" | "failed" | "cancelled";
@@ -127,20 +128,25 @@ export function formatDuration(ms: number): string {
   return rest ? `${s} s ${rest} ms` : `${s} s`;
 }
 
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+/** `2 errors, 1 warning`; empty without errors. */
+export function failureCounts(errors: number, warnings: number): string {
+  if (!errors) return "";
+  const count = errors === 1 ? tx`${errors} error` : tx`${errors} errors`;
+  return warnings ? tx`${count}, ${warningCount(warnings)}` : count;
+}
 
-/** Notification / root title text when a build finishes. */
+export const warningCount = (n: number) => (n === 1 ? tx`${n} warning` : tx`${n} warnings`);
+
+/** Notification title text when a build finishes. */
 export function finishSummary(result: Pick<BuildResult, "success" | "errors" | "warnings" | "durationMs">): string {
   const duration = formatDuration(result.durationMs ?? 0);
   if (result.success) {
     return result.warnings
-      ? `Build completed successfully with ${plural(result.warnings, "warning")} in ${duration}`
-      : `Build completed successfully in ${duration}`;
+      ? tx`Build completed successfully with ${warningCount(result.warnings)} in ${duration}`
+      : tx`Build completed successfully in ${duration}`;
   }
-  if (!result.errors) return "Build failed";
-  return result.warnings
-    ? `Build failed: ${plural(result.errors, "error")}, ${plural(result.warnings, "warning")}`
-    : `Build failed: ${plural(result.errors, "error")}`;
+  const problems = failureCounts(result.errors, result.warnings);
+  return problems ? tx`Build failed: ${problems}` : tx("Build failed");
 }
 
 /** Files that received build diagnostics (to clear before the next build). */

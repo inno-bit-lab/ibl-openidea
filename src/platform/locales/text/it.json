@@ -15785,7 +15785,7 @@
   "Shows the last Gradle sync, build by build, in the Build tool window": "Mostra l'ultima sincronizzazione Gradle, build per build, nella finestra degli strumenti Compilazione",
   "Syncing": "Sincronizzazione",
   "syncing…": "sincronizzazione…",
-  "finished": "terminata",
+  "finished": "terminato",
   "at {at}": "alle {at}",
   "No sync output": "Nessun output di sincronizzazione",
   "Sync failure": "Errore di sincronizzazione",
@@ -16952,9 +16952,15 @@
   "Viewed": "Visto",
   "Wait for the comparison to load, or refresh it": "Attendi il caricamento del confronto oppure aggiornalo",
   "The agent can order the files of a whole Git repository only": "L'agente può ordinare i file solo di un intero repository Git",
+  "The file is damaged, or it is not a binary log this viewer can read.": "Il file è danneggiato, oppure non è un log binario che questo visualizzatore può leggere.",
+  "Build completed successfully in {duration}": "Compilazione riuscita in {duration}",
+  "Build completed successfully with {warnings} in {duration}": "Compilazione riuscita con {warnings} in {duration}",
+  "Build failed: {problems}": "Compilazione non riuscita: {problems}",
   "Waiting for the language server {server} to be ready": "In attesa che il language server {server} sia pronto",
   "the callers of {names} were not searched: install the language server {server}": "i chiamanti di {names} non sono stati cercati: installa il language server {server}",
   "the callers of {names} were not searched: start the language server {server}": "i chiamanti di {names} non sono stati cercati: avvia il language server {server}",
   "the callers of {names} were not searched: the language server {server} is still loading the project": "i chiamanti di {names} non sono stati cercati: il language server {server} sta ancora caricando il progetto",
-  "the callers of {names} were not searched: no language server is turned on for {file}": "i chiamanti di {names} non sono stati cercati: nessun language server è attivo per {file}"
+  "the callers of {names} were not searched: no language server is turned on for {file}": "i chiamanti di {names} non sono stati cercati: nessun language server è attivo per {file}",
+  "cancelled": "annullato",
+  "running…": "in corso…"
 }

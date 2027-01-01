@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi, type MockInstance } from "vitest";
 import type { Binlog } from "@/bindings";
 import { commands, emitLocalIdeEvent } from "@/platform/ipc";
+import { useProject } from "@/platform/project";
 import { binlog } from "./testLog";
 import { followBinlog, type BinlogState } from "./useBinlog";
 
@@ -123,7 +124,7 @@ it("reads at once when asked, and drops the answer to an earlier read", async ()
 
 it("keeps the log it has when the file cannot be read again", async () => {
   await answer(0, "not a binary log");
-  expect(state).toEqual({ log: null, error: "not a binary log", reading: false });
+  expect(state).toEqual({ log: null, error: "not a binary log", errorKind: "io", reading: false });
   const good = binlog();
   log.reload();
   await flush();
@@ -131,7 +132,7 @@ it("keeps the log it has when the file cannot be read again", async () => {
   log.reload();
   await flush();
   await answer(2, "locked");
-  expect(state).toEqual({ log: good, error: "locked", reading: false });
+  expect(state).toEqual({ log: good, error: "locked", errorKind: "io", reading: false });
   log.reload();
   await flush();
   await answer(3, good);
@@ -197,6 +198,30 @@ it("says that a log is gone once, and leaves one alone that it cannot ask about"
   await answer(1, "no such file");
   await check(60_000);
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("reads the log again at once when its project is trusted", async () => {
+  useProject.setState({ project: { root: "C:/s", name: "s" } as never });
+  await answer(0, "Project is in Restricted Mode. Trust the project to enable execution.");
+  const trust = (trusted: boolean, root = "C:/s") => emitLocalIdeEvent({ type: "projectTrustChanged", root, trusted });
+  trust(true, "C:/other");
+  await flush();
+  expect(read).toHaveBeenCalledTimes(1);
+  trust(true);
+  await flush();
+  expect(read).toHaveBeenCalledTimes(2);
+  const good = binlog();
+  await answer(1, good);
+  expect(state).toEqual({ log: good, error: null, reading: false });
+  // Trust withdrawn: the log on screen stays as it is.
+  trust(false);
+  await flush();
+  expect(read).toHaveBeenCalledTimes(2);
+  log.stop();
+  trust(true);
+  await flush();
+  expect(read).toHaveBeenCalledTimes(2);
+  useProject.setState({ project: null });
 });
 
 it("ends with its tab", async () => {

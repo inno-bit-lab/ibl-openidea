@@ -165,7 +165,7 @@ function nodeIcon(n: BinlogNode, failed: boolean): IconName {
   if (failed) return "error";
   switch (n.kind) {
     case "diagnostics":
-      return "warning";
+      return n.items.some((m) => m.severity === "error") ? "error" : "warning";
     case "messages":
       return "info";
     case "project":
@@ -561,7 +561,12 @@ function LogView({ log, path, error, reading, reload }: LogViewProps) {
           placeholder={tx`Search projects, targets, tasks and messages`}
           aria-label={tx`Search the binary log`}
         />
-        <Checkbox checked={showSkipped} onChange={setShowSkipped} label={tx`Show skipped targets`} />
+        <Checkbox
+          className={styles.skipped}
+          checked={showSkipped}
+          onChange={setShowSkipped}
+          label={tx`Show skipped targets`}
+        />
         <IconButton icon="info" title={tx`Summary`} pressed={!node} onClick={() => setSelected(null)} />
         <IconButton icon="refresh" title={tx`Reload`} onClick={reload} />
         {reading && <ProgressBar className={styles.reading} aria-label={tx`Reading the binary log`} />}
@@ -590,7 +595,7 @@ function LogView({ log, path, error, reading, reload }: LogViewProps) {
             ) : (
               <EmptyState title={tx`Searching…`} />
             ))}
-          <div className={styles.treeHost} hidden={!!text}>
+          <div className={styles.treeHost} aria-hidden={!!text}>
             <Tree<BinlogNode>
               handleRef={tree}
               aria-label={tx`Binary log`}
@@ -638,9 +643,18 @@ const nodeKey = (n: BinlogNode) => n.key;
 const nodeTooltip = (n: BinlogNode): string | undefined =>
   n.kind === "message" ? nodeLabel(n) : n.kind === "project" ? n.project.file : undefined;
 
+/** What a failed read means, by the error's kind; the host's own words are in English. */
+function readError(kind: BinlogState["errorKind"]): string | null {
+  if (kind === "invalidInput") return tx`The file is damaged, or it is not a binary log this viewer can read.`;
+  return kind === "notFound" ? tx`File not found` : null;
+}
+
 export function BinlogViewer({ input }: { input: EditorInput }) {
   const path = input.path ?? "";
-  const { log, error, reading, reload, check } = useBinlog(path);
+  const { log, error: hostError, errorKind, reading, reload, check } = useBinlog(path);
+  // Of the host's words the catalogs have those about Restricted Mode.
+  const error = hostError && tx(hostError);
+  const reason = readError(errorKind);
   const status = log ? "ready" : reading ? "loading" : "error";
   const root = useRef<HTMLDivElement>(null);
 
@@ -677,6 +691,7 @@ export function BinlogViewer({ input }: { input: EditorInput }) {
       )}
       {status === "error" && (
         <EmptyState
+          className={styles.unreadable}
           title={tx`Cannot read the binary log`}
           actions={
             <Button onClick={reload}>
@@ -684,7 +699,8 @@ export function BinlogViewer({ input }: { input: EditorInput }) {
             </Button>
           }
         >
-          {error}
+          {reason && <p>{reason}</p>}
+          <p>{error}</p>
         </EmptyState>
       )}
       {log && <LogView log={log} path={path} error={error} reading={reading} reload={reload} />}
