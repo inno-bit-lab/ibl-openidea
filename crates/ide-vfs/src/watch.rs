@@ -3453,11 +3453,11 @@ mod tests {
         assert!(reason.contains("cannot watch"), "{reason}");
     }
 
-    /// notify 8 closed the handle of a stopped watch before its last read had ended. Windows could give
-    /// the same handle value to another thread, whose folder listing then waited forever (#11776).
+    /// The handle of a stopped watch must stay open until its last read has ended, as from notify 9 on.
+    /// Before, Windows could give the same handle value to another thread, whose folder listing then
+    /// waited forever (#11776).
     #[cfg(windows)]
     #[test]
-    #[ignore = "hangs with notify 8; enabled with notify 9"]
     fn stopping_a_watch_never_blocks_a_thread_that_lists_another_folder() {
         use notify::{RecursiveMode, Watcher as _};
         use std::sync::atomic::AtomicU64;
@@ -3466,26 +3466,41 @@ mod tests {
         std::fs::create_dir_all(&watched).unwrap();
         std::fs::create_dir_all(&quiet).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        for n in 0..4 {
-            let (file, stop) = (watched.join(n.to_string()), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let _ = std::fs::write(&file, "x");
-                }
-            });
+        // The listers outlive the writers: they must keep counting while the test looks for stuck ones.
+        let done = Arc::new(AtomicBool::new(false));
+        // Ends the threads also when the test panics before it has stopped them itself.
+        struct Release([Arc<AtomicBool>; 2]);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.iter().for_each(|flag| flag.store(true, Ordering::Relaxed));
+            }
         }
+        let _release = Release([stop.clone(), done.clone()]);
+        let writers: Vec<_> = (0..4)
+            .map(|n| {
+                let (file, stop) = (watched.join(n.to_string()), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::fs::write(&file, "x");
+                    }
+                })
+            })
+            .collect();
         // More threads than CPUs: the watcher's thread has to be interrupted between the two calls.
         let listers = std::thread::available_parallelism().unwrap().get() * 3;
         let listed: Vec<_> = (0..listers).map(|_| Arc::new(AtomicU64::new(0))).collect();
-        for count in &listed {
-            let (quiet, count) = (quiet.clone(), count.clone());
-            std::thread::spawn(move || {
-                loop {
-                    let _ = std::fs::read_dir(&quiet).map(Iterator::count);
-                    count.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        }
+        let threads: Vec<_> = listed
+            .iter()
+            .map(|count| {
+                let (quiet, count, done) = (quiet.clone(), count.clone(), done.clone());
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = std::fs::read_dir(&quiet).map(Iterator::count);
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
         let until = Instant::now() + Duration::from_secs(3);
         while Instant::now() < until {
             let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
@@ -3493,13 +3508,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         stop.store(true, Ordering::Relaxed);
+        writers.into_iter().for_each(|writer| writer.join().unwrap());
         let before: Vec<_> = listed.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         let stuck = || listed.iter().zip(&before).filter(|(c, b)| c.load(Ordering::Relaxed) == **b).count();
         let deadline = Instant::now() + Duration::from_secs(20);
         while stuck() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(stuck(), 0, "threads that wait forever");
+        let waiting: Vec<_> = listed.iter().zip(&before).map(|(c, b)| c.load(Ordering::Relaxed) == *b).collect();
+        done.store(true, Ordering::Relaxed);
+        // A stuck thread never ends, so joining it would hang the test.
+        for (thread, _) in threads.into_iter().zip(&waiting).filter(|(_, stuck)| !**stuck) {
+            thread.join().unwrap();
+        }
+        assert_eq!(waiting.iter().filter(|stuck| **stuck).count(), 0, "threads that wait forever");
     }
 
     /// The project callback upgrades `Weak<Watcher>` on the debounce thread. If
