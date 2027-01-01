@@ -20,6 +20,10 @@ save of the .NET tests a change reaches are adapted from Bayonet
 (https://github.com/skuirrels/bayonet, commit b95a53306), Copyright 2026 Bayonet
 contributors, licensed under the Apache License 2.0.
 
+The prompt, the reply reading and the merge editor button of conflict resolution by an agent are
+adapted from NDK2509/openidea (https://github.com/NDK2509/openidea, commit c379a21f9), Copyright
+2026 OpenIDEA contributors, licensed under the Apache License 2.0.
+
 OpenIDEA is not affiliated with, endorsed by or sponsored by JetBrains s.r.o.
 IntelliJ and IntelliJ IDEA are trademarks of JetBrains s.r.o.
 

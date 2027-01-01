@@ -1,7 +1,7 @@
 /** The merge editor's toolbar and the buttons along its bottom, after IntelliJ's merge dialog. */
 import clsx from "clsx";
 import { tx } from "@/platform/i18n";
-import { Button, Icon, IconButton, T } from "@/ui";
+import { Button, Icon, IconButton, Spinner, T } from "@/ui";
 import type { MergeCommand } from "./mergeActions";
 import type { MergeSummary } from "./mergeModel";
 import styles from "./MergeEditor.module.css";
@@ -15,6 +15,22 @@ export interface ToolbarProps {
   run: (command: MergeCommand) => void;
   /** Conflict cleared or replaced outside this merge editor. */
   stale?: "resolved" | "changed";
+  /** Conflict resolution by the agent: whether it can be asked, and what its last answer did. */
+  agent: AgentStatus;
+}
+
+export interface AgentStatus {
+  running: boolean;
+  restricted: boolean;
+  outcome: { resolved: number; total: number; summary: string; dropped?: boolean } | null;
+}
+
+function outcomeText({ resolved, total, dropped }: NonNullable<AgentStatus["outcome"]>) {
+  if (dropped) return tx("Stopped waiting for the agent's answer");
+  if (!total) return tx("Nothing to ask the agent: the open conflicts were changed by hand");
+  return total === 1
+    ? tx`The agent resolved ${resolved} of ${total} conflict`
+    : tx`The agent resolved ${resolved} of ${total} conflicts`;
 }
 
 /** Runs the button's command on its own editor; the action only supplies title and shortcut. */
@@ -37,8 +53,9 @@ function statusText({ pending, conflicts }: MergeSummary, stale?: "resolved" | "
   return tx`${ordinary}, ${conflicting}`;
 }
 
-export function MergeToolbar({ summary, collapsed, step, run, stale }: ToolbarProps) {
+export function MergeToolbar({ summary, collapsed, step, run, stale, agent }: ToolbarProps) {
   const done = !summary.pending && !stale;
+  const outcome = stale ? null : agent.outcome;
   return (
     <div className={styles.toolbar} role="toolbar" aria-label={tx("Merge")}>
       <IconButton
@@ -131,6 +148,30 @@ export function MergeToolbar({ summary, collapsed, step, run, stale }: ToolbarPr
         action="merge.revert"
         onClick={direct(() => run("revert"))}
       />
+      {agent.running ? (
+        <Button
+          variant="ghost"
+          size="small"
+          className={styles.agentCancel}
+          aria-label={tx("Stop waiting for the agent's answer")}
+          data-tooltip={tx("Stop waiting for the agent's answer")}
+          onClick={direct(() => run("resolveWithAgent"))}
+        >
+          <Spinner size={14} />
+          <span>{tx("Cancel")}</span>
+        </Button>
+      ) : (
+        <IconButton
+          icon="toolwindow-agents"
+          title={
+            agent.restricted ? "Trust the project to resolve conflicts with the agent." : "Resolve Conflicts with Agent"
+          }
+          size="small"
+          disabled={agent.restricted || !!stale || !summary.conflicts}
+          action="merge.resolveWithAgent"
+          onClick={direct(() => run("resolveWithAgent"))}
+        />
+      )}
       <span
         className={clsx(
           styles.status,
@@ -138,9 +179,10 @@ export function MergeToolbar({ summary, collapsed, step, run, stale }: ToolbarPr
           stale === "changed" && styles.statusWarning,
         )}
         role="status"
+        data-tooltip={outcome?.summary || undefined}
       >
         {done && <Icon name="green-checkmark" size={16} />}
-        {statusText(summary, stale)}
+        {outcome ? outcomeText(outcome) : statusText(summary, stale)}
       </span>
       {stale && (
         <IconButton

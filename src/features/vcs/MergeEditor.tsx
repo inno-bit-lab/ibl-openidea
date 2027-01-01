@@ -30,7 +30,8 @@ import { call, commands, isTauri, nextRequestId, onIdeEvent } from "@/platform/i
 import { hasInvokeRoute } from "@/platform/tauriCore";
 import { copyText } from "@/ui/selectableText";
 import { Button, Spinner, SplitGroup, SplitHandle, SplitPanel, T } from "@/ui";
-import { editorService, type EditorInput } from "@/workbench/contributions";
+import { editorService, notifications, type EditorInput } from "@/workbench/contributions";
+import { askCommitAgent, commitAgentReady, NoAgentError } from "./agentRequest";
 import { blameSlot, toggleAnnotations } from "./blame";
 import { diffAppearance, diffBreadcrumbs, documentTooltips, firstLineOf, languageFor, viewerBase } from "./cm";
 import {
@@ -95,7 +96,7 @@ import {
   type MergeSide,
   type MergeSummary,
 } from "./mergeModel";
-import { MergeFooter, MergeToolbar } from "./MergeToolbar";
+import { MergeFooter, MergeToolbar, type AgentStatus } from "./MergeToolbar";
 import { conflictStateInVcs, trackMountedMergeEditor } from "./mergeSync";
 import { baseName } from "./model";
 import { errorMessage, runOp, writeFileText } from "./ops";
@@ -315,14 +316,28 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   const [resolved, setResolved] = useState(false);
   const [externalResolution, setExternalResolution] = useState<ExternalResolution>(null);
   const externalResolutionRef = useRef<ExternalResolution>(null);
+  // The request to the agent: a new token drops the answer still on its way.
+  const agentRequest = useRef({ token: 0, running: false });
+  const [agentRunning, setAgentRunning] = useState(false);
+  const [agentOutcome, setAgentOutcome] = useState<AgentStatus["outcome"]>(null);
+  const restricted = useProject((s) => s.project?.trusted === false);
+  const cancelAgent = useCallback(() => {
+    agentRequest.current.token++;
+    agentRequest.current.running = false;
+    setAgentRunning(false);
+  }, []);
   const setLoadedState = useCallback((next: LoadedMergeState | null) => {
     stateRef.current = next;
     setState(next);
   }, []);
-  const setExternalState = useCallback((next: ExternalResolution) => {
-    externalResolutionRef.current = next;
-    setExternalResolution(next);
-  }, []);
+  const setExternalState = useCallback(
+    (next: ExternalResolution) => {
+      externalResolutionRef.current = next;
+      setExternalResolution(next);
+      if (next) cancelAgent();
+    },
+    [cancelAgent],
+  );
   const stale = externalResolution !== null;
   const accepting = useRef(false);
   const resolving = useRef(false);
@@ -390,6 +405,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   const load = useCallback(
     async (cancelled?: () => boolean) => {
       const seq = ++loadSeq.current;
+      cancelAgent();
       try {
         const v = await call(commands.vcsConflictVersions(path));
         if (seq !== loadSeq.current || cancelled?.()) return;
@@ -426,7 +442,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         setError(errorMessage(e));
       }
     },
-    [input.key, path, setExternalState, setLoadedState],
+    [input.key, path, cancelAgent, setExternalState, setLoadedState],
   );
 
   useEffect(() => trackMountedMergeEditor(input.key), [input.key]);
@@ -600,6 +616,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         EditorView.updateListener.of((u) => {
           if (u.selectionSet || mergeChanged(u)) refreshMergeActions(actionHost);
           if (!mergeChanged(u)) return;
+          setAgentOutcome(null);
           const changes = u.state.field(mergeField);
           ours.dispatch({ effects: syncSide.of(changes) });
           theirs.dispatch({ effects: syncSide.of(changes) });
@@ -629,6 +646,9 @@ export function MergeEditor({ input }: { input: EditorInput }) {
     const right = rightDividerRef.current;
     const stopDividers = left && right ? mergeDividers({ ours, result, theirs }, { left, right }) : () => {};
     return () => {
+      // An answer on its way belongs to the panes being destroyed.
+      cancelAgent();
+      setAgentOutcome(null);
       navigation.interrupt();
       stopWheel.forEach((stop) => stop?.());
       stopDividers();
@@ -658,6 +678,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
     findPaneKeys,
     resetFind,
     navigation,
+    cancelAgent,
   ]);
 
   const { showWhitespaces, showLineNumbers, showIndentGuides, breadcrumbs } = options;
@@ -769,6 +790,67 @@ export function MergeEditor({ input }: { input: EditorInput }) {
     if (first) moveTo(v, first.from);
   };
 
+  /** Asks the agent of the Commit settings for the open conflicts, or drops the request under way. */
+  const resolveWithAgent = async () => {
+    const request = agentRequest.current;
+    if (request.running) return cancelAgent();
+    if (restricted) return;
+    const title = tx("Couldn't resolve conflicts with the agent");
+    if (!commitAgentReady()) {
+      notifications().notify({
+        level: "warning",
+        title,
+        body: new NoAgentError().message,
+        actions: [{ label: "Open Settings", run: () => void executeAction("file.settings", "vcs.commit") }],
+      });
+      return;
+    }
+    const token = ++request.token;
+    request.running = true;
+    setAgentRunning(true);
+    setAgentOutcome(null);
+    try {
+      // Loaded on first use: the start of the app has no room for it.
+      const { openConflicts, mergePrompt, parseMergeReply, applyResolutions } = await import("./agentMerge");
+      const view = resultView.current;
+      if (token !== request.token || !view) return;
+      const open = openConflicts(view.state);
+      if (!open.length) return setAgentOutcome({ resolved: 0, total: 0, summary: "" });
+      const root = repoOf(path);
+      const { prompt, sent } = mergePrompt({
+        path: root && path.startsWith(`${root}/`) ? path.slice(root.length + 1) : baseName(path),
+        leftLabel: txt(titles.yours),
+        rightLabel: txt(titles.theirs),
+        conflicts: open,
+      });
+      if (!sent.length) {
+        notifications().notify({
+          level: "info",
+          title,
+          body: tx("No conflict can be sent: they are too large, or contain the request's own tags."),
+        });
+        return;
+      }
+      const reply = await askCommitAgent(prompt);
+      if (token !== request.token) return;
+      const { resolutions, summary: note } = parseMergeReply(reply, sent);
+      const before = summarize(view.state).conflicts;
+      command((s) => applyResolutions(s, sent, resolutions));
+      setAgentOutcome({ resolved: before - summarize(view.state).conflicts, total: open.length, summary: note });
+    } catch (e) {
+      if (token === request.token) notifications().notify({ level: "error", title, body: errorMessage(e) });
+    } finally {
+      if (token === request.token) cancelAgent();
+    }
+  };
+
+  /** Drops a running request before a step that closes the merge, and says so if the editor stays. */
+  const dropAgent = () => {
+    if (!agentRequest.current.running) return;
+    cancelAgent();
+    setAgentOutcome({ resolved: 0, total: 0, summary: "", dropped: true });
+  };
+
   const closeResolved = async () => {
     resolvedRef.current = true;
     setResolved(true);
@@ -800,6 +882,8 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   const apply = async () => {
     const v = resultView.current;
     if (!v || stale) return;
+    // An answer must not change what the question below is about.
+    dropAgent();
     const remaining = unresolved(v.state).length;
     if (
       remaining > 0 &&
@@ -827,6 +911,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   const acceptSide = async (side: MergeSide) => {
     if ((!state && !binary) || accepting.current || stale) return;
     accepting.current = true;
+    dropAgent();
     try {
       if (
         modified() &&
@@ -845,6 +930,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   };
 
   const cancel = async () => {
+    dropAgent();
     if (
       modified() &&
       !(await confirmDialog({
@@ -965,6 +1051,9 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         return summary.simple;
       case "revert":
         return summary.revert;
+      case "resolveWithAgent":
+        // Running, the command cancels.
+        return agentRunning || (!restricted && !stale && summary.conflicts > 0);
       case "acceptLeft":
       case "acceptRight":
       case "accept":
@@ -1008,6 +1097,10 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         return command((s) => applyNonConflicting(s, "right"), true);
       case "resolveSimple":
         return command(resolveSimple, true);
+      case "resolveWithAgent":
+        // Not awaited: the action stays available to cancel.
+        void resolveWithAgent();
+        return;
       case "revert": {
         const view = resultView.current;
         if (
@@ -1264,6 +1357,7 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         step={goto}
         run={(c) => void runAction(c)}
         stale={externalResolution === "changed" ? "changed" : stale ? "resolved" : undefined}
+        agent={{ running: agentRunning, restricted, outcome: agentOutcome }}
       />
       {(externalResolution === "dirty" || externalResolution === "changed") && (
         <div className={styles.stale} role="status">

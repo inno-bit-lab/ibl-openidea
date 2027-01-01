@@ -206,6 +206,7 @@ While the Git operation is paused, the dialog keeps both unresolved and resolved
 - Click the arrows in the gutter to accept a change, or the cross to ignore it. Hold the modifier key to resolve the whole conflict with one side.
 - The toolbar applies all non-conflicting changes (from the left, the right or both), **Resolve Simple Conflicts**, compares any two of the versions, and shows how many changes and conflicts remain.
 - Click **Apply** to save an edited text result and mark it resolved. **Accept Yours** and **Accept Theirs** take the entire chosen version, including binary files, file modes and deletions. The binary merge view offers these whole-file choices.
+- **Resolve Conflicts with Agent** asks the agent or model of **Settings › Version Control › Commit** to propose resolutions for the open conflicts and puts them in the result, where one Undo takes them back; nothing is saved until you click **Apply**. Stopping the wait, or leaving the tab, drops the answer. The button is disabled until you trust the project.
 
 Files with conflict markers show a banner with **Resolve conflicts…**, and the markers are reported as errors. **Accept Yours / Theirs / Both (Conflict at Caret)** resolve one conflict in the text editor.
 

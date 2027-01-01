@@ -8,6 +8,7 @@ const COMMANDS = [
   ["applyAll", "Apply All Non-Conflicting Changes", "diff-apply-all"],
   ["applyRight", "Apply Non-Conflicting Changes from the Right Side", "diff-apply-right"],
   ["resolveSimple", "Resolve Simple Conflicts", "diff-magic-toolbar"],
+  ["resolveWithAgent", "Resolve Conflicts with Agent", "toolwindow-agents"],
   ["revert", "Revert Conflict Resolution", "diff-revert"],
   ["acceptYours", "Accept Yours"],
   ["acceptTheirs", "Accept Theirs"],

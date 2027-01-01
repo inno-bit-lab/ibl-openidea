@@ -37,6 +37,7 @@ it("keeps merge commands registered and disabled outside a merge editor", async 
       "merge.syncScroll",
       "merge.highlightLines",
       "merge.ignoreTrim",
+      "merge.resolveWithAgent",
     ]),
   );
   expect(commands.filter((a) => !a.hidden).every((a) => a.keywords?.includes("merge"))).toBe(true);
