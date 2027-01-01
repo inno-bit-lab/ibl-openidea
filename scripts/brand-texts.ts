@@ -8,6 +8,10 @@
  *
  * English shows the source texts, so it gets a table of its own, `locales/brand/en.json`, with the
  * ones that name the app. `locales/text/en.json` stays as upstream wrote it: its values are the keys.
+ *
+ * It prints the texts that enter the table for the first time: one about a thing of upstream's own
+ * belongs in `UPSTREAM_TEXTS` instead. The name alone is in no catalog, because a project can be
+ * called OpenIDEA too: where `src/` shows the app's name alone, the source itself says IBLOpenIdea.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -59,10 +63,25 @@ export function brandValues(json: string): string {
   });
 }
 
-/** The source texts of a catalog that name the app, each with the text English shows for it. */
-export function englishTexts(catalog: Record<string, string>): Record<string, string> {
-  const named = Object.keys(catalog).filter((text) => text.includes(UPSTREAM) && !isUpstream(text));
+type Catalog = Record<string, string>;
+
+/** The source texts of the catalogs that name the app, each with the text English shows for it. */
+export function englishTexts(catalogs: Catalog[]): Catalog {
+  const named = catalogs.flatMap(Object.keys).filter((text) => text.includes(UPSTREAM) && !isUpstream(text));
   return Object.fromEntries(named.map((text) => [text, text.replaceAll(UPSTREAM, APP)]));
+}
+
+/** The text of `locales/brand/en.json`. */
+export const englishTable = (catalogs: Catalog[]) => `${JSON.stringify(englishTexts(catalogs), null, 2)}\n`;
+
+/** What to tell about the texts of the English table `after` that `before` did not have. */
+export function firstNamed(before: Catalog, after: Catalog): string[] {
+  const added = Object.keys(after).filter((text) => !Object.hasOwn(before, text));
+  if (!added.length) return [];
+  return [
+    `New texts that now say ${APP}. Add those about upstream's own things to UPSTREAM_TEXTS in scripts/brand-texts.ts and run this again:`,
+    ...added.map((text) => `  ${text}`),
+  ];
 }
 
 function main() {
@@ -80,11 +99,14 @@ function main() {
       const before = readFileSync(resolve(root, path), "utf8");
       write(path, before, brandValues(before));
     }
-  // Italian has every source text, `text/en.json` only part of them.
-  const italian = JSON.parse(readFileSync(resolve(root, "text/it.json"), "utf8")) as Record<string, string>;
+  // `text/en.json` has only part of the source texts. Upstream keeps Chinese complete, the fork Italian,
+  // which lacks the new texts right after a merge.
+  const parse = (path: string) => JSON.parse(readFileSync(resolve(root, path), "utf8")) as Catalog;
+  const complete = ["text/it.json", "text/zh.json"].map(parse);
   const english = resolve(root, "brand/en.json");
-  const before = existsSync(english) ? readFileSync(english, "utf8") : "";
-  write("brand/en.json", before, `${JSON.stringify(englishTexts(italian), null, 2)}\n`);
+  const before = existsSync(english) ? readFileSync(english, "utf8") : "{}";
+  write("brand/en.json", before, englishTable(complete));
+  for (const line of firstNamed(JSON.parse(before) as Catalog, englishTexts(complete))) console.log(line);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main();

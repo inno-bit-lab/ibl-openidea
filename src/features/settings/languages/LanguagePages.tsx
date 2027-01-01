@@ -634,7 +634,8 @@ export function GradlePage() {
             aria-label="Build and run using"
             options={[
               { value: "gradle", label: "Gradle" },
-              { value: "ide", label: "OpenIDEA" },
+              // Fork: the name alone is in no catalog, a project can be called OpenIDEA.
+              { value: "ide", label: "IBLOpenIdea" },
             ]}
           />
         </FieldRow>
@@ -776,7 +777,7 @@ export function MavenPage() {
             onChange={setRunTestsUsing}
             aria-label="Run tests using"
             options={[
-              { value: "ide", label: "OpenIDEA" },
+              { value: "ide", label: "IBLOpenIdea" }, // Fork: as in the Gradle page.
               { value: "maven", label: "Maven" },
             ]}
           />

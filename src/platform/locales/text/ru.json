@@ -8074,7 +8074,6 @@
   "Tool: {0}": "Инструмент: {0}",
   "Could not send the answer: {0}": "Не удалось отправить ответ: {0}",
   "Deny": "Отклонить",
-  "OpenIDEA could not start": "Не удалось запустить IBLOpenIdea",
   "Copy the details below and include them in a GitHub issue.": "Скопируйте приведённые ниже сведения и приложите их к отчёту об ошибке на GitHub.",
   "Report an issue": "Сообщить о проблеме",
   "Copy details": "Копировать сведения",

@@ -52,6 +52,15 @@ it("names the app in a template and leaves its values as the user wrote them", a
   );
 });
 
+it.each(["es", "it", "zh"])("leaves a name that fills a template as the user wrote it in %s", async (locale) => {
+  await setLocale(locale);
+  for (const name of ["OpenIDEA", "constructor"]) {
+    const failed = txTemplate(`${name} failed`);
+    expect(failed).toContain(name);
+    expect(failed).not.toBe(`${name} failed`);
+  }
+});
+
 it("formats the numbers of a template as English did without the table", async () => {
   const text = () => tx`Inspections without an equivalent in OpenIDEA (${1234}): ${"a, {b}"}.`;
   const before = text();
@@ -65,14 +74,17 @@ it("leaves every text that is not in the table as it is written", async () => {
   await setLocale("en");
   for (const text of [
     "Sync with OS",
+    "OpenIDEA",
     "OpenIDEA is my project",
     "feature/OpenIDEA",
     "src/OpenIDEA.ts",
-    "constructorx",
+    "constructor",
   ]) {
     expect(tx(text)).toBe(text);
     expect(txTemplate(text)).toBe(text);
   }
+  expect(txTemplate("Run constructor")).toBe("Run constructor");
+  expect(tx`${txPart("constructor")} failed`).toBe("constructor failed");
   expect(tx(undefined)).toBeUndefined();
   expect(tx("")).toBe("");
 });

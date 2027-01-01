@@ -8,8 +8,8 @@ Usage: openidea [options] [[--line <n>] [--column <n>] path[:line[:column]] ...]
        openidea diff <left> <right> [<base>]
        openidea ssh://<host>/<folder>
 
-Opens folders as projects and files in the editor of the running OpenIDEA,
-starting it if needed. Without paths, brings OpenIDEA to the front.
+Opens folders as projects and files in the editor of the running IBLOpenIdea,
+starting it if needed. Without paths, brings IBLOpenIdea to the front.
 Lines and columns start at 1; --line and --column apply to the next path.
 With a third file, diff compares left and right against it as their common base.
 With ssh://, opens a folder on a host of Settings > Tools > SSH Configurations.
@@ -145,6 +145,11 @@ mod tests {
 
     fn at(path: &str, line: Option<u32>, column: Option<u32>) -> Target {
         Target { path: path.into(), line, column }
+    }
+
+    #[test]
+    fn the_usage_names_this_app() {
+        assert!(USAGE.contains("IBLOpenIdea") && !USAGE.contains("OpenIDEA"), "{USAGE}");
     }
 
     #[test]

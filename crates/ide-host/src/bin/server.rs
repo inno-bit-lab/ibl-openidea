@@ -862,7 +862,7 @@ async fn run_pair_cli(base: &std::path::Path, args: &[String]) -> i32 {
     if show_qr && let Some(qr) = ide_host::phones::render_terminal_qr(&ticket.ticket) {
         println!("{qr}");
     }
-    println!("Pairing code (paste in OpenIDEA Desktop › Remote Development › P2P, or scan on Mobile):\n");
+    println!("Pairing code (paste in IBLOpenIdea Desktop › Remote Development › P2P, or scan on Mobile):\n");
     println!("{}\n", ticket.ticket);
     println!(
         "Note: paired desktops receive IDE access and TCP port forwarding to any host:port reachable from this machine (like SSH)."

@@ -509,7 +509,7 @@ pub async fn run(config: WebServerConfig, base: PathBuf) -> i32 {
         running.addr,
         prefix
     );
-    eprintln!("OpenIDEA Web IDE listening on http://{}:{}{}", display_host, running.addr.port(), prefix);
+    eprintln!("IBLOpenIdea Web IDE listening on http://{}:{}{}", display_host, running.addr.port(), prefix);
     if let Some(ref token) = config.auth_token {
         eprintln!("Access URL with token: http://{}:{}{}?token={}", display_host, running.addr.port(), prefix, token);
     }
@@ -927,8 +927,8 @@ async fn handle_http(req: Request<Incoming>, peer_addr: SocketAddr, state: Arc<S
             return text_response(
                 StatusCode::FORBIDDEN,
                 "text/plain; charset=utf-8",
-                "This host name is not allowed. Without authentication, OpenIDEA answers only to localhost and IP \
-                 addresses. Start openidea-server with --allowed-host <name> to allow another name.",
+                "This host name is not allowed. Without authentication, IBLOpenIdea answers only to localhost and \
+                 IP addresses. Start openidea-server with --allowed-host <name> to allow another name.",
             );
         }
     }

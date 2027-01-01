@@ -432,7 +432,7 @@ export async function initWebRuntime(): Promise<boolean> {
             if (!settled) {
               settled = true;
               socket.close();
-              rejectInitial(new Error(`Timed out connecting to OpenIDEA server at ${wsUrl}`));
+              rejectInitial(new Error(`Timed out connecting to IBLOpenIdea server at ${wsUrl}`));
             }
           }, 15_000)
         : null;
@@ -528,12 +528,12 @@ export async function initWebRuntime(): Promise<boolean> {
           }
           return;
         }
-        rejectAllPending("Connection to OpenIDEA server closed");
+        rejectAllPending("Connection to IBLOpenIdea server closed");
         endAllActiveChannels();
         if (!settled) {
           settled = true;
           if (initialTimer !== null) window.clearTimeout(initialTimer);
-          rejectInitial(new Error(`Could not connect to OpenIDEA server at ${wsUrl}`));
+          rejectInitial(new Error(`Could not connect to IBLOpenIdea server at ${wsUrl}`));
           return;
         }
         useWebConnection.setState({ status: "reconnecting" });

@@ -62,7 +62,7 @@ fn exec_app(args: &[String]) -> i32 {
         Ok(exe) => std::process::Command::new(exe).args(args).exec(),
         Err(e) => e,
     };
-    eprintln!("openidea: cannot start OpenIDEA: {error}");
+    eprintln!("openidea: cannot start IBLOpenIdea: {error}");
     1
 }
 
@@ -78,21 +78,21 @@ fn client(identifier: &str, args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         Command::Version => {
-            println!("OpenIDEA {}", env!("CARGO_PKG_VERSION"));
+            println!("IBLOpenIdea {}", env!("CARGO_PKG_VERSION"));
             println!("Build #{}", option_env!("OPENIDEA_BUILD").unwrap_or("dev"));
             return Ok(());
         }
         Command::Open(targets) | Command::OpenInNewWindow(targets) | Command::Diff(targets) => targets,
         Command::Link(_) => Vec::new(),
     };
-    let socket = socket::socket_path(identifier).ok_or("no cache directory for the OpenIDEA socket")?;
+    let socket = socket::socket_path(identifier).ok_or("no cache directory for the IBLOpenIdea socket")?;
     let request = Request { diff, new_window, link, ..Request::open(targets) };
     let response = match socket::send(&socket, &request) {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
             start_app()?;
             send_when_started(&socket, &request)?
         }
-        sent => sent.map_err(|e| format!("cannot reach OpenIDEA: {e}"))?,
+        sent => sent.map_err(|e| format!("cannot reach IBLOpenIdea: {e}"))?,
     };
     match response {
         Response::Ok => Ok(()),
@@ -120,7 +120,7 @@ fn start_app() -> Result<(), String> {
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0008 | 0x0000_0200);
-    command.spawn().map(drop).map_err(|e| format!("cannot start OpenIDEA: {e}"))
+    command.spawn().map(drop).map_err(|e| format!("cannot start IBLOpenIdea: {e}"))
 }
 
 fn send_when_started(socket: &Path, request: &Request) -> Result<Response, String> {
@@ -129,11 +129,11 @@ fn send_when_started(socket: &Path, request: &Request) -> Result<Response, Strin
         match socket::send(socket, request) {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
                 if start.elapsed() > START_TIMEOUT {
-                    return Err("OpenIDEA did not start in time".into());
+                    return Err("IBLOpenIdea did not start in time".into());
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            sent => return sent.map_err(|e| format!("cannot reach OpenIDEA: {e}")),
+            sent => return sent.map_err(|e| format!("cannot reach IBLOpenIdea: {e}")),
         }
     }
 }
@@ -171,7 +171,7 @@ pub fn serve(app: &AppHandle, identifier: &str) {
             }
         }) {
             Ok(()) => Response::Ok,
-            Err(e) => Response::Error { message: format!("OpenIDEA cannot open windows: {e}") },
+            Err(e) => Response::Error { message: format!("IBLOpenIdea cannot open windows: {e}") },
         }
     });
     if let Err(e) = served {

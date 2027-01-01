@@ -3001,13 +3001,13 @@ fn older_server_error(e: IdeError, target: &RemoteTarget, server_version: &str, 
     if matches!(target, RemoteTarget::Iroh { .. }) {
         let message = if server_version != app {
             format!(
-                "openidea-server {server_version} on {host} does not match OpenIDEA {app}: {}. Update \
+                "openidea-server {server_version} on {host} does not match IBLOpenIdea {app}: {}. Update \
                  openidea-server on {host} or reconnect over SSH to update it.",
                 e.message
             )
         } else {
             format!(
-                "openidea-server on {host} is an older build than this OpenIDEA app: {}. Update openidea-server on \
+                "openidea-server on {host} is an older build than this IBLOpenIdea app: {}. Update openidea-server on \
                  {host} or reconnect over SSH to update it.",
                 e.message
             )
@@ -3018,7 +3018,7 @@ fn older_server_error(e: IdeError, target: &RemoteTarget, server_version: &str, 
         return e;
     }
     IdeError::unavailable(format!(
-        "openidea-server {server_version} on {host} does not match OpenIDEA {app}: {}. Reopen the remote project to \
+        "openidea-server {server_version} on {host} does not match IBLOpenIdea {app}: {}. Reopen the remote project to \
          install the matching server",
         e.message
     ))
@@ -3182,7 +3182,7 @@ mod tests {
         assert_eq!(e.kind, ide_core::error::ErrorKind::Unavailable);
         assert!(
             e.message.starts_with(&format!(
-                "openidea-server 0.1.32 on box does not match OpenIDEA {}",
+                "openidea-server 0.1.32 on box does not match IBLOpenIdea {}",
                 env!("CARGO_PKG_VERSION")
             )),
             "{}",
@@ -3196,12 +3196,12 @@ mod tests {
 
         // Over P2P, both cross-version and same-version missing commands explain how to update instead of SSH reopen.
         let p2p_ver = older_server_error(missing(), &iroh, "0.1.32", "box");
-        assert!(p2p_ver.message.contains("does not match OpenIDEA"), "{}", p2p_ver.message);
+        assert!(p2p_ver.message.contains("does not match IBLOpenIdea"), "{}", p2p_ver.message);
         assert!(p2p_ver.message.contains("reconnect over SSH"), "{}", p2p_ver.message);
         assert!(!p2p_ver.message.contains("Reopen the remote project"), "{}", p2p_ver.message);
 
         let p2p_same = older_server_error(missing(), &iroh, env!("CARGO_PKG_VERSION"), "box");
-        assert!(p2p_same.message.contains("is an older build"), "{}", p2p_same.message);
+        assert!(p2p_same.message.contains("is an older build than this IBLOpenIdea app"), "{}", p2p_same.message);
         assert!(p2p_same.message.contains("command web_url is not available remotely"), "{}", p2p_same.message);
     }
 

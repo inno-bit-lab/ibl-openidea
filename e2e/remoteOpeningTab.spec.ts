@@ -34,7 +34,7 @@ test("remote project opening stays inside its project tab with progress and Canc
 
   const opening = page.locator("[data-project-opening]");
   await expect(opening).toBeVisible();
-  await expect(opening.getByText("Welcome to OpenIDEA")).toHaveCount(0);
+  await expect(opening.getByText("Welcome to IBLOpenIdea")).toHaveCount(0);
   await expect(opening.getByRole("button", { name: "idea", exact: true })).toBeVisible();
   await expect(opening.locator('[data-project-tab="project-1"]')).toBeVisible();
   await expect(opening.locator('[data-project-tab="project-2"]')).toBeVisible();

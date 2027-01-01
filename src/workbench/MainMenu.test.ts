@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { registerAction } from "@/platform/actions";
+import { _resetI18nForTests, LOCALES, setLocale } from "@/platform/i18n";
 import { resolveMenuItems } from "@/ui/Menu";
 import { menuItems, onLoneAlt, visibleMenuCount } from "./MainMenu";
 
@@ -113,6 +114,29 @@ describe("main menu model", () => {
       label: "openidea  —  ~/openidea",
     });
     expect(sub[1]).toMatchObject({ label: "No Recent Projects", disabled: true });
+  });
+
+  // Fork: the app is shown as IBLOpenIdea, a project of the user's keeps its name.
+  it.each(Object.keys(LOCALES))("keeps the name of a recent project called OpenIDEA in %s", async (locale) => {
+    const recent = ["OpenIDEA", "OpenIDEA [main]", "OpenIDEA  —  ~/OpenIDEA"];
+    const off = registerAction({ id: "file.openRecentProject", title: "Open Recent Project", run: () => {} });
+    try {
+      await setLocale(locale);
+      const items = menuItems(
+        recent.map((label, i) => ({
+          kind: "action",
+          id: "file.openRecentProject",
+          label,
+          hint: null,
+          arg: `/p/${i}`,
+          checked: null,
+        })),
+      );
+      expect(resolveMenuItems(items).map((item) => item.label)).toEqual(recent);
+    } finally {
+      off();
+      _resetI18nForTests();
+    }
   });
 
   it("renders Open Recent host placeholders as non-selectable headers", () => {

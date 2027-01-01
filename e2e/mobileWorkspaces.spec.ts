@@ -288,7 +288,7 @@ for (const scheme of ["light", "dark"] as const) {
     await expect(input).toBeVisible();
     await input.fill("bad");
     await button(page, "Continue").tap();
-    await expect(page.getByRole("alert")).toContainText("isn’t an OpenIDEA");
+    await expect(page.getByRole("alert")).toContainText("isn’t an IBLOpenIdea");
     await input.fill("expired");
     await button(page, "Continue").tap();
     await expect(page.getByText("Orbit VM", { exact: true })).toBeVisible();

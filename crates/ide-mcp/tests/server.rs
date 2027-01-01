@@ -530,7 +530,7 @@ async fn the_stdio_bridge_relays_lines_and_explains_a_missing_ide() {
     stdio::bridge(&s.discovery, &s.project, input.as_bytes(), &mut output).await.unwrap();
     let reply: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(reply["id"], 5);
-    assert!(reply["error"]["message"].as_str().unwrap().contains("MCP server is not running"), "{reply}");
+    assert!(reply["error"]["message"].as_str().unwrap().contains("IBLOpenIdea's MCP server is not running"), "{reply}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -458,7 +458,7 @@ export async function planJetBrainsImport(
       "languages.java.gradle.runUsing",
       delegated ? "gradle" : "ide",
       tx("Build and run using"),
-      delegated ? "Gradle" : "OpenIDEA",
+      delegated ? "Gradle" : "IBLOpenIdea",
     );
   // A JDK by name; `#USE_PROJECT_JDK`, `#JAVA_HOME` and the like are what each build resolves.
   const gradleJvm = jdks.find((jdk) => jdk.name === gradle.get("gradleJvm"));

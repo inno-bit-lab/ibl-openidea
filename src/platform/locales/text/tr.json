@@ -1017,7 +1017,6 @@
   "Could not send the answer: {0}": "Yanıt gönderilemedi: {0}",
   "Allow": "İzin Ver",
   "Deny": "Reddet",
-  "OpenIDEA could not start": "IBLOpenIdea başlatılamadı",
   "Copy the details below and include them in a GitHub issue.": "Aşağıdaki ayrıntıları kopyalayın ve bir GitHub sorun bildirimine ekleyin.",
   "Report an issue": "Sorun Bildir",
   "Copy details": "Ayrıntıları Kopyala",

@@ -298,11 +298,14 @@ export const txPart = (text: string): unknown => new TxPart(text);
 /** A source-text catalog and the locale it is in, whose rules format its plurals and numbers. */
 type Texts = Pick<I18nState, "locale" | "texts">;
 
+/** The entry for `text`. Fork: of the catalog itself, so that a folder called `constructor` keeps its name. */
+const entry = (texts: Catalog, text: string) => (Object.hasOwn(texts, text) ? texts[text] : undefined);
+
 function translateSource(s: Texts, text: string | TemplateStringsArray | undefined, values: unknown[]) {
   // A tag without `${}` spells out its whole text, which is looked up as written.
   if (text !== undefined && typeof text !== "string" && !values.length) text = text[0]!;
   if (text === undefined || typeof text === "string")
-    return text && (s.texts[text] ?? (keptInEnglish(text) ? text : (rebuild(s, text) ?? text)));
+    return text && (entry(s.texts, text) ?? (keptInEnglish(text) ? text : (rebuild(s, text) ?? text)));
   return buildText(s, { strings: text, values });
 }
 
@@ -341,7 +344,7 @@ const interleave = (strings: readonly string[], parts: readonly string[]) =>
 
 function formatBuilt(s: Texts, { strings, values }: Built): string {
   const parts = values.map((v) => {
-    if (v instanceof TxPart) return s.texts[v.text] ?? rebuild(s, v.text) ?? v.text;
+    if (v instanceof TxPart) return entry(s.texts, v.text) ?? rebuild(s, v.text) ?? v.text;
     return typeof v === "string" ? (rebuild(s, v) ?? v) : String(v);
   });
   const shape = shapesOf(s.texts).get(strings.join("{}"));
@@ -405,7 +408,7 @@ function templatesOf(texts: Catalog): Template[] {
 }
 
 function translateText(s: Texts, text: string): string {
-  const exact = s.texts[text];
+  const exact = entry(s.texts, text);
   if (exact !== undefined) return exact;
   if (keptInEnglish(text)) return text;
   const rebuilt = rebuild(s, text);
@@ -414,7 +417,7 @@ function translateText(s: Texts, text: string): string {
     const m = pattern.exec(text);
     if (!m) continue;
     const params: MessageParams = {};
-    names.forEach((name, i) => (params[name] = s.texts[m[i + 1]!] ?? m[i + 1]));
+    names.forEach((name, i) => (params[name] = entry(s.texts, m[i + 1]!) ?? m[i + 1]));
     return formatMessage(translation, params, s.locale);
   }
   return text;

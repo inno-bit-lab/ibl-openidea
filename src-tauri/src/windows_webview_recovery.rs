@@ -125,11 +125,11 @@ fn ask_restart() -> bool {
     };
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let text = wide(
-        "The Windows web engine stopped unexpectedly, so OpenIDEA's windows can no longer respond.\n\n\
-         Choose OK to restart OpenIDEA and recover the interface. This restarts all OpenIDEA windows; \
+        "The Windows web engine stopped unexpectedly, so IBLOpenIdea's windows can no longer respond.\n\n\
+         Choose OK to restart IBLOpenIdea and recover the interface. This restarts all IBLOpenIdea windows; \
          unsaved edits may be lost.",
     );
-    let title = wide("OpenIDEA");
+    let title = wide("IBLOpenIdea");
     // SAFETY: both strings are NUL-terminated and outlive the call; no owner window.
     let answer = unsafe {
         MessageBoxW(

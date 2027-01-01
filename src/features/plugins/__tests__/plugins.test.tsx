@@ -57,7 +57,7 @@ import { clearUiContributions, defineUiPoint, syncUiContributions } from "../pro
 import { catalogState, filterCatalog, filterPlugins, NO_REPOSITORY, PluginsPage } from "../PluginsPage";
 import { ConsentDialogHost, capabilityDescription } from "../consent";
 import { provideConsentDialog } from "../consentQueue";
-import { setLocale, tx, useI18n } from "@/platform/i18n";
+import { setLocale, useI18n } from "@/platform/i18n";
 import {
   adoptIconTheme,
   compareVersions,
@@ -2133,11 +2133,12 @@ describe("marketplace", () => {
       ],
     });
     const user = userEvent.setup();
+    await setLocale("en");
     render(<PluginsPage />);
     const list = await screen.findByRole("list", { name: "Available plugins" });
     await waitFor(() => expect(within(list).getByText("Incompatible")).toBeInTheDocument());
     await user.click(within(list).getByText("Next"));
-    expect(screen.getByRole("note")).toHaveTextContent(tx`Needs plugin API ${"^9.0"}. Update OpenIDEA to install it.`);
+    expect(screen.getByRole("note")).toHaveTextContent("Needs plugin API ^9.0. Update IBLOpenIdea to install it.");
     expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
   });
 
@@ -2480,6 +2481,7 @@ describe("marketplace", () => {
       });
 
       it("downloads updates first when downloading is on, then offers to install them", async () => {
+        await setLocale("en");
         withUpdateSettings({ autoDownloadPluginUpdates: true });
         const consents = updatesBackend({ a: preview("a", "1.1.0") });
         const current = (await import("../backend")).pluginsBackend();
@@ -2493,7 +2495,7 @@ describe("marketplace", () => {
         expect(downloads.mock.calls.map(([id]) => id)).toEqual(["a", "b"]);
         expect(notes[0]).toMatchObject({
           title: "Plugin updates are ready to install",
-          body: tx`${"A 1.1.0"}. They are installed the next time OpenIDEA starts.`,
+          body: "A 1.1.0. They are installed the next time IBLOpenIdea starts.",
         });
         expect(notes[1]).toMatchObject({ title: "Plugin update available", body: "B 2.0.0" });
         expect(consents).toEqual([]);
