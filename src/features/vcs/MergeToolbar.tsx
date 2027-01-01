@@ -1,5 +1,6 @@
 /** The merge editor's toolbar and the buttons along its bottom, after IntelliJ's merge dialog. */
 import clsx from "clsx";
+import type { Ref } from "react";
 import { tx } from "@/platform/i18n";
 import { Button, Icon, IconButton, Spinner, T } from "@/ui";
 import type { MergeCommand } from "./mergeActions";
@@ -17,6 +18,9 @@ export interface ToolbarProps {
   stale?: "resolved" | "changed";
   /** Conflict resolution by the agent: whether it can be asked, and what its last answer did. */
   agent: AgentStatus;
+  /** The button that asks the agent and the one that stops waiting, for the focus. */
+  agentButton: Ref<HTMLButtonElement>;
+  agentStop: Ref<HTMLButtonElement>;
 }
 
 export interface AgentStatus {
@@ -53,7 +57,7 @@ function statusText({ pending, conflicts }: MergeSummary, stale?: "resolved" | "
   return tx`${ordinary}, ${conflicting}`;
 }
 
-export function MergeToolbar({ summary, collapsed, step, run, stale, agent }: ToolbarProps) {
+export function MergeToolbar({ summary, collapsed, step, run, stale, agent, agentButton, agentStop }: ToolbarProps) {
   const done = !summary.pending && !stale;
   const outcome = stale ? null : agent.outcome;
   return (
@@ -150,6 +154,7 @@ export function MergeToolbar({ summary, collapsed, step, run, stale, agent }: To
       />
       {agent.running ? (
         <Button
+          ref={agentStop}
           variant="ghost"
           size="small"
           className={styles.agentCancel}
@@ -162,6 +167,7 @@ export function MergeToolbar({ summary, collapsed, step, run, stale, agent }: To
         </Button>
       ) : (
         <IconButton
+          ref={agentButton}
           icon="toolwindow-agents"
           title={
             agent.restricted ? "Trust the project to resolve conflicts with the agent." : "Resolve Conflicts with Agent"

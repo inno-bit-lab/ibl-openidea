@@ -1,5 +1,5 @@
 /** Three-pane merge editor: Yours | Result | Theirs, after IntelliJ's merge tool. */
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { setDiagnostics } from "@codemirror/lint";
 import { LanguageSupport } from "@codemirror/language";
 import {
@@ -321,9 +321,14 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   const [agentRunning, setAgentRunning] = useState(false);
   const [agentOutcome, setAgentOutcome] = useState<AgentStatus["outcome"]>(null);
   const restricted = useProject((s) => s.project?.trusted === false);
+  const agentButton = useRef<HTMLButtonElement>(null);
+  const agentStop = useRef<HTMLButtonElement>(null);
+  // Cancel had the focus when it went away: the button that replaces it takes it.
+  const refocusAgent = useRef(false);
   const cancelAgent = useCallback(() => {
     agentRequest.current.token++;
     agentRequest.current.running = false;
+    if (agentStop.current && document.activeElement === agentStop.current) refocusAgent.current = true;
     setAgentRunning(false);
   }, []);
   const setLoadedState = useCallback((next: LoadedMergeState | null) => {
@@ -371,6 +376,17 @@ export function MergeEditor({ input }: { input: EditorInput }) {
   const [navigation] = useState(() => new MergeNavigation());
   const oursView = useRef<EditorView | null>(null);
   const theirsView = useRef<EditorView | null>(null);
+  // Each of the two buttons replaces the other, which would drop the focus on the page.
+  useLayoutEffect(() => {
+    if (agentRunning) {
+      const focused = document.activeElement;
+      if (focused === document.body || rootRef.current?.contains(focused)) agentStop.current?.focus();
+    } else if (refocusAgent.current) {
+      refocusAgent.current = false;
+      // A change on disk disables the button, which then cannot take it.
+      (agentButton.current?.disabled ? resultView.current : agentButton.current)?.focus();
+    }
+  }, [agentRunning]);
   const paneView = useCallback(
     (pane: MergePane) => (pane === "left" ? oursView : pane === "right" ? theirsView : resultView).current,
     [],
@@ -836,7 +852,10 @@ export function MergeEditor({ input }: { input: EditorInput }) {
       const { resolutions, summary: note } = parseMergeReply(reply, sent);
       const before = summarize(view.state).conflicts;
       command((s) => applyResolutions(s, sent, resolutions));
-      setAgentOutcome({ resolved: before - summarize(view.state).conflicts, total: open.length, summary: note });
+      const resolved = before - summarize(view.state).conflicts;
+      // As Resolve Simple Conflicts does, so that Undo works at once.
+      if (resolved && document.activeElement === agentStop.current) view.focus();
+      setAgentOutcome({ resolved, total: open.length, summary: note });
     } catch (e) {
       if (token === request.token) notifications().notify({ level: "error", title, body: errorMessage(e) });
     } finally {
@@ -1358,6 +1377,8 @@ export function MergeEditor({ input }: { input: EditorInput }) {
         run={(c) => void runAction(c)}
         stale={externalResolution === "changed" ? "changed" : stale ? "resolved" : undefined}
         agent={{ running: agentRunning, restricted, outcome: agentOutcome }}
+        agentButton={agentButton}
+        agentStop={agentStop}
       />
       {(externalResolution === "dirty" || externalResolution === "changed") && (
         <div className={styles.stale} role="status">

@@ -321,7 +321,15 @@ describe("Resolve Conflicts with Agent", () => {
     cleanup();
     dispose();
     useProject.setState({ project: null, settings: {} });
-    useVcs.setState({ root: null, roots: [], kinds: {} });
+    useVcs.setState({
+      root: null,
+      roots: [],
+      kinds: {},
+      operations: {},
+      byPath: new Map(),
+      statusLoaded: false,
+      available: false,
+    });
     provideEditorService(undefined);
     vi.restoreAllMocks();
   });
@@ -537,6 +545,63 @@ describe("Resolve Conflicts with Agent", () => {
     agentMocks.broken = false;
     expect(button()).toBeEnabled();
     await press();
+  });
+
+  describe("keyboard focus", () => {
+    const ask1 = async () => {
+      button().focus();
+      await press();
+    };
+
+    it("waits on Cancel and moves to Result with the answer, so Undo works", async () => {
+      await open();
+      await ask1();
+      expect(document.activeElement).toBe(button(CANCEL));
+      await answer();
+      expect(document.activeElement).toBe(result().contentDOM);
+      act(() => void fireEvent.keyDown(document.activeElement!, { key: "z", code: "KeyZ", ctrlKey: true }));
+      expect(doc()).toBe(text("a0", "b0"));
+    });
+
+    it("goes back to the agent button after a stop", async () => {
+      await open();
+      await ask1();
+      await act(async () => void fireEvent.click(button(CANCEL)));
+      expect(document.activeElement).toBe(button());
+    });
+
+    it.each([
+      ["an answer without resolutions", "I cannot tell."],
+      ["a reply it cannot use", '<resolved id="7">\nx\n</resolved>'],
+    ])("goes back to the agent button after %s", async (_, value) => {
+      await open();
+      await ask1();
+      await answer(value);
+      expect(document.activeElement).toBe(button());
+    });
+
+    it("is not lost when the conflict is resolved on disk during the wait", async () => {
+      provideEditorService({ closeInput: vi.fn(), openTabs: () => [] } as unknown as EditorService);
+      await open();
+      act(() => result().dispatch({ changes: { from: 5, insert: "mine" } }));
+      await ask1();
+      act(() => {
+        useVcs.setState({ operations: {}, statusLoaded: true, available: true, byPath: new Map() });
+      });
+      await screen.findByText("This file no longer has merge conflicts.");
+      // The button is disabled there and cannot take it.
+      expect(document.activeElement).toBe(result().contentDOM);
+    });
+
+    it("stays where the user moved it", async () => {
+      await open();
+      await ask1();
+      const elsewhere = button("Apply");
+      act(() => elsewhere.focus());
+      await answer();
+      expect(doc()).toBe(text("agent a", "agent b"));
+      expect(document.activeElement).toBe(elsewhere);
+    });
   });
 
   it("comes back idle after the tab was left", async () => {
