@@ -115,9 +115,10 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     permissions:
       contents: read
-    # A Windows build that misses the Rust cache spends ~50 minutes compiling before the tests run;
-    # on a slow macOS runner clippy and the test build take up to ~75 minutes, the tests ~30 more.
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 60 || 120 }}
+    # A build that misses the Rust cache (only main saves it) spends ~40 minutes compiling on Ubuntu
+    # and ~50 on Windows before the tests run; on a slow macOS runner clippy and the test build take
+    # up to ~75 minutes, the tests ~30 more.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
