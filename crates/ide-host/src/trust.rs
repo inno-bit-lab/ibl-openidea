@@ -705,8 +705,11 @@ impl crate::Host {
                     self.debugger.stop_key(&window).await;
                 }
                 // Again: a render that waited for the stopped one may have started a new worker
-                // before its request was cancelled.
-                project.android_preview.stop();
+                // before its request was cancelled. Not once trust is back: a worker started since is
+                // allowed, and a later revocation stops it itself.
+                if !project.is_trusted() {
+                    project.android_preview.stop();
+                }
             }
             // Maven reactor modules outside the project are content roots of a trusted project only.
             if project.content_roots() != roots {
@@ -1036,15 +1039,9 @@ mod races {
         assert_eq!((before, after), (1, 2), "told during the revocation, told by its end");
     }
 
-    /// A render that waited for the one the revocation stopped can start a preview worker of its
-    /// own before its request is cancelled: that worker is stopped too.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn revocation_stops_a_preview_worker_started_after_the_first_stop() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(tmp.path()).unwrap();
-        let root = base.join("project");
-        std::fs::create_dir_all(&root).unwrap();
-        // In place of the JVM: answers the two requests of a render, then waits for the next.
+    /// Renders with a stand-in for the JVM that answers the two requests of a render, then waits for the
+    /// next. Returns whether its worker runs.
+    async fn render_preview(project: &crate::Project, base: &Path) -> bool {
         let (java, script) = if cfg!(windows) {
             let answer = "set /p line=\r\necho {\"id\":-1,\"ok\":true}\r\n";
             (base.join("java.cmd"), format!("@echo off\r\n{answer}{answer}set /p line=\r\n"))
@@ -1069,6 +1066,27 @@ mod races {
             classpath_fingerprint: String::new(),
             application_id: String::new(),
         };
+        let worker = project.android_preview.clone();
+        let (layout, png) = (base.join("layout.xml"), base.join("out.png"));
+        let config = ide_android_preview::worker::RenderConfig::default();
+        let rendered = tokio::task::spawn_blocking(move || {
+            worker.render_xml(&spec, &layout, &png, &config, false, &ide_core::CancellationToken::new())
+        })
+        .await
+        .unwrap();
+        // Both answers came, but nothing drew the image.
+        assert_eq!(rendered.unwrap_err().kind, ide_core::error::ErrorKind::NotFound);
+        project.android_preview.is_running()
+    }
+
+    /// A render that waited for the one the revocation stopped can start a preview worker of its
+    /// own before its request is cancelled: that worker is stopped too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revocation_stops_a_preview_worker_started_after_the_first_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
         let host = test_host(&base);
         let project = host.open_project("main", &root).unwrap();
         host.set_project_trust(&root, true, false).await.unwrap();
@@ -1082,24 +1100,47 @@ mod races {
         arm.wait_reached().await;
 
         // 2. The waiting render starts a worker, finishes and leaves it ready for the next one
-        let worker = project.android_preview.clone();
-        let (layout, png) = (base.join("layout.xml"), base.join("out.png"));
-        let config = ide_android_preview::worker::RenderConfig::default();
-        let rendered = tokio::task::spawn_blocking(move || {
-            worker.render_xml(&spec, &layout, &png, &config, false, &ide_core::CancellationToken::new())
-        })
-        .await
-        .unwrap();
-        let started = project.android_preview.is_running();
+        let started = render_preview(&project, &base).await;
 
         // 3. The revocation goes on
         arm.release();
         revoke.await.unwrap().unwrap();
         let left_running = project.android_preview.is_running();
         host.shutdown().await;
-        // Both answers came, but nothing drew the image.
-        assert_eq!(rendered.unwrap_err().kind, ide_core::error::ErrorKind::NotFound);
         assert!(started, "the late render must have started a worker");
+        assert!(!left_running, "a preview worker of the revoked project is still running");
+    }
+
+    /// Trust given back while a revocation is still ending: its last stop leaves the preview worker
+    /// started since then alone. The next revocation stops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_revoke_tail_keeps_the_preview_worker_of_a_later_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(tmp.path()).unwrap();
+        let root = base.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = test_host(&base);
+        let project = host.open_project("main", &root).unwrap();
+        host.set_project_trust(&root, true, false).await.unwrap();
+
+        let arm = crate::pause::arm(&root, "refresh:before-cancel");
+        let revoke = tokio::spawn({
+            let (host, root) = (host.clone(), root.clone());
+            async move { host.set_project_trust(&root, false, false).await }
+        });
+        arm.wait_reached().await;
+        host.set_project_trust(&root, true, false).await.unwrap();
+        let started = render_preview(&project, &base).await;
+
+        arm.release();
+        revoke.await.unwrap().unwrap();
+        let kept = project.is_trusted() && project.android_preview.is_running();
+
+        host.set_project_trust(&root, false, false).await.unwrap();
+        let left_running = project.is_trusted() || project.android_preview.is_running();
+        host.shutdown().await;
+        assert!(started, "the render after the grant must have started a worker");
+        assert!(kept, "the old revocation stopped the worker of the trusted project");
         assert!(!left_running, "a preview worker of the revoked project is still running");
     }
 
