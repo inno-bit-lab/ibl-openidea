@@ -427,11 +427,13 @@ describe("update channel", () => {
     }
   });
 
-  it("sits before the update source and says what switching does", async () => {
+  // Fork: no update source beside it, as the releases are on GitHub only. The key stays readable.
+  it("is the only choice of where updates come from, and says what switching does", async () => {
     const { CLIENT_SETTINGS_KEYS } = await import("@/platform/clientSettings");
     const { options, channel } = await channelOption();
     const keys = options.map((o) => ("key" in o ? o.key : o.label));
-    expect(keys.indexOf("general.updateChannel")).toBe(keys.indexOf("general.updateSource") - 1);
+    expect(keys).not.toContain("general.updateSource");
+    expect(validateGeneralExtras({ updateSource: "cnb" }).updateSource).toBe("cnb");
     expect(channel).toMatchObject({
       kind: "select",
       label: "Update channel",

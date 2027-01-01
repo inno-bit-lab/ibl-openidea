@@ -4,7 +4,10 @@ import type { PageSpec, SectionSpec } from "./spec";
 const UpdateVersionRow = lazyPage("general.updates", () => import("./UpdatesBody").then((m) => m.UpdateVersionRow));
 const UpdateCheckRow = lazyPage("general.updates", () => import("./UpdatesBody").then((m) => m.UpdateCheckRow));
 
-/** OpenIDEA's own updates; only in builds with an update endpoint. */
+/**
+ * OpenIDEA's own updates; only in builds with an update endpoint. Fork: without `general.updateSource`,
+ * which changes nothing here (see `source_endpoints` in `commands/window.rs`).
+ */
 const IDE_UPDATES: SectionSpec = {
   options: [
     {
@@ -27,17 +30,6 @@ const IDE_UPDATES: SectionSpec = {
       options: [
         { value: "stable", label: "Stable" },
         { value: "nightly", label: "Nightly" },
-      ],
-    },
-    {
-      kind: "select",
-      key: "general.updateSource",
-      label: "Update source",
-      hint: "Where updates are downloaded from. If it can't be reached, the other source is tried.",
-      options: [
-        { value: "auto", label: "Automatic" },
-        { value: "github", label: "GitHub" },
-        { value: "cnb", label: "CNB (China mirror)" },
       ],
     },
     {
@@ -100,7 +92,7 @@ const PLUGIN_UPDATES: SectionSpec = {
   ],
 };
 
-const IDE_KEYWORDS = ["upgrade", "version", "GitHub", "CNB", "channel", "nightly", "stable"];
+const IDE_KEYWORDS = ["upgrade", "version", "GitHub", "channel", "nightly", "stable"];
 const LANGUAGE_SERVER_KEYWORDS = ["language server", "LSP", "debugger", "download"];
 const PLUGIN_KEYWORDS = ["plugin", "marketplace"];
 

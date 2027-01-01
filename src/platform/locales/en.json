@@ -103,7 +103,6 @@
   "app.update.progressUnknown": "{done} MB",
   "app.update.restart": "Restart",
   "app.update.retry": "Retry",
-  "app.update.retryWith": "Retry with {source}",
   "app.whatsNew.loading": "Fetching release notes…",
   "app.whatsNew.noNotes": "There are no release notes for this version.",
   "app.whatsNew.openReleases": "Open Release Page",

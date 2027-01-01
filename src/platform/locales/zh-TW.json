@@ -86,7 +86,6 @@
   "app.update.progressUnknown": "{done} MB",
   "app.update.restart": "重啟",
   "app.update.retry": "重試",
-  "app.update.retryWith": "改用 {source} 重試",
   "app.whatsNew.loading": "正在取得發行說明…",
   "app.whatsNew.noNotes": "此版本沒有發行說明。",
   "app.whatsNew.openReleases": "開啟發布頁面",

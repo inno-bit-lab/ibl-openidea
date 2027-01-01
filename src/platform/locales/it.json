@@ -103,7 +103,6 @@
   "app.update.progressUnknown": "{done} MB",
   "app.update.restart": "Riavvia",
   "app.update.retry": "Riprova",
-  "app.update.retryWith": "Riprova con {source}",
   "app.whatsNew.loading": "Recupero delle note di rilascio…",
   "app.whatsNew.noNotes": "Non ci sono note di rilascio per questa versione.",
   "app.whatsNew.openReleases": "Apri la pagina delle release",

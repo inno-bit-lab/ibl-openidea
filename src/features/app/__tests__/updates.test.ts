@@ -216,22 +216,21 @@ describe("Install and Restart", () => {
   });
 
   it.each([
-    ["a failed", "unavailable", "github", "CNB", "cnb"],
-    ["a failed", "unavailable", "cnb", "GitHub", "github"],
-    ["a cancelled (likely slow)", "cancelled", "cnb", "GitHub", "github"],
-  ])("offers %s download from %s again from the other source", async (_case, kind, from, label, to) => {
-    useProject.setState({ settings: { general: { updateSource: from }, appearance: {} } as unknown as Settings });
+    ["a failed", "unavailable"],
+    ["a cancelled", "cancelled"],
+  ])("offers %s download again, and no other source: the fork has one", async (_case, kind) => {
     const first = installUpdate("0.1.22");
     install.resolve({ status: "error", error: { kind, message: kind } });
     await first;
-    const action = notes.at(-1)!.actions!.at(-1)!;
-    expect(action.label).toBe(`Retry with ${label}`);
+    const actions = notes.at(-1)!.actions!;
+    expect(actions.map((a) => a.label)).toEqual(["Retry"]);
 
     install = deferred();
-    action.run();
+    const calls = appInstallUpdate.mock.calls.length;
+    actions[0]!.run();
     await tick();
-    expect(settingsSet).toHaveBeenCalledWith("global", "general.updateSource", JSON.stringify(to));
-    expect(appInstallUpdate.mock.calls.at(-1)![0]).toBe(to);
+    expect(appInstallUpdate).toHaveBeenCalledTimes(calls + 1);
+    expect(settingsSet).not.toHaveBeenCalled();
     install.resolve(ok(null));
     await tick();
   });
@@ -611,7 +610,7 @@ describe("Multi-window update observation", () => {
         title: "Could not install the update",
         body: "connection reset",
       });
-      expect(notes.at(-1)!.actions!.map((a) => a.label)).toEqual(["Retry", "Retry with GitHub"]);
+      expect(notes.at(-1)!.actions!.map((a) => a.label)).toEqual(["Retry"]);
 
       emitLocalUpdateInstall({
         id: 3,
@@ -621,7 +620,7 @@ describe("Multi-window update observation", () => {
         phase: "cancelled",
       });
       expect(notes.at(-1)).toMatchObject({ level: "info", title: "Update cancelled", key: UPDATE_KEY });
-      expect(notes.at(-1)!.actions!.map((a) => a.label)).toEqual(["Retry with CNB"]);
+      expect(notes.at(-1)!.actions!.map((a) => a.label)).toEqual(["Retry"]);
     } finally {
       dispose();
     }

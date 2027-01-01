@@ -43,29 +43,12 @@ function errorText(e: unknown) {
   return e instanceof Error ? e.message : String(e);
 }
 
-const SOURCE_NAMES: Record<UpdateSource, string> = { github: "GitHub", cnb: "CNB" };
-
-/** Makes `source` the update source; the retry it precedes uses it even if saving fails. */
-async function chooseSource(source: UpdateSource) {
-  try {
-    useProject.setState({
-      settings: await call(commands.settingsSet("global", "general.updateSource", JSON.stringify(source))),
-    });
-  } catch {
-    /* the choice still applies to this retry */
-  }
-}
-
 /**
- * Offered once a download failed or was cancelled (likely too slow): the same install from
- * the other source. A check never needs it, since it already falls back to the other source.
+ * Offered once a download failed or was cancelled. Fork: not from another source, as the fork's
+ * releases are on GitHub only (see `source_endpoints` in `commands/window.rs`).
  */
-function otherSourceAction(version: string, source: UpdateSource, notes: string | null) {
-  const other: UpdateSource = source === "cnb" ? "github" : "cnb";
-  return {
-    label: t("app.update.retryWith", { source: SOURCE_NAMES[other] }),
-    run: () => void chooseSource(other).then(() => installUpdate(version, other, notes)),
-  };
+function retryAction(version: string, source: UpdateSource, notes: string | null) {
+  return { label: t("app.update.retry"), run: () => void installUpdate(version, source, notes) };
 }
 
 let checking: Promise<void> | null = null;
@@ -148,22 +131,16 @@ function handleRemoteInstallSnapshot(snapshot: UpdateInstallSnapshot) {
       level: "info",
       title: t("app.update.cancelled"),
       key: UPDATE_KEY,
-      actions: snapshot.version ? [otherSourceAction(snapshot.version, snapshot.source, null)] : undefined,
+      actions: snapshot.version ? [retryAction(snapshot.version, snapshot.source, null)] : undefined,
       userInitiated: true,
     });
   } else if (snapshot.phase === "failed") {
-    const version = snapshot.version;
     notifications().notify({
       level: "error",
       title: t("app.update.installFailed"),
       body: snapshot.message,
       key: UPDATE_KEY,
-      actions: version
-        ? [
-            { label: t("app.update.retry"), run: () => void installUpdate(version, snapshot.source, null) },
-            otherSourceAction(version, snapshot.source, null),
-          ]
-        : undefined,
+      actions: snapshot.version ? [retryAction(snapshot.version, snapshot.source, null)] : undefined,
       userInitiated: true,
     });
   }
@@ -330,7 +307,7 @@ async function runInstall(version: string, source: UpdateSource, notes: string |
         level: "info",
         title: t("app.update.cancelled"),
         key: UPDATE_KEY,
-        actions: [otherSourceAction(version, source, notes)],
+        actions: [retryAction(version, source, notes)],
         userInitiated: true,
       });
     } else {
@@ -339,10 +316,7 @@ async function runInstall(version: string, source: UpdateSource, notes: string |
         title: t("app.update.installFailed"),
         body: errorText(e),
         key: UPDATE_KEY,
-        actions: [
-          { label: t("app.update.retry"), run: () => void installUpdate(version, source, notes) },
-          otherSourceAction(version, source, notes),
-        ],
+        actions: [retryAction(version, source, notes)],
         userInitiated: true,
       });
     }

@@ -103,7 +103,6 @@
   "app.update.progressUnknown": "{done} MB",
   "app.update.restart": "重启",
   "app.update.retry": "重试",
-  "app.update.retryWith": "改用 {source} 重试",
   "app.whatsNew.loading": "正在获取发行说明…",
   "app.whatsNew.noNotes": "此版本没有发行说明。",
   "app.whatsNew.openReleases": "打开发布页面",

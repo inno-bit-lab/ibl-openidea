@@ -86,7 +86,6 @@
   "app.update.progressUnknown": "{done} MB",
   "app.update.restart": "Yeniden Başlat",
   "app.update.retry": "Yeniden Dene",
-  "app.update.retryWith": "{source} ile Yeniden Dene",
   "app.whatsNew.loading": "Sürüm notları getiriliyor…",
   "app.whatsNew.noNotes": "Bu sürüm için sürüm notu bulunmuyor.",
   "app.whatsNew.openReleases": "Sürüm Sayfasını Aç",

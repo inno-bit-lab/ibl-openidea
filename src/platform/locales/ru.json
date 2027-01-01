@@ -86,7 +86,6 @@
   "app.update.progressUnknown": "{done} МБ",
   "app.update.restart": "Перезапустить",
   "app.update.retry": "Повторить",
-  "app.update.retryWith": "Повторить с {source}",
   "app.whatsNew.loading": "Загрузка списка изменений…",
   "app.whatsNew.noNotes": "Для этой версии нет примечаний к выпуску.",
   "app.whatsNew.openReleases": "Открыть страницу релизов",
