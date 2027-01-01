@@ -49,10 +49,10 @@ export function UnitTestsView() {
   const trusted = useProject((s) => !!s.project?.trusted);
   const { mode, analysing, last } = useContinuousTests();
   const onSave = trusted && mode === "save";
-  // Opening the window (or another project in it) lists the tests; builds refresh it from then on.
+  // Opening the window (or another project in it, or trusting it) lists the tests; builds refresh it from then on.
   useEffect(() => {
     if (root && !useUnitTests.getState().loaded) void discover();
-  }, [root]);
+  }, [root, trusted]);
   useLayoutEffect(() => {
     const pane = body.current;
     if (!pane) return;

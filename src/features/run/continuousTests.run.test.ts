@@ -44,6 +44,8 @@ const ipc = vi.hoisted(() => ({
   server: null as { id: number; name: string; status: string } | null,
   /** What calls a method, by `<class>.<method>`, instead of its test. */
   callers: null as ((name: string) => string[]) | null,
+  /** A server that loads the project answers too, without what it does not know yet. */
+  answers: false,
 }));
 /** How many members each call to `affectedTests` was given. */
 const searches = vi.hoisted(() => [] as number[]);
@@ -93,8 +95,10 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
         const f = file(docs[doc]!);
         return ok({ text: source(f), dirty: !!f.dirty });
       },
-      docOutline: (doc: number) => {
+      docOutline: async (doc: number) => {
         const f = file(docs[doc]!);
+        // As the host does: ten seconds for a server that starts, then the syntax tree.
+        for (let i = 0; i < 100 && ipc.server?.status === "starting"; i++) await new Promise((r) => setTimeout(r, 100));
         const at = f.pad ?? 0;
         if (f.noOutline) return ok([]);
         return ok([
@@ -116,6 +120,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
         ipc.searched.push(pos.line);
         const f = file(docs[doc]!);
         const name = f.methods[pos.line - (f.pad ?? 0) - 1]?.[0];
+        if (ipc.server?.status === "busy" && ipc.answers) return ok({ locations: [], incomplete: "indexing" });
         if (ipc.server && ipc.server.status !== "ready")
           return { status: "error" as const, error: { kind: "unavailable", message: "no server", data: null } };
         if (ipc.callers) {
@@ -266,6 +271,7 @@ beforeEach(() => {
   ipc.searched.length = 0;
   ipc.server = null;
   ipc.callers = null;
+  ipc.answers = false;
   searches.length = 0;
   let runId = 0;
   ipc.runStart.mockImplementation(async () => ({ status: "ok", data: { id: ++runId, pty: false } }));
@@ -412,8 +418,8 @@ describe("the language server of a changed file", () => {
   });
 
   it("is looked at once more when it has just started: it may not have begun to load the project", async () => {
-    serve("starting");
     await start();
+    serve("starting");
     edit(prices("2"));
     await wait();
     serve("ready");
@@ -448,6 +454,105 @@ describe("the language server of a changed file", () => {
     edit(prices("3"));
     await wait(50_000);
     expect(last()).toBe(WAITING);
+  });
+
+  describe("while it starts", () => {
+    /** Seven files open, the one that is saved read last. */
+    const openMany = (path: string) => {
+      const others = Array.from({ length: 6 }, (_, i) => `/p/F${i}.cs`);
+      for (const other of others) files.set(other, { cls: "Other", methods: [["Item", "1"]] });
+      _provideOpenEditorPaths(() => [...others, path]);
+      serve("starting");
+    };
+
+    it("is named at the normal delay, and the run comes once it is ready", async () => {
+      openMany(CODE);
+      await start();
+      edit(prices("2"));
+      await wait(2900);
+      expect(last()).toBeNull();
+      await wait(100);
+      expect(last()).toBe(WAITING);
+      await wait(42_000);
+      expect([last(), runs()]).toEqual([WAITING, []]);
+      serve("ready");
+      await wait(6000);
+      // Saved before its members were read, the whole file counts as changed.
+      expect(runs().map(methodsOf)).toEqual([[PRICE, TAX]]);
+    });
+
+    it("is waited for a minute from then on when it never answers", async () => {
+      cases("1");
+      openMany(TESTS);
+      await start();
+      // Each save is read after the one before it.
+      save(TESTS);
+      await wait(1000);
+      cases("2");
+      save(TESTS);
+      await wait(60_000);
+      expect([last(), runs()]).toEqual([WAITING, []]);
+      // The file is read once more before the search.
+      await wait(16_000);
+      await finish(true, 0, BOTH);
+      expect(runs().map(methodsOf)).toEqual([[PRICE, TAX]]);
+      expect(last()).toBe(
+        "Reran 2 tests affected by PriceWorks, TaxWorks, Cases and 1 more; the callers of Cases were not searched: the language server roslyn is still loading the project; some callers were not searched",
+      );
+    });
+
+    it("does not hold the run back when a file is saved again and again", async () => {
+      cases("1");
+      await start();
+      serve("starting");
+      for (let i = 2; i < 34; i++) {
+        cases(`${i}`);
+        save(TESTS);
+        await wait(3100);
+      }
+      expect(runs().length).toBeGreaterThan(0);
+    });
+
+    it("is not named any longer when nothing had changed", async () => {
+      await start();
+      serve("starting");
+      save();
+      await wait();
+      expect(last()).toBe(WAITING);
+      serve("ready");
+      await wait(6000);
+      expect([last(), runs()]).toEqual([null, []]);
+      // The next save has a minute of its own.
+      await wait(120_000);
+      serve("busy");
+      edit(prices("2"));
+      await wait(6000);
+      expect([last(), runs()]).toEqual([WAITING, []]);
+    });
+  });
+
+  it("is waited for when a build makes it load the project again", async () => {
+    serve("ready");
+    await start();
+    useContextKeys.setState({ "build.running": true });
+    edit(prices("2"));
+    await wait();
+    serve("busy");
+    useContextKeys.setState({ "build.running": false });
+    await wait(10);
+    expect([last(), runs()]).toEqual([WAITING, []]);
+  });
+
+  it("is named when it answers without the callers because it still loads", async () => {
+    ipc.answers = true;
+    serve("busy");
+    await start();
+    edit(prices("2"));
+    await wait(66_000);
+    expect([last(), runs()]).toEqual([
+      "The tests affected by Price were not run; the callers of Price were not searched: the language server roslyn is still loading the project",
+      [],
+    ]);
   });
 
   it("is waited for once, not at every save, when it never finishes loading", async () => {
@@ -552,6 +657,19 @@ describe("the language server of a changed file", () => {
     await wait();
     expect(last()).toBe(WAITING);
   });
+});
+
+it("lists the tests of a project that is trusted after they were asked for", async () => {
+  useProject.setState({ project: { root: "/p", trusted: false } as never });
+  await discover();
+  useProject.setState({ project: { root: "/p", trusted: true } as never });
+  useRun.setState({ loaded: true, configs: [config()] });
+  off = [watchTestRuns(), watchContinuousTests()];
+  setContinuousMode("save");
+  await wait(10);
+  edit(prices("2"));
+  await wait();
+  expect(runs().map(methodsOf)).toEqual([["CartTests.PriceWorks"]]);
 });
 
 describe("pending members", () => {

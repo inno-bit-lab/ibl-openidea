@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useProject } from "@/platform/project";
 import { useContinuousTests } from "./continuousMode";
+import { resetRuns, useRun } from "./store";
 import { TestResults } from "./testing";
 import { resetUnitTests, useUnitTests, type UnitTestProject } from "./unitTests";
 import { UnitTestsView } from "./UnitTestsView";
@@ -17,6 +18,19 @@ beforeEach(() => {
 afterEach(() => {
   useContinuousTests.setState({ mode: "off", analysing: false, last: null });
   resetUnitTests();
+  resetRuns(false);
+});
+
+it("lists the tests once the project is trusted", async () => {
+  useUnitTests.setState({ loaded: false });
+  project(false);
+  render(<UnitTestsView />);
+  await act(async () => {});
+  expect(screen.queryAllByRole("treeitem")).toEqual([]);
+  const config = { kind: "dotnet-test", detected: true, name: "T", params: { project: "T/T.csproj" } };
+  useRun.setState({ loaded: true, configs: [config as never] });
+  await act(async () => project(true));
+  expect(screen.getByRole("treeitem").textContent).toMatch(/^T/);
 });
 
 it("tells a listing that was stopped from a build that failed", () => {

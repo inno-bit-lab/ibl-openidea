@@ -108,7 +108,8 @@ export async function discover(refresh = false, automatic = false): Promise<void
     .sort((a, b) => projectName(a).localeCompare(projectName(b)));
   for (const key of discovered.keys()) if (!seen.has(key)) discovered.delete(key);
   useUnitTests.setState({
-    loaded: true,
+    // Restricted Mode gives no configurations: the tests are listed once the project is trusted.
+    loaded: useProject.getState().project?.trusted !== false,
     discovering: configs.length > 0,
     error: null,
     projects: configs.map((config) => ({

@@ -201,6 +201,105 @@ describe("rerun affected tests on save", () => {
     },
   );
 
+  it("keeps what a save left when the opened file is read only after it", async () => {
+    let read = () => {};
+    ipc.docOutline.mockImplementationOnce(() => new Promise((r) => (read = () => r(price("1").outline))));
+    setContinuousMode("save");
+    await wait(10);
+    edit("2");
+    await wait();
+    read();
+    await wait(10);
+    save();
+    await wait();
+    expect(unit.runUnitTests).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    "misses no saved member when lines are typed above it before the outline comes (known: %s)",
+    async (known) => {
+      const TAXES = "Shop\u0000PriceTests\u0000SumsTaxes";
+      const cart = (tax: string[], price: string) => {
+        const lines = ["class Cart {"];
+        const items = Object.entries({ Tax: tax, Price: [`    return ${price};`], Total: [] }).map(([name, body]) => {
+          const at = lines.push(`  int ${name}() {`, ...body, "  }") - body.length - 2;
+          return { ...member(name, at), range: { start: range(at).start, end: range(lines.length - 1).end } };
+        });
+        return { text: [...lines, "}"].join("\n"), outline: [klass("Cart", items)] };
+      };
+      files.set(TESTS, {
+        text: "class PriceTests {\n  void SumsPrices() {}\n  void SumsTaxes() {}\n}",
+        outline: [klass("PriceTests", [member("SumsPrices", 1), member("SumsTaxes", 2)])],
+      });
+      unit.tests.set("PriceTests.SumsTaxes", [TAXES]);
+      ipc.lspReferences.mockImplementation(async (_request: number, doc: number, pos: { line: number }) => {
+        const line = files.get(docs[doc]!)!.text.split("\n")[pos.line]!;
+        return { locations: [{ path: TESTS, range: range(line.includes("Price") ? 1 : 2) }], incomplete: null };
+      });
+      files.set(CODE, cart([], "1"));
+      // As a server that starts: the text at once, the outline ten seconds later and as it is then.
+      const starting = () =>
+        ipc.docOutline.mockImplementation(async (doc: number) => {
+          await new Promise((r) => setTimeout(r, 10_000));
+          return files.get(docs[doc]!)!.outline;
+        });
+      if (!known) starting();
+      setContinuousMode("save");
+      await wait(10);
+      starting();
+      files.set(CODE, cart([], "2"));
+      save();
+      await wait(1000);
+      files.set(CODE, { ...cart(["    Log();", "    Log();"], "2"), dirty: true });
+      await wait(60_000);
+      expect(unit.runUnitTests.mock.calls.map(([ids]) => ids.toSorted())).toEqual([[SUMS, TAXES]]);
+    },
+  );
+
+  it("counts a test moved to the next class of the file as changed", async () => {
+    const MOVED = "Shop\u0000TaxTests\u0000Moves";
+    unit.tests.set("TaxTests.Moves", [MOVED]);
+    const at = (line: number) => (name: string, i: number) => member(name, line + i);
+    const test = (name: string) => `  [Fact] public void ${name}() {}`;
+    const tests = (first: string[], second: string[]) => ({
+      text: ["class PriceTests {", ...first.map(test), "}", "class TaxTests {", ...second.map(test), "}"].join("\n"),
+      outline: [klass("PriceTests", first.map(at(1))), klass("TaxTests", second.map(at(3 + first.length)))],
+    });
+    files.set(TESTS, tests(["SumsPrices", "Moves"], ["SumsTaxes"]));
+    open(TESTS);
+    await wait(10);
+    files.set(TESTS, tests(["SumsPrices"], ["Moves", "SumsTaxes"]));
+    save(TESTS);
+    await wait();
+    expect(unit.runUnitTests.mock.calls.map(([ids]) => ids)).toEqual([[MOVED]]);
+  });
+
+  it.each([false, true])(
+    "misses no change when the file is opened again while it is read (saved before: %s)",
+    async (twice) => {
+      const reads: Array<() => void> = [];
+      const hold = () =>
+        ipc.docOutline.mockImplementationOnce(
+          (doc: number) => new Promise((r) => reads.push(() => r(files.get(docs[doc]!)!.outline))),
+        );
+      if (twice) {
+        hold();
+        save();
+        await wait(10);
+      }
+      hold();
+      edit("2");
+      if (twice) reads.shift()!();
+      await wait(10);
+      _emitEditorEvent({ type: "docClosed", doc: 1, path: CODE });
+      open();
+      await wait(10);
+      reads.shift()!();
+      await wait();
+      expect(unit.runUnitTests.mock.calls).toEqual([[[SUMS], "run", OPTIONS]]);
+    },
+  );
+
   it("joins saves that follow each other within the delay", async () => {
     edit("2");
     await wait(2000);

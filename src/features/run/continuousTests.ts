@@ -41,6 +41,8 @@ const SERVER_WAIT = 60_000;
 const baselines = new Map<string, Map<string, Member>>();
 /** How often each file was saved: a text read after a save is not the one before it. */
 const saves = new Map<string, number>();
+/** Saved files that are still to be compared with their baseline. */
+const pending = new Set<string>();
 interface Change {
   path: string;
   member: Member;
@@ -61,13 +63,17 @@ const failures = new Map<string, number>();
 let relist = false;
 /** Bumped when the mode, project or trust changes: work started before is dropped. */
 let generation = 0;
-/** Snapshots, one after the other: a save is compared with what the one before it left. */
+/** Saved files being read, one after the other: a save is compared with what the one before it left. */
 let reading: Promise<unknown> = Promise.resolve();
+/** Opened files, likewise. No run waits for them: each may wait for a server that starts. */
+let opening: Promise<unknown> = Promise.resolve();
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** The delay after the last save has passed. */
 let due = false;
 /** The language server the run waits for, as last seen: since when, and whether it was only starting. */
 let awaited: { since: number; starting: boolean } | null = null;
+/** The line that says so. */
+let waitingLine: string | null = null;
 /** The generation the running worker belongs to. */
 let worker: number | null = null;
 /** Our own run is being launched: it may not have a session yet. */
@@ -79,9 +85,7 @@ function inProject(path: string): boolean {
   return (project.workspace?.projects ?? [project.root]).some((root) => isSameOrInside(path, root));
 }
 
-function queue(job: () => Promise<void>) {
-  reading = reading.then(job).catch(() => {});
-}
+const after = (before: Promise<unknown>, job: () => Promise<void>) => before.then(job).catch(() => {});
 
 async function snapshot(path: string) {
   return withDocument(path, async (doc) => {
@@ -119,11 +123,12 @@ async function read(path: string) {
 function remember(path: string) {
   const at = generation;
   const before = saves.get(path);
-  queue(async () => {
+  opening = after(opening, async () => {
     if (at !== generation || baselines.has(path)) return;
     const { members, dirty } = await snapshot(path);
-    // Unsaved edits, or no outline at all, are no baseline. Nor is the text of a save made meanwhile.
-    if (at === generation && !dirty && members.size && saves.get(path) === before) baselines.set(path, members);
+    // Unsaved edits, or no outline at all, are no baseline. Nor is the text of a save still pending or made meanwhile.
+    if (at !== generation || dirty || !members.size || pending.has(path) || saves.get(path) !== before) return;
+    baselines.set(path, members);
   });
 }
 
@@ -255,29 +260,44 @@ function namesOf(names: Iterable<string>): string {
   return more > 0 ? tx`${shown} and ${more} more` : shown;
 }
 
+/** Puts the run off while a language server of the saved files starts or loads the project, for a minute at most. */
+async function putOff(at: number): Promise<boolean> {
+  const paths = new Set([...pending, ...[...changed.values()].map((c) => c.path)]);
+  const server = await loadingServer(paths);
+  if (at !== generation) return true;
+  const since = awaited?.since ?? Date.now();
+  const inTime = Date.now() - since < SERVER_WAIT;
+  // One that has just started may not have begun to load the project: it gets another delay.
+  const again = inTime && !!(server || awaited?.starting);
+  // Past the minute it is not waited for again until a run finds it ready.
+  if (server || again) awaited = { since, starting: server?.status === "starting" };
+  else if (inTime || paths.size) awaited = null;
+  if (!again) return false;
+  if (server) {
+    waitingLine = tx`Waiting for the language server ${nameOf(server)} to be ready`;
+    useContinuousTests.setState({ last: waitingLine });
+  }
+  schedule();
+  return true;
+}
+
 async function rerun(at: number) {
+  // Before the saved files are read: their outlines wait for a server that starts.
+  if (await putOff(at)) return;
   await reading;
   await idle(at);
-  if (at !== generation) return;
-  const server = await loadingServer(new Set([...changed.values()].map((c) => c.path)));
-  if (at !== generation) return;
-  const since = awaited?.since ?? Date.now();
-  // One that has just started may not have begun to load the project: it gets another delay.
-  if ((server || awaited?.starting) && Date.now() - since < SERVER_WAIT) {
-    awaited = { since, starting: server?.status === "starting" };
-    if (server)
-      useContinuousTests.setState({ last: tx`Waiting for the language server ${nameOf(server)} to be ready` });
-    return schedule();
-  }
-  // Past the minute it is not waited for again until a run finds it ready.
-  if (!server && changed.size) awaited = null;
+  if (at !== generation || (await putOff(at))) return;
   if (relist) await list(at);
   // Saved files that could not be read are tried again.
   for (const path of [...unread]) {
     // oxlint-disable-next-line no-await-in-loop -- one document at a time
     await take(at, path);
   }
-  if (at !== generation || (!changed.size && !owed.size && !unread.size)) return;
+  if (at !== generation) return;
+  if (!changed.size && !owed.size && !unread.size) {
+    if (useContinuousTests.getState().last === waitingLine) useContinuousTests.setState({ last: null });
+    return;
+  }
   const broken = await brokenFile(new Set([...touched, ...[...changed.values()].map((c) => c.path)]));
   if (at !== generation) return;
   if (broken) {
@@ -313,7 +333,10 @@ async function rerun(at: number) {
     incomplete,
     unsearched = [],
   } = members.length ? await affectedTests(members) : { ids: [], incomplete: false };
+  // One that still loads the project may answer, without the usages it does not know yet.
+  const loading = ids.length || unsearched.length ? undefined : await loadingServer(members.map((c) => c.path));
   if (at !== generation) return;
+  if (loading) unsearched.push(...members.map((c) => ({ ...c, server: loading })));
   // Settled, whatever the search found. Saved again meanwhile: the new change stays.
   for (const f of found) if (changed.get(f.id) === f.change) changed.delete(f.id);
   for (const id of ids) {
@@ -412,7 +435,7 @@ async function rerun(at: number) {
     : notes.length
       ? tx`The tests affected by ${waiting} were not run`
       : tx`No tests reach ${all}`;
-  if (incomplete) notes.push(tx("some callers were not searched"));
+  if (incomplete && !loading) notes.push(tx("some callers were not searched"));
   if (missing) notes.push(tx("refresh Unit Tests to run new tests"));
   if (file) notes.push(tx`${file} could not be read`);
   useContinuousTests.setState({ analysing: false, last: notes.reduce((line, note) => tx`${line}; ${note}`, head) });
@@ -472,7 +495,7 @@ export function restart(mode: ContinuousMode) {
   clearTimeout(timer);
   due = false;
   awaited = null;
-  for (const kept of [baselines, saves, changed, owed, touched, relisted, unread, failures]) kept.clear();
+  for (const kept of [baselines, saves, pending, changed, owed, touched, relisted, unread, failures]) kept.clear();
   relist = false;
   useContinuousTests.setState({ mode, analysing: false, last: null });
   if (isActive()) for (const path of openEditorPaths()) if (inProject(path)) remember(path);
@@ -482,9 +505,16 @@ function onSaved(path: string) {
   if (!isActive()) return;
   retry(path);
   if (!inProject(path)) return;
-  saves.set(path, (saves.get(path) ?? 0) + 1);
+  const count = (saves.get(path) ?? 0) + 1;
+  saves.set(path, count);
+  pending.add(path);
   const at = generation;
-  queue(async () => void (at === generation && (await take(at, path))));
+  reading = after(reading, async () => {
+    // Saved again: the next reading is enough.
+    if (at !== generation || saves.get(path) !== count) return;
+    await take(at, path);
+    if (at === generation && saves.get(path) === count) pending.delete(path);
+  });
   due = false;
   schedule();
 }
@@ -509,6 +539,6 @@ export function startContinuousTests(saved: Iterable<string>): () => void {
     offTests();
     restart("off");
     launching = false;
-    reading = Promise.resolve();
+    reading = opening = Promise.resolve();
   };
 }
