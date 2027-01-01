@@ -52,7 +52,6 @@ const Row = memo(function Row({
         type="button"
         className={styles.path}
         data-review-path
-        title={path}
         aria-label={path}
         aria-current={current || undefined}
         onClick={() => onOpen(path)}

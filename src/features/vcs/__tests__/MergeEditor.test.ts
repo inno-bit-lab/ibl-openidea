@@ -275,8 +275,8 @@ describe("Resolve Conflicts with Agent", () => {
   const CANCEL = "Stop waiting for the agent's answer";
   const text = (a: string, b: string) => `${a}\nkeep\n${b}\n`;
   const reply = [
-    '<resolved id="0">\nagent a\n</resolved>',
-    '<resolved id="1">\nagent b\n</resolved>',
+    '<resolved id="1000">\nagent a\n</resolved>',
+    '<resolved id="2009">\nagent b\n</resolved>',
     "<summary>Took both changes.</summary>",
   ].join("\n");
   let dispose: () => void;
@@ -383,8 +383,9 @@ describe("Resolve Conflicts with Agent", () => {
     await open();
     act(() => result().dispatch({ changes: { from: 0, to: 2, insert: "by hand" } }));
     await press();
-    expect(ask.mock.calls[0]![1]).not.toContain('<conflict id="0">\n');
-    await answer('<resolved id="1">\nagent b\n</resolved>');
+    expect(ask.mock.calls[0]![1]).toContain('<conflict id="2009">\n');
+    expect(ask.mock.calls[0]![1]).not.toContain('<conflict id="1000">\n');
+    await answer('<resolved id="2009">\nagent b\n</resolved>');
     expect(doc()).toBe(text("by hand", "agent b"));
     expect(screen.getByText("The agent resolved 1 of 1 conflict")).toBeInTheDocument();
   });
@@ -440,7 +441,7 @@ describe("Resolve Conflicts with Agent", () => {
   it("reports a reply it cannot use and changes nothing", async () => {
     await open();
     await press();
-    await answer('<resolved id="7">\nx\n</resolved>');
+    await answer('<resolved id="1">\nagent a\n</resolved>\n<resolved id="2">\nagent b\n</resolved>');
     expect(doc()).toBe(text("a0", "b0"));
     expect(agentMocks.notify).toHaveBeenCalledWith(
       expect.objectContaining({ level: "error", body: "The agent reply named a conflict that was not sent" }),

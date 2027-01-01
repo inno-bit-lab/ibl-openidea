@@ -82,7 +82,8 @@ import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
-import { isToolWindowVisible } from "@/workbench/toolwindows/store";
+import { isToolWindowVisible, moveToolWindow, resetToolWindowPlacements } from "@/workbench/toolwindows/store";
+import { ToolWindowLayout } from "@/workbench/toolwindows/ToolWindows";
 import { useContributions } from "@/workbench/contributions";
 import {
   ChangesBetweenDialog,
@@ -1331,7 +1332,8 @@ describe("Review order in the Compare tab", () => {
     render(<CompareToolWindow />);
     await ready();
     const path = row("src/new.ts");
-    expect(path).toHaveAttribute("title", "src/new.ts");
+    // Its name is the whole path; a title would be read out a second time.
+    expect(path).not.toHaveAttribute("title");
     expect([...path.children].map((part) => part.textContent)).toEqual(["new.ts", "src"]);
     // Risk, counts and Viewed are beside the path, not in it nor on its line.
     const rest = within(path.nextElementSibling as HTMLElement);
@@ -1442,6 +1444,38 @@ describe("Review order in the Compare tab", () => {
     scrolled.mockRestore();
   });
 
+  const treeItem = (name: string) => within(tree()).getByText(name, { selector: "span" }).closest('[role="treeitem"]');
+
+  it("leaves the hidden tree where it is during Next File, and moves it on the way back", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.mouseDown(screen.getByText("new.ts"), { button: 0 });
+    await ready();
+    fireEvent.click(row("src/app.ts"));
+    expect(row("src/app.ts")).toHaveAttribute("aria-current", "true");
+    expect(treeItem("new.ts")).toHaveAttribute("aria-selected", "true");
+    expect(treeItem("app.ts")).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(button());
+    expect(treeItem("new.ts")).toHaveAttribute("aria-selected", "false");
+    expect(treeItem("app.ts")).toHaveAttribute("aria-selected", "true");
+    expect(useCompareTool.getState().current?.path).toBe("src/app.ts");
+  });
+
+  it("gets the current file of the list, not what is selected in the hidden tree", async () => {
+    mocks.getFiles.mockResolvedValue(false);
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.mouseDown(screen.getByText("src"), { button: 0 });
+    expect(useCompareTool.getState().selection).toHaveLength(4);
+    await ready();
+    const get = screen.getByRole("button", { name: "Get" });
+    expect(get).toBeDisabled();
+    fireEvent.click(row("src/app.ts"));
+    fireEvent.click(get);
+    const path = "/workspace/client/src/app.ts";
+    expect(mocks.getFiles.mock.calls).toEqual([[[{ path, from: { path, rev: "main" } }]]]);
+  });
+
   it("does not call an unrated file rated", async () => {
     mocks.review.mockResolvedValue({ ...order, nameOnly: ["src/app.ts", "src/skipped.ts"] });
     render(<CompareToolWindow />);
@@ -1502,6 +1536,27 @@ describe("Review order in the Compare tab", () => {
     );
     await act(async () => loaded({ status: "ok", data: listed }));
     await ready();
+  });
+
+  it("loads the comparison again when the tool window is moved during a reload", async () => {
+    showWorktreeComparison("main", "main");
+    render(<ToolWindowLayout editor={null} />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const side = () => button().closest("[data-anchor]")!.getAttribute("data-anchor");
+    expect(side()).toBe("left");
+    let late!: (value: unknown) => void;
+    mocks.worktree.mockReturnValueOnce(new Promise((resolve) => (late = resolve)));
+    act(() => useCompareTool.getState().refresh());
+    expect(button()).toBeDisabled();
+    mocks.worktree.mockClear();
+    act(() => moveToolWindow("compare", "right"));
+    expect(side()).toBe("right");
+    await waitFor(() => expect(button()).toBeEnabled());
+    expect(mocks.worktree).toHaveBeenCalledTimes(1);
+    // The answer the old window was waiting for comes too late to replace the new one.
+    await act(async () => late({ status: "ok", data: [] }));
+    expect(screen.getByText("new.ts")).toBeInTheDocument();
+    resetToolWindowPlacements();
   });
 
   it("gives the same reason when the comparison could not be loaded", async () => {

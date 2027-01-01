@@ -653,11 +653,14 @@ export function CompareToolWindow() {
             native
             listOnly
             swapped={swapped}
-            cached={results[active.id] ?? null}
+            // Read at mount only. Moved to another side, the window is mounted again and the load under
+            // way is lost: without the old result it loads the comparison itself.
+            cached={reloading ? null : (results[active.id] ?? null)}
             onResult={(result) => setResult(active.id, result)}
             refreshToken={reloads}
             onSelect={select}
-            selected={current}
+            // Behind the list the tree stays where it is, and follows again once it is back.
+            selected={reviewed ? null : current}
             onFiles={handleFiles}
             // Behind the list the tree is not the source of Show Diff.
             diffRoot={reviewed ? undefined : diffRoot}

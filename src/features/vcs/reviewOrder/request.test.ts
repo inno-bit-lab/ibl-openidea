@@ -364,6 +364,19 @@ describe("requestReviewOrder", () => {
     expect(result.nameOnly).toEqual([]);
   });
 
+  it("fetches the code behind many images in a linked repository before it narrows the images down", async () => {
+    const images = Array.from({ length: 60 }, (_, i) => `assets/i${i}.png`);
+    const code = Array.from({ length: 60 }, (_, i) => `src/f${i}.ts`);
+    compare([]);
+    mocks.patch.mockImplementation((_r, source: { paths: string[] }) =>
+      ok(source.paths.map((p) => (p.endsWith(".png") ? binary(p) : section(p, 1))).join("")),
+    );
+    const result = await run(changed([...images, ...code]), null);
+    expect(result.nameOnly).toEqual(images);
+    expect(patchedPaths().slice(0, 3).flat()).toEqual([...images, ...code]);
+    expect(mocks.patch).toHaveBeenCalledTimes(24);
+  });
+
   it("does not fetch a binary file of the working tree", async () => {
     compare([
       { path: "asset.bin", added: 0 },

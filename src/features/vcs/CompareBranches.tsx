@@ -449,7 +449,9 @@ function BranchComparisonPane({
     () => visibleCommits.filter((c) => selectedSet.has(commitKey(c))),
     [visibleCommits, selectedSet],
   );
-  const activeCommit = (selected ? visibleCommits.find((c) => commitKey(c) === selected) : visibleCommits[0]) ?? null;
+  // A filter can hide the lead and leave other selected commits.
+  const activeCommit =
+    (selected ? (visibleCommits.find((c) => commitKey(c) === selected) ?? chosen[0]) : visibleCommits[0]) ?? null;
   const many = chosen.length > 1;
   const commitRoot = activeCommit ? commitRepo(activeCommit) : null;
   const idsKey = many ? chosen.map(commitKey).join(" ") : activeCommit ? commitKey(activeCommit) : "";

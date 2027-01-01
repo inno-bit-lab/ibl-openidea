@@ -522,6 +522,30 @@ describe("CompareBranchesEditor", () => {
     expect(within(bottomList).getAllByRole("option")).toHaveLength(1);
   });
 
+  it("shows the files of the selected commits left when a filter hides the last one clicked", async () => {
+    const incoming = ["pay one", "pay two", "docs"].map((summary, i) =>
+      makeCommit(`d${i}444444`, summary, ["c0000000"], "Elena"),
+    );
+    vcsLog.mockImplementation((_repo: string | null, opts: { range?: string }) =>
+      ok(opts.range === "HEAD..origin/develop" ? incoming : []),
+    );
+    vcsCommitFiles.mockResolvedValue({ status: "ok", data: [] });
+    vcsCommitsChanges.mockImplementation((_repo: string | null, ids: string[]) =>
+      ok([{ path: `src/of${ids.length}.ts`, oldPath: null, kind: "modified" }]),
+    );
+    render(<CompareBranchesEditor input={compareBranchesInput("origin/develop", "main", "/p")} />);
+    const topList = screen.getByRole("listbox", { name: "Commits in origin/develop not in main" });
+    await waitFor(() => expect(within(topList).getAllByRole("option")).toHaveLength(3));
+    const options = within(topList).getAllByRole("option");
+    fireEvent.mouseDown(options[0]!, { button: 0 });
+    for (const option of options.slice(1)) fireEvent.mouseDown(option, { button: 0, ctrlKey: true });
+    expect(await screen.findByText("of3.ts")).toBeInTheDocument();
+    fireEvent.change(screen.getAllByPlaceholderText("Text or hash")[0]!, { target: { value: "pay" } });
+    await waitFor(() => expect(within(topList).getAllByRole("option")).toHaveLength(2));
+    expect(await screen.findByText("of2.ts")).toBeInTheDocument();
+    expect(vcsCommitsChanges).toHaveBeenLastCalledWith("/p", [incoming[1]!.id, incoming[0]!.id]);
+  });
+
   it("queries only the compared repository, filters by a typed path and shows a file's history", async () => {
     const backend = "/p/open-idea-backend";
     useVcs.setState({

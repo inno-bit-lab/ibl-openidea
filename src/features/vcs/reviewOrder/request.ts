@@ -121,7 +121,8 @@ async function fetchPatches(c: Comparison, changes: readonly Change[]): Promise<
  * The patch blocks of `changes`, until the budget or the calls run out; a file that is asked again
  * comes after the rest of its group.
  * One file that is not UTF-8 makes Git return the files of a call as binary: those are asked
- * again in halves until that file is alone, and it stays without a block.
+ * again in halves until that file is alone, and it stays without a block. Files without a count can
+ * be real binaries, many of them: their halves wait until every group was asked once.
  */
 async function patchBlocks(
   c: Comparison,
@@ -131,6 +132,7 @@ async function patchBlocks(
   const blocks = new Map<Change, string>();
   let budget = MAX_PATCHES;
   let calls = 0;
+  const waiting: Change[][] = [];
 
   const add = (change: Change, { sections, binary }: FilePatch) => {
     if (binary || budget < MIN_FILE_PATCH) return;
@@ -157,8 +159,12 @@ async function patchBlocks(
     const binary = group.filter((change) => patches.get(change)?.binary);
     if (group.length > 1 && binary.length) {
       const half = Math.ceil(binary.length / 2);
-      await load(binary.slice(0, half));
-      if (half < binary.length) await load(binary.slice(half));
+      for (const part of [binary.slice(0, half), binary.slice(half)]) {
+        if (!part.length) continue;
+        if (!part[0]!.counted) waiting.push(part);
+        // oxlint-disable-next-line no-await-in-loop -- the second half only if the calls still allow it
+        else await load(part);
+      }
     }
   };
 
@@ -166,6 +172,9 @@ async function patchBlocks(
     // oxlint-disable-next-line no-await-in-loop -- stops when the budget or the calls run out
     await load(batch);
   }
+  // Grows while it is read: a half that is still binary adds its own halves at the end.
+  // oxlint-disable-next-line no-await-in-loop -- as above
+  for (const part of waiting) await load(part);
   return blocks;
 }
 
