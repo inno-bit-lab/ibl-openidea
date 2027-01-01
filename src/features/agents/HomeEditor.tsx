@@ -40,6 +40,7 @@ import {
   customModels,
   draftConfig,
   focusComposer,
+  keepOneTarget,
   openCatalog,
   refreshProviders,
   refreshModels,
@@ -653,14 +654,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                     const same =
                       sole.provider === draft.provider &&
                       Object.keys({ ...draft.config, ...sole.config }).every((id) => sole.config[id] === before(id));
-                    updateDraft({
-                      provider: sole.provider,
-                      presetId: same ? draft.presetId : null,
-                      config: sole.config,
-                      compareTargets: [],
-                      compareJudge: null,
-                      compareIsolationChosen: false,
-                    });
+                    keepOneTarget(sole, same);
                   }
                   setCompareOpen(false);
                 }}

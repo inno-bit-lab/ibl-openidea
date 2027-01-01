@@ -130,7 +130,7 @@ export const typedModelSearch = {
 export const findableById = (options: SelectOption[]) =>
   options.map((o) => (o.section ? o : { ...o, keywords: `${o.keywords ?? ""} ${o.value}` }));
 
-function isClientApproval(option: AgentConfigOption): boolean {
+export function isClientApproval(option: AgentConfigOption): boolean {
   return option.id === TASK_ONLY_APPROVAL || option.id === "openidea.cursor.approval";
 }
 

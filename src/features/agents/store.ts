@@ -328,19 +328,36 @@ function selectPreset(preset: AgentPreset) {
 }
 
 /**
+ * Fork: what `draft` takes from its edited preset: the settings changed in it. The others stay as the page shows
+ * them, also when picked by hand. `null` when no setting was changed.
+ */
+function presetEdit(draft: Draft, old: AgentPreset, next: AgentPreset): Partial<Draft> | null {
+  if ((["provider", "model", "effort", "mode"] as const).every((field) => next[field] === old[field])) return null;
+  const provider = useAgents.getState().providers.find((p) => p.id === next.provider);
+  const after = presetConfigFor(next, provider);
+  if (next.provider !== old.provider) return { provider: next.provider, config: after, thoughtLevels: {} };
+  const before = presetConfigFor(old, provider);
+  const config = { ...draft.config };
+  for (const id of Object.keys({ ...before, ...after })) {
+    if (after[id] === before[id]) continue;
+    if (after[id] === undefined) delete config[id];
+    else config[id] = after[id];
+  }
+  return { config, ...(next.effort !== old.effort && { thoughtLevels: {} }) };
+}
+
+/**
  * Fork: the settings saved for other projects (and parked phone ones) follow an edited or deleted preset, so an
  * old mode never runs with the preset's new instructions. Drafts of unchanged presets are left as they are.
  */
 function refreshSavedPresetDrafts(before: readonly AgentPreset[], presets: readonly AgentPreset[]) {
-  const { providers } = useAgents.getState();
   const refreshed = (draft: Draft): Draft | null => {
     const old = before.find((p) => p.id === draft.presetId);
     if (!old) return null;
     const next = presets.find((p) => p.id === old.id);
     if (!next) return { ...draft, presetId: null };
-    if ((["provider", "model", "effort", "mode"] as const).every((field) => next[field] === old[field])) return null;
-    const provider = providers.find((p) => p.id === next.provider);
-    return { ...draft, provider: next.provider, config: presetConfigFor(next, provider), thoughtLevels: {} };
+    const edit = presetEdit(draft, old, next);
+    return edit && { ...draft, ...edit };
   };
   const storage = globalThis.localStorage;
   // `projectDraftKey` keys; a phone project's location is already part of them.
@@ -357,14 +374,20 @@ function refreshSavedPresetDrafts(before: readonly AgentPreset[], presets: reado
 
 export function savePresets(presets: AgentPreset[]) {
   presets = presets.map(canonicalPreset);
-  refreshSavedPresetDrafts(useAgents.getState().presets, presets);
+  const before = useAgents.getState().presets;
+  refreshSavedPresetDrafts(before, presets);
   useAgents.setState({ presets });
   save(PRESETS_KEY, presets);
   const { draft } = useAgents.getState();
   if (draft.presetId) {
+    const old = before.find((p) => p.id === draft.presetId);
     const active = presets.find((p) => p.id === draft.presetId);
     if (!active) updateDraft({ presetId: null });
-    else selectPreset(active);
+    else if (!old) selectPreset(active);
+    else {
+      const edit = presetEdit(draft, old, active);
+      if (edit) updateDraft(edit);
+    }
   }
 }
 
@@ -645,6 +668,24 @@ export function draftConfig(
     );
   }
   return config;
+}
+
+/**
+ * Fork: the settings of an attempt (or the judge) of Compare Models, as its row shows them and its task gets
+ * them: the page's `draft` with the attempt's own `config` over it, also for what belongs to the model (effort).
+ * A value the model does not offer (picked for another one) is left out.
+ */
+export function compareTargetOptions(
+  provider: AgentProvider | undefined,
+  config: Record<string, string>,
+  draft: Draft,
+  defaults?: Record<string, string>,
+  newTaskApprovals?: "bypass" | "ask",
+): AgentConfigOption[] {
+  const slot = { ...draft, provider: provider?.id ?? draft.provider, config };
+  return draftConfig(provider, slot, defaults, newTaskApprovals).map((o) =>
+    isPerModelOption(o) && o.values.some((v) => v.value === config[o.id]) ? { ...o, current: config[o.id]! } : o,
+  );
 }
 
 /** Fork: an active preset's effort, for each of the model's thought-level options that offers it. */
@@ -2609,6 +2650,35 @@ export function clearCompareTargets() {
   updateDraft({ compareTargets: [], compareJudge: null, compareIsolationChosen: false });
 }
 
+/**
+ * Fork: Compare Models closed with one attempt left: the page goes on with its agent and settings. What belongs
+ * to the model (its effort) is kept by model there, not in `config`.
+ */
+export function keepOneTarget({ provider, config }: CompareAttemptTarget, keepPreset: boolean) {
+  const { draft, providers } = useAgents.getState();
+  const options = compareTargetOptions(
+    providers.find((p) => p.id === provider),
+    config,
+    draft,
+  );
+  const model = options.find((o) => o.category === "model")?.current;
+  const perModel = options.filter(isPerModelOption);
+  const picked = perModel.filter((o) => o.current !== null && o.current === config[o.id]);
+  const earlier = provider === draft.provider ? draft.thoughtLevels : {};
+  updateDraft({
+    provider,
+    presetId: keepPreset ? draft.presetId : null,
+    config: Object.fromEntries(Object.entries(config).filter(([id]) => !perModel.some((o) => o.id === id))),
+    thoughtLevels:
+      model && picked.length
+        ? { ...earlier, [model]: { ...earlier?.[model], ...Object.fromEntries(picked.map((o) => [o.id, o.current!])) } }
+        : earlier,
+    compareTargets: [],
+    compareJudge: null,
+    compareIsolationChosen: false,
+  });
+}
+
 function buildTargetRequest(
   providerId: string,
   slotConfig: Record<string, string>,
@@ -2616,12 +2686,7 @@ function buildTargetRequest(
 ): NewAgentBatchTarget | null {
   const providers = useAgents.getState().providers;
   const provider = providers.find((p) => p.id === providerId);
-  const slotDraft: Draft = {
-    ...draft,
-    provider: providerId,
-    config: slotConfig,
-  };
-  const options = draftConfig(provider, slotDraft);
+  const options = compareTargetOptions(provider, slotConfig, draft);
   if (
     options.some(
       (o) =>

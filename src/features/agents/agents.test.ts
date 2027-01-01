@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { iconMarkup } from "@/ui/icons";
 import type { AgentConfigOption, AgentEntry, AgentProvider, AgentStatus, AgentTask, ProjectInfo } from "@/bindings";
+import type { AgentPreset } from "./storePersistence";
 import {
   applyCompletion,
   approvalDefaults,
@@ -1270,7 +1271,7 @@ describe("fork agent selections and arguments", () => {
         ...provider("claude"),
         config: [
           option("model", "model", ["big", "small"], "big"),
-          option("mode", "mode", ["default", "plan"], "default"),
+          option("mode", "mode", ["default", "plan", "edit"], "default"),
         ],
         thoughtLevels,
       }) as unknown as AgentProvider;
@@ -1362,6 +1363,27 @@ describe("fork agent selections and arguments", () => {
         s.savePresets(s.useAgents.getState().presets.map((p) => (p.id === "high" ? { ...p, effort: "max" } : p)));
       });
       expect(config.effort).toBe("max");
+    });
+
+    it("keeps what was picked by hand when presets are saved, except what was edited in the active one", async () => {
+      const saved = (edit: (preset: AgentPreset) => Partial<AgentPreset>) =>
+        created((s) => {
+          s.applyPreset("high");
+          s.setDraftOption("model", "small");
+          s.setDraftOption("effort", "medium");
+          s.setDraftOption("mode", "default");
+          s.savePresets(s.useAgents.getState().presets.map((p) => ({ ...p, ...edit(p) })));
+        });
+      const active = (patch: Partial<AgentPreset>) => (p: AgentPreset) => (p.id === "high" ? patch : {});
+      const picked = { model: "small", effort: "medium", mode: "default" };
+      // Edited: another preset, or only the name or the instructions of this one.
+      expect(await saved((p) => (p.id === "high" ? {} : { name: "Renamed", mode: "edit" }))).toEqual(picked);
+      expect(await saved(active({ name: "Renamed", instructions: "Be brief." }))).toEqual(picked);
+
+      expect(await saved(active({ mode: "edit" }))).toEqual({ ...picked, mode: "edit" });
+      expect(await saved(active({ effort: "minimal" }))).toEqual({ ...picked, effort: "minimal" });
+      // The effort was picked for the other model; this one gets the preset's.
+      expect(await saved(active({ model: "" }))).toEqual({ ...picked, model: "big", effort: "high" });
     });
   });
 });

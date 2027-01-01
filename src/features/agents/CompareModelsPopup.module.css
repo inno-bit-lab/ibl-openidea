@@ -153,7 +153,8 @@
 
 .attemptName {
   flex: 1;
-  min-width: 0;
+  /* Beside several settings they give way first: the name tells the attempts apart. */
+  min-width: 72px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
