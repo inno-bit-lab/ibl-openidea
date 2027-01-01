@@ -35,14 +35,14 @@ it("lists the tests once the project is trusted", async () => {
 
 it("tells a listing that was stopped from a build that failed", () => {
   const results = new TestResults();
-  const projects = (["the listing was stopped", "CS1002"] as const).map((error, i) => {
+  const projects = (["listing stopped, refresh to retry", "CS1002"] as const).map((error, i) => {
     results.node([`P${i}`]);
     return { name: `P${i}`, project: `P${i}.csproj`, targetPath: "", error, discovering: false } as UnitTestProject;
   });
   useUnitTests.setState({ projects, results });
   render(<UnitTestsView />);
   const [stopped, failed] = screen.getAllByRole("treeitem");
-  expect(stopped!.textContent).toBe("P0the listing was stopped");
+  expect(stopped!.textContent).toBe("P0listing stopped, refresh to retry");
   expect(failed!.textContent).toBe("P1build failed");
 });
 

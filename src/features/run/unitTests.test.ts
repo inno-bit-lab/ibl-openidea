@@ -144,7 +144,7 @@ describe("unit tests tree", () => {
     const first = discover();
     stopDiscovery();
     await first;
-    expect(errors()).toEqual(["the listing was stopped", "the listing was stopped"]);
+    expect(errors()).toEqual(["listing stopped, refresh to retry", "listing stopped, refresh to retry"]);
     await discover();
     expect(errors()).toEqual(["BrokenTests.cs(9,40): error CS0103", null]);
     // One that has a listing, or an error of its own, keeps it.

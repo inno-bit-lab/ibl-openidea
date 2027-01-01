@@ -150,7 +150,7 @@ export async function discover(refresh = false, automatic = false): Promise<void
 }
 
 /** The error of a project whose first listing was stopped: it must not look like one without tests. */
-export const listingStopped = () => tx("the listing was stopped");
+export const listingStopped = () => tx("listing stopped, refresh to retry");
 
 export function stopDiscovery() {
   generation++;

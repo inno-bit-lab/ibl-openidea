@@ -31,7 +31,9 @@ import { discover, runUnitTests, stopDiscovery, useUnitTests, type RunCounts, ty
 const DOTNET_SOURCE = /\.(?:cs|vb|fs)$/i;
 /** A type declaration: an empty outline of such a file is a failed read. */
 const DECLARES_TYPE =
-  /^\s*(?:\[[^\]\n]*\]\s*)*(?:(?:public|internal|private|protected|friend|static|sealed|abstract|partial|readonly|ref|unsafe|file)\s+)*(?:class|struct|interface|record|enum|module|type)\s+@?\p{L}/imu;
+  /^\s*(?:\[[^\]\n]*\]\s*)*(?:(?:public|internal|private|protected|friend|static|sealed|abstract|partial|readonly|ref|unsafe|file)\s+)*(?:class|struct|interface|record|enum|module|type)\s+@?\p{L}/mu;
+/** Only VB ignores case: `Type t = typeof(X);` declares no type in C#. */
+const DECLARES_VB_TYPE = new RegExp(DECLARES_TYPE, "imu");
 /** Runs in a row that finished no test before a project is skipped. */
 const MAX_FAILURES = 3;
 /** How long a run waits for a language server that starts or loads the project, in milliseconds. */
@@ -90,7 +92,8 @@ const after = (before: Promise<unknown>, job: () => Promise<void>) => before.the
 async function snapshot(path: string) {
   return withDocument(path, async (doc) => {
     const [info, outline] = await Promise.all([call(commands.docSnapshot(doc)), call(commands.docOutline(doc))]);
-    const readable = outline.length > 0 || !DECLARES_TYPE.test(info.text);
+    const declaresType = /\.vb$/i.test(path) ? DECLARES_VB_TYPE : DECLARES_TYPE;
+    const readable = outline.length > 0 || !declaresType.test(info.text);
     const members = membersOf(info.text, outline);
     if (readable && !outline.length) {
       // Top-level statements have no outline: they count as code outside every member, unless there are none.

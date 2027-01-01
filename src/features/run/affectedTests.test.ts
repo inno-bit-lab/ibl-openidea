@@ -514,6 +514,35 @@ describe("what tells a class and a method apart", () => {
   });
 });
 
+describe("an overload of a test in its class", () => {
+  const FILE = "/p/CartTests.cs";
+  /** Searches for what the second `Adds` reaches; `Sums` is a test, too. */
+  const edit = (overload: string) => {
+    classFile(FILE, "public class CartTests", [
+      ["Adds()", "[Fact] public void Adds() { }"],
+      ["Adds(int a)", overload],
+      ["Sums", "[Fact] public void Sums() { Adds(1); }"],
+    ]);
+    const [, changed] = [...membersOf(files.get(FILE)!.text, files.get(FILE)!.outline).values()];
+    return affectedTests([{ path: FILE, member: changed! }]);
+  };
+
+  it("may be a helper: the tests that call it run as well", async () => {
+    const ids = [discovered("Shop.Tests.CartTests", "Adds"), discovered("Shop.Tests.CartTests", "Sums")];
+    refs.set(`${FILE}:3`, [at(FILE, 4)]);
+    expect(await edit("static void Adds(int a) { }")).toEqual({ ids, incomplete: false });
+  });
+
+  it.each(["public override void Adds(int a) { }", "[Scenario] public void Adds(int a) { }"])(
+    "may be a test the source does not mark as one: %s",
+    async (overload) => {
+      const adds = discovered("Shop.Tests.CartTests", "Adds");
+      discovered("Shop.Tests.CartTests", "Sums");
+      expect(await edit(overload)).toEqual({ ids: [adds], incomplete: false });
+    },
+  );
+});
+
 describe("classes that only share method names", () => {
   it("are left alone by a concrete class that has its own tests", async () => {
     classFile("/p/CartTests.cs", "public class CartTests", [

@@ -16871,7 +16871,6 @@
   "some callers were not searched": "部分调用方未被搜索",
   "refresh Unit Tests to run new tests": "刷新单元测试以运行新测试",
   "{file} could not be read": "无法读取 {file}",
-  "the listing was stopped": "测试发现已停止",
   "{name} did not complete: the run failed, but none of its tests did": "{name} 未完成：运行失败，但没有测试失败",
   "Build with Binary Log": "构建并生成二进制日志",
   "Binary log": "二进制日志",
@@ -16969,5 +16968,6 @@
   "cancelled": "已取消",
   "running…": "正在运行…",
   "result unknown": "结果未知",
-  "Every agent is disabled. Enable one in Manage Agents.": "所有智能体均已禁用。请在“管理智能体”中启用一个。"
+  "Every agent is disabled. Enable one in Manage Agents.": "所有智能体均已禁用。请在“管理智能体”中启用一个。",
+  "listing stopped, refresh to retry": "发现已停止，刷新以重试"
 }

@@ -16871,7 +16871,6 @@
   "some callers were not searched": "alcuni chiamanti non sono stati cercati",
   "refresh Unit Tests to run new tests": "aggiorna Unit Tests per eseguire i nuovi test",
   "{file} could not be read": "non è stato possibile leggere {file}",
-  "the listing was stopped": "l'individuazione dei test è stata interrotta",
   "{name} did not complete: the run failed, but none of its tests did": "{name} non ha completato: l'esecuzione è fallita, ma nessun test è fallito",
   "Build with Binary Log": "Compila con log binario",
   "Binary log": "Log binario",
@@ -16969,5 +16968,6 @@
   "cancelled": "annullato",
   "running…": "in corso…",
   "result unknown": "esito sconosciuto",
-  "Every agent is disabled. Enable one in Manage Agents.": "Tutti gli agenti sono disabilitati. Abilitane uno in Gestisci agenti."
+  "Every agent is disabled. Enable one in Manage Agents.": "Tutti gli agenti sono disabilitati. Abilitane uno in Gestisci agenti.",
+  "listing stopped, refresh to retry": "individuazione interrotta, aggiorna per riprovare"
 }

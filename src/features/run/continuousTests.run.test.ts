@@ -975,7 +975,7 @@ describe("listing the tests", () => {
     ipc.runDotnetDiscoverTests.mockClear();
     edit(prices("2"));
     await wait();
-    const why = "it could not be listed: the listing was stopped";
+    const why = "it could not be listed: listing stopped, refresh to retry";
     expect(last()).toBe(`The tests affected by Price were not run; A was not run: ${why}; B was not run: ${why}`);
     expect(ipc.runDotnetDiscoverTests).not.toHaveBeenCalled();
     const fix = "/p/B/Fix.cs";
@@ -1431,6 +1431,17 @@ describe("what is no longer kept or listed", () => {
     save(program);
     await wait();
     expect(last()).toBe("No tests reach Program.cs; some callers were not searched");
+  });
+
+  it.each([
+    ["/p/Program.cs", "Type t = typeof(int);\n", "No tests reach Program.cs; some callers were not searched"],
+    ["/p/Cart.vb", "Public Class Cart\nEnd Class\n", "Not run: Cart.vb could not be read"],
+  ])("tells whether %s declares a type as its language writes it", async (path, text, line) => {
+    await start();
+    files.set(path, { cls: "", methods: [], noOutline: true, text });
+    save(path);
+    await wait();
+    expect(last()).toBe(line);
   });
 
   it("names the unread file alone when nothing else is waiting", async () => {

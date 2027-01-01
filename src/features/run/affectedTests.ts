@@ -383,9 +383,11 @@ export async function affectedTests(
     const owner = qualified.slice(0, qualified.lastIndexOf("."));
     const own = testsOfClass(tests, owner, UNSCANNED.test(path));
     const direct = [...methodIds(qualified), ...own.filter((t) => t.method === name)];
+    // A test that inherits its attribute, or a helper: then the tests that call it run as well.
+    const overload = !traits.test && traits.declared.includes(name);
     if (direct.length) {
       add(direct);
-      return null;
+      if (!overload) return null;
     }
     // VB prefixes the project's root namespace.
     const rooted = UNSCANNED.test(path) ? tests.filter((t) => `.${t.cls}.${t.method}`.endsWith(`.${qualified}`)) : [];
@@ -406,7 +408,7 @@ export async function affectedTests(
     const called =
       traits.constructs || LIFECYCLE.test(name) || traits.setup || (UNSCANNED.test(path) && name === "New");
     const testClass = own.length > 0 || traits.declared.length > 0;
-    let covered = false;
+    let covered = direct.length > 0;
     if (testClass && (called || data)) {
       let derived: Discovered[] = [];
       if (traits.inAbstractClass) {
