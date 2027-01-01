@@ -110,6 +110,7 @@ impl HostConfig {
     }
 }
 
+#[derive(ide_command::SendSync)]
 pub struct Host {
     pub(crate) local_desktop: bool,
     local_database_tunnels: bool,

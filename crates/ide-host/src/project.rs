@@ -71,6 +71,7 @@ pub(crate) struct CachedObservabilityIndex {
 }
 
 /// Everything bound to one open project folder.
+#[derive(ide_command::SendSync)]
 pub struct Project {
     pub(crate) trusted: Arc<AtomicBool>,
     pub trust_gate: Mutex<TrustGate>,

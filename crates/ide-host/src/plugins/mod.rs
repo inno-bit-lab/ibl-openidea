@@ -463,6 +463,7 @@ impl Drop for ModeDelivery {
 
 type PathVar = Arc<dyn Fn() -> Option<OsString> + Send + Sync>;
 
+#[derive(ide_command::SendSync)]
 pub struct PluginHost {
     project_policy: RwLock<ProjectPolicy>,
     engine: PluginEngine,
