@@ -17,6 +17,8 @@
       "src/features/debugger/parallel/",
       "src/features/build/binlog/",
       "src/features/dotnet/binlog.ts",
+      "src/features/run/continuousTests.ts",
+      "src/features/run/affectedTests.ts",
       "src/features/settings/pages/registry"
     ]
   },

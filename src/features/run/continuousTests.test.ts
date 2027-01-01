@@ -1,0 +1,344 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Location, OutlineItem, RunConfig } from "@/platform/ipc";
+
+/** Open documents: path → text, outline and unsaved edits. */
+const files = vi.hoisted(() => new Map<string, { text: string; outline: unknown[]; dirty?: boolean }>());
+const docs = vi.hoisted(() => [] as string[]);
+const ipc = vi.hoisted(() => ({
+  docSnapshot: vi.fn(),
+  docOutline: vi.fn(),
+  lspReferences: vi.fn(),
+  withDocument: vi.fn(),
+}));
+const unit = vi.hoisted(() => ({
+  runUnitTests: vi.fn(async (_ids: readonly string[], _mode: string, _options?: unknown) => {}),
+  discover: vi.fn(async () => {}),
+  /** Qualified name → node ids. */
+  tests: new Map<string, string[]>(),
+}));
+
+vi.mock("@/platform/ipc", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/platform/ipc")>();
+  return {
+    ...real,
+    call: <T>(p: Promise<T>) => p,
+    commands: {
+      ...real.commands,
+      docSnapshot: ipc.docSnapshot,
+      docOutline: ipc.docOutline,
+      lspReferences: ipc.lspReferences,
+      fsEntryKind: async () => ({ status: "ok" as const, data: "file" as const }),
+    },
+  };
+});
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@tauri-apps/api/core")>()),
+  Channel: class {},
+}));
+vi.mock("@/editor/lsp/files", () => ({ withDocument: ipc.withDocument }));
+vi.mock("./unitTests", async () => {
+  const { create } = await import("zustand");
+  return {
+    useUnitTests: create(() => ({
+      loaded: true,
+      discovering: false,
+      projects: [{ name: "Shop" }],
+      results: { get: () => ({ children: [{}] }), roots: [] },
+    })),
+    discover: unit.discover,
+    runUnitTests: unit.runUnitTests,
+    methodIds: (qualified: string) => unit.tests.get(qualified) ?? [],
+  };
+});
+
+import { _emitEditorEvent, _provideOpenEditorPaths } from "@/editor/api";
+import { useProject } from "@/platform/project";
+import { useRun } from "./store";
+import { useUnitTests } from "./unitTests";
+import { setContinuousMode, useContinuousTests, watchContinuousTests } from "./continuousMode";
+
+/** A run that ends with results. */
+const ran = async (ids: readonly string[], _mode: string, options?: unknown) =>
+  (options as { onOutcome: (project: string, outcome: string, counts: object) => void }).onOutcome("Shop", "ran", {
+    asked: ids.length,
+    left: [],
+  });
+const OPTIONS = { unattended: expect.any(Function), onOutcome: expect.any(Function) };
+
+const CODE = "/p/Price.cs";
+const TESTS = "/p/PriceTests.cs";
+const SUMS = "Shop\u0000PriceTests\u0000SumsPrices";
+
+const range = (line: number) => ({ start: { line, col: 0 }, end: { line, col: 80 } });
+const member = (name: string, line: number): OutlineItem => ({
+  name,
+  detail: null,
+  kind: "method",
+  range: range(line),
+  selection_range: range(line),
+  children: [],
+});
+const klass = (name: string, children: OutlineItem[]): OutlineItem => ({
+  name,
+  detail: null,
+  kind: "class",
+  range: { start: { line: 0, col: 0 }, end: { line: 9, col: 1 } },
+  selection_range: range(0),
+  children,
+});
+const price = (body: string) => ({
+  text: `class Cart {\n  int Price() => ${body};\n}`,
+  outline: [klass("Cart", [member("Price", 1)])],
+});
+
+const open = (path = CODE) => _emitEditorEvent({ type: "docOpened", doc: 1, path, language: "csharp" });
+const save = (path = CODE) => _emitEditorEvent({ type: "docSaved", doc: 1, path });
+const wait = (ms = 3000) => vi.advanceTimersByTimeAsync(ms);
+const edit = (body: string) => {
+  files.set(CODE, price(body));
+  save();
+};
+const session = (status: "running" | "finished") =>
+  useRun.setState({
+    sessions: [{ id: "run1", status, config: { kind: "dotnet-test" } as RunConfig }] as never,
+  });
+const project = (trusted: boolean, root = "/p") => useProject.setState({ project: { root, trusted } as never });
+const reads = () =>
+  [ipc.withDocument, ipc.docSnapshot, ipc.docOutline, ipc.lspReferences].reduce((n, f) => n + f.mock.calls.length, 0);
+const last = () => useContinuousTests.getState().last;
+
+let off: () => void;
+
+/** `continuousTests.ts` loads once (`continuousMode.test.ts`): the tests below start it at once. */
+beforeAll(async () => {
+  project(true);
+  off = watchContinuousTests();
+  setContinuousMode("save");
+  await import("./continuousTests");
+  await vi.dynamicImportSettled();
+  off();
+});
+beforeEach(async () => {
+  vi.useFakeTimers();
+  vi.clearAllMocks();
+  localStorage.clear();
+  files.clear();
+  docs.length = 0;
+  files.set(CODE, price("1"));
+  files.set(TESTS, {
+    text: "class PriceTests {\n  void SumsPrices() {}\n}",
+    outline: [klass("PriceTests", [member("SumsPrices", 1)])],
+  });
+  unit.tests.clear();
+  unit.tests.set("PriceTests.SumsPrices", [SUMS]);
+  unit.runUnitTests.mockImplementation(ran);
+  unit.discover.mockImplementation(async () => {});
+  useUnitTests.setState({
+    loaded: true,
+    discovering: false,
+    projects: [{ name: "Shop", project: "T/Shop.csproj" }] as never,
+  });
+  ipc.withDocument.mockImplementation(async (path: string, fn: (doc: number) => Promise<unknown>) => {
+    docs.push(path);
+    return fn(docs.length - 1);
+  });
+  ipc.docSnapshot.mockImplementation(async (doc: number) => {
+    const file = files.get(docs[doc]!)!;
+    return { text: file.text, dirty: !!file.dirty };
+  });
+  ipc.docOutline.mockImplementation(async (doc: number) => files.get(docs[doc]!)!.outline);
+  ipc.lspReferences.mockImplementation(async () => ({
+    locations: [{ path: TESTS, range: range(1) } as Location],
+    incomplete: null,
+  }));
+  project(true);
+  useRun.setState({ sessions: [] });
+  _provideOpenEditorPaths(() => [CODE]);
+  off = watchContinuousTests();
+  setContinuousMode("save");
+  await wait(10);
+});
+afterEach(() => {
+  off();
+  vi.useRealTimers();
+});
+
+describe("rerun affected tests on save", () => {
+  it("runs only the tests reached by the saved change", async () => {
+    edit("2");
+    await wait();
+    expect(unit.runUnitTests.mock.calls).toEqual([[[SUMS], "run", OPTIONS]]);
+    expect(last()).toBe("Reran 1 test affected by Price");
+  });
+
+  it.each([false, true])(
+    "does not take a saved text for the one before it while the open files are read (reopened: %s)",
+    async (reopened) => {
+      let read = () => {};
+      ipc.docOutline.mockImplementationOnce(
+        (doc: number) => new Promise((r) => (read = () => r(files.get(docs[doc]!)!.outline as OutlineItem[]))),
+      );
+      // Reads the open files again: the first one takes its time.
+      _provideOpenEditorPaths(() => [TESTS, CODE]);
+      setContinuousMode("save");
+      await wait(10);
+      edit("2");
+      if (reopened) {
+        _emitEditorEvent({ type: "docClosed", doc: 1, path: CODE });
+        open();
+      }
+      read();
+      await wait();
+      expect(unit.runUnitTests.mock.calls).toEqual([[[SUMS], "run", OPTIONS]]);
+      // Opened again later, it is compared with what it is then.
+      _emitEditorEvent({ type: "docClosed", doc: 1, path: CODE });
+      files.set(CODE, price("3"));
+      open();
+      await wait(10);
+      save();
+      await wait();
+      expect(unit.runUnitTests).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("joins saves that follow each other within the delay", async () => {
+    edit("2");
+    await wait(2000);
+    edit("3");
+    await wait(2999);
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+    await wait(1);
+    await wait(20_000);
+    expect(unit.runUnitTests).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a running test session and then runs once", async () => {
+    session("running");
+    edit("2");
+    await wait();
+    edit("3");
+    await wait();
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+    session("finished");
+    await wait(10);
+    await wait(20_000);
+    expect(unit.runUnitTests).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a run while its own is still launching", async () => {
+    let end = () => {};
+    unit.runUnitTests.mockImplementation(
+      (ids, mode, options) => new Promise<void>((r) => (end = () => void ran(ids, mode, options).then(r))),
+    );
+    edit("2");
+    await wait();
+    edit("3");
+    await wait();
+    expect(unit.runUnitTests).toHaveBeenCalledTimes(1);
+    end();
+    await wait(10);
+    expect(unit.runUnitTests).toHaveBeenCalledTimes(2);
+  });
+
+  it("does nothing while off, and forgets pending changes when switched off", async () => {
+    edit("2");
+    setContinuousMode("off");
+    await wait();
+    ipc.withDocument.mockClear();
+    ipc.docSnapshot.mockClear();
+    ipc.docOutline.mockClear();
+    ipc.lspReferences.mockClear();
+    open();
+    edit("3");
+    await wait();
+    expect(reads()).toBe(0);
+    setContinuousMode("save");
+    await wait();
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+  });
+
+  it("reads nothing and runs nothing in an untrusted project", async () => {
+    project(false);
+    await wait(10);
+    vi.clearAllMocks();
+    open();
+    edit("2");
+    setContinuousMode("save");
+    await wait();
+    expect(reads()).toBe(0);
+    expect(unit.discover).not.toHaveBeenCalled();
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+  });
+
+  it("is off by default, per project", async () => {
+    project(true, "/q");
+    expect(useContinuousTests.getState().mode).toBe("off");
+    project(true);
+    expect(useContinuousTests.getState().mode).toBe("save");
+    expect(localStorage.getItem("openidea.dotnet.continuousTests:/p")).toBe("save");
+  });
+
+  it("says so when no test reaches the change", async () => {
+    unit.tests.clear();
+    ipc.lspReferences.mockResolvedValue({ locations: [], incomplete: null });
+    edit("2");
+    await wait();
+    expect(last()).toBe("No tests reach Price");
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+  });
+
+  it("warns that the search was incomplete", async () => {
+    ipc.lspReferences.mockResolvedValue({ locations: [], incomplete: "indexing" });
+    edit("2");
+    await wait();
+    expect(last()).toMatch(/some callers were not searched$/);
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+  });
+
+  it("discovers the tests first when they never were, and never runs all of them", async () => {
+    useUnitTests.setState({ loaded: false });
+    unit.tests.clear();
+    unit.discover.mockImplementation(async () => {
+      useUnitTests.setState({ loaded: true });
+    });
+    edit("2");
+    await wait();
+    expect(unit.discover).toHaveBeenCalledTimes(1);
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+  });
+
+  it("runs the tests reached once discovery has listed them", async () => {
+    useUnitTests.setState({ loaded: false });
+    unit.tests.clear();
+    unit.discover.mockImplementation(async () => {
+      useUnitTests.setState({ loaded: true });
+      unit.tests.set("PriceTests.SumsPrices", [SUMS]);
+    });
+    edit("2");
+    await wait();
+    expect(unit.runUnitTests.mock.calls).toEqual([[[SUMS], "run", OPTIONS]]);
+  });
+
+  it("keeps the change when a save is read with newer unsaved edits", async () => {
+    files.set(CODE, { ...price("2"), dirty: true });
+    save();
+    await wait();
+    files.set(CODE, price("2"));
+    save();
+    await wait();
+    expect(unit.runUnitTests).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops a search that ends after being switched off", async () => {
+    let answer = (_: unknown) => {};
+    ipc.lspReferences.mockImplementation(() => new Promise((r) => (answer = r)));
+    edit("2");
+    await wait();
+    expect(useContinuousTests.getState().analysing).toBe(true);
+    setContinuousMode("off");
+    answer({ locations: [{ path: TESTS, range: range(1) }], incomplete: null });
+    await wait();
+    expect(unit.runUnitTests).not.toHaveBeenCalled();
+    expect(useContinuousTests.getState()).toMatchObject({ analysing: false, last: null });
+  });
+});

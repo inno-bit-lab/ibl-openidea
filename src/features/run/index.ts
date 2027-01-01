@@ -10,6 +10,7 @@ import { getContext, setContext, useContextKeys } from "@/platform/context";
 import { call, commands, onIdeEvent, type RunConfig } from "@/platform/ipc";
 import { projectFolder, useProject } from "@/platform/project";
 import { watchSavesForAutoRerun } from "./autoRerun";
+import { watchContinuousTests } from "./continuousMode";
 import { parseRemoteLocation, projectLocation } from "@/platform/remote";
 import { isSameOrInside } from "@/platform/paths";
 import { agentRunSettings, onWorkflowSettingsChange } from "@/platform/workflowSettings";
@@ -1675,6 +1676,7 @@ export function activate(): () => void {
   if (hasProject()) void loadConfigs();
 
   disposers.push(watchSavesForAutoRerun());
+  disposers.push(watchContinuousTests());
   disposers.push(watchJetbrainsImportOffer());
 
   // Reload when run.toml or build files change on disk (cheap; detection is fast).

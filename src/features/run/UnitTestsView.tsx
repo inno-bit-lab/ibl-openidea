@@ -14,10 +14,19 @@ import {
   type MenuItem,
   type TreeHandle,
 } from "@/ui";
+import { setContinuousMode, useContinuousTests } from "./continuousMode";
 import { openTarget } from "./navigate";
 import { nodeOutput, nodeStatus, type TestNode } from "./testing";
 import { StatusIcon } from "./TestTreeView";
-import { discover, locate, runUnitTests, unitTestsSelection, useUnitTests, type UnitTestMode } from "./unitTests";
+import {
+  discover,
+  listingStopped,
+  locate,
+  runUnitTests,
+  unitTestsSelection,
+  useUnitTests,
+  type UnitTestMode,
+} from "./unitTests";
 import runStyles from "./Run.module.css";
 import styles from "./UnitTests.module.css";
 
@@ -37,6 +46,9 @@ export function UnitTestsView() {
   const tree = useRef<TreeHandle>(null);
 
   const root = useProject((s) => s.project?.root);
+  const trusted = useProject((s) => !!s.project?.trusted);
+  const { mode, analysing, last } = useContinuousTests();
+  const onSave = trusted && mode === "save";
   // Opening the window (or another project in it) lists the tests; builds refresh it from then on.
   useEffect(() => {
     if (root && !useUnitTests.getState().loaded) void discover();
@@ -148,6 +160,16 @@ export function UnitTestsView() {
           disabled={!roots.length}
           onClick={() => setExpanded(new Set())}
         />
+        <span className={styles.separator} />
+        <IconButton
+          icon="rerun-automatically"
+          size="small"
+          iconSize={16}
+          title="Rerun Affected Tests on Save"
+          pressed={onSave}
+          disabled={!trusted}
+          onClick={() => setContinuousMode(onSave ? "off" : "save")}
+        />
         {discovering && (
           <span className={styles.status}>
             <Spinner size={14} />
@@ -155,6 +177,11 @@ export function UnitTestsView() {
           </span>
         )}
       </Toolbar>
+      {(analysing || last) && (
+        <div className={styles.last} role="status" title={last ?? undefined}>
+          {analysing ? tx("Finding affected tests…") : last}
+        </div>
+      )}
       <div ref={body} className={styles.body}>
         <SplitGroup
           orientation={stacked ? "vertical" : "horizontal"}
@@ -188,12 +215,13 @@ export function UnitTestsView() {
               renderNode={(n) => {
                 const project = n.path.length === 1 ? byName.get(n.name) : undefined;
                 const status = nodeStatus(n);
+                const stopped = project?.error === listingStopped();
                 return (
                   <span className={runStyles.testRow}>
                     {project?.discovering ? (
                       <Spinner size={16} variant="spokes" className={runStyles.testStatus} />
                     ) : (
-                      <StatusIcon status={project?.error ? "failed" : status} />
+                      <StatusIcon status={project?.error && !stopped ? "failed" : status} />
                     )}
                     <span
                       className={clsx(runStyles.testName, status === "skipped" && runStyles.skipped)}
@@ -201,7 +229,9 @@ export function UnitTestsView() {
                     >
                       {n.name}
                     </span>
-                    {project?.error && <span className={styles.detail}>{tx("build failed")}</span>}
+                    {project?.error && (
+                      <span className={styles.detail}>{stopped ? project.error : tx("build failed")}</span>
+                    )}
                   </span>
                 );
               }}
