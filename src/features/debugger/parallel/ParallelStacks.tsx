@@ -3,14 +3,14 @@
  * one graph (see `model.ts`). The selected thread's path is highlighted; clicking a frame selects
  * that thread and frame.
  */
-import { useEffect, useEffectEvent, useMemo, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { tx } from "@/platform/i18n";
 import { call, commands } from "@/platform/ipc";
 import { basename } from "@/platform/project";
 import { EmptyState, Spinner } from "@/ui";
 import { selectFrame, selectThread, useDebug, type DebugSession } from "../state";
-import { buildStacks, HEADER_HEIGHT, layoutStacks, ROW_HEIGHT, threadNames, type ThreadStack } from "./model";
+import { buildStacks, HEADER_HEIGHT, layoutStacks, MARGIN, ROW_HEIGHT, threadNames, type ThreadStack } from "./model";
 import styles from "./ParallelStacks.module.css";
 
 /** Threads fetched at most; an app with thousands would take too long. */
@@ -62,6 +62,12 @@ async function goToFrame(sessionId: number, threadId: number, index: number) {
   if (frame) selectFrame(sessionId, frame.id);
 }
 
+/** Where to scroll along one axis for a box: nowhere if all of it shows, else to its middle, or its start if larger. */
+function scrollTo(scrolled: number, view: number, start: number, size: number): number {
+  if (start >= scrolled && start + size <= scrolled + view) return scrolled;
+  return Math.max(0, start - Math.max(MARGIN, (view - size) / 2));
+}
+
 export function ParallelStacks({ session }: { session: DebugSession }) {
   // A new stop means new stacks, and so does a held thread resuming: `stopSeq` moves when the
   // selection leaves it, the held list when it was another one.
@@ -84,21 +90,58 @@ export function ParallelStacks({ session }: { session: DebugSession }) {
   }, [key, paused]);
   const current = paused && loaded?.key === key ? loaded : null;
   const layout = useMemo(() => (current ? layoutStacks(buildStacks(current.stacks)) : null), [current]);
+  const selected = session.selectedThread;
+  const selectedIndex = session.frames.findIndex((f) => f.id === session.selectedFrame);
 
-  if (!paused) return <EmptyState title="Parallel stacks are shown while the program is suspended" />;
+  // Callers are at the bottom, so a short stack can start out of sight. Once for each stop:
+  // from then on the view is the user's, also when the stacks are read again.
+  const canvas = useRef<HTMLDivElement>(null);
+  const scrolled = useRef<{ stops: number; left: number; top: number } | null>(null);
+  const showSelected = useEffectEvent(() => {
+    const el = canvas.current;
+    if (el && scrolled.current?.stops === session.stops) {
+      el.scrollLeft = scrolled.current.left;
+      el.scrollTop = scrolled.current.top;
+      return;
+    }
+    const index = Math.max(0, selectedIndex);
+    const box = layout?.boxes.find(
+      (p) => selected != null && p.box.frames.some((f) => f.indexByThread.get(selected) === index),
+    );
+    if (!el) return;
+    if (box) {
+      el.scrollLeft = scrollTo(el.scrollLeft, el.clientWidth, box.x, box.width);
+      el.scrollTop = scrollTo(el.scrollTop, el.clientHeight, box.y, box.height);
+    }
+    // There is no scroll event if the box was in view.
+    scrolled.current = { stops: session.stops, left: el.scrollLeft, top: el.scrollTop };
+  });
+  useLayoutEffect(() => showSelected(), [layout]);
+
+  if (!paused)
+    return <EmptyState className={styles.empty} title="Parallel stacks are shown while the program is suspended" />;
   if (!current || !layout) return <Spinner size={16} />;
   const { stacks, total, error } = current;
   if (!layout.boxes.length)
-    return <EmptyState title={error === null ? "No threads" : tx`Could not load the frames: ${current.error}`} />;
-  const selected = session.selectedThread;
-  const selectedIndex = session.frames.findIndex((f) => f.id === session.selectedFrame);
+    return (
+      <EmptyState
+        className={styles.empty}
+        title={error === null ? "No threads" : tx`Could not load the frames: ${current.error}`}
+      />
+    );
   const byId = new Map(layout.boxes.map((p) => [p.box.id, p]));
   return (
     <div className={styles.root}>
       {(total > MAX_THREADS || (error !== null && stacks.length < total)) && (
         <div className={styles.note}>{tx`Showing ${stacks.length} of ${total} threads`}</div>
       )}
-      <div className={styles.canvas}>
+      <div
+        ref={canvas}
+        className={styles.canvas}
+        onScroll={({ currentTarget: el }) => {
+          scrolled.current = { stops: session.stops, left: el.scrollLeft, top: el.scrollTop };
+        }}
+      >
         <div className={styles.graph} style={{ width: layout.width, height: layout.height }}>
           <svg className={styles.edges} width={layout.width} height={layout.height} aria-hidden>
             {layout.boxes.map((p) => {

@@ -6,6 +6,13 @@
   min-height: 0;
 }
 
+/* The panel lays its content out in a row. */
+.empty {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .note {
   padding: var(--space-1) var(--space-2);
   border-bottom: 1px solid var(--border);

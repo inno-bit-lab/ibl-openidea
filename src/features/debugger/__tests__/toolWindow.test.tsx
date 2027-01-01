@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useProject } from "@/platform/project";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
@@ -20,6 +20,8 @@ const stackData = vi.hoisted(() => ({
   unreadable: null as number | null,
   /** The method a thread is stopped in; `Program.Main` unless set. */
   method: {} as Record<number, string>,
+  /** How many frames a thread's stack has; one unless set. */
+  depth: {} as Record<number, number>,
   /** Holds back the stacks asked for while it is set. */
   gate: null as Promise<void> | null,
   /** Stacks asked for while held back. */
@@ -49,11 +51,16 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       debugStackTrace: (id: number, threadId: number) => {
         if (!stackData.threads) return real.commands.debugStackTrace(id, threadId);
         const name = stackData.method[threadId] ?? "Program.Main";
-        const frame = { id: threadId * 100, name, path: "/p/app/Program.cs", line: 4, column: 0 };
+        const frame = { name, path: "/p/app/Program.cs", line: 4, column: 0, presentationHint: null };
+        const frames = Array.from({ length: stackData.depth[threadId] ?? 1 }, (_, i) => ({
+          ...frame,
+          id: threadId * 100 + i,
+          name: i ? `${name}, caller ${i}` : name,
+        }));
         const answer =
           threadId === stackData.unreadable
             ? { status: "error" as const, error: { kind: "other", message: "thread is running", data: null } }
-            : { status: "ok" as const, data: [{ ...frame, presentationHint: null }] };
+            : { status: "ok" as const, data: frames };
         if (!stackData.gate) return Promise.resolve(answer);
         stackData.held++;
         return stackData.gate.then(() => answer);
@@ -441,6 +448,7 @@ describe("parallel stacks tab", () => {
       stackData.threads = null;
       stackData.unreadable = null;
       stackData.method = {};
+      stackData.depth = {};
       stackData.gate = null;
       stackData.held = 0;
     });
@@ -453,6 +461,8 @@ describe("parallel stacks tab", () => {
     render(<DebugToolWindow />);
     fireEvent.click(screen.getByRole("tab", { name: "Parallel Stacks" }));
   };
+  // The tab stays chosen for the next session, and on a stop.
+  afterEach(() => void fireEvent.click(screen.getByRole("tab", { name: "Threads & Variables" })));
 
   it("shows Parallel Stacks for a suspended .NET session", async () => {
     open(2);
@@ -558,6 +568,94 @@ describe("parallel stacks tab", () => {
     const current = useDebug.getState().sessions[1]!;
     act(() => useDebug.setState({ sessions: { 1: { ...current, stops: current.stops + 1 } } }));
     expect(await screen.findByText("3 Threads")).toBeInTheDocument();
+  });
+
+  it("stays in front when the program stops again", async () => {
+    open(2);
+    act(() => useDebug.setState({ sessions: { 1: { ...current(), status: "running" } } }));
+    act(() => useDebug.setState({ sessions: { 1: { ...current(), status: "paused", stops: 1 } } }));
+    expect(screen.getByRole("tab", { name: "Parallel Stacks" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("2 Threads")).toBeInTheDocument();
+  });
+
+  describe("bringing the current thread into view", () => {
+    const [WIDTH, HEIGHT] = [100, 60];
+    const canvas = () => document.querySelector<HTMLElement>("[class*=canvas]")!;
+    /** Whether the named box, or its top when it is larger, is in the part of the graph on screen. */
+    const inView = async (name: string) => {
+      const box = await screen.findByRole("group", { name });
+      const within = (start: string, size: string, scrolled: number, view: number) => {
+        const from = parseFloat(start) - scrolled;
+        return from >= 0 && from + Math.min(parseFloat(size), view / 2) <= view;
+      };
+      const { left, top, width, height } = box.style;
+      return within(left, width, canvas().scrollLeft, WIDTH) && within(top, height, canvas().scrollTop, HEIGHT);
+    };
+    beforeEach(() => {
+      const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(WIDTH);
+      const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(HEIGHT);
+      // The callers are at the bottom: the other threads' longer stacks push a short one down.
+      stackData.method = { 1: "A.Wait", 2: "B.Wait", 3: "C.Wait" };
+      stackData.depth = { 2: 12, 3: 12 };
+      return () => {
+        width.mockRestore();
+        height.mockRestore();
+      };
+    });
+
+    it("scrolls to its box when the graph opens", async () => {
+      open(3);
+      expect(await inView("Worker 1")).toBe(true);
+      expect(canvas().scrollTop).toBeGreaterThan(0);
+    });
+
+    it("scrolls sideways too, and to the top of a box larger than the view", async () => {
+      open(3, null, { selectedThread: 3 });
+      expect(await inView("Worker 3")).toBe(true);
+      expect(canvas()).toMatchObject({ scrollTop: 0 });
+      expect(canvas().scrollLeft).toBeGreaterThan(0);
+    });
+
+    it("leaves the view to the user until the next stop", async () => {
+      open(3);
+      expect(await inView("Worker 1")).toBe(true);
+      canvas().scrollTop = 5;
+      fireEvent.click(screen.getByRole("button", { name: "C.Wait" }));
+      await waitFor(() => expect(current().selectedThread).toBe(3));
+      expect(canvas()).toMatchObject({ scrollLeft: 0, scrollTop: 5 });
+      act(() => useDebug.setState({ sessions: { 1: { ...current(), selectedThread: 1, selectedFrame: 7 } } }));
+      expect(canvas()).toMatchObject({ scrollLeft: 0, scrollTop: 5 });
+      nextStop();
+      await waitFor(async () => expect(await inView("Worker 1")).toBe(true));
+    });
+
+    it("keeps the user's view when the stacks of the same stop are read again", async () => {
+      open(3);
+      expect(await inView("Worker 1")).toBe(true);
+      canvas().scrollTop = 5;
+      fireEvent.scroll(canvas());
+      const before = canvas();
+      // As after Set Value.
+      act(() => useDebug.setState((s) => ({ stopSeq: s.stopSeq + 1 })));
+      await waitFor(() => expect(canvas()).toBeTruthy());
+      expect(canvas()).not.toBe(before);
+      expect(canvas().scrollTop).toBe(5);
+    });
+
+    it("keeps the view it opened with when another thread is selected and the stacks are read again", async () => {
+      open(3, null, { selectedThread: 2 });
+      expect(await inView("Worker 2")).toBe(true);
+      // No scroll event, as in a browser when the box is in view from the start.
+      const before = canvas();
+      const opened = { scrollLeft: before.scrollLeft, scrollTop: before.scrollTop };
+      act(() => useDebug.setState({ sessions: { 1: { ...current(), selectedThread: 1, selectedFrame: 7 } } }));
+      expect(before).toMatchObject(opened);
+      act(() => useDebug.setState((s) => ({ stopSeq: s.stopSeq + 1 })));
+      await waitFor(() => expect(canvas()).toBeTruthy());
+      expect(canvas()).not.toBe(before);
+      const { scrollLeft, scrollTop } = canvas();
+      expect({ scrollLeft, scrollTop }).toEqual(opened);
+    });
   });
 });
 

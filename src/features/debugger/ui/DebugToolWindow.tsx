@@ -310,7 +310,7 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
       status: active.status,
       // A breakpoint or exception brings Threads & Variables to the front unless its Focus On Breakpoint
       // is off; finishing a step keeps the tab the user is on (e.g. Console, to watch the output while
-      // stepping), and so do Memory, the Memory View and the Disassembly view.
+      // stepping), and so do Memory, the Memory View, the Disassembly view and Parallel Stacks.
       tab:
         active.status === "starting"
           ? "console"
@@ -318,6 +318,7 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
               view.tab !== "memory" &&
               view.tab !== "memoryView" &&
               view.tab !== "disassembly" &&
+              view.tab !== "parallelStacks" &&
               active.stopReason !== "step" &&
               workflowSettings().debugger.variablesOnBreakpoint
             ? "variables"
