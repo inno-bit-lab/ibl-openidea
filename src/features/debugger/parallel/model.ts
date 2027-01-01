@@ -112,6 +112,38 @@ const CHAR_WIDTH = 7;
 const MIN_WIDTH = 140;
 const MAX_WIDTH = 380;
 
+/** Characters of a frame that fit in the widest box. */
+const MAX_CHARS = Math.floor((MAX_WIDTH - 24) / CHAR_WIDTH);
+/** The .NET compiler's names, as in `Cart.<LoadAsync>d__3.MoveNext()` and `Cart..ctor()`: what is in front tells them apart. */
+const COMPILER_NAME = /^(?:MoveNext|\.?c?ctor)(?:\(|$)/;
+
+/**
+ * `name` for a box: one whose method would be out of even the widest box loses the namespaces, then
+ * the classes, in front of it. Parameters that are too long are left to be cut at their end.
+ */
+export function shortName(name: string): string {
+  /** Where each part of the qualified name starts. */
+  const parts: number[] = [];
+  let end = name.length;
+  let depth = 0;
+  for (let i = 0; i < name.length; i++) {
+    const c = name[i];
+    // `(*Cart).Total` in Go and `(anonymous namespace)::total` in C++ start with a parenthesis of their own.
+    if (c === "<" || (c === "(" && (depth || i === (parts.at(-1) ?? 0)))) depth++;
+    else if (c === ">" || c === ")") depth = Math.max(0, depth - 1);
+    else if (depth) continue;
+    else if (c === "(") {
+      end = i;
+      break;
+    } else if (c === "." || (c === ":" && name[i - 1] === ":")) {
+      if (!COMPILER_NAME.test(name.slice(i + 1))) parts.push(i + 1);
+    }
+  }
+  if (end <= MAX_CHARS || !parts.length) return name;
+  // The ellipsis takes a place too.
+  return `…${name.slice(parts.find((at) => end - at < MAX_CHARS) ?? parts.at(-1))}`;
+}
+
 const boxWidth = (b: StackBox) =>
   Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, ...b.frames.map((f) => f.name.length * CHAR_WIDTH + 24)));
 const boxHeight = (b: StackBox) => HEADER_HEIGHT + b.frames.length * ROW_HEIGHT;

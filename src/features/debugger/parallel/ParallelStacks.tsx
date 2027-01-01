@@ -1,16 +1,26 @@
 /**
  * The Parallel Stacks view of the Debug tool window: all threads' stacks of a suspended session as
  * one graph (see `model.ts`). The selected thread's path is highlighted; clicking a frame selects
- * that thread and frame.
+ * that thread and frame, and the header of a shared box offers each of its threads.
  */
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { tx } from "@/platform/i18n";
 import { call, commands } from "@/platform/ipc";
 import { basename } from "@/platform/project";
-import { EmptyState, Spinner } from "@/ui";
+import { EmptyState, Icon, Menu, Spinner } from "@/ui";
 import { selectFrame, selectThread, useDebug, type DebugSession } from "../state";
-import { buildStacks, HEADER_HEIGHT, layoutStacks, MARGIN, ROW_HEIGHT, threadNames, type ThreadStack } from "./model";
+import {
+  buildStacks,
+  HEADER_HEIGHT,
+  layoutStacks,
+  MARGIN,
+  ROW_HEIGHT,
+  shortName,
+  threadNames,
+  type StackBox,
+  type ThreadStack,
+} from "./model";
 import styles from "./ParallelStacks.module.css";
 
 /** Threads fetched at most; an app with thousands would take too long. */
@@ -66,6 +76,41 @@ async function goToFrame(sessionId: number, threadId: number, index: number) {
 function scrollTo(scrolled: number, view: number, start: number, size: number): number {
   if (start >= scrolled && start + size <= scrolled + view) return scrolled;
   return Math.max(0, start - Math.max(MARGIN, (view - size) / 2));
+}
+
+/** The header of a box several threads are in: a menu of them, each leading to its innermost frame there. */
+function ThreadsHeader({ box, names, session }: { box: StackBox; names: string[]; session: DebugSession }) {
+  const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        className={clsx(styles.header, styles.threads)}
+        style={{ height: HEADER_HEIGHT }}
+        title={names.join("\n")}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        {tx`${names.length} Threads`}
+        <Icon name="chevron-down" size={12} />
+      </button>
+      <Menu
+        open={open}
+        onClose={() => setOpen(false)}
+        anchor={button}
+        aria-label="Threads"
+        items={box.threads.map((id, i) => ({
+          label: names.filter((n) => n === names[i]).length > 1 ? `${names[i]} #${id}` : names[i]!,
+          verbatim: true,
+          checked: id === session.selectedThread,
+          run: () => void goToFrame(session.id, id, box.frames.at(-1)!.indexByThread.get(id)!),
+        }))}
+      />
+    </>
+  );
 }
 
 export function ParallelStacks({ session }: { session: DebugSession }) {
@@ -167,7 +212,6 @@ export function ParallelStacks({ session }: { session: DebugSession }) {
           {layout.boxes.map((p) => {
             const names = threadNames(p.box, stacks);
             const mine = selected != null && p.box.threads.includes(selected);
-            const count = p.box.threads.length;
             const target = mine ? selected! : p.box.threads[0]!;
             return (
               <div
@@ -177,9 +221,13 @@ export function ParallelStacks({ session }: { session: DebugSession }) {
                 className={clsx(styles.box, mine && styles.current)}
                 style={{ left: p.x, top: p.y, width: p.width, height: p.height }}
               >
-                <div className={styles.header} style={{ height: HEADER_HEIGHT }} title={names.join("\n")}>
-                  {count === 1 ? names[0] : tx`${count} Threads`}
-                </div>
+                {names.length === 1 ? (
+                  <div className={styles.header} style={{ height: HEADER_HEIGHT }} title={names[0]}>
+                    {names[0]}
+                  </div>
+                ) : (
+                  <ThreadsHeader box={p.box} names={names} session={session} />
+                )}
                 {[...p.box.frames].reverse().map((f) => {
                   const index = f.indexByThread.get(target)!;
                   const line = f.lines.get(target);
@@ -195,7 +243,7 @@ export function ParallelStacks({ session }: { session: DebugSession }) {
                       title={where ? `${f.name}\n${where}` : f.name}
                       onClick={() => void goToFrame(session.id, target, index)}
                     >
-                      {f.name}
+                      {shortName(f.name)}
                     </button>
                   );
                 })}

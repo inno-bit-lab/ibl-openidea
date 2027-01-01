@@ -505,6 +505,33 @@ describe("parallel stacks tab", () => {
     expect(screen.getByRole("button", { name: "Queue.Wait" })).toHaveAttribute("aria-current", "true");
   });
 
+  it("lets every thread of a shared box be chosen from its header", async () => {
+    stackData.method = { 2: "Queue.Wait", 3: "Queue.Wait" };
+    open(3);
+    const box = await screen.findByRole("group", { name: "Worker 2, Worker 3" });
+    const header = screen.getByRole("button", { name: "2 Threads" });
+    expect(box).toContainElement(header);
+    fireEvent.click(header);
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Worker 3" }));
+    await waitFor(() => expect(current()).toMatchObject({ selectedThread: 3, selectedFrame: 300 }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "2 Threads" }));
+    expect(await screen.findByRole("menuitemcheckbox", { name: "Worker 3" })).toBeChecked();
+    expect(screen.getByRole("menuitemcheckbox", { name: "Worker 2" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Worker 2" }));
+    await waitFor(() => expect(current()).toMatchObject({ selectedThread: 2, selectedFrame: 200 }));
+  });
+
+  it("tells threads of the same name apart by their id", async () => {
+    stackData.method = { 2: "Queue.Wait", 3: "Queue.Wait", 4: "Queue.Wait" };
+    open(4);
+    stackData.threads = stackData.threads!.map((t) => (t.id === 4 ? t : { ...t, name: ".NET TP Worker" }));
+    nextStop();
+    fireEvent.click(await screen.findByRole("button", { name: "3 Threads" }));
+    const rows = await screen.findAllByRole("menuitemcheckbox");
+    expect(rows.map((row) => row.textContent)).toEqual([".NET TP Worker #2", ".NET TP Worker #3", "Worker 4"]);
+  });
+
   it("drops a click that the next stop overtakes", async () => {
     stackData.method = { 2: "Queue.Wait" };
     open(2);

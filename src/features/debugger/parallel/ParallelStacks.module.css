@@ -76,6 +76,11 @@
   color: var(--fg-muted);
 }
 
+.threads {
+  gap: var(--space-1);
+  width: 100%;
+}
+
 .frame {
   display: block;
   width: 100%;
@@ -87,10 +92,12 @@
   text-align: left;
 }
 
+.threads:hover,
 .frame:hover {
   background: var(--bg-tree-hover);
 }
 
+.threads:focus-visible,
 .frame:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;

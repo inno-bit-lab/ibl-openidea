@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StackFrame } from "@/bindings";
-import { buildStacks, layoutStacks, threadNames, type ThreadStack } from "./model";
+import { buildStacks, layoutStacks, shortName, threadNames, type ThreadStack } from "./model";
 
 let id = 0;
 const frame = (name: string, line = 1): StackFrame => ({
@@ -61,6 +61,56 @@ describe("parallel stacks (DBG-6)", () => {
       expect(p.y).toBeGreaterThanOrEqual(0);
       expect(p.y + p.height).toBeLessThanOrEqual(layout.height);
     }
+  });
+});
+
+describe("frame names", () => {
+  const NAMESPACE = "Contoso.Retail.Ordering.Infrastructure.Persistence";
+
+  it.each([
+    ["Shop.Cart.Total(Int32 discount)", "Shop.Cart.Total(Int32 discount)"],
+    [`${NAMESPACE}.OrderRepository.Save(Order order)`, "…Infrastructure.Persistence.OrderRepository.Save(Order order)"],
+    // Dots in type arguments and parameters are not the method's.
+    [
+      `${NAMESPACE}.Repository.Find<System.String>(System.Int32 id)`,
+      "…Persistence.Repository.Find<System.String>(System.Int32 id)",
+    ],
+    [`${NAMESPACE}.Orders.<LoadAsync>d__3.MoveNext()`, "…Persistence.Orders.<LoadAsync>d__3.MoveNext()"],
+    ["example.com/contoso/retail/ordering/persistence/orders.(*Repository).Save", "…(*Repository).Save"],
+    [
+      "contoso::retail::ordering::infrastructure::OrderRepository::save(int)",
+      "…ordering::infrastructure::OrderRepository::save(int)",
+    ],
+  ])("keep the method of %s", (name, short) => {
+    expect(shortName(name)).toBe(short);
+  });
+
+  // The compiler's names say nothing by themselves: what is in front of them stays.
+  it.each([
+    [
+      "Contoso.Billing.Invoicing.InvoiceService.<GetOutstandingInvoicesForCustomerAsync>d__12.MoveNext()",
+      "…<GetOutstandingInvoicesForCustomerAsync>d__12.MoveNext()",
+    ],
+    [
+      "Contoso.Billing.Invoicing.OutstandingInvoiceForCustomerRepositoryFactory..ctor(System.String name)",
+      "…OutstandingInvoiceForCustomerRepositoryFactory..ctor(System.String name)",
+    ],
+    [
+      "Contoso.Billing.Invoicing.OutstandingInvoiceForCustomerRepositoryFactory..cctor()",
+      "…OutstandingInvoiceForCustomerRepositoryFactory..cctor()",
+    ],
+  ])("keep the method or class of %s", (name, short) => {
+    expect(shortName(name)).toBe(short);
+  });
+
+  it("leave long parameters to be cut at their end", () => {
+    const name = "Shop.Cart.Add(System.Collections.Generic.Dictionary<System.String, Shop.Item> items)";
+    expect(shortName(name)).toBe(name);
+  });
+
+  it("keep a method that alone is too long", () => {
+    const method = "Totals_are_rounded_to_two_decimals_when_the_currency_has_cents()";
+    expect(shortName(`Shop.Tests.CartTests.${method}`)).toBe(`…${method}`);
   });
 });
 
