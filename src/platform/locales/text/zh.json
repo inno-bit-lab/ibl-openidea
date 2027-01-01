@@ -16970,5 +16970,7 @@
   "result unknown": "结果未知",
   "Every agent is disabled. Enable one in Manage Agents.": "所有智能体均已禁用。请在“管理智能体”中启用一个。",
   "listing stopped, refresh to retry": "发现已停止，刷新以重试",
-  "Turn off Swap Sides to order by risk": "关闭“交换两侧”后才能按风险排序"
+  "Turn off Swap Sides to order by risk": "关闭“交换两侧”后才能按风险排序",
+  "MSBuild cannot write a binary log under {dir}": "MSBuild 无法将二进制日志写入 {dir}",
+  "{dir} is a link; remove it to keep binary logs": "{dir} 是一个链接；请将其移除，以保留二进制日志"
 }

@@ -54,9 +54,9 @@ vi.mock("./affectedTests", async (importOriginal) => {
   const real = await importOriginal<typeof import("./affectedTests")>();
   return {
     ...real,
-    affectedTests: (changes: Parameters<typeof real.affectedTests>[0]) => {
-      searches.push(changes.length);
-      return real.affectedTests(changes);
+    affectedTests: (...args: Parameters<typeof real.affectedTests>) => {
+      searches.push(args[0].length);
+      return real.affectedTests(...args);
     },
   };
 });
@@ -162,6 +162,7 @@ import {
   provideEditorService,
   provideNotificationService,
   provideToolWindowService,
+  useDebugRunSessions,
   type EditorService,
   type ToolWindowService,
 } from "@/workbench/contributions";
@@ -210,9 +211,9 @@ const methodsOf = (c: RunConfig) => JSON.parse(c.params!.testMethods!) as string
 const sessions = () => useRun.getState().sessions;
 const listing = (...names: string[]): Listing => ({ error: null, tests: names.map((n) => ["CartTests", n]) });
 
-/** Ends the running sessions: with a passed test, or without any result as a failed build does. */
+/** Ends the running test sessions: with a passed test, or without any result as a failed build does. */
 async function finish(results = true, exitCode = results ? 0 : 1, names = ["PriceWorks"]) {
-  for (const s of sessions().filter((x) => x.status === "running")) {
+  for (const s of sessions().filter((x) => x.status === "running" && x.config.kind === "dotnet-test")) {
     if (results) for (const name of names) runtime(s.id)!.tests!.node(["T.dll", "CartTests", name]).own = "passed";
     useRun.setState((state) => ({
       sessions: state.sessions.map((x) => (x.id === s.id ? { ...x, status: "finished" as const, exitCode } : x)),
@@ -1176,6 +1177,45 @@ describe("what each project is owed", () => {
     save(fix);
     await wait();
     expect(ofRun(3)).toEqual(["B/B.csproj", ["CartTests.PriceWorks"]]);
+  });
+
+  // On Windows the running application holds the files that the build of a test run replaces.
+  it.each(["run", "debug"])("tries a skipped project again once a .NET application ends (%s)", async (kind) => {
+    const app = { id: "app", config: { kind: "dotnet" } };
+    const application = (running: boolean) => {
+      if (kind === "debug")
+        useDebugRunSessions.setState({
+          serviceSessions: [{ ...app, status: running ? "running" : "terminated" }] as never,
+        });
+      else
+        useRun.setState((s) => ({
+          sessions: [
+            ...s.sessions.filter((x) => x.id !== app.id),
+            { ...app, status: running ? "running" : "finished" } as never,
+          ],
+        }));
+    };
+    await start(config("B/B.csproj"));
+    application(true);
+    edit(prices("2"));
+    await wait();
+    await finish(false);
+    for (let i = 0; i < 3; i++) {
+      save();
+      await wait();
+      await finish(false);
+    }
+    // It runs on: the tests do not wait for it, and the project stays skipped.
+    expect(runs()).toHaveLength(3);
+    expect(last()).toContain("B was not run: it needs a build or a refresh");
+
+    application(false);
+    await wait();
+    expect(runs()).toHaveLength(3);
+    save();
+    await wait();
+    expect(ofRun(3)).toEqual(["B/B.csproj", ["CartTests.PriceWorks"]]);
+    useDebugRunSessions.setState({ serviceSessions: [] });
   });
 
   it("tries a skipped project again after a refresh by the user during its own listing", async () => {

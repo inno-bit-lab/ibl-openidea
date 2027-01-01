@@ -33,6 +33,8 @@ const COMMENT_RE =
 const MAX_DEPTH = 3;
 /** Reference searches per call. */
 const MAX_SEARCHES = 40;
+/** Files read per call: a member used all over a large solution leads to more than one can wait for. */
+const MAX_FILES = 200;
 
 /** A member of a source file: a method, property, constructor, field, … */
 export interface Member {
@@ -285,11 +287,15 @@ interface Change {
 /** Starting, or loading the project: it will answer soon. */
 export const isLoading = ({ status }: ServerInfo) => status === "starting" || status === "busy";
 
-/** The first language server of these files that is loading. */
-export async function loadingServer(paths: Iterable<string>): Promise<ServerInfo | undefined> {
+/** The first language server of these files that is loading, looked for while `wanted`. */
+export async function loadingServer(
+  paths: Iterable<string>,
+  wanted: () => boolean = () => true,
+): Promise<ServerInfo | undefined> {
   const loading = (await call(commands.lspServers()).catch(() => [])).filter(isLoading);
   if (!loading.length) return;
   for (const path of paths) {
+    if (!wanted()) return;
     // oxlint-disable-next-line no-await-in-loop -- stops at the first
     const own = await withDocument(path, (doc) => call(commands.lspDocumentServers(doc))).catch(
       (): ServerInfo["id"][] => [],
@@ -315,9 +321,11 @@ export interface Unsearched extends Change {
 /**
  * The tests that run `changes`, directly or through calls, as Unit Tests node ids.
  * `incomplete`: usages may have been missed (indexing, a failed request, or a search limit).
+ * Nothing more is requested once the answer is not `wanted`.
  */
 export async function affectedTests(
   changes: readonly Change[],
+  wanted: () => boolean = () => true,
 ): Promise<{ ids: string[]; incomplete: boolean; unsearched?: Unsearched[] }> {
   const ids = new Set<string>();
   const unsearched: Unsearched[] = [];
@@ -327,16 +335,26 @@ export async function affectedTests(
   let searches = 0;
   let incomplete = false;
 
+  const opened = new Set<string>();
+  /** Undefined when the search is no longer wanted, or the file is one too many. */
+  const withFile = async <T>(path: string, read: (doc: number) => Promise<T>): Promise<T | undefined> => {
+    if (!wanted() || (opened.size >= MAX_FILES && !opened.has(path))) {
+      incomplete = true;
+      return;
+    }
+    opened.add(path);
+    return withDocument(path, async (doc) => (wanted() ? read(doc) : undefined));
+  };
+
   const membersIn = (path: string) => {
     let members = outlines.get(path);
     if (!members) {
-      members = withDocument(path, async (doc) => {
+      members = withFile(path, async (doc) => {
         const [info, outline] = await Promise.all([call(commands.docSnapshot(doc)), call(commands.docOutline(doc))]);
         return membersOf(info.text, outline);
-      }).catch(() => {
-        incomplete = true;
-        return new Map<string, Member>();
-      });
+      })
+        .catch(() => void (incomplete = true))
+        .then((found) => found ?? new Map<string, Member>());
       outlines.set(path, members);
     }
     return members;
@@ -346,10 +364,10 @@ export async function affectedTests(
 
   /** `alone`: what to conclude when nothing refers to the member. */
   const callers = async ({ path, member }: Change, alone: boolean): Promise<Change[]> => {
-    const refs = await withDocument(path, (doc) =>
+    const refs = await withFile(path, (doc) =>
       call(commands.lspReferences(nextRequestId(), doc, member.at, false, true, false, new Channel())).catch(
         async (e: unknown) => {
-          const server = isUnavailable(e) ? await silentServer(doc) : undefined;
+          const server = isUnavailable(e) && wanted() ? await silentServer(doc) : undefined;
           if (server === undefined) throw e;
           unsearched.push({ path, member, server });
         },

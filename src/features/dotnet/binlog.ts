@@ -3,7 +3,7 @@
  * project, its path chosen by the host) when the build ends, also when it fails.
  */
 import { executeAction } from "@/platform/actions";
-import { tx } from "@/platform/i18n";
+import { tx, txTemplate } from "@/platform/i18n";
 import { call, commands } from "@/platform/ipc";
 import { nativePath } from "@/platform/paths";
 import { useProject } from "@/platform/project";
@@ -15,8 +15,16 @@ const cannotCreate = (body: string) =>
 
 const isBuild = (arg: unknown): arg is DotnetBuild => typeof arg === "object" && arg !== null && "configuration" in arg;
 
-/** `arg`: a project or solution, or the build to repeat, as the Build window's rerun button does. */
+/** The builds that wrote the logs of this session, by project and path of the log. */
+const builds = new Map<string, DotnetBuild>();
+const logKey = (log: string | null | undefined) => `${useProject.getState().project?.root}\0${log}`;
+
+/**
+ * `arg`: a project or solution, or the build to repeat, as the Build window's rerun button does. Without one,
+ * a log in front repeats the build that wrote it: no project encloses its file.
+ */
 export async function buildWithBinlog(arg?: unknown): Promise<void> {
+  arg ??= builds.get(logKey(maybeEditorService()?.activePath()));
   const file = isBuild(arg) ? arg.file : await contextTarget(arg);
   if (!file) return;
   const chosen = chosenBuild(file);
@@ -27,7 +35,7 @@ export async function buildWithBinlog(arg?: unknown): Promise<void> {
   try {
     log = await call(commands.buildBinlogNew(file));
   } catch (e) {
-    cannotCreate(e instanceof Error ? e.message : String(e));
+    cannotCreate(txTemplate(e instanceof Error ? e.message : String(e)));
     return;
   }
   if (left()) return;
@@ -42,7 +50,10 @@ export async function buildWithBinlog(arg?: unknown): Promise<void> {
       () => false,
     );
     if (left()) return;
-    if (written) await maybeEditorService()?.openFile(log, { focus: true });
+    if (written) {
+      builds.set(logKey(log), build);
+      await maybeEditorService()?.openFile(log, { focus: true });
+    }
     // A build that fails before MSBuild starts writes none, and has said why.
     else if (success) cannotCreate(log);
   };

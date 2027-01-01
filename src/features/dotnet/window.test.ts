@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi, type Mock, type MockInstance } from "vitest";
 import type { BuildResult, IdeError } from "@/bindings";
 import { activate as activateBuild } from "@/features/build";
 import { rerunBuild, useBuildRun } from "@/features/build/store";
 import { executeAction, getAction, isActionEnabled, registerAction } from "@/platform/actions";
 import { getContext, setContext } from "@/platform/context";
 import * as dotnet from "@/platform/dotnet";
+import { setLocale } from "@/platform/i18n";
 import { commands } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import {
@@ -212,6 +213,7 @@ describe("Build with Binary Log", () => {
   let offBuild: () => void;
   let notes: Note[];
   let openFile: Mock;
+  let active: string | null;
   let buildBinlogNew: MockInstance<typeof commands.buildBinlogNew>;
   let buildDotnetCommand: MockInstance<typeof commands.buildDotnetCommand>;
   let fsProbe: MockInstance<typeof commands.fsProbe>;
@@ -248,11 +250,12 @@ describe("Build with Binary Log", () => {
   beforeEach(() => {
     vi.stubGlobal("__TAURI_INTERNALS__", { transformCallback: () => 1 });
     notes = [];
+    active = null;
     openFile = vi.fn(() => Promise.resolve());
     provideEditorService({
       openFile,
       saveAll: () => Promise.resolve(),
-      activePath: () => null,
+      activePath: () => active,
     } as unknown as EditorService);
     provideToolWindowService({ show: vi.fn() } as unknown as ToolWindowService);
     provideNotificationService({ notify: (n) => void notes.push(n) });
@@ -325,6 +328,38 @@ describe("Build with Binary Log", () => {
     void rerunBuild();
     await vi.waitFor(() => expect(buildDotnetCommand).toHaveBeenCalledTimes(3));
     expect(options(2).slice(0, 4)).toEqual(release);
+  });
+
+  it("repeats the build of the log in front, with a new log", async () => {
+    vi.spyOn(dotnet, "evaluateProject").mockImplementation(async (path) => ({ path }) as never);
+    select(PROJECT, "Release", "net10.0");
+    const solution = {
+      model: { ...store.useDotnet.getState().model, solutions: [{ path: "/p/All.slnx", projects: [] }] },
+    };
+    store.useDotnet.setState(solution as never);
+    await executeAction(ID, PROJECT);
+    select(LIB, "Debug", "net9.0");
+    store.useDotnet.setState(solution as never);
+    buildBinlogNew.mockResolvedValue({ status: "ok", data: "/cache/binlogs/Api-2.binlog" });
+    active = LOG;
+    await executeAction(ID);
+    expect(buildDotnetCommand.mock.calls[1]!.slice(0, 2)).toEqual([PROJECT, "build"]);
+    const release = ["--configuration", "Release", "--framework", "net10.0"];
+    expect(options(1)).toEqual([...release, "-bl:/cache/binlogs/Api-2.binlog"]);
+    // A project that is named, and any other file in front, count as before.
+    await executeAction(ID, LIB);
+    active = "/p/Lib/A.cs";
+    await executeAction(ID);
+    // So does a log of an earlier session: what wrote it is not known.
+    active = "/cache/binlogs/Old-1.binlog";
+    await executeAction(ID);
+    const files = () => buildDotnetCommand.mock.calls.slice(2).map(([file]) => file);
+    expect(files()).toEqual([LIB, LIB, "/p/All.slnx"]);
+    // Nor is the build of another project repeated in this one.
+    setProject({ root: "/other" });
+    active = LOG;
+    await executeAction(ID);
+    expect(files()).toHaveLength(3);
   });
 
   it("evaluates the project after a success, as Build does", async () => {
@@ -408,6 +443,23 @@ describe("Build with Binary Log", () => {
     await executeAction(ID, PROJECT);
     expect(buildDotnetCommand).not.toHaveBeenCalled();
     expect(notes).toMatchObject([{ level: "error", title: "Cannot create the binary log", body: "the disk is full" }]);
+  });
+
+  it.each([
+    [
+      "MSBuild cannot write a binary log under C:/a{}b/binlogs",
+      "MSBuild non può scrivere un log binario in C:/a{}b/binlogs",
+    ],
+    [
+      "C:/cache/binlogs is a link; remove it to keep binary logs",
+      "C:/cache/binlogs è un collegamento: rimuovilo per conservare i log binari",
+    ],
+  ])("translates what is wrong with the log folder: %s", async (message, translated) => {
+    await setLocale("it");
+    onTestFinished(async () => void (await setLocale("en")));
+    buildBinlogNew.mockResolvedValue(failure("invalidInput", message));
+    await executeAction(ID, PROJECT);
+    expect(notes).toMatchObject([{ title: "Impossibile creare il log binario", body: translated }]);
   });
 
   it("writes a new log when the Build window builds again, leaving the open one alone", async () => {

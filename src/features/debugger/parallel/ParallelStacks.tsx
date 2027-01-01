@@ -26,6 +26,9 @@ import styles from "./ParallelStacks.module.css";
 /** Threads fetched at most; an app with thousands would take too long. */
 const MAX_THREADS = 64;
 
+/** The frames of a thread that the debugger gives at most: `MAX_FRAMES` of `stack_trace` in `ide-dap`. */
+const MAX_FRAMES = 400;
+
 interface Loaded {
   stacks: ThreadStack[];
   /** Threads of the program, including those past `MAX_THREADS`. */
@@ -179,6 +182,9 @@ export function ParallelStacks({ session }: { session: DebugSession }) {
     <div className={styles.root}>
       {(total > MAX_THREADS || (error !== null && stacks.length < total)) && (
         <div className={styles.note}>{tx`Showing ${stacks.length} of ${total} threads`}</div>
+      )}
+      {stacks.some((s) => s.frames.length >= MAX_FRAMES) && (
+        <div className={styles.note}>{tx`Only the innermost ${MAX_FRAMES} frames of a thread are shown`}</div>
       )}
       <div
         ref={canvas}

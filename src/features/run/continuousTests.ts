@@ -110,14 +110,17 @@ function wholeFile(path: string): OutlineItem {
   return { name: fileName(path), detail: null, kind: "file", range, selection_range: range, children: [] };
 }
 
-/** The file as it is now: null once it is gone, undefined when it cannot be read. */
-async function read(path: string) {
+/** The file as it is now: null once it is gone, undefined when it cannot be read or the work is dropped. */
+async function read(at: number, path: string) {
   // Only "not found" means deleted.
   const gone = await commands.fsEntryKind(path).then(
     (r) => r.status === "error" && r.error.kind === "notFound",
     () => false,
   );
+  if (at !== generation) return;
   const found = gone ? null : await snapshot(path).catch(() => undefined);
+  // `unread` belongs to the next project by now.
+  if (at !== generation) return;
   if (found === null || found?.readable) unread.delete(path);
   else unread.add(path);
   return found === null || found?.readable ? found : undefined;
@@ -137,7 +140,7 @@ function remember(path: string) {
 
 /** Queues what changed in the file since its baseline. */
 async function take(at: number, path: string) {
-  const now = await read(path);
+  const now = await read(at, path);
   // Unreadable: the baseline stays, so a later read finds the change.
   if (at !== generation || !now) return;
   touched.add(path);
@@ -190,9 +193,10 @@ function idle(at: number): Promise<void> {
 const fileName = (path: string) => path.split(/[\\/]/).at(-1)!;
 
 /** The first of the saved files that does not parse. */
-async function brokenFile(paths: Iterable<string>): Promise<string | undefined> {
+async function brokenFile(at: number, paths: Iterable<string>): Promise<string | undefined> {
   const errorsIn = async (doc: number) => (await call(commands.syntaxErrors(doc, null))).errors;
   for (const path of paths) {
+    if (at !== generation) return;
     // No parser for the language, or the file cannot be opened: not broken.
     // oxlint-disable-next-line no-await-in-loop -- stops at the first
     if ((await withDocument(path, errorsIn).catch(() => [])).length) return path;
@@ -220,7 +224,7 @@ async function current(at: number) {
   for (const [id, change] of [...changed]) {
     const { path } = change;
     // oxlint-disable-next-line no-await-in-loop -- one document at a time
-    if (!files.has(path)) files.set(path, await read(path));
+    if (!files.has(path)) files.set(path, await read(at, path));
     if (at !== generation) break;
     const file = files.get(path);
     if (file === undefined) continue;
@@ -266,7 +270,7 @@ function namesOf(names: Iterable<string>): string {
 /** Puts the run off while a language server of the saved files starts or loads the project, for a minute at most. */
 async function putOff(at: number): Promise<boolean> {
   const paths = new Set([...pending, ...[...changed.values()].map((c) => c.path)]);
-  const server = await loadingServer(paths);
+  const server = await loadingServer(paths, () => at === generation);
   if (at !== generation) return true;
   const since = awaited?.since ?? Date.now();
   const inTime = Date.now() - since < SERVER_WAIT;
@@ -293,6 +297,7 @@ async function rerun(at: number) {
   if (relist) await list(at);
   // Saved files that could not be read are tried again.
   for (const path of [...unread]) {
+    if (at !== generation) return;
     // oxlint-disable-next-line no-await-in-loop -- one document at a time
     await take(at, path);
   }
@@ -301,7 +306,7 @@ async function rerun(at: number) {
     if (useContinuousTests.getState().last === waitingLine) useContinuousTests.setState({ last: null });
     return;
   }
-  const broken = await brokenFile(new Set([...touched, ...[...changed.values()].map((c) => c.path)]));
+  const broken = await brokenFile(at, new Set([...touched, ...[...changed.values()].map((c) => c.path)]));
   if (at !== generation) return;
   if (broken) {
     const file = fileName(broken);
@@ -335,9 +340,16 @@ async function rerun(at: number) {
     ids,
     incomplete,
     unsearched = [],
-  } = members.length ? await affectedTests(members) : { ids: [], incomplete: false };
+  } = members.length ? await affectedTests(members, () => at === generation) : { ids: [], incomplete: false };
+  if (at !== generation) return;
   // One that still loads the project may answer, without the usages it does not know yet.
-  const loading = ids.length || unsearched.length ? undefined : await loadingServer(members.map((c) => c.path));
+  const loading =
+    ids.length || unsearched.length
+      ? undefined
+      : await loadingServer(
+          members.map((c) => c.path),
+          () => at === generation,
+        );
   if (at !== generation) return;
   if (loading) unsearched.push(...members.map((c) => ({ ...c, server: loading })));
   // Settled, whatever the search found. Saved again meanwhile: the new change stays.
@@ -522,6 +534,15 @@ function onSaved(path: string) {
   schedule();
 }
 
+/** The .NET applications that run or are debugged. */
+function applications(): Set<string> {
+  const runs = useRun.getState().sessions.filter((s) => s.config.kind === "dotnet" && isLive(s));
+  const debugged = useDebugRunSessions
+    .getState()
+    .serviceSessions.filter((s) => s.config.kind === "dotnet" && s.status !== "terminated");
+  return new Set([...runs.map((s) => `run:${s.id}`), ...debugged.map((s) => `debug:${s.id}`)]);
+}
+
 /** `saved`: files saved while this module was loading. */
 export function startContinuousTests(saved: Iterable<string>): () => void {
   restart(useContinuousTests.getState().mode);
@@ -536,10 +557,19 @@ export function startContinuousTests(saved: Iterable<string>): () => void {
     failures.clear();
     relisted.clear();
   });
+  // So is the end of an application: on Windows it holds the files that the build of a run replaces.
+  let running = applications();
+  const onSessions = () => {
+    const now = applications();
+    if ([...running].some((id) => !now.has(id))) failures.clear();
+    running = now;
+  };
+  const offSessions = [useRun.subscribe(onSessions), useDebugRunSessions.subscribe(onSessions)];
   for (const path of saved) onSaved(path);
   return () => {
     offEditor();
     offTests();
+    offSessions.forEach((off) => off());
     restart("off");
     launching = false;
     reading = opening = Promise.resolve();

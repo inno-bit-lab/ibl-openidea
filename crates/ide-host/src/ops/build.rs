@@ -3450,11 +3450,20 @@ fn new_binlog(dir: &Path, file: &Path) -> IdeResult<IpcPath> {
     if dir.to_string_lossy().contains("{}") {
         return Err(IdeError::invalid(format!("MSBuild cannot write a binary log under {}", dir.display())));
     }
-    std::fs::create_dir_all(dir).map_err(at)?;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(at)?;
+    }
     // Through a link, the logs of another folder would be deleted.
-    if !std::fs::symlink_metadata(dir).map_err(at)?.is_dir() {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink()) {
         return Err(IdeError::invalid(format!("{} is a link; remove it to keep binary logs", dir.display())));
     }
+    // A log holds the command lines and may hold the environment of the build: other accounts must not read it.
+    #[cfg(unix)]
+    ide_vfs::create_private_dir(dir)
+        .map_err(|e| IdeError { message: format!("{}: {}", dir.display(), e.message), ..e })?;
+    // On Windows it is under the account's own LocalAppData, and an elevated run would close it to a later normal one.
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).map_err(at)?;
     let mut logs: Vec<_> = std::fs::read_dir(dir)
         .map_err(at)?
         .filter_map(Result::ok)

@@ -8,6 +8,7 @@ const ipc = vi.hoisted(() => ({
   docSnapshot: vi.fn(),
   docOutline: vi.fn(),
   lspReferences: vi.fn(),
+  lspServers: vi.fn(async () => []),
   withDocument: vi.fn(),
 }));
 const unit = vi.hoisted(() => ({
@@ -27,6 +28,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       docSnapshot: ipc.docSnapshot,
       docOutline: ipc.docOutline,
       lspReferences: ipc.lspReferences,
+      lspServers: ipc.lspServers,
       fsEntryKind: async () => ({ status: "ok" as const, data: "file" as const }),
     },
   };
@@ -104,7 +106,10 @@ const session = (status: "running" | "finished") =>
   });
 const project = (trusted: boolean, root = "/p") => useProject.setState({ project: { root, trusted } as never });
 const reads = () =>
-  [ipc.withDocument, ipc.docSnapshot, ipc.docOutline, ipc.lspReferences].reduce((n, f) => n + f.mock.calls.length, 0);
+  [ipc.withDocument, ipc.docSnapshot, ipc.docOutline, ipc.lspReferences, ipc.lspServers].reduce(
+    (n, f) => n + f.mock.calls.length,
+    0,
+  );
 const last = () => useContinuousTests.getState().last;
 
 let off: () => void;
@@ -428,15 +433,58 @@ describe("rerun affected tests on save", () => {
     expect(unit.runUnitTests).toHaveBeenCalledTimes(2);
   });
 
-  it("drops a search that ends after being switched off", async () => {
+  it.each([
+    ["switched off", () => setContinuousMode("off")],
+    ["the project is closed", () => useProject.setState({ project: null })],
+  ])("opens no more of the files that could not be read once %s", async (_, end) => {
+    ipc.withDocument.mockImplementation(() => Promise.reject(new Error("locked")));
+    save(CODE);
+    save("/p/Other.cs");
+    await wait(10);
+    let fail = (_: Error) => {};
+    ipc.withDocument.mockImplementation(() => new Promise((_, reject) => (fail = reject)));
+    ipc.withDocument.mockClear();
+    await wait();
+    end();
+    fail(new Error("locked"));
+    await wait();
+    expect(ipc.withDocument.mock.calls.map(([path]) => path)).toEqual([CODE]);
+  });
+
+  it("does not read in the next project a file that could not be read in the one before", async () => {
+    const readable = ipc.withDocument.getMockImplementation()!;
+    let fail = (_: Error) => {};
+    ipc.withDocument.mockImplementation(() => new Promise((_, reject) => (fail = reject)));
+    edit("2");
+    await wait(10);
+    project(true, "/q");
+    setContinuousMode("save");
+    fail(new Error("locked"));
+    await wait(10);
+    ipc.withDocument.mockImplementation(readable);
+    ipc.withDocument.mockClear();
+    files.set("/q/Price.cs", price("1"));
+    save("/q/Price.cs");
+    await wait();
+    const opened = ipc.withDocument.mock.calls.map(([path]) => path);
+    expect(opened).toContain("/q/Price.cs");
+    expect(opened).not.toContain(CODE);
+  });
+
+  it.each([
+    ["switched off", () => setContinuousMode("off")],
+    ["the project is closed", () => useProject.setState({ project: null })],
+  ])("drops a search under way, and asks for nothing more, once %s", async (_, end) => {
     let answer = (_: unknown) => {};
     ipc.lspReferences.mockImplementation(() => new Promise((r) => (answer = r)));
     edit("2");
     await wait();
     expect(useContinuousTests.getState().analysing).toBe(true);
-    setContinuousMode("off");
+    end();
+    const asked = reads();
     answer({ locations: [{ path: TESTS, range: range(1) }], incomplete: null });
     await wait();
+    expect(reads()).toBe(asked);
     expect(unit.runUnitTests).not.toHaveBeenCalled();
     expect(useContinuousTests.getState()).toMatchObject({ analysing: false, last: null });
   });

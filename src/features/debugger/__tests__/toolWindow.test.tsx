@@ -579,6 +579,17 @@ describe("parallel stacks tab", () => {
     expect(await screen.findByText("Showing 64 of 70 threads")).toBeInTheDocument();
   });
 
+  it("says that a stack may go on past the 400 frames the debugger gives", async () => {
+    const cut = "Only the innermost 400 frames of a thread are shown";
+    stackData.depth = { 2: 399 };
+    open(2);
+    expect(await screen.findByRole("group", { name: "Worker 2" })).toBeInTheDocument();
+    expect(screen.queryByText(cut)).toBeNull();
+    stackData.depth = { 2: 400 };
+    nextStop();
+    expect(await screen.findByText(cut)).toBeInTheDocument();
+  });
+
   it("draws the stopped and the selected thread even when they come after the first 64", async () => {
     stackData.method = { 69: "Selected.Method", 70: "Stopped.Method" };
     open(70, null, { stoppedThread: 70, selectedThread: 69 });

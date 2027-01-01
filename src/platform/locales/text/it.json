@@ -16970,5 +16970,7 @@
   "result unknown": "esito sconosciuto",
   "Every agent is disabled. Enable one in Manage Agents.": "Tutti gli agenti sono disabilitati. Abilitane uno in Gestisci agenti.",
   "listing stopped, refresh to retry": "individuazione interrotta, aggiorna per riprovare",
-  "Turn off Swap Sides to order by risk": "Disattiva Scambia i lati per ordinare per rischio"
+  "Turn off Swap Sides to order by risk": "Disattiva Scambia i lati per ordinare per rischio",
+  "MSBuild cannot write a binary log under {dir}": "MSBuild non può scrivere un log binario in {dir}",
+  "{dir} is a link; remove it to keep binary logs": "{dir} è un collegamento: rimuovilo per conservare i log binari"
 }

@@ -10,6 +10,13 @@ let servers: ServerInfo[] = [];
 /** Discovered tests: qualified name → node ids, one per project. */
 const tests = new Map<string, string[]>();
 const docs: string[] = [];
+/** What was asked of the host, in order. */
+const requests: string[] = [];
+let onRequest = () => {};
+const request = (what: string) => {
+  requests.push(what);
+  onRequest();
+};
 const server = (id: number, name: string, status: ServerInfo["status"]) => ({ id, name, status }) as ServerInfo;
 const tree = vi.hoisted(() => ({ results: null as null | import("./testing").TestResults }));
 
@@ -18,16 +25,29 @@ vi.mock("@/platform/ipc", async (importOriginal) => ({
   call: <T>(p: Promise<T>) => p,
   nextRequestId: () => 1,
   commands: {
-    docSnapshot: async (doc: number) => ({ text: files.get(docs[doc]!)!.text }),
-    docOutline: async (doc: number) => files.get(docs[doc]!)!.outline,
+    docSnapshot: async (doc: number) => {
+      request("snapshot");
+      return { text: files.get(docs[doc]!)!.text };
+    },
+    docOutline: async (doc: number) => {
+      request("outline");
+      return files.get(docs[doc]!)!.outline;
+    },
     lspReferences: async (_request: number, doc: number, pos: { line: number }): Promise<References> => {
+      request("references");
       const found = refs.get(`${docs[doc]}:${pos.line}`) ?? [];
       if (found === "fail") throw new Error("timed out");
       if (found === "noServer") throw new IpcError({ kind: "unavailable", message: "no server", data: null });
       return found === "indexing" ? { locations: [], incomplete: "indexing" } : { locations: found, incomplete: null };
     },
-    lspDocumentServers: async (doc: number) => (docs[doc] === "/p/Other.cs" ? [] : servers.map((s) => s.id)),
-    lspServers: async () => [server(99, "taplo", "busy"), ...servers],
+    lspDocumentServers: async (doc: number) => {
+      request("servers");
+      return docs[doc] === "/p/Other.cs" ? [] : servers.map((s) => s.id);
+    },
+    lspServers: async () => {
+      request("servers");
+      return [server(99, "taplo", "busy"), ...servers];
+    },
   },
 }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
@@ -36,9 +56,11 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 }));
 vi.mock("@/editor/lsp/files", () => ({
   withDocument: async <T>(path: string, fn: (doc: number) => Promise<T>) => {
+    request("open");
     if (!files.has(path)) throw new Error(`cannot open ${path}`);
-    docs.push(path);
-    return fn(docs.length - 1);
+    const at = docs.push(path) - 1;
+    await Promise.resolve();
+    return fn(at);
   },
 }));
 /** The names of the discovered method nodes, by node id, and what the tree walk asked for. */
@@ -132,6 +154,8 @@ beforeEach(() => {
   asked.methodIds = 0;
   asked.visited = 0;
   docs.length = 0;
+  requests.length = 0;
+  onRequest = () => {};
   servers = [];
   tree.results = new TestResults();
   files.set("/p/Greeter.cs", { text: GREETER, outline: greeterOutline });
@@ -341,6 +365,50 @@ describe("affected tests", () => {
     const changes = names.map((n) => member("/p/Many.cs", n));
     expect((await affectedTests(changes.slice(0, 40))).incomplete).toBe(false);
     expect((await affectedTests(changes)).incomplete).toBe(true);
+  });
+
+  /** `count` files with a test each, all calling `Greet`. */
+  const manyTests = (count: number) => {
+    const paths = Array.from({ length: count }, (_, i) => `/p/T${i}.cs`);
+    for (const [i, path] of paths.entries()) {
+      const text = `class T${i} {\n  void Works() { }\n}`;
+      files.set(path, { text, outline: [item(text, `T${i}`, "class", 0, 2, [item(text, "Works", "method", 1)])] });
+      tests.set(`T${i}.Works`, [`T${i}`]);
+    }
+    refs.set(
+      "/p/Greeter.cs:3",
+      paths.map((path) => at(path, 1)),
+    );
+    return member("/p/Greeter.cs", "Greet");
+  };
+
+  it("opens at most two hundred files for one search and says so", async () => {
+    // The changed file counts too.
+    const all = await affectedTests([manyTests(199)]);
+    expect([all.ids.length, all.incomplete]).toEqual([199, false]);
+    docs.length = 0;
+    const some = await affectedTests([manyTests(200)]);
+    expect([some.ids.length, some.incomplete]).toEqual([199, true]);
+    expect(new Set(docs).size).toBe(200);
+  });
+
+  it("asks for nothing more once it is not wanted", async () => {
+    // `Say` is called by nothing, and is searched as well.
+    refs.set("/p/Greeter.cs:3", [at(HELPER, 2), at(TESTS, 4)]);
+    const read = ["snapshot", "outline"];
+    const all = ["open", "references", "open", "open", ...read, ...read, "open", "references"];
+    for (const until of [0, 1, 2, 3, 4, 8, 9]) {
+      let wanted = until > 0;
+      requests.length = 0;
+      onRequest = () => (wanted &&= requests.length < until);
+      // oxlint-disable-next-line no-await-in-loop -- they share the log of requests
+      await affectedTests([member("/p/Greeter.cs", "Greet")], () => wanted);
+      expect(requests).toEqual(all.slice(0, until));
+    }
+    requests.length = 0;
+    onRequest = () => {};
+    await affectedTests([member("/p/Greeter.cs", "Greet")], () => true);
+    expect(requests).toEqual(all);
   });
 });
 

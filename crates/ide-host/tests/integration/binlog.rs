@@ -103,6 +103,26 @@ async fn a_log_folder_with_empty_braces_in_its_path_is_refused() {
     assert_eq!(f.new_log("App.sln").await.unwrap().parent(), Some(f.logs.as_path()));
 }
 
+/// A log holds the command lines and environment of a build, so other accounts must not read it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_owner_can_enter_the_log_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+
+    let f = fixture().await;
+    f.new_log("App.sln").await.unwrap();
+    assert_eq!(mode(&f.logs), 0o700, "a new folder");
+
+    // One that is there already is narrowed and keeps its logs.
+    let f = fixture().await;
+    old_logs(&f.logs);
+    std::fs::set_permissions(&f.logs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    f.new_log("App.sln").await.unwrap();
+    assert_eq!(mode(&f.logs), 0o700, "an existing folder");
+    assert_eq!(names(&f.logs).len(), 9);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_linked_log_folder_is_refused_and_nothing_behind_it_is_deleted() {
     let f = fixture().await;
