@@ -18,11 +18,16 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with("host").await
+}
+
+/// `data`: the name of the folder that holds the host's data, and so the logs.
+async fn fixture_with(data: &str) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let base = ide_core::canonicalize(temp.path()).unwrap();
     let root = base.join("app");
     std::fs::create_dir_all(&root).unwrap();
-    let host = Host::new(common::host_config(&base.join("host")));
+    let host = Host::new(common::host_config(&base.join(data)));
     host.set_project_trust(&root, true, false).await.unwrap();
     host.open_project("main", &root).unwrap();
     let logs = host.project("main").unwrap().build_cache_dir().join("binlogs");
@@ -83,6 +88,19 @@ async fn two_builds_never_get_the_same_log_path() {
         let path = f.new_log("App.sln").await.unwrap();
         assert!(paths.insert(path.clone()), "{} twice", path.display());
     }
+}
+
+/// MSBuild puts random characters in place of `{}`, so the log would be somewhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_folder_with_empty_braces_in_its_path_is_refused() {
+    let f = fixture_with("a{}b").await;
+    let err = f.new_log("App.sln").await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidInput);
+    assert!(err.message.contains(&f.logs.display().to_string()), "{}", err.message);
+    assert!(!f.logs.exists(), "refused before the folder is made");
+
+    let f = fixture_with("{a}").await;
+    assert_eq!(f.new_log("App.sln").await.unwrap().parent(), Some(f.logs.as_path()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

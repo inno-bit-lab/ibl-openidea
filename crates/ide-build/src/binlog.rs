@@ -35,7 +35,7 @@ const MAX_GLOBALS: usize = 4_096;
 /// What is kept of a log: the result goes to the window as JSON.
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Bytes of text plus nodes. An eighth is for errors alone, and messages other than
+    /// Bytes of text (see `weight`) plus nodes. An eighth is for errors alone, and messages other than
     /// errors and warnings get at most half.
     budget: usize,
     projects: usize,
@@ -544,8 +544,13 @@ struct Reader<'a> {
     truncated: bool,
 }
 
+/// What `text` takes of the budget: its bytes, but six for a control character that JSON writes as `\u0001`.
+fn weight(text: &str) -> usize {
+    text.len() + 5 * text.bytes().filter(|b| matches!(b, 0..=7 | 11 | 14..=31)).count()
+}
+
 fn length(text: &Option<String>) -> usize {
-    text.as_ref().map_or(0, String::len)
+    text.as_deref().map_or(0, weight)
 }
 
 fn span(start: Option<i64>, end: Option<i64>) -> u32 {
@@ -744,7 +749,7 @@ impl<'a> Reader<'a> {
     }
 
     fn cost(m: &BinlogMessage) -> usize {
-        size_of::<BinlogMessage>() + m.text.len() + length(&m.code) + length(&m.file)
+        size_of::<BinlogMessage>() + weight(&m.text) + length(&m.code) + length(&m.file)
     }
 
     /// The messages of the task, target or project of `ctx`, else of the build.
@@ -834,7 +839,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let skip = target.skipped.as_ref().map_or(0, |s| length(&s.condition));
-        let strings = target.name.len() + length(&target.file) + length(&target.parent) + skip;
+        let strings = weight(&target.name) + length(&target.file) + length(&target.parent) + skip;
         if !self.charge(size_of::<BinlogTarget>() + strings) {
             return None;
         }
@@ -903,9 +908,9 @@ impl<'a> Reader<'a> {
                     targets: Vec::new(),
                     messages: Vec::new(),
                 };
-                let strings = project.name.len()
-                    + project.file.len()
-                    + project.entry_targets.len()
+                let strings = weight(&project.name)
+                    + weight(&project.file)
+                    + weight(&project.entry_targets)
                     + length(&project.target_framework)
                     + length(&project.configuration);
                 if self.charge(size_of::<BinlogProject>() + strings) {
@@ -1012,7 +1017,7 @@ impl<'a> Reader<'a> {
                     command_line: None,
                     messages: Vec::new(),
                 };
-                if !self.charge(size_of::<BinlogTask>() + task.name.len()) {
+                if !self.charge(size_of::<BinlogTask>() + weight(&task.name)) {
                     return Ok(());
                 }
                 let Some(project) = self.ids.get_mut(&f.ctx.project) else {
@@ -1640,6 +1645,25 @@ mod tests {
         let texts: usize = all_messages(&log).chain(&log.diagnostics).map(|m| m.text.len()).sum();
         assert!(names + texts <= budget, "{names} {texts}");
         assert!(log.truncated && log.errors == 100);
+    }
+
+    #[test]
+    fn control_characters_count_as_the_json_they_become() {
+        let mut log = Log::new();
+        let text = log.string(&"\u{1}".repeat(1_000));
+        log.project(1, text, 0);
+        for i in 0..100 {
+            log.target(1, i, text);
+            log.task(1, i, 1, text);
+            log.record(K_COMMAND_LINE, &[F_CONTEXT, 1, 1, i, 1, 0, 0, 0, text]);
+            log.message(text, (1, i, -1));
+            log.diagnostic(K_ERROR, text, (1, i, -1));
+        }
+        let budget = 200_000;
+        let log = limited(&log.end(), Limits { budget, ..Limits::DEFAULT });
+        let json = serde_json::to_string(&log).unwrap().len();
+        assert!(log.truncated && json <= budget, "{json}");
+        assert!(!log.projects[0].targets.is_empty() && !log.diagnostics.is_empty());
     }
 
     #[test]
