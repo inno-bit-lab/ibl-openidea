@@ -185,6 +185,7 @@
 }
 
 .detail {
+  container: binlog-details / inline-size;
   overflow: auto;
   padding: 8px 12px;
   outline: none;
@@ -267,4 +268,21 @@
 }
 .chartRow > .duration {
   text-align: end;
+}
+/* Too narrow for two columns: a name goes above its value. */
+@container binlog-details (width < 240px) {
+  .props {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0;
+  }
+  .propName:not(:first-child) {
+    margin-top: var(--space-1-5);
+  }
+  .chartRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0;
+  }
+  .chartRow > .name {
+    grid-column: 1 / -1;
+  }
 }

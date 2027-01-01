@@ -11,6 +11,7 @@ import {
   initialExpansion,
   logNotices,
   messageFile,
+  missingResult,
   nodeLabel,
   openablePath,
   rootNodes,
@@ -20,7 +21,6 @@ import {
   slowestTargets,
   timelineBar,
   underSkippedTarget,
-  unfinished,
   withSkipped,
   type BinlogIndex,
   type BinlogNode,
@@ -335,18 +335,39 @@ describe("what the log says about itself", () => {
     expect(status({ succeeded: false, incomplete: true })).toBe("unfinished");
     const open = { succeeded: false, durationMs: 0 };
     const stopped = binlog({ incomplete: true });
-    expect(unfinished(stopped, task("Csc", open))).toBe(true);
-    expect(unfinished(stopped, task("Csc", { succeeded: false, durationMs: 4 }))).toBe(false);
-    expect(unfinished(binlog({ succeeded: false }), task("Csc", open))).toBe(false);
+    expect(missingResult(stopped, task("Csc", open))).toBe("unfinished");
+    expect(missingResult(stopped, task("Csc", { succeeded: false, durationMs: 4 }))).toBeNull();
+    expect(missingResult(binlog({ succeeded: false }), task("Csc", open))).toBeNull();
     // What failed at once took no time either, but says why.
     const error = message("stop", { severity: "error" });
     const failed = task("Error", { ...open, messages: [error] });
-    expect(unfinished(stopped, failed)).toBe(false);
-    expect(unfinished(stopped, target("Check", { ...open, tasks: [task("Message"), failed] }))).toBe(false);
-    expect(unfinished(stopped, target("Check", { ...open, messages: [error] }))).toBe(false);
-    expect(unfinished(stopped, target("Check", { ...open, tasks: [task("Csc", open)] }))).toBe(true);
-    expect(unfinished(stopped, project(1, "A.csproj", { ...open, messages: [error] }))).toBe(false);
-    expect(unfinished(stopped, task("Exec", { ...open, messages: [message("starting")] }))).toBe(true);
+    expect(missingResult(stopped, failed)).toBeNull();
+    expect(missingResult(stopped, target("Check", { ...open, tasks: [task("Message"), failed] }))).toBeNull();
+    expect(missingResult(stopped, target("Check", { ...open, messages: [error] }))).toBeNull();
+    expect(missingResult(stopped, target("Check", { ...open, tasks: [task("Csc", open)] }))).toBe("unfinished");
+    expect(missingResult(stopped, project(1, "A.csproj", { ...open, messages: [error] }))).toBeNull();
+    expect(missingResult(stopped, task("Exec", { ...open, messages: [message("starting")] }))).toBe("unfinished");
+  });
+
+  it("knows no result where the record of a node's end may have been skipped", () => {
+    const open = { succeeded: false, durationMs: 0 };
+    const holed = binlog({ skipped: 1 });
+    expect(missingResult(holed, task("Csc", open))).toBe("unknown");
+    expect(missingResult(holed, task("Csc", { succeeded: false, durationMs: 4 }))).toBeNull();
+    expect(missingResult(holed, task("Csc", { durationMs: 0 }))).toBeNull();
+    expect(
+      missingResult(holed, task("Csc", { ...open, messages: [message("stop", { severity: "error" })] })),
+    ).toBeNull();
+    expect(missingResult({ ...holed, incomplete: true }, task("Csc", open))).toBe("unfinished");
+    // A project logs few errors itself: it counts those of its tasks, and a solution has those of its projects.
+    const [sln, core, lib] = [
+      project(1, "App.slnx", open),
+      project(2, "Core.csproj", { ...open, parent: 1, errors: 1 }),
+      project(3, "Lib.csproj", { ...open, parent: 1 }),
+    ];
+    const projects = [sln, core, lib];
+    expect(projects.map((p) => missingResult({ ...holed, projects }, p))).toEqual([null, null, "unknown"]);
+    expect(missingResult({ ...holed, projects, incomplete: true }, core)).toBe("unfinished");
   });
 });
 

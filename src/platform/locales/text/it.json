@@ -16967,5 +16967,6 @@
   "the callers of {names} were not searched: the language server {server} is still loading the project": "i chiamanti di {names} non sono stati cercati: il language server {server} sta ancora caricando il progetto",
   "the callers of {names} were not searched: no language server is turned on for {file}": "i chiamanti di {names} non sono stati cercati: nessun language server è attivo per {file}",
   "cancelled": "annullato",
-  "running…": "in corso…"
+  "running…": "in corso…",
+  "result unknown": "esito sconosciuto"
 }

@@ -278,13 +278,29 @@ export function buildStatus(log: Binlog): BuildStatus {
 
 const hasError = (messages: readonly BinlogMessage[]) => messages.some((m) => m.severity === "error");
 
+/** Whether an error was logged in a project or in one it built: a parent starts before what it builds. */
+function hasErrorWithin(log: Binlog, project: BinlogProject): boolean {
+  const within = new Set([project.id]);
+  const inside = (p: BinlogProject) => {
+    if (p.parent != null && within.has(p.parent)) within.add(p.id);
+    return within.has(p.id) && p.errors > 0;
+  };
+  return project.errors > 0 || log.projects.some(inside);
+}
+
 /**
- * Whether the log has no result for a project, target or task: it still ran when the log ended. One
- * that failed in no time looks the same, but for the error it logged.
+ * Why the log has no result for a project, target or task, or null when it has one: it still ran when
+ * the log ended, or the record of its end may be among the skipped ones. One that failed in no time
+ * looks the same, but for the error it logged.
  */
-export function unfinished(log: Binlog, n: BinlogProject | BinlogTarget | BinlogTask): boolean {
-  if (!(log.incomplete || log.cancelled) || n.succeeded || n.durationMs > 0) return false;
-  return !hasError(n.messages) && !("tasks" in n && n.tasks.some((k) => !k.succeeded && hasError(k.messages)));
+export function missingResult(
+  log: Binlog,
+  n: BinlogProject | BinlogTarget | BinlogTask,
+): "unfinished" | "unknown" | null {
+  if (n.succeeded || n.durationMs > 0 || hasError(n.messages)) return null;
+  if ("tasks" in n && n.tasks.some((k) => !k.succeeded && hasError(k.messages))) return null;
+  if (log.incomplete || log.cancelled) return "unfinished";
+  return log.skipped > 0 && !("targets" in n && hasErrorWithin(log, n)) ? "unknown" : null;
 }
 
 export function skipText({ reason, condition }: BinlogSkip): string {

@@ -16967,5 +16967,6 @@
   "the callers of {names} were not searched: the language server {server} is still loading the project": "未查找 {names} 的调用方：语言服务器 {server} 仍在加载项目",
   "the callers of {names} were not searched: no language server is turned on for {file}": "未查找 {names} 的调用方：没有为 {file} 启用语言服务器",
   "cancelled": "已取消",
-  "running…": "正在运行…"
+  "running…": "正在运行…",
+  "result unknown": "结果未知"
 }

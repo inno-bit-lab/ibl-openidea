@@ -45,6 +45,7 @@ import {
   logNotices,
   messageFile,
   messagesOf,
+  missingResult,
   nodeLabel,
   openablePath,
   projectContext,
@@ -54,7 +55,6 @@ import {
   slowestTargets,
   timelineBar,
   underSkippedTarget,
-  unfinished,
   withSkipped,
   type BinlogIndex,
   type BinlogMessageNode,
@@ -133,7 +133,12 @@ function runOf(n: BinlogNode): Run | null {
 function troubleText(log: Binlog, n: BinlogNode): string | null {
   const run = runOf(n);
   if (!run || run.succeeded) return null;
-  return unfinished(log, run) ? tx`not finished` : tx`Failed`;
+  return missingText(log, run) ?? tx`Failed`;
+}
+
+function missingText(log: Binlog, run: Run): string | null {
+  const missing = missingResult(log, run);
+  return missing && (missing === "unknown" ? tx`result unknown` : tx`not finished`);
 }
 
 function ariaLabel(log: Binlog, n: BinlogNode): string {
@@ -145,7 +150,7 @@ function ariaLabel(log: Binlog, n: BinlogNode): string {
     n.kind === "target" && n.target.skipped ? skipText(n.target.skipped) : null,
     n.kind === "diagnostics" || n.kind === "messages" ? n.items.length.toLocaleString() : null,
     troubleText(log, n),
-    run && !unfinished(log, run) ? formatDuration(run.durationMs) : null,
+    run && !missingResult(log, run) ? formatDuration(run.durationMs) : null,
   ];
   return parts.filter((p) => !!p).join(", ");
 }
@@ -179,8 +184,8 @@ function nodeIcon(n: BinlogNode, failed: boolean): IconName {
 
 function NodeRow({ log, n }: { log: Binlog; n: BinlogNode }) {
   const run = runOf(n);
-  const open = !!run && unfinished(log, run);
-  const failed = !!run && !run.succeeded && !open;
+  const missing = run && missingText(log, run);
+  const failed = !!run && !run.succeeded && !missing;
   const bar = run && timelineBar(run.startMs, run.durationMs, log.durationMs);
   return (
     <span className={clsx(styles.row, n.kind === "target" && n.target.skipped && styles.low)}>
@@ -208,9 +213,9 @@ function NodeRow({ log, n }: { log: Binlog; n: BinlogNode }) {
         </span>
       )}
       {n.kind === "target" && n.target.skipped && <span className={styles.context}>{skipText(n.target.skipped)}</span>}
-      {open && <span className={styles.duration}>{tx`not finished`}</span>}
-      {run && !open && <span className={styles.duration}>{formatDuration(run.durationMs)}</span>}
-      {bar && !open && (
+      {missing && <span className={styles.duration}>{missing}</span>}
+      {run && !missing && <span className={styles.duration}>{formatDuration(run.durationMs)}</span>}
+      {bar && !missing && (
         <span className={styles.track}>
           <span
             className={clsx(styles.bar, failed && styles.barFailed)}
@@ -261,7 +266,8 @@ function FileName({
 }
 
 function Outcome({ log, run }: { log: Binlog; run: Run }) {
-  if (unfinished(log, run)) return tx`Not finished`;
+  const missing = missingResult(log, run);
+  if (missing) return missing === "unknown" ? tx`Unknown` : tx`Not finished`;
   return (
     <span className={run.succeeded ? styles.ok : styles.failed}>{run.succeeded ? tx`Succeeded` : tx`Failed`}</span>
   );
@@ -380,7 +386,7 @@ function Detail({ ix, trusted, node }: DetailProps & { node: BinlogNode }) {
                 <Outcome log={log} run={run} />
               </Prop>
               <Prop name={tx`Started`}>{formatDuration(run.startMs)}</Prop>
-              {!unfinished(log, run) && <Prop name={tx`Duration`}>{formatDuration(run.durationMs)}</Prop>}
+              {!missingResult(log, run) && <Prop name={tx`Duration`}>{formatDuration(run.durationMs)}</Prop>}
             </>
           )}
         </dl>
@@ -498,7 +504,8 @@ function LogView({ log, path, error, reading, reload }: LogViewProps) {
     setExpanded(kept.expanded);
     setSelected(kept.selected);
     setFound(null);
-    if (kept.selected !== selected) setReveal({ key: kept.selected, focus: false });
+    // Also with nothing selected: after Summary the tree still has its keyboard position.
+    if (!kept.selected || kept.selected !== selected) setReveal({ key: kept.selected, focus: false });
   }
   const goTo = (key: string) => {
     if (underSkippedTarget(index, key)) setShowSkipped(true);

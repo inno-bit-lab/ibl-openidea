@@ -105,6 +105,26 @@ it("does not show what a stopped build left open as failed", async () => {
   expect(screen.queryByText("Failed")).toBeNull();
 });
 
+it("does not claim a failure where the record of a node's end was skipped", async () => {
+  const lost = { succeeded: false, durationMs: 0 };
+  await show(
+    binlog({
+      skipped: 1,
+      projects: [
+        project(1, "A.csproj", { ...lost, targets: [target("Compile", lost)] }),
+        project(2, "B.csproj", { ...lost, errors: 1 }),
+      ],
+    }),
+  );
+  // Its errors say that it failed.
+  row(/^B\.csproj, Failed/);
+  expect(row(/^A\.csproj, result unknown$/).textContent).toContain("result unknown");
+  select(row(/^Compile, result unknown$/));
+  expect(details().textContent).toContain("ResultUnknown");
+  expect(details().textContent).not.toContain("Duration");
+  expect(screen.queryByText("Failed")).toBeNull();
+});
+
 it("shows why a log cannot be read and reads it again", async () => {
   const read = vi
     .spyOn(commands, "buildBinlogRead")
@@ -223,6 +243,18 @@ it("goes back to the summary when the selected node is gone", async () => {
   expect(rows().filter((r) => r.getAttribute("aria-selected") === "true")).toEqual([]);
   press("ArrowDown");
   expect(row(/^App\.slnx/).getAttribute("aria-selected")).toBe("true");
+});
+
+it("starts from the top after the summary, once the log is read again", async () => {
+  await show(failedLog());
+  select(row(/^Core\.csproj/));
+  fireEvent.click(screen.getByRole("button", { name: "Summary" }));
+  // The same key is another node here.
+  const other = binlog({ projects: ["First", "Second", "Third"].map((name, i) => project(i, name)) });
+  vi.mocked(commands.buildBinlogRead).mockResolvedValue({ status: "ok", data: other });
+  await reload("Build succeeded");
+  press("ArrowDown");
+  expect(row(/^First/).getAttribute("aria-selected")).toBe("true");
 });
 
 it("keeps the log it has when the file cannot be read again, and says so", async () => {
