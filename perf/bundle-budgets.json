@@ -13,6 +13,7 @@
       "/@tiptap/",
       "src/features/agents/AgentsView",
       "src/features/vcs/GitLog.tsx",
+      "src/features/vcs/CompareBranches.tsx",
       "src/features/settings/pages/registry"
     ]
   },

@@ -35,7 +35,7 @@ import { goToRef, selectedCommits, toggleCherryHighlight, updateLogOptions, useG
 import { commitKey } from "./multiRoot";
 import { openRevisionFile } from "./revisionInput";
 import { currentRepoRoot, focusRepo } from "./store";
-import type { BranchComparisonTarget, BranchComparisonData } from "./CompareBranches";
+import type { BranchComparisonTarget, BranchComparisonData } from "./compareBranchesKind";
 import { showCompareRevisions } from "./operations";
 import { lazyFunction } from "@/platform/lazyFunction";
 

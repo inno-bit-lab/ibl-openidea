@@ -35,7 +35,12 @@ import {
 } from "@/ui";
 import { useRowHeight } from "@/ui/density";
 import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
-import { compareBranchesInput, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
+import {
+  compareBranchesInput,
+  compareBranchesTitle,
+  type BranchComparisonTarget,
+  type CompareBranchesData,
+} from "./compareBranchesKind";
 import { ChooseManyPopup, chooseDateRange, openDialog, promptText } from "./dialogs";
 import { commitFileDiffData, openDiff, revisionChangeDiffData, withChain } from "./diffInput";
 import { buildFileTree, dirKeys, type FileTreeNode } from "./fileTree";
@@ -115,37 +120,6 @@ export function showCompareBranches(target: string | BranchComparisonTarget, rep
       </div>
     </Dialog>
   ));
-}
-
-/**
- * Upstream's branch comparison editor kind and data (`BranchComparisonEditor.tsx`). Fork: kept so restored
- * tabs and upstream callers compile; Compare with Current opens the fork's two-pane editor below instead.
- */
-export const BRANCH_COMPARISON_KIND = "git-branch-comparison";
-
-interface ComparisonRef {
-  name: string;
-  rev: string;
-}
-
-export interface BranchComparisonTarget extends ComparisonRef {
-  repositories?: readonly string[];
-  /** What `rev` is compared with instead of the current branch (Compare Branches). */
-  base?: ComparisonRef;
-}
-
-export interface BranchComparisonData {
-  branch: ComparisonRef;
-  current: ComparisonRef;
-  repositories: string[];
-}
-
-export function branchComparisonTitle({ branch, current }: BranchComparisonData) {
-  return tx`Compare ${current.name} with ${branch.name}`;
-}
-
-export function comparisonPaneIds(key: string): [string, string] {
-  return [`${key}:incoming`, `${key}:outgoing`];
 }
 
 interface CommitRange {

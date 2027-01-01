@@ -32,12 +32,6 @@ import { listedGroup } from "./changes";
 import { installChangelists } from "./changelists";
 import { registerHistoryActions, trackOperationContext } from "./historyActions";
 import { registerLogPaneActions } from "./logPaneActions";
-import {
-  BRANCH_COMPARISON_KIND,
-  branchComparisonTitle,
-  comparisonPaneIds,
-  type BranchComparisonData,
-} from "./CompareBranches";
 import { registerPerforce } from "./perforce";
 import { useStagingArea } from "./staging";
 import {
@@ -64,7 +58,16 @@ import { LOCAL_HISTORY_KIND, LOCAL_SELECTION_HISTORY_KIND, type SelectionHistory
 import { DIRECTORY_COMPARE_KIND, directoryCompareTitle, type DirectoryCompareData } from "./directoryCompareKind";
 import { registerLocalHistoryActions } from "./localHistoryActions";
 import { MERGE_KIND, type MergeData } from "./mergeKind";
-import { COMPARE_BRANCHES_KIND, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
+// Fork: not from `CompareBranches`, whose two-pane editor would bring the Git log's panes to start-up.
+import {
+  BRANCH_COMPARISON_KIND,
+  COMPARE_BRANCHES_KIND,
+  branchComparisonTitle,
+  compareBranchesTitle,
+  comparisonPaneIds,
+  type BranchComparisonData,
+  type CompareBranchesData,
+} from "./compareBranchesKind";
 import { installMergeTabSync } from "./mergeSync";
 import { registerMergeActions } from "./mergeActions";
 import { baseName, stripSlash } from "./model";
