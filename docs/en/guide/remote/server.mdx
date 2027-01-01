@@ -36,13 +36,16 @@ from different computers.
 
 ## Supported hosts
 
-Each release publishes a server build for:
+The backend runs on these hosts:
 
 | OS      | Architectures                                                             |
 | ------- | ------------------------------------------------------------------------- |
 | Linux   | `x86_64`, `aarch64` (static musl builds, independent of the host's glibc) |
 | macOS   | `aarch64`, `x86_64`                                                       |
 | Windows | `x86_64`, `aarch64`                                                       |
+
+Releases have server builds for Linux only. For a macOS or Windows host, [build the server from
+source](#build-from-source).
 
 The desktop app detects the host with `uname -sm`, or with PowerShell on Windows. Other platforms are not supported.
 Dev containers must be Linux.
@@ -53,7 +56,7 @@ On every connection the desktop app checks whether the host already has the serv
 
 1. It looks for a server binary for the host's platform on your machine (see [Offline installation](#offline-installation)).
 2. Otherwise it downloads the release asset `openidea-server-<os>-<arch>.gz` for its version from
-   [GitHub releases](https://github.com/l0ng-ai/openidea/releases), verifies its SHA-256 checksum, and caches it in the
+   [GitHub releases](https://github.com/inno-bit-lab/ibl-openidea/releases), verifies its SHA-256 checksum, and caches it in the
    desktop's local data directory under `server/<version>/<os>-<arch>/`.
 3. It uploads the binary to the host and removes older builds of the same version.
 

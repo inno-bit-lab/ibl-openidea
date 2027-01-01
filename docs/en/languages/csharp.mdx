@@ -95,6 +95,22 @@ Right-click a solution (`.sln`, `.slnx`) or a project (`.csproj`, `.fsproj`, `.v
 
 Project evaluation uses MSBuild, so the target frameworks, output paths and packages come from what MSBuild computes, including imported properties. Builds use the `Debug` configuration.
 
+### Build with Binary Log
+
+**Build with Binary Log**, in the same context menu and in Find Action, builds a solution or project with MSBuild's `-bl` option and opens the log when the build ends, also when it fails. It needs a trusted project. With a log written in this session in front, the action in Find Action repeats the build that wrote it.
+
+The viewer opens any `.binlog` file, also one from another machine. It shows the projects, targets and tasks of the build with their durations, and the errors, warnings and messages each one logged. **Summary** lists the totals and the slowest targets. Search finds projects, targets, tasks and messages, and **Show skipped targets** adds the targets MSBuild skipped. Double-click a message to open its file at the line.
+
+- The log has to come from MSBuild 17.10 (.NET SDK 8.0.300) or later. A log in a format newer than the viewer knows is refused.
+- A log isn't opened if it is larger than 512 MiB once decompressed, or if it takes more than 30 seconds to read.
+- Some messages and items of a very large log are left out. A line above the tree says so.
+- OpenIDEA keeps the last ten logs of each project in its cache folder, where only your account can read them.
+
+<Warning>
+  A binary log holds the command lines and properties of the build, and can hold environment variables. Check it for
+  passwords and tokens before you share it.
+</Warning>
+
 ## Assemblies
 
 Opening a `.dll` or `.exe` that is a .NET assembly (from the Project view or **File › Open**) shows its types instead of the hex view: namespaces, then types with their nested types, then each type's fields, constructors, methods, properties and events. A framework facade such as `System.Runtime.dll` lists the types it forwards, with the assembly they live in; opening one opens that assembly when it is in the same folder. Native libraries still open in the hex view.
@@ -174,7 +190,7 @@ Projects that reference `Microsoft.NET.Test.Sdk`, MSTest, NUnit or xUnit, or set
 
 Results appear in the test tree of the Run tool window. The IDE asks VSTest for a TRX report and reads it. Projects on Microsoft.Testing.Platform need the `Microsoft.Testing.Extensions.TrxReport` package for that; **Install TRX reporting** adds it in the version matching the project's testing platform.
 
-See [Testing](/en/guide/testing) for the test tree and rerunning failed tests.
+See [Testing](/en/guide/testing) for the test tree and rerunning failed tests, and [Rerun Affected Tests on Save](/en/guide/testing#rerun-affected-tests-on-save) to run the tests that a change reaches.
 
 ### Coverage
 

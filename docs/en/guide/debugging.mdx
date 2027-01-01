@@ -136,6 +136,14 @@ While the program is suspended:
 
 Expressions use the language of the program and are evaluated by the debug adapter, so what you can write depends on the adapter.
 
+### Parallel Stacks
+
+While the program is suspended, the **Parallel Stacks** tab of the Debug tool window draws the call stacks of all its threads as one graph. Threads that share their callers share a box. Entry points are at the bottom, and the graph branches upwards to where each thread is stopped.
+
+The path of the selected thread is highlighted. Click a frame to select it and its thread, or click the header of a shared box to pick one of its threads.
+
+The graph shows up to 64 threads, starting with the one that stopped. Each thread has up to 400 frames, so a deeper stack is missing its outermost callers and stands apart from the threads it shares them with. A line above the graph says when threads or frames are left out.
+
 ## Attach to a running process
 
 **Run › Attach to Process…** (`⌥⇧F5` / `Ctrl+Alt+F5`) lists your processes that a debugger can attach to, grouped by debugger:

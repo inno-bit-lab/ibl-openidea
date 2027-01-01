@@ -23,13 +23,15 @@ description: "运行在远程主机上的 IDE 后端：桌面端如何安装和�
 
 ## 支持的主机
 
-每个版本都会发布以下平台的服务端构建：
+后端可以在以下主机上运行：
 
 | 系统    | 架构                                                          |
 | ------- | ------------------------------------------------------------- |
 | Linux   | `x86_64`、`aarch64`（musl 静态构建，不依赖主机的 glibc 版本） |
 | macOS   | `aarch64`、`x86_64`                                           |
 | Windows | `x86_64`、`aarch64`                                           |
+
+发布版只提供 Linux 的服务端构建。macOS 或 Windows 主机需要[从源码构建](#从源码构建)服务端。
 
 桌面端用 `uname -sm` 识别主机平台，Windows 主机则用 PowerShell。其他平台不受支持。开发容器必须是 Linux。
 
@@ -38,7 +40,7 @@ description: "运行在远程主机上的 IDE 后端：桌面端如何安装和�
 每次连接时，桌面端都会检查主机上是否已有与自身版本相同的服务端。没有的话：
 
 1. 先在本机查找该平台的服务端二进制（见[离线安装](#离线安装)）。
-2. 找不到就从 [GitHub Releases](https://github.com/l0ng-ai/openidea/releases) 下载当前版本的 `openidea-server-<os>-<arch>.gz`，
+2. 找不到就从 [GitHub Releases](https://github.com/inno-bit-lab/ibl-openidea/releases) 下载当前版本的 `openidea-server-<os>-<arch>.gz`，
    校验 SHA-256 后缓存到本机本地数据目录的 `server/<version>/<os>-<arch>/` 下。
 3. 把二进制上传到主机，并删除同一版本的旧构建。
 

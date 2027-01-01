@@ -88,6 +88,18 @@ Turn on **Modify options › Watch for changes** in a Jest or Vitest test config
 
 For every other test runner, turn on **Rerun Automatically** in the test tree toolbar: after a file of the project is saved (by you or by autosave), the tab's tests run again once the delay passes (3 seconds by default; **More Actions › Set AutoTest Delay** offers 1 to 10). While a saved file has a syntax error nothing runs; the save that fixes it does. A test run in progress is not stopped: it runs again when it ends. The same goes for a debug session or another run of a configuration that doesn't allow parallel runs. An automatic run saves no other file. Only saves made in the editor count, so files written by the tests, the build or other programs don't start a run. The toggle lasts as long as the tab.
 
+### Rerun Affected Tests on Save
+
+Turn on **Rerun Affected Tests on Save** in the toolbar of the **Unit Tests** tool window to run only the .NET tests that a change reaches. It is off by default, is kept per project and works only in a trusted project.
+
+After you save a C#, Visual Basic or F# file and the **Set AutoTest Delay** time passes, OpenIDEA compares the file with the version saved before, looks up the callers of each changed member and runs the tests among them, up to three calls away. A test you edit runs as well. The line under the toolbar says what ran, and what was left out and why.
+
+- The callers come from the file's language server, so C# needs one that is installed and running. If it is still loading the project, the run waits for it for a minute at most, then goes on without the callers it couldn't look up.
+- One search makes up to 40 lookups and reads up to 200 files. Past that, the line says that some callers were not searched.
+- Nothing runs while a saved file has a syntax error. A build or test run in progress is waited for.
+- After three runs in a row without results, a project is skipped until you save a file in its folder, build it, refresh **Unit Tests**, or end a .NET application that was running or being debugged.
+- Only files saved in the main window count, here and for **Rerun Automatically**. A file saved in a window of its own starts no tests.
+
 ## Navigate between code and tests
 
 **Navigate › Test** (`⌘⇧T` / `Ctrl+Shift+T`) jumps from a class to its tests and back, using common naming conventions (`FooTest`, `test_foo.py`, `foo.test.ts`…) and the project's source and test roots. In Python, with the caret on a function or method it jumps to the matching test method (`foo` → `test_foo`, `test_foo` → `foo`) and opens the test file when that method has no test yet. With several matches it shows a chooser. With none, **Create New Test…** creates one from the file templates. In Python, **Create Test…** opens a dialog that chooses the absolute target directory, test file name, test class name, test framework (`pytest` or `unittest`) and the functions and methods to test, then writes the matching pytest functions or a `unittest.TestCase` class with test stubs. An existing `unittest.TestCase` class of the chosen name gets the new methods; a class with that name that is not a `unittest.TestCase` is reported without being changed.
