@@ -110,7 +110,7 @@ jobs:
           on catalog catalog_only
 
   rust:
-    name: Rust (${{ matrix.os }})
+    name: Rust (${{ matrix.os }}, ${{ matrix.part }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     permissions:
@@ -126,6 +126,10 @@ jobs:
         # IBLOpenIdea fork: ubuntu only on pull requests; ubuntu and windows on a push to main or a
         # manual run, plus macOS when the manual run asks for it.
         os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (inputs.macos && '["macos-latest", "ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest"]') || '["ubuntu-latest"]') }}
+        # IBLOpenIdea fork: one job per part instead of one after the other. The tests can reuse
+        # nothing that clippy builds, and ide-build's tests (real Gradle, Maven and sbt runs) are
+        # up to 44 % of the test time but need none of the large crates.
+        part: [clippy, tests, build-tools]
     # Self-hosted runners (scripts/selfhost-runner) only for trusted events, and only while the
     # SELFHOSTED_RUNNERS repository variable is 'true': runs-on cannot fall back when none is online.
     runs-on: ${{ matrix.os == 'ubuntu-latest' && vars.SELFHOSTED_RUNNERS == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "openidea-selfhosted"]') || matrix.os }}
@@ -139,6 +143,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment != 'self-hosted'
         with:
+          key: ${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       # The persistent target dir makes incremental builds pay off; cap its size so it can't fill the disk.
@@ -195,11 +200,11 @@ jobs:
       # tauri-build checks that frontendDist exists.
       - run: mkdir -p dist
         shell: bash
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && matrix.part == 'clippy'
         run: cargo fmt --all --check
       # On PRs, run clippy on Linux only; macOS/Windows still compile and test all targets
       # via nextest, and run clippy on main/merge_group so platform-only lints are still caught.
-      - if: runner.os == 'Linux' || github.event_name != 'pull_request'
+      - if: (runner.os == 'Linux' || github.event_name != 'pull_request') && matrix.part == 'clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
       # Test fixtures write LF files; keep Git from converting them on checkout.
       - run: git config --global core.autocrlf false
@@ -276,21 +281,25 @@ jobs:
           "$PYTHON" -m venv "$RUNNER_TEMP/memray-venv"
           "$RUNNER_TEMP/memray-venv/bin/python" -m pip install memray==1.21.0
           echo "MEMRAY_PYTHON=$RUNNER_TEMP/memray-venv/bin/python" >> "$GITHUB_ENV"
-      - run: cargo nextest run --workspace --no-fail-fast
+      - if: matrix.part == 'tests'
+        run: cargo nextest run --workspace --no-fail-fast -E 'not package(=ide-build)'
+      # Built alone, ide-build would lose the key order that the workspace turns on in serde_json.
+      - if: matrix.part == 'build-tools'
+        run: cargo nextest run -p ide-build --features serde_json/preserve_order --no-fail-fast
       - name: Remote backend with Docker Compose
         # Self-hosted runner containers do not mount /var/run/docker.sock (scripts/selfhost-runner/README.md).
-        if: runner.os == 'Linux' && runner.environment != 'self-hosted'
+        if: runner.os == 'Linux' && runner.environment != 'self-hosted' && matrix.part == 'tests'
         run: |
           docker pull busybox:latest
           # --workspace, not -p ide-host: -p would rebuild instead of reusing the test build above.
           cargo nextest run --workspace --run-ignored only \
             -E 'package(=ide-host) & binary(=integration) & test(=remote_daemon::compose_service_survives_disconnect_and_is_removed_on_stop)'
       # nextest skips doctests; ide-command's are its compile-fail tests.
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && matrix.part == 'tests'
         run: cargo test --doc -p ide-command
       # nextest ran export_bindings, which rewrites src/bindings.ts and the command snapshot.
       - name: Bindings and command snapshot are up to date
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 'tests'
         run: git diff --exit-code src/bindings.ts src-tauri/tests/commands.snap
 
   # One check that always reports, for the ruleset to require: a skipped matrix job reports
