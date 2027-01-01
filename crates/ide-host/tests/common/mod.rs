@@ -9,6 +9,8 @@ use std::sync::Arc;
 /// current tokio runtime and no project environment. Override fields with
 /// `HostConfig { sink_for: .., ..common::host_config(base) }`. Call it inside a runtime.
 pub fn host_config(base: &Path) -> HostConfig {
+    // An agent's environment is a saved secret: no test may leave one in the user's keychain.
+    ide_ssh::secrets::testing::use_memory_store();
     HostConfig {
         config_dir: base.join("config"),
         data_dir: base.join("data"),
