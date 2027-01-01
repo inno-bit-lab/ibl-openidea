@@ -3011,7 +3011,7 @@ export const commands = {
 	 *  Order of strategies:
 	 *  1. Release builds without a local/dogfood override ask the host to download and verify the
 	 *     signed release binary directly (`host_upgrade_release`), falling back to QUIC upload if the
-	 *     host cannot reach GitHub/CNB.
+	 *     host cannot reach GitHub.
 	 *  2. Dogfood/local builds stream the desktop's staged binary over a dedicated QUIC bi-stream
 	 *     (`host_upgrade_begin`/`chunk`/`apply`).
 	 *  3. Older servers that predate P2P self-upgrade fall back to the host's linked SSH config.
@@ -21579,7 +21579,7 @@ export type RemoteTarget =
 
 /**  How an active P2P host's `openidea-server` was updated. */
 export type RemoteUpgradeMethod = 
-/**  Downloaded and verified directly from GitHub/CNB releases on the remote host. */
+/**  Downloaded and verified directly from the GitHub release on the remote host. */
 "release" | 
 /**  Streamed from this desktop's local/cached binary over a dedicated P2P QUIC stream. */
 "upload" | 

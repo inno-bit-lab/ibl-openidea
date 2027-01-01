@@ -957,14 +957,17 @@ pub(crate) fn sftp_path(path: &str, os: &str) -> String {
     (os == "windows").then(|| ide_ssh::windows::drive_path(path)).flatten().unwrap_or_else(|| path.to_owned())
 }
 
-/// Fork: the release has no server for `os`-`arch` (`ide_tools::server::fetch` says so in `e`), so
-/// there is none to download by hand either.
-fn server_not_released(version: &str, os: &str, arch: &str, e: &IdeError) -> IdeError {
-    IdeError::unavailable(format!(
+/// Fork: the error to show when the download failed with `e` because the release has no server for
+/// `os`-`arch`: there is none to download by hand either. `None` when it failed for another reason.
+fn server_not_released(version: &str, os: &str, arch: &str, e: &IdeError) -> Option<IdeError> {
+    if e.message != ide_tools::server::not_released(version, os, arch).message {
+        return None;
+    }
+    Some(IdeError::unavailable(format!(
         "no openidea-server {version} for {os}-{arch} ({}). Build it with `cargo build --release -p ide-host --bin \
          openidea-server` for that platform and set OPENIDEA_SERVER_BINARY",
         e.message
-    ))
+    )))
 }
 
 /// What [`local_server`] settled on.
@@ -1014,10 +1017,10 @@ pub(crate) async fn local_server(
                         );
                         (local, false)
                     }
-                    None if e.kind == ide_core::error::ErrorKind::NotFound => {
-                        return Err(server_not_released(version, os, arch, &e));
-                    }
                     None => {
+                        if let Some(e) = server_not_released(version, os, arch, &e) {
+                            return Err(e);
+                        }
                         return Err(IdeError::unavailable(format!(
                             "no openidea-server {version} for {os}-{arch} ({}). Download \
                              openidea-server-{os}-{arch}.gz from the {version} release, unpack it and put it at {} \
@@ -2299,7 +2302,7 @@ pub async fn remote_stop_backend(window: Window, state: State<'_, AppState>) -> 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum RemoteUpgradeMethod {
-    /// Downloaded and verified directly from GitHub/CNB releases on the remote host.
+    /// Downloaded and verified directly from the GitHub release on the remote host.
     Release,
     /// Streamed from this desktop's local/cached binary over a dedicated P2P QUIC stream.
     Upload,
@@ -2578,7 +2581,7 @@ async fn wait_for_restarted_iroh_host(state: &AppState, host_id: &str, old_insta
 /// Order of strategies:
 /// 1. Release builds without a local/dogfood override ask the host to download and verify the
 ///    signed release binary directly (`host_upgrade_release`), falling back to QUIC upload if the
-///    host cannot reach GitHub/CNB.
+///    host cannot reach GitHub.
 /// 2. Dogfood/local builds stream the desktop's staged binary over a dedicated QUIC bi-stream
 ///    (`host_upgrade_begin`/`chunk`/`apply`).
 /// 3. Older servers that predate P2P self-upgrade fall back to the host's linked SSH config.
@@ -3261,11 +3264,19 @@ mod tests {
 
     #[test]
     fn a_server_the_release_does_not_have_is_not_offered_for_download() {
-        let missing = IdeError::not_found("release v0.5.0 has no remote development server for macos-x86_64 hosts");
-        let e = server_not_released("0.5.0", "macos", "x86_64", &missing);
+        let missing = ide_tools::server::not_released("0.5.0", "macos", "x86_64");
+        let e = server_not_released("0.5.0", "macos", "x86_64", &missing).unwrap();
         assert_eq!(e.kind, ide_core::error::ErrorKind::Unavailable);
         assert!(e.message.contains(&missing.message), "{}", e.message);
         assert!(e.message.contains("OPENIDEA_SERVER_BINARY") && !e.message.contains("Download"), "{}", e.message);
+    }
+
+    /// The data folder's drive is gone, or an antivirus took the archive away: `NotFound` as well.
+    #[test]
+    fn a_file_missing_on_this_computer_is_not_a_server_missing_from_the_release() {
+        let e = IdeError::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(e.kind, ide_core::error::ErrorKind::NotFound);
+        assert!(server_not_released("0.5.0", "macos", "x86_64", &e).is_none());
     }
 
     #[test]

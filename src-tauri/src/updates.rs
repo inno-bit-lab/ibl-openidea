@@ -485,7 +485,7 @@ async fn cancellable<T>(token: &CancellationToken, future: impl Future<Output = 
     }
 }
 
-/// Stable cache identity shared by GitHub and CNB for the same signed artifact.
+/// Stable cache identity of a signed artifact, whichever address it is downloaded from.
 fn cache_key(version: &str, target: &str, signature: &str) -> String {
     let hash = blake3::hash(format!("{version}\0{target}\0{signature}").as_bytes()).to_hex();
     format!("{version}-{target}-{hash}")

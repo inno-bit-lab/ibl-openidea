@@ -105,8 +105,15 @@ pub fn fetch(
     result
 }
 
-/// Fork: a release has only the servers it was asked to build (`scripts/release-plan.ts`). Fails
-/// with `NotFound` when the one at `url` is not among them: each is published with its `.sha256`.
+/// Fork: what [`fetch`] answers when the release has no server for `os`-`arch`: it has only those it
+/// was asked to build (`scripts/release-plan.ts`). `NotFound` alone does not say so: a file missing
+/// on this computer gives it too.
+pub fn not_released(version: &str, os: &str, arch: &str) -> IdeError {
+    IdeError::not_found(format!("release v{version} has no remote development server for {os}-{arch} hosts"))
+}
+
+/// Fork: fails with [`not_released`] when the release has no server at `url`. Each one is published
+/// with its `.sha256`.
 fn ensure_published(
     http: &Http,
     url: &str,
@@ -117,9 +124,7 @@ fn ensure_published(
 ) -> IdeResult<()> {
     // A 404 reads as `[]`. Any other failure is for the download to report.
     if http.get_text_or_empty_on_404(&format!("{url}.sha256"), cancel).is_ok_and(|text| text == "[]") {
-        return Err(IdeError::not_found(format!(
-            "release v{version} has no remote development server for {os}-{arch} hosts"
-        )));
+        return Err(not_released(version, os, arch));
     }
     Ok(())
 }

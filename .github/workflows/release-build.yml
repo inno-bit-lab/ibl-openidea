@@ -243,9 +243,9 @@ jobs:
           if command -v sha256sum >/dev/null; then sha256sum "$ASSET"; else shasum -a 256 "$ASSET"; fi > "$ASSET.sha256"
           gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
 
-  # Signs every server archive with the updater key (`<asset>.sig`), so the app verifies a
-  # server from the CNB mirror as it does from GitHub (ide-tools `server::fetch`). Only this job
-  # gets the key; without it the archives keep only their .sha256.
+  # Signs every server archive with the updater key (`<asset>.sig`), so the app verifies the
+  # server it downloads (ide-tools `server::fetch`). Only this job gets the key; without it the
+  # archives keep only their .sha256.
   server-signatures:
     permissions:
       contents: write
