@@ -38,6 +38,27 @@ impl Fixture {
         }
     }
 
+    /// Folders with long names that exist, so that Windows has a short name for each.
+    fn long_folders(&self, chars: usize) -> OsString {
+        let mut dirs = Vec::new();
+        loop {
+            let path = std::env::join_paths(&dirs).unwrap();
+            if path_chars(&path) >= chars {
+                return path;
+            }
+            let dir = self._tmp.path().join(format!("{:04}-{}", dirs.len(), "x".repeat(120)));
+            std::fs::create_dir(&dir).unwrap();
+            dirs.push(dir);
+        }
+    }
+
+    /// Composes a PATH from `path` in the two ways that take one.
+    fn compose(&self, path: &OsStr) -> OsString {
+        let platform = ide_tools::platform::Platform::current();
+        let _ = ide_tools::Tools::with_paths(self.root.join("tools"), path.to_owned(), platform);
+        ide_tools::path_with_tools(&self.root, path)
+    }
+
     fn run(&self, name: &str, path: &OsStr) -> Output {
         let mut command = std::process::Command::new(&self.outer);
         ide_core::process::prepare(&mut command);
@@ -112,6 +133,58 @@ impl std::io::Write for WarningCapture {
     }
 }
 
+/// The warnings logged by `run`.
+fn warnings(run: impl FnOnce()) -> String {
+    let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = WarningCapture(bytes.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .with_writer(move || capture.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    eprintln!("COMPOSER_WARNINGS\n{log}");
+    log
+}
+
+/// What a program other than cmd.exe gets of `path` at launch.
+fn trimmed(path: &OsStr) -> OsString {
+    ide_core::process::windows_child_path(OsStr::new("node.exe"), path).unwrap_or_else(|| path.to_owned())
+}
+
+/// `path` with every folder listed twice.
+fn doubled(path: &OsStr) -> OsString {
+    std::env::join_paths(std::env::split_paths(path).chain(std::env::split_paths(path))).unwrap()
+}
+
+#[test]
+fn folders_listed_twice_do_not_warn() {
+    let fixture = Fixture::new();
+    let twice = doubled(&fixture.path_at_least(5000));
+    assert!(path_chars(&twice) > CMD_PATH_LIMIT && path_chars(&trimmed(&twice)) < CMD_PATH_LIMIT);
+    let log = warnings(|| drop(fixture.compose(&twice)));
+    assert!(log.is_empty(), "{log}");
+}
+
+/// The long one has short folder names, which most programs don't get.
+#[test]
+fn a_path_that_fits_does_not_silence_a_later_long_one() {
+    let fixture = Fixture::new();
+    let (fits, long) = (doubled(&fixture.path_at_least(5000)), fixture.long_folders(9000));
+    assert!(path_chars(&fits) > CMD_PATH_LIMIT);
+    let log = warnings(|| {
+        fixture.compose(&fits);
+        fixture.compose(&long);
+    });
+    assert_eq!(log.lines().count(), 2, "{log}");
+    for composer in ["ide_tools::extend_process_path", "ide_tools::Tools::with_paths"] {
+        assert!(log.contains(composer), "{composer}: {log}");
+    }
+}
+
 #[test]
 fn overlong_paths_warn_once_per_composer() {
     const CHILD: &str = "IBL_PATH_BUDGET_WARN_CHILD";
@@ -138,39 +211,16 @@ fn overlong_paths_warn_once_per_composer() {
     let fixture = Fixture::new();
     let base = std::env::var_os("PATH").unwrap();
     assert!(path_chars(&base) > CMD_PATH_LIMIT);
-    let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let capture = WarningCapture(bytes.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_ansi(false)
-        .without_time()
-        .with_target(false)
-        .with_writer(move || capture.clone())
-        .finish();
-    let lengths = tracing::subscriber::with_default(subscriber, || {
-        let short = ide_tools::path_with_tools(&fixture.root, OsStr::new(""));
-        assert!(path_chars(&short) < CMD_PATH_LIMIT);
-        let _ = ide_tools::Tools::with_paths(
-            fixture.root.join("tools"),
-            OsString::new(),
-            ide_tools::platform::Platform::current(),
-        );
-        assert!(bytes.lock().unwrap().is_empty(), "short PATH must not warn");
-        let mut lengths = None;
+    let short = warnings(|| assert!(path_chars(&fixture.compose(OsStr::new(""))) < CMD_PATH_LIMIT));
+    assert!(short.is_empty(), "short PATH must not warn");
+    let mut lengths = [0; 3];
+    let log = warnings(|| {
         for _ in 0..2 {
-            let startup = ide_tools::path_with_tools(&fixture.root, &base);
-            let _ = ide_tools::Tools::with_paths(
-                fixture.root.join("tools"),
-                base.clone(),
-                ide_tools::platform::Platform::current(),
-            );
+            let startup = fixture.compose(&base);
             let lookup = ide_core::tool_path::search_path();
-            lengths = Some([path_chars(&startup), path_chars(&base), path_chars(&lookup)]);
+            lengths = [&startup, &base, &lookup].map(|path| path_chars(&trimmed(path)));
         }
-        lengths.unwrap()
     });
-    let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-    eprintln!("COMPOSER_WARNINGS\n{log}");
     let events: Vec<_> = log.lines().collect();
     assert_eq!(events.len(), 3, "expected exactly one warning per composer: {log}");
     for (composer, length) in

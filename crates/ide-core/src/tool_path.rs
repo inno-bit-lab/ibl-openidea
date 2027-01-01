@@ -81,7 +81,10 @@ fn compute_search_path(dir: Option<&Path>) -> OsString {
     managed.extend(dirs);
     let path = std::env::join_paths(managed).unwrap_or_default();
     #[cfg(windows)]
-    warn_path_budget(&path);
+    {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        warn_path_budget(&path, "ide_core::tool_path::search_path", &WARNED);
+    }
     path
 }
 
@@ -105,19 +108,20 @@ fn search_path_dirs(
     dirs
 }
 
+/// Fork: warns, once per `composer`, of a PATH longer than cmd.exe takes. Measured as most programs get it:
+/// each launch leaves out repeated folders and missing managed ones ([`crate::process::windows_child_path`]).
+/// Short folder names don't count: only cmd.exe, batch files and run configurations get them.
 #[cfg(windows)]
-fn warn_path_budget(path: &OsStr) {
+pub fn warn_path_budget(path: &OsStr, composer: &str, warned: &std::sync::atomic::AtomicBool) {
+    use crate::process::{exceeds_windows_cmd_limit, windows_child_path};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    let length = path.encode_wide().count();
-    if length > 8191 && !WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!(
-            composer = "ide_core::tool_path::search_path",
-            length,
-            limit = 8191,
-            "Composed PATH exceeds the Windows cmd.exe limit"
-        );
+    if !exceeds_windows_cmd_limit(path) {
+        return;
+    }
+    let path = windows_child_path(OsStr::new(""), path).unwrap_or_else(|| path.to_owned());
+    if exceeds_windows_cmd_limit(&path) && !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let length = path.encode_wide().count();
+        tracing::warn!(composer, length, limit = 8191, "Composed PATH exceeds the Windows cmd.exe limit");
     }
 }
 

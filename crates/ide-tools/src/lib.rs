@@ -262,18 +262,9 @@ pub fn path_with_tools(app_data: &Path, path: &std::ffi::OsStr) -> OsString {
     #[cfg(windows)]
     {
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        warn_path_budget(&path, "ide_tools::extend_process_path", &WARNED);
+        ide_core::tool_path::warn_path_budget(&path, "ide_tools::extend_process_path", &WARNED);
     }
     path
-}
-
-#[cfg(windows)]
-fn warn_path_budget(path: &std::ffi::OsStr, composer: &str, warned: &std::sync::atomic::AtomicBool) {
-    use std::os::windows::ffi::OsStrExt;
-    let length = path.encode_wide().count();
-    if length > 8191 && !warned.swap(true, Ordering::Relaxed) {
-        tracing::warn!(composer, length, limit = 8191, "Composed PATH exceeds the Windows cmd.exe limit");
-    }
 }
 
 fn prepend_existing(candidates: &[PathBuf], path: &std::ffi::OsStr) -> OsString {
@@ -643,7 +634,7 @@ impl Tools {
         #[cfg(windows)]
         {
             static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            warn_path_budget(&child_path, "ide_tools::Tools::with_paths", &WARNED);
+            ide_core::tool_path::warn_path_budget(&child_path, "ide_tools::Tools::with_paths", &WARNED);
         }
         Self {
             root,
