@@ -8,6 +8,7 @@ pub mod filesystem;
 pub mod ftp;
 pub mod git_creds;
 pub mod manager;
+mod opaque;
 pub mod proxy;
 pub mod secrets;
 pub mod session;

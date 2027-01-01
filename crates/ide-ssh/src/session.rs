@@ -7,6 +7,7 @@
 //! (or is recorded silently under `StrictHostKeyChecking accept-new`), and a
 //! changed key is refused unless host key checking is off.
 
+use crate::opaque::Opaque;
 use crate::proxy::Proxy;
 use crate::target::{
     ForwardDirection, Hop, HostKeyPolicy, PortForward, SshFiles, SshTarget, expand, home, resolve_hops,
@@ -82,7 +83,7 @@ impl UserWait {
 pub struct UnknownHostKey {
     pub host: String,
     pub port: u16,
-    pub key: PublicKey,
+    pub key: Opaque<PublicKey>,
     pub known_hosts: Option<PathBuf>,
 }
 
@@ -163,9 +164,9 @@ impl ExecOutput {
 
 /// An open SSH connection; dropping it closes the sessions.
 pub struct Session {
-    handle: Handle<Client>,
+    handle: Opaque<Handle<Client>>,
     /// Sessions of the `ProxyJump` hosts, kept alive under `handle`.
-    _jumps: Vec<Handle<Client>>,
+    _jumps: Opaque<Vec<Handle<Client>>>,
     label: String,
     /// The config's `LocalForward` / `RemoteForward`s, started by [`Session::start_forwards`].
     forwards: Vec<PortForward>,
@@ -296,8 +297,8 @@ impl Session {
         let handle = sessions.pop().expect("at least one hop");
         let last = hops.last().expect("at least one hop");
         Ok(Session {
-            handle,
-            _jumps: sessions,
+            handle: Opaque::new(handle),
+            _jumps: Opaque::new(sessions),
             label: last.label(),
             forwards: last.forwards.clone(),
             listeners: Mutex::default(),
@@ -498,7 +499,7 @@ impl Session {
             }
             let _ = tx.send(code);
         });
-        Ok(RemoteProcess { write: Arc::new(write), exit: Mutex::new(Some(rx)), hangup })
+        Ok(RemoteProcess { write: Opaque::new(write), exit: Mutex::new(Some(rx)), hangup })
     }
 
     /// Writes `data` to `remote` (absolute; its folder is created) through an
@@ -660,7 +661,7 @@ pub enum Output<'a> {
 
 /// A running remote command.
 pub struct RemoteProcess {
-    write: Arc<ChannelWriteHalf<Msg>>,
+    write: Opaque<ChannelWriteHalf<Msg>>,
     exit: Mutex<Option<oneshot::Receiver<Option<u32>>>>,
     hangup: Arc<tokio::sync::Notify>,
 }
@@ -1025,7 +1026,7 @@ where
         Some(HostKeyIssue::Unknown(key)) => ConnectError::UnknownHostKey(Box::new(UnknownHostKey {
             host: hop.host.clone(),
             port: hop.port,
-            key: *key,
+            key: Opaque::new(*key),
             known_hosts: hop.known_hosts.clone(),
         })),
         Some(HostKeyIssue::Changed(line)) => ConnectError::Other(IdeError::new(
