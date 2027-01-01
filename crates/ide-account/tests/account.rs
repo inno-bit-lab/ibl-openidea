@@ -102,7 +102,9 @@ async fn sign_in(account: &Account) {
         .await
         .unwrap();
     let page = tokio::task::spawn_blocking(|| browser.unwrap().join().unwrap()).await.unwrap();
+    // The account is upstream's, the app to go back to is this one.
     assert!(page.contains("Signed in to OpenIDEA"), "{page}");
+    assert!(page.contains("return to IBLOpenIdea"), "{page}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -167,6 +169,7 @@ async fn signs_out_and_can_be_cancelled_without_the_service() {
     assert_eq!(refused.message, "The sign-in was cancelled on GitHub");
     let page = tokio::task::spawn_blocking(|| browser.unwrap().join().unwrap()).await.unwrap();
     assert!(page.contains("Sign-in failed"));
+    assert!(page.contains("Return to IBLOpenIdea"), "{page}");
     account.sign_out().await;
 }
 

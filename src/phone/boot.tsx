@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ComponentType } from "react";
 import { mountWindowRoot } from "../windowBoot";
+import { DEFAULT_LOCALE, setLocale } from "@/platform/i18n";
 import { useProject } from "@/platform/project";
 import type { ProjectInfo } from "@/platform/ipc";
 import { registerWorkbenchBanner } from "@/workbench/contributions";
@@ -29,6 +30,8 @@ export function bootPhone(): void {
     applyThemeAttributes(prefersLight() ? "light" : "dark");
   installAndroidSystemBars();
   setCommandsRunElsewhere(true);
+  // The screens before a project are in English; a project brings its language. Fork: this loads the app's name.
+  void setLocale(DEFAULT_LOCALE);
   applyPhoneZoom(loadPhoneZoom());
   if (import.meta.env.DEV) void import("./devEval").then((m) => m.installPhoneEval());
   registerWorkbenchBanner({ id: "phone.recovery", component: PhoneRecoveryBanner });

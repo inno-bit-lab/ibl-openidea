@@ -584,6 +584,7 @@ describe("workbench shell", () => {
       expect(within(opening).queryByText("Welcome to IBLOpenIdea")).toBeNull();
       expect(screen.getByText("Welcome to IBLOpenIdea").closest("[inert]")).not.toBeNull();
       expect(within(opening).getByRole("status", { name: "Opening idea…" })).toBeVisible();
+      expect(within(opening).getByText("IBLOpenIdea")).toBeVisible();
       expect(within(opening).getByRole("button", { name: "idea" })).toBeInTheDocument();
       expect(within(opening).getByRole("tab", { name: "opengui" })).toBeInTheDocument();
       expect(within(opening).getByRole("tab", { name: /idea/ })).toHaveAttribute("aria-selected", "true");

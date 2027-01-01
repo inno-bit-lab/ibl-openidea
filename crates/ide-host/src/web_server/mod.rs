@@ -1107,7 +1107,7 @@ fn login_page_response(password: bool) -> Response<Full<Bytes>> {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OpenIDEA — Sign In</title>
+<title>IBLOpenIdea — Sign In</title>
 <style>
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #1e1f22; color: #dfe1e5; display: grid; place-items: center; min-height: 100vh; }
   form { background: #2b2d30; border: 1px solid #393b40; border-radius: 8px; padding: 24px; width: min(360px, 90vw); display: flex; flex-direction: column; gap: 12px; }
@@ -1120,7 +1120,7 @@ fn login_page_response(password: bool) -> Response<Full<Bytes>> {
 </head>
 <body>
 <form id="f">
-  <h1>OpenIDEA Web</h1>
+  <h1>IBLOpenIdea Web</h1>
   <p>Sign in to continue to the IDE.</p>
   <input id="u" name="username" type="text" placeholder="Username" autocomplete="username" autofocus required />
   <input id="p" name="password" type="password" placeholder="Password" autocomplete="current-password" required />
@@ -1148,7 +1148,7 @@ document.getElementById("f").addEventListener("submit", async (e) => {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>OpenIDEA — Sign In</title>
+<title>IBLOpenIdea — Sign In</title>
 <style>
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #1e1f22; color: #dfe1e5; display: grid; place-items: center; min-height: 100vh; }
   form { background: #2b2d30; border: 1px solid #393b40; border-radius: 8px; padding: 24px; width: min(360px, 90vw); display: flex; flex-direction: column; gap: 12px; }
@@ -1161,7 +1161,7 @@ document.getElementById("f").addEventListener("submit", async (e) => {
 </head>
 <body>
 <form id="f">
-  <h1>OpenIDEA Web</h1>
+  <h1>IBLOpenIdea Web</h1>
   <p>Enter the server access token to continue.</p>
   <input id="t" name="token" type="password" placeholder="Access token" autocomplete="current-password" autofocus required />
   <button type="submit">Connect</button>
@@ -1986,8 +1986,10 @@ mod tests {
         let (status, _, _) = http_get(server.addr, "/api/health", &[]).await;
         assert_eq!(status, 200);
         // Unauthenticated entry returns 401 login page.
-        let (status, _, _) = http_get(server.addr, "/", &[]).await;
+        let (status, _, html) = http_get(server.addr, "/", &[]).await;
         assert_eq!(status, 401);
+        assert!(html.contains("name=\"token\""));
+        assert!(html.contains("<title>IBLOpenIdea — Sign In</title>") && html.contains("<h1>IBLOpenIdea Web</h1>"));
         // Valid query token sets cookie and redirects cleanly without token in URL.
         let (status, headers, _) = http_get(server.addr, "/?token=secret-token-123", &[]).await;
         assert_eq!(status, 302);
@@ -2054,6 +2056,7 @@ mod tests {
         let (status, _, html) = http_get(server.addr, "/", &[]).await;
         assert_eq!(status, 401);
         assert!(html.contains("name=\"username\""));
+        assert!(html.contains("<title>IBLOpenIdea — Sign In</title>") && html.contains("<h1>IBLOpenIdea Web</h1>"));
 
         // Wrong password is rejected.
         let (status, _, _) = http_post(server.addr, "/api/auth", r#"{"username":"user","password":"nope"}"#).await;

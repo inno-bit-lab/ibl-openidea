@@ -35,6 +35,7 @@
     "gen:gsp-grammar": "lezer-generator src/editor/core/cm/gsp/gsp.grammar --typeScript -o src/editor/core/cm/gsp/parser.ts",
     "gen:astro-grammar": "lezer-generator src/editor/core/cm/astro/astro.grammar --typeScript -o src/editor/core/cm/astro/parser.ts",
     "gen:theme-docs": "node scripts/theme/gen-docs.ts",
+    "gen:brand-texts": "node scripts/brand-texts.ts",
     "gen:plugin-catalog": "node scripts/gen-plugin-catalog.ts",
     "theme:import-intellij": "node scripts/theme/import-intellij-theme.ts",
     "dev:local": "pwsh -NoProfile -File scripts/local/dev.ps1",

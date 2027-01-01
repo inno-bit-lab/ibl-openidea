@@ -15,7 +15,7 @@ export function PhoneBrand({ loading = false }: { loading?: boolean }) {
   return (
     <header className={clsx(styles.brand, styles.wordmark)}>
       <Icon name="openidea-mark" size={24} />
-      OpenIDEA
+      IBLOpenIdea
       {loading && <Spinner label={tx("Loading…")} />}
     </header>
   );

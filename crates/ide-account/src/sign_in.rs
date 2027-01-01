@@ -75,8 +75,8 @@ async fn finish(service: &Service, listener: &TcpListener, state: &str, verifier
             Answer::Error(_) => Err(failed("GitHub could not confirm the sign-in. Try again.")),
         };
         let page = match &outcome {
-            Ok(_) => page("Signed in to OpenIDEA", "You can close this tab and return to OpenIDEA."),
-            Err(_) => page("Sign-in failed", "Return to OpenIDEA to see why and try again."),
+            Ok(_) => page("Signed in to OpenIDEA", "You can close this tab and return to IBLOpenIdea."),
+            Err(_) => page("Sign-in failed", "Return to IBLOpenIdea to see why and try again."),
         };
         respond(&mut stream, "200 OK", &page).await;
         return outcome;

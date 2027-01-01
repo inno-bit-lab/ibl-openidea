@@ -14,6 +14,8 @@
  * source-text catalog (`locales/text/<locale>.json`, English → translation);
  * the UI primitives (labels, buttons, menus, dialogs, tooltips) apply it to the
  * strings they are given, and unknown text stays in English.
+ * Fork: English has such a catalog too, of the few texts that name the app
+ * (`locales/brand/en.json`, written by `scripts/brand-texts.ts`).
  *
  * Message syntax (ICU-lite):
  *   - `{name}` parameter (numbers are locale-formatted);
@@ -56,11 +58,14 @@ export const SUPPORTED_LOCALES = Object.keys(LOCALES) as Locale[];
 
 const loaders = import.meta.glob<Catalog>(["./locales/*.json", "!./locales/en.json"], { import: "default" });
 const textLoaders = import.meta.glob<Catalog>("./locales/text/*.json", { import: "default" });
+/** Fork: the texts English shows instead of its source texts, which name upstream's app. */
+const brandLoaders = import.meta.glob<Catalog>("./locales/brand/en.json", { import: "default" });
 
 /** Bundled + loaded catalogs and feature-registered messages, per locale. */
 const catalogs = new Map<string, Catalog>([[DEFAULT_LOCALE, en as Catalog]]);
 const extra = new Map<string, Catalog>();
-const textCatalogs = new Map<string, Catalog>([[DEFAULT_LOCALE, {}]]);
+const textCatalogs = new Map<string, Catalog>();
+const NO_TEXTS: Catalog = {};
 
 interface I18nState {
   locale: string;
@@ -70,7 +75,11 @@ interface I18nState {
   texts: Catalog;
 }
 
-export const useI18n = create<I18nState>(() => ({ locale: DEFAULT_LOCALE, messages: en as Catalog, texts: {} }));
+export const useI18n = create<I18nState>(() => ({
+  locale: DEFAULT_LOCALE,
+  messages: en as Catalog,
+  texts: NO_TEXTS,
+}));
 
 /** Maps settings values / BCP 47 tags to a supported locale (`zh-CN` → `zh`, `zh-Hant-HK` → `zh-TW`, `ko-KR` → `ko`, `system` → browser). */
 export function resolveLocale(input: string | null | undefined): Locale {
@@ -106,10 +115,23 @@ async function loadCatalog(locale: string): Promise<Catalog> {
 async function loadTexts(locale: string): Promise<Catalog> {
   const cached = textCatalogs.get(locale);
   if (cached) return cached;
-  const load = textLoaders[`./locales/text/${locale}.json`];
-  const catalog = load ? await load() : {};
+  const load =
+    locale === DEFAULT_LOCALE ? brandLoaders["./locales/brand/en.json"] : textLoaders[`./locales/text/${locale}.json`];
+  const [texts, english] = await Promise.all([load ? load() : {}, locale === DEFAULT_LOCALE ? {} : englishTexts()]);
+  // Text the locale lacks shows in English, under the app's name too.
+  const complete = Object.keys(english).every((text) => Object.hasOwn(texts, text));
+  const catalog = complete ? texts : { ...english, ...texts };
   textCatalogs.set(locale, catalog);
   return catalog;
+}
+
+async function englishTexts(): Promise<Catalog> {
+  try {
+    return await loadTexts(DEFAULT_LOCALE);
+  } catch (e) {
+    console.warn("cannot load the English texts that name the app", e);
+    return NO_TEXTS;
+  }
 }
 
 /** English source texts, loaded with any other locale (see `translateText`). */
@@ -143,7 +165,7 @@ export async function setLocale(input: string | null | undefined): Promise<Local
   }
   await sourcesLoaded;
   if (token === switchToken) {
-    useI18n.setState({ locale, messages: merged(locale), texts: textCatalogs.get(locale) ?? {} });
+    useI18n.setState({ locale, messages: merged(locale), texts: textCatalogs.get(locale) ?? NO_TEXTS });
     if (typeof document !== "undefined") document.documentElement.lang = LOCALES[locale].tag;
   }
   return locale;
@@ -574,5 +596,5 @@ export function _resetI18nForTests() {
   extra.clear();
   fallbackCache = null;
   switchToken++;
-  useI18n.setState({ locale: DEFAULT_LOCALE, messages: en as Catalog, texts: {} });
+  useI18n.setState({ locale: DEFAULT_LOCALE, messages: en as Catalog, texts: NO_TEXTS });
 }

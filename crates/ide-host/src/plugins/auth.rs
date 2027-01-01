@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 // Intentionally self-contained English HTML served directly to the user's browser on callback
 // (matching crates/ide-db/src/snowflake/browser.rs); never rendered inside the workbench.
-const DONE_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>OpenIDEA</title>\
+const DONE_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>IBLOpenIdea</title>\
 <style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:grid;place-items:center;\
 min-height:100vh;margin:0;background:#f7f8fa;color:#1e1f22}@media(prefers-color-scheme:dark){\
 body{background:#1e1f22;color:#dfe1e5}}main{text-align:center;padding:24px}</style></head>\
-<body><main><h2>Signed in</h2><p>You can close this tab and return to OpenIDEA.</p></main></body></html>";
+<body><main><h2>Signed in</h2><p>You can close this tab and return to IBLOpenIdea.</p></main></body></html>";
 
 pub(super) trait Service: Send + Sync {
     fn begin_on(&self, plugin: &str, window: &str, path: &str, port: u16) -> Result<(u64, String), HostError>;
@@ -261,7 +261,8 @@ mod tests {
             let mut answer = String::new();
             stream.read_to_string(&mut answer).unwrap();
             assert!(answer.contains("text/html"));
-            assert!(answer.contains("You can close this tab"));
+            assert!(answer.contains("<title>IBLOpenIdea</title>"));
+            assert!(answer.contains("You can close this tab and return to IBLOpenIdea."));
         });
         assert_eq!(
             service.wait("a", id, Duration::from_secs(2), &CancellationToken::new()).unwrap(),
