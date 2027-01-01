@@ -282,6 +282,72 @@ async fn revoke_refuses_new_completions_in_the_agent_layer() {
     assert_eq!(result.unwrap_err().message, "Project is in Restricted Mode. Trust the project to enable execution.");
 }
 
+/// A provider that answers HTTP 429 gets a direct request again, but not once the trust is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_ends_a_direct_request_to_a_providers_model() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    ide_ssh::secrets::testing::use_memory_store();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(tmp.path()).unwrap();
+    let root = base.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let host = host(&base);
+    host.open_project("main", &root).unwrap();
+    host.set_project_trust(&root, true, false).await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (received, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    // Opened by the revocation: no answer before it.
+    let revoked = Arc::new(tokio::sync::Semaphore::new(0));
+    let server = tokio::spawn({
+        let revoked = revoked.clone();
+        async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                // The JSON body comes last.
+                while !request.ends_with(b"}") && socket.read_buf(&mut request).await.is_ok_and(|n| n > 0) {}
+                let _ = received.send(String::from_utf8_lossy(&request).into_owned());
+                drop(revoked.acquire().await);
+                let answer = b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(answer).await;
+            }
+        }
+    });
+    let mut services = ops::agent::agent_model_services(&host, "main").await.unwrap();
+    let service = serde_json::json!({
+        "id": "local", "name": "Local", "preset": "", "baseUrl": url, "protocol": "chatCompletions",
+        "models": [{ "id": "m1", "protocol": "chatCompletions", "enabled": true }],
+        "openaiPath": "", "anthropicPath": "", "geminiPath": "",
+        "timeoutSeconds": 30, "apiKey": null, "hasKey": false,
+    });
+    services.services.push(serde_json::from_value(service).unwrap());
+    ops::agent::agent_set_model_services(&host, "main", services).await.unwrap();
+
+    let asking = tokio::spawn({
+        let host = host.clone();
+        async move {
+            let (service, model, protocol) = ("local".into(), "m1".into(), ide_ai::AiProtocol::ChatCompletions);
+            ops::agent::agent_complete_prompt(&host, "main", service, model, protocol, "the project's diff".into())
+                .await
+        }
+    });
+    let first = tokio::time::timeout(Duration::from_secs(10), requests.recv()).await.unwrap().unwrap();
+    host.set_project_trust(&root, false, false).await.unwrap();
+    revoked.add_permits(1);
+    let answer = tokio::time::timeout(Duration::from_secs(10), asking).await.expect("the request goes on").unwrap();
+    // The next attempt would come a second after the 429.
+    let second = tokio::time::timeout(Duration::from_millis(1500), requests.recv()).await;
+    host.shutdown().await;
+    server.abort();
+    assert!(first.contains("the project's diff"), "{first}");
+    assert!(second.is_err(), "the prompt went out again after the revocation");
+    assert_eq!(answer.unwrap_err().message, "Project is in Restricted Mode. Trust the project to enable execution.");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closed_project_refuses_completions_through_a_retained_arc() {
     let tmp = tempfile::tempdir().unwrap();

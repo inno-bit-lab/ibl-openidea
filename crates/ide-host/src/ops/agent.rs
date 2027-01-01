@@ -263,8 +263,15 @@ pub async fn agent_complete_prompt(
 ) -> IdeResult<String> {
     host.require_trust(window)?;
     let agents = host.project(window)?.agents.clone();
+    // Fork (trust): a revocation ends the request, which is sent again after an HTTP 429 or 5xx, as it
+    // ends an agent's (`AgentManager::complete`).
+    let epoch = agents.admit()?;
     let (service, model) = host.blocking(move || agents.model_of_service(&service, &model, protocol)).await?;
-    service.complete(&model, &prompt).await
+    tokio::select! {
+        biased;
+        _ = epoch.cancelled() => Err(IdeError::unavailable(crate::project::RESTRICTED_MODE)),
+        reply = service.complete(&model, &prompt) => reply,
+    }
 }
 
 /// Hermes Agent profiles on this machine (`default` first); empty without Hermes.
