@@ -1,7 +1,8 @@
 /** Commit message suggestion: the prompt an agent is given, and the structured answer it must give back. */
-import type { AgentConfigChoice, FileStatus } from "@/bindings";
+import type { FileStatus } from "@/bindings";
 import { tx } from "@/platform/i18n";
 import { call, commands } from "@/platform/ipc";
+import { requestAnswer, unfence, type CommitAgent } from "./agentRequest";
 import { checkOf, type CheckState } from "./changes";
 import { effectiveKind, stripSlash } from "./model";
 import { currentRepo, useVcs } from "./store";
@@ -103,18 +104,6 @@ export function buildSuggestPrompt(input: SuggestInput): string {
   return parts.join("\n\n");
 }
 
-const FENCE = "```";
-
-/** `text` without one fence around all of it; `undefined` when a fence does not cover the whole of it. */
-function unfence(text: string): string | undefined {
-  if (!text.startsWith(FENCE)) return text;
-  const lines = text.split("\n");
-  if (lines.length < 3 || (lines[0] !== FENCE && lines[0] !== `${FENCE}json`) || lines.at(-1) !== FENCE) {
-    return undefined;
-  }
-  return lines.slice(1, -1).join("\n").trim();
-}
-
 /** A string field with its line ends normalized and outer whitespace trimmed, when it is usable. */
 function field(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -211,16 +200,6 @@ export function parseSuggestResponse(raw: string): string {
   throw invalidReply();
 }
 
-/** Session config choices for commit message generation (model + thinking effort). */
-export function buildSuggestConfig(model?: string, thinking?: string): AgentConfigChoice[] {
-  const choices: AgentConfigChoice[] = [];
-  const m = model?.trim();
-  const t = thinking?.trim();
-  if (m) choices.push({ id: "model", value: m });
-  if (t) choices.push({ id: "thought_level", value: t });
-  return choices;
-}
-
 /** What the commit would hold of `fs`: staged changes and, unless only the staged part is committed, the unstaged ones. */
 async function diffOf(fs: FileStatus, stagedOnly: boolean): Promise<string> {
   const path = stripSlash(fs.path);
@@ -250,13 +229,8 @@ async function recentSubjects(): Promise<string[]> {
   }
 }
 
-export interface SuggestRequest {
-  /** Id of the agent that writes the message. */
-  agent: string;
-  /** Optional model override (`model` session config option). */
-  model?: string;
-  /** Optional thinking effort override (`thought_level` session config option). */
-  thinking?: string;
+/** The commit to describe, and who describes it. */
+export interface SuggestRequest extends CommitAgent {
   rules: string;
   subjectLimit: number | null;
   /** The files that end up in the commit (`planCommit`). */
@@ -265,8 +239,8 @@ export interface SuggestRequest {
 }
 
 /**
- * Asks the agent for a message for the included changes. Partial commits by hunks are
- * described by their full changes: the choice of blocks is not applied to the diff.
+ * Asks the agent, or the model chosen in its place, for a message for the included changes. Partial
+ * commits by hunks are described by their full changes: the choice of blocks is not applied to the diff.
  */
 export async function suggestCommitMessage(req: SuggestRequest): Promise<string> {
   const [files, recent] = await Promise.all([
@@ -285,108 +259,5 @@ export async function suggestCommitMessage(req: SuggestRequest): Promise<string>
     files,
     subjectLimit: req.subjectLimit,
   });
-  const config = buildSuggestConfig(req.model, req.thinking);
-  let raw: string;
-  try {
-    raw = await call(commands.agentComplete(req.agent, prompt, config));
-  } catch (error) {
-    throw new Error(translateSuggestError(error), { cause: error });
-  }
-  return parseSuggestResponse(raw);
-}
-
-/** Translates errors returned by the agent engine or IPC layer into a localized message. */
-export function translateSuggestError(error: unknown): string {
-  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : String(error);
-  const message = raw.trim();
-  if (!message) return tx("An unknown error occurred while suggesting a commit message.");
-
-  let m = /^(.+?) refused to answer\.$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    return tx`${name} refused to answer.`;
-  }
-
-  m = /^(.+?) stopped before answering\.$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    return tx`${name} stopped before answering.`;
-  }
-
-  m = /^(.+?) stopped before its answer was complete\.$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    return tx`${name} stopped before its answer was complete.`;
-  }
-
-  m = /^(.+?) could not finish its answer\.$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    return tx`${name} could not finish its answer.`;
-  }
-
-  m = /^(.+?) sent an answer without a stop reason\.$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    return tx`${name} sent an answer without a stop reason.`;
-  }
-
-  m = /^(.+?) returned no text\.$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    return tx`${name} returned no text.`;
-  }
-
-  m = /^(.+?) didn't answer within (\d+) seconds\.$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    const seconds = m[2]!;
-    return tx`${name} didn't answer within ${seconds} seconds.`;
-  }
-
-  function translateHint(hint: string): string {
-    let m = /^Run [`'](.+?)[`'] in a terminal and sign in\.$/i.exec(hint);
-    if (m) {
-      const command = m[1]!;
-      return tx`Run \`${command}\` in a terminal and sign in.`;
-    }
-    m = /^Run [`'](.+?)[`'] in a terminal\.$/i.exec(hint);
-    if (m) {
-      const command = m[1]!;
-      return tx`Run \`${command}\` in a terminal.`;
-    }
-    if (/^Sign in with the agent's own command line first\.$/i.test(hint)) {
-      return tx("Sign in with the agent's own command line first.");
-    }
-    return hint;
-  }
-
-  m = /^(.+?) needs you to sign in\.(?:\s+(.+))?$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    const rawHint = m[2];
-    if (!rawHint) return tx`${name} needs you to sign in.`;
-    const hint = translateHint(rawHint);
-    return tx`${name} needs you to sign in. ${hint}`;
-  }
-
-  m = /^unknown agent (.+)$/.exec(message);
-  if (m) {
-    const agent = m[1]!;
-    return tx`unknown agent ${agent}`;
-  }
-
-  if (message === "Project is in Restricted Mode. Trust the project to enable execution.") {
-    return tx("Project is in Restricted Mode. Trust the project to enable execution.");
-  }
-
-  m = /^Couldn't start (.+?) \(`(.+?)`\): (.+)$/.exec(message);
-  if (m) {
-    const name = m[1]!;
-    const command = m[2]!;
-    const detail = m[3]!;
-    return tx`Couldn't start ${name} (\`${command}\`): ${detail}`;
-  }
-
-  return tx(message);
+  return parseSuggestResponse(await requestAnswer(req, prompt));
 }

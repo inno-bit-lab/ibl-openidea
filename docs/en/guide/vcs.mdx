@@ -62,9 +62,10 @@ Turn off **View Options › Show Unversioned Files Separately** to list untracke
     Type in the message box. The **Commit Message History** button (or `⌃M` / `Ctrl+M`) offers your last 20 messages.
     During a merge, cherry-pick or revert the message is pre-filled from Git; otherwise from `commit.template`.
 
-    **Generate Commit Message with Agent** writes the message from the included changes. By default it runs the agent of
-    your latest task. In **Settings › Version Control › Commit**, choose another agent, or a model provider from
-    **Settings › Agents › Providers**: the changes are then sent straight to the model you pick, without starting an agent.
+    **Suggest Commit Message** writes the message from the included changes. In **Settings › Version Control › Commit**,
+    choose a coding agent under **Suggest with**, or a model of a provider from **Settings › Agents › Providers**: the
+    changes are then sent straight to that model, without starting an agent. The button is disabled until you trust the
+    project.
 
   </Step>
   <Step title="Commit">

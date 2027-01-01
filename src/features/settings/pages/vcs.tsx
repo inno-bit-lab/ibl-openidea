@@ -8,15 +8,7 @@ import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import clsx from "clsx";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import {
-  WORKFLOW_LIMITS,
-  commitModelOf,
-  commitModelValue,
-  commitProviderOf,
-  commitProviderValue,
-  type IssueLinkValid,
-  type VcsSettingsValid,
-} from "@/platform/workflowSettings";
+import { WORKFLOW_LIMITS, type IssueLinkValid, type VcsSettingsValid } from "@/platform/workflowSettings";
 import { showInFileManagerLabel } from "@/platform/fileManager";
 import {
   Button,
@@ -34,10 +26,9 @@ import {
 import { TableSpeedSearch, useTableSpeedSearch } from "@/ui/TableSpeedSearch";
 import { choosePath } from "@/platform/choosePath";
 import { useMergeEditors } from "@/workbench/contributions";
-import { modelServices, protocolLabels } from "@/workbench/modelServices";
 import { Row, SearchLabel, SettingSelect } from "../components/Form";
 import { useBackgroundOption, useSetting } from "../components/context";
-import type { AgentModelCatalog, AgentProvider, AiModel, AiService, FetchTagsMode, VcsKind } from "@/bindings";
+import type { AgentModelCatalog, AgentProvider, FetchTagsMode, VcsKind } from "@/bindings";
 import type { PageSpec } from "./spec";
 import { MESSAGE_SUGGESTION_SECTION } from "./MessageSuggestion";
 import { BoundToggle, Grid, Indented, RadioRow, TableEditor, ToggleNumber } from "./workflowControls";
@@ -802,41 +793,6 @@ function MessageLimits() {
   );
 }
 
-const AUTOMATIC = "";
-
-/** The providers with an enabled model; `null` until they are loaded. */
-function useModelProviders(): AiService[] | null {
-  const [services, setServices] = useState<AiService[] | null>(null);
-  useEffect(() => {
-    if (!isTauri()) return;
-    let live = true;
-    modelServices
-      .load()
-      .then((catalog) => live && setServices(catalog.services.filter((s) => s.models.some((m) => m.enabled))))
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, []);
-  return services;
-}
-
-/** The installed coding agents, as the agents feature reports them; empty where agents can't run. */
-function useInstalledAgents(): AgentProvider[] {
-  const [agents, setAgents] = useState<AgentProvider[]>([]);
-  useEffect(() => {
-    if (!isTauri()) return;
-    let live = true;
-    call(commands.agentProviders())
-      .then((all) => live && setAgents(all.filter((p) => p.installed)))
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, []);
-  return agents;
-}
-
 type ModelCatalog = Pick<AgentModelCatalog, "config" | "thoughtLevels">;
 
 /** Reports the model catalog of agent `id`, asking the agent for it once when it hasn't reported one; returns the stop. */
@@ -865,8 +821,6 @@ const catalogOf = (agent: AgentProvider, catalog: ModelCatalog | undefined): Mod
     ? catalog
     : { config: agent.config, thoughtLevels: agent.thoughtLevels ?? {} };
 
-const modelsOf = (catalog: ModelCatalog | undefined) => catalog?.config.find((o) => o.category === "model");
-
 /** The models `agent` offers, from its catalog. */
 export function useModelCatalog(agent: AgentProvider | undefined): ModelCatalog | undefined {
   const [catalog, setCatalog] = useState<AgentModelCatalog>();
@@ -875,175 +829,8 @@ export function useModelCatalog(agent: AgentProvider | undefined): ModelCatalog 
   return agent && catalogOf(agent, catalog?.provider === agent.id ? catalog : undefined);
 }
 
-/** The models of every one of `agents`; their catalogs are only asked for once `wanted`. */
-function useModelCatalogs(agents: readonly AgentProvider[], wanted: boolean) {
-  const [catalogs, setCatalogs] = useState<ReadonlyMap<string, ModelCatalog>>(new Map());
-  useEffect(() => {
-    if (!wanted) return;
-    const stops = agents.map((p) => watchCatalog(p.id, (c) => setCatalogs((all) => new Map(all).set(p.id, c))));
-    return () => stops.forEach((stop) => stop());
-  }, [agents, wanted]);
-  return agents.map((agent) => ({ agent, models: modelsOf(catalogOf(agent, catalogs.get(agent.id)))?.values ?? [] }));
-}
-
 const CATALOG_POLL_MS = 1_500;
 const CATALOG_POLLS = 40;
-
-/** `values` as options after `automatic`, keeping a saved value the agent no longer lists. */
-function choiceOptions(
-  automatic: string,
-  values: readonly { value: string; name: string }[],
-  saved: string,
-): SelectOption<string>[] {
-  const options = [
-    { value: AUTOMATIC, label: automatic },
-    ...values.map((v) => ({ value: v.value, verbatim: true, label: v.name })),
-  ];
-  return saved && !values.some((v) => v.value === saved)
-    ? [...options, { value: saved, verbatim: true, label: saved }]
-    : options;
-}
-
-function CommitAgentRows() {
-  const agents = useInstalledAgents();
-  const [agent, setAgent] = useSetting<string>("vcs.commit.agent");
-  const [model, setModel] = useSetting<string>("vcs.commit.agentModel");
-  const [effort, setEffort] = useSetting<string>("vcs.commit.agentEffort");
-  const services = useModelProviders();
-  const providerId = commitProviderOf(agent);
-  const provider = services?.find((s) => s.id === providerId);
-  const [browsing, setBrowsing] = useState(false);
-  const catalog = useModelCatalog(agents.find((p) => p.id === agent));
-  const models = modelsOf(catalog);
-  const offered = useModelCatalogs(agents, browsing && !agent).filter((o) => o.models.length > 0);
-  const shown = model || models?.current;
-  const levels = (shown ? catalog?.thoughtLevels[shown] : undefined)?.find((o) => o.category === "thought_level");
-  const agentOptions = choiceOptions(
-    tx("Automatic (the agent of the latest task)"),
-    agents.map((p) => ({ value: p.id, name: p.name })),
-    providerId === null ? agent : AUTOMATIC,
-  );
-  if (services?.length || providerId !== null) {
-    agentOptions.push({ value: "providers", label: "Providers", section: true });
-    agentOptions.push(
-      ...(services ?? []).map((s) => ({ value: commitProviderValue(s.id), verbatim: true, label: s.name })),
-    );
-    if (providerId !== null && !provider) {
-      agentOptions.push({ value: agent, label: services ? "Unavailable provider" : "Loading…" });
-    }
-  }
-  const pick = (next: string) => {
-    if (next === agent) return;
-    setAgent(next);
-    const first = services?.find((s) => s.id === commitProviderOf(next))?.models.find((m) => m.enabled);
-    setModel(first ? commitModelValue(first) : AUTOMATIC);
-    setEffort(AUTOMATIC);
-  };
-  // Without a chosen agent the list has every agent's and provider's models, and choosing one chooses its agent too.
-  const modelOptions =
-    providerId === null
-      ? choiceOptions(tx("The agent's current model"), models?.values ?? [], model)
-      : providerModelOptions(provider?.models ?? [], model);
-  const owners = new Map<string, { agent: string; model: string }>();
-  if (!agent) {
-    for (const { agent: owner, models: values } of offered) {
-      modelOptions.push({ value: owner.id, verbatim: true, label: owner.name, section: true });
-      for (const v of values) {
-        const value = JSON.stringify([owner.id, v.value]);
-        owners.set(value, { agent: owner.id, model: v.value });
-        modelOptions.push({ value, verbatim: true, label: v.name, keywords: owner.name });
-      }
-    }
-    for (const service of services ?? []) {
-      const owner = commitProviderValue(service.id);
-      modelOptions.push({ value: owner, verbatim: true, label: service.name, section: true });
-      for (const option of providerModelOptions(service.models, AUTOMATIC)) {
-        const value = JSON.stringify([owner, option.value]);
-        owners.set(value, { agent: owner, model: option.value });
-        modelOptions.push({ ...option, value, keywords: service.name });
-      }
-    }
-  }
-  const pickModel = (next: string) => {
-    const owner = owners.get(next);
-    if (owner) setAgent(owner.agent);
-    setModel(owner?.model ?? next);
-    setEffort(AUTOMATIC);
-  };
-  return (
-    <>
-      <Row
-        label="Agent"
-        hint={
-          providerId === null
-            ? "Commit messages are short: a fast model with low effort is usually enough."
-            : "The changes are sent straight to the provider's model, without starting an agent."
-        }
-      >
-        <Select value={agent} options={agentOptions} onChange={pick} aria-label={tx("Agent")} />
-      </Row>
-      <Row label="Model" hint={agent ? undefined : "Choosing a model also chooses its agent."}>
-        <Select
-          value={model}
-          options={modelOptions}
-          onChange={pickModel}
-          onOpen={() => setBrowsing(true)}
-          searchable
-          searchPlaceholder="Search models"
-          aria-label={tx("Model")}
-        />
-      </Row>
-      <Row label="Effort" disabled={!agent || providerId !== null}>
-        <Select
-          value={effort}
-          options={choiceOptions(tx("The agent's default"), levels?.values ?? [], effort)}
-          onChange={setEffort}
-          disabled={!agent || providerId !== null}
-          aria-label={tx("Effort")}
-        />
-      </Row>
-    </>
-  );
-}
-
-/** A provider's enabled models, naming the protocol of those it offers over several, and keeping a saved one it dropped. */
-function providerModelOptions(models: readonly AiModel[], saved: string): SelectOption<string>[] {
-  const enabled = models.filter((m) => m.enabled);
-  const options: SelectOption<string>[] = enabled.map((m) => ({
-    value: commitModelValue(m),
-    label: m.id,
-    verbatim: true,
-    detail: enabled.some((o) => o !== m && o.id === m.id) ? protocolLabels[m.protocol] : undefined,
-  }));
-  return saved && !options.some((o) => o.value === saved)
-    ? [...options, { value: saved, verbatim: true, label: commitModelOf(saved).id }]
-    : options;
-}
-
-function AgentInstructionsRow() {
-  const [value, set] = useSetting<string>("vcs.commit.agentInstructions");
-  const id = useId();
-  return (
-    <Row
-      label="Instructions for Generate Commit Message with Agent"
-      htmlFor={id}
-      hint="Added to the agent's prompt, e.g. a commit format, issue key prefixes or the language to write in."
-      stacked
-    >
-      <textarea
-        id={id}
-        className={styles.instructions}
-        rows={4}
-        spellCheck={false}
-        placeholder={tx(
-          "Use Conventional Commits (feat:, fix:, …) and start with the issue key if the branch has one.",
-        )}
-        value={value}
-        onChange={(e) => set(e.target.value)}
-      />
-    </Row>
-  );
-}
 
 function CommitChecks() {
   const [nonModal] = useSetting<boolean>("vcs.commit.nonModal");
@@ -1209,29 +996,8 @@ export const VCS_PAGES: PageSpec[] = [
           },
         ],
       },
+      // Fork: in place of upstream's Commit Message Generation section, whose button and action are not offered.
       MESSAGE_SUGGESTION_SECTION,
-      {
-        title: "Commit Message Generation",
-        options: [
-          {
-            kind: "toggle",
-            key: "vcs.commit.agentButton",
-            label: "Show the Generate Commit Message with Agent button",
-          },
-          {
-            kind: "custom",
-            label: "Agent",
-            keywords: ["agent", "ai", "model", "effort", "thinking", "reasoning", "generate commit message"],
-            component: CommitAgentRows,
-          },
-          {
-            kind: "custom",
-            label: "Instructions for Generate Commit Message with Agent",
-            keywords: ["agent", "ai", "prompt", "conventional commits"],
-            component: AgentInstructionsRow,
-          },
-        ],
-      },
       {
         title: "Commit Checks",
         options: [

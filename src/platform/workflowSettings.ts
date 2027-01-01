@@ -90,7 +90,9 @@ export interface CommitSettingsValid {
   bodyLimit: number;
   showRightMargin: boolean;
   wrapAtMargin: boolean;
+  /** Who writes Suggest's message: an agent, or a provider's model asked directly (`commitProviderValue`). */
   suggestAgent: string;
+  /** That agent's model; for a provider the model itself (`commitModelValue`). */
   suggestModel: string;
   suggestThinking: string;
   suggestRules: string;

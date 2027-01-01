@@ -100,6 +100,7 @@ import {
   toggledCheck,
   type ChangeNode,
 } from "./changes";
+import { commitAgentOf, NoAgentError } from "./agentRequest";
 import { amendPreviewNode } from "./amendPreview";
 import { AmendTargetMenu } from "./AmendTargetMenu";
 import { useChangeModules } from "./changeModules";
@@ -1944,11 +1945,11 @@ export function CommitMessageField({
     onApplied: (nextMessage) => useCommit.setState({ message: nextMessage }),
   });
 
-  /** Asks the agent chosen in Settings › Version Control › Commit for a message for the included changes. */
+  /** Asks the agent or model chosen in Settings › Version Control › Commit for a message for the included changes. */
   const suggest = async () => {
     if (suggesting || restricted || !git) return;
     if (!cfg.suggestAgent) {
-      setSuggestError(tx("Choose an agent to suggest commit messages in the Commit settings."));
+      setSuggestError(new NoAgentError().message);
       return;
     }
     const request = {};
@@ -1959,9 +1960,7 @@ export function CommitMessageField({
     setSuggestError(null);
     try {
       const text = await suggestCommitMessage({
-        agent: cfg.suggestAgent,
-        model: cfg.suggestModel,
-        thinking: cfg.suggestThinking,
+        ...commitAgentOf(cfg),
         rules: cfg.suggestRules,
         subjectLimit: cfg.limitSubject ? cfg.subjectLimit : null,
         included: includedFiles,

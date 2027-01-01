@@ -1,8 +1,36 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { delimiter } from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentConfigChoice, AiProtocol } from "@/bindings";
+
+type Ok<T> = Promise<{ status: "ok"; data: T }>;
+const agentComplete = vi.fn<(provider: string, prompt: string, config: AgentConfigChoice[]) => Ok<string>>();
+const agentCompletePrompt =
+  vi.fn<(service: string, model: string, protocol: AiProtocol, prompt: string) => Ok<string>>();
+
+vi.mock("@/platform/ipc", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/platform/ipc")>();
+  return {
+    ...real,
+    commands: {
+      ...real.commands,
+      vcsDiffText: async () => ({ status: "ok", data: "@@ -1 +1 @@\n-a\n+b" }),
+      vcsLog: async () => ({ status: "ok", data: [] }),
+      agentComplete: (...args: Parameters<typeof agentComplete>) => agentComplete(...args),
+      agentCompletePrompt: (...args: Parameters<typeof agentCompletePrompt>) => agentCompletePrompt(...args),
+    },
+  };
+});
+
 import { setLocale } from "../../../platform/i18n";
-import { buildSuggestPrompt, parseSuggestResponse, translateSuggestError, type SuggestInput } from "../commitSuggest";
+import { translateSuggestError } from "../agentRequest";
+import {
+  buildSuggestPrompt,
+  parseSuggestResponse,
+  suggestCommitMessage,
+  type SuggestInput,
+  type SuggestRequest,
+} from "../commitSuggest";
 
 const base: SuggestInput = {
   rules: "",
@@ -339,9 +367,70 @@ describe("Suggest real-agent canary", () => {
   });
 });
 
+describe("suggestCommitMessage", () => {
+  const ok = async (data: string) => ({ status: "ok" as const, data });
+  const req: SuggestRequest = {
+    agent: "claude",
+    model: "opus",
+    thinking: "high",
+    direct: null,
+    rules: "",
+    subjectLimit: null,
+    included: [{ path: "/ws/src/a.ts", relPath: "src/a.ts", staged: null, unstaged: "modified", renamedFrom: null }],
+    checks: new Map(),
+  };
+  const direct = { service: "s", model: "m", protocol: "chatCompletions" as const };
+
+  beforeEach(() => {
+    agentComplete.mockReset();
+    agentComplete.mockImplementation(() => ok(success("fix: from the agent")));
+    agentCompletePrompt.mockReset();
+    agentCompletePrompt.mockImplementation(() => ok(success("fix: x")));
+  });
+
+  it("asks the chosen model directly and checks its answer like an agent's", async () => {
+    await expect(suggestCommitMessage({ ...req, direct })).resolves.toBe("fix: x");
+    expect(agentCompletePrompt).toHaveBeenCalledExactlyOnceWith("s", "m", "chatCompletions", expect.any(String));
+    expect(agentCompletePrompt.mock.calls[0]![3]).toContain("modified: src/a.ts");
+    expect(agentComplete).not.toHaveBeenCalled();
+    agentCompletePrompt.mockImplementation(() => ok("fix: x"));
+    await expect(suggestCommitMessage({ ...req, direct })).rejects.toThrow(INVALID);
+  });
+
+  it("gives a model the prompt an agent gets", async () => {
+    await suggestCommitMessage(req);
+    await suggestCommitMessage({ ...req, direct });
+    expect(agentCompletePrompt.mock.calls[0]![3]).toBe(agentComplete.mock.calls[0]![1]);
+  });
+
+  it("keeps using the agent when no model was chosen", async () => {
+    await expect(suggestCommitMessage(req)).resolves.toBe("fix: from the agent");
+    expect(agentComplete).toHaveBeenCalledExactlyOnceWith("claude", expect.any(String), [
+      { id: "model", value: "opus" },
+      { id: "thought_level", value: "high" },
+    ]);
+    expect(agentCompletePrompt).not.toHaveBeenCalled();
+  });
+
+  it("refuses a direct answer with an AI signature", async () => {
+    agentCompletePrompt.mockImplementation(() =>
+      ok(success("fix: x\n\nCo-authored-by: Claude <noreply@anthropic.com>")),
+    );
+    await expect(suggestCommitMessage({ ...req, direct })).rejects.toThrow("invalid commit suggestion");
+  });
+
+  it("says why a model did not answer", async () => {
+    agentCompletePrompt.mockRejectedValue(new Error("HTTP 401"));
+    await expect(suggestCommitMessage({ ...req, direct })).rejects.toThrow(
+      "The provider refused the request (HTTP 401). Check its API key in Settings › Agents › Providers.",
+    );
+    expect(agentComplete).not.toHaveBeenCalled();
+  });
+});
+
 describe("buildSuggestConfig", () => {
   it("builds model and thought_level choices when configured and omits empty ones", async () => {
-    const { buildSuggestConfig } = await import("../commitSuggest");
+    const { buildSuggestConfig } = await import("../agentRequest");
     expect(buildSuggestConfig()).toEqual([]);
     expect(buildSuggestConfig("  ", "")).toEqual([]);
     expect(buildSuggestConfig("gpt-5.4", "")).toEqual([{ id: "model", value: "gpt-5.4" }]);
@@ -380,6 +469,37 @@ describe("translateSuggestError", () => {
     expect(translateSuggestError("Couldn't start Claude Code (`claude`): file not found")).toBe(
       "Couldn't start Claude Code (`claude`): file not found",
     );
+  });
+
+  it("explains the failures of a request sent straight to a provider's model", async () => {
+    expect(translateSuggestError("HTTP 403")).toBe(
+      "The provider refused the request (HTTP 403). Check its API key in Settings › Agents › Providers.",
+    );
+    expect(translateSuggestError("HTTP 429")).toBe(
+      "The provider's usage limit was reached (HTTP 429). Try again later.",
+    );
+    expect(translateSuggestError("HTTP 503")).toBe("The provider answered with an error (HTTP 503).");
+    expect(translateSuggestError("Provider request failed")).toBe("Provider request failed");
+    await setLocale("it");
+    try {
+      // The texts of `AiService::complete` and `model_of_service`.
+      const sent = [
+        "HTTP 401",
+        "HTTP 429",
+        "HTTP 500",
+        "Provider request failed",
+        "The model did not answer in time",
+        "The model's reply was cut off",
+        "The model did not reply with text",
+        "Invalid model response",
+        "This model is no longer available. Choose another one in Settings.",
+      ];
+      for (const text of sent) expect(translateSuggestError(text)).not.toBe(text);
+      expect(translateSuggestError("HTTP 401")).toContain("(HTTP 401)");
+      expect(translateSuggestError("The model did not answer in time")).toBe("Il modello non ha risposto in tempo");
+    } finally {
+      await setLocale("en");
+    }
   });
 
   it("handles Error instances, empty strings and unknown messages", () => {
