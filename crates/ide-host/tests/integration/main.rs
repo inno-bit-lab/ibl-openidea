@@ -15,6 +15,7 @@ mod android_problems;
 mod android_resources;
 mod attached_excludes;
 mod binary_args;
+mod binlog;
 #[cfg(unix)]
 mod close_project;
 mod container_php_real;

@@ -16852,5 +16852,10 @@
   "The agent could not suggest a commit message: {error}": "智能体无法建议提交消息：{error}",
   "Filter by Path": "按路径筛选",
   "File or folder": "文件或文件夹",
-  "Select Folders…": "选择文件夹…"
+  "Select Folders…": "选择文件夹…",
+  "Summary": "摘要",
+  "Targets": "目标",
+  "(default)": "（默认）",
+  "not finished": "未完成",
+  "skipped": "已跳过"
 }

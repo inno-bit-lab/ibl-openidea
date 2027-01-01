@@ -10,6 +10,7 @@ pub mod android_attrs;
 pub mod android_preview;
 pub mod android_resources;
 pub mod application_update;
+pub mod binlog;
 pub mod compile;
 pub mod gradle;
 mod gradle_deps;

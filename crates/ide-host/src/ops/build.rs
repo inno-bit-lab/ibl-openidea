@@ -21,6 +21,7 @@ use crate::{Host, Project};
 use ide_command::command;
 
 use crate::sync_output::SyncOutput;
+use ide_build::binlog::Binlog;
 use ide_build::compile::{self, BuildEvent, BuildKind, BuildResult};
 use ide_build::jbuild::Target;
 use ide_build::maven::completion::{
@@ -36,10 +37,12 @@ use ide_build::pom_edit::{ArtifactKey, Exclusion};
 use ide_build::{BuildModel, BuildTool, SyncOptions, SyncProgress};
 use ide_core::settings::Settings;
 use ide_core::{
-    CancellationToken, DocId, FileEdit, IdeError, IdeEvent, IdeResult, Location, Pos, Range, RequestId, WorkspaceEdit,
+    CancellationToken, DocId, FileEdit, IdeError, IdeEvent, IdeResult, IpcPath, Location, Pos, Range, RequestId,
+    WorkspaceEdit,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -3414,6 +3417,82 @@ pub async fn build_dotnet_command(
     run_dotnet_plan(host, window, file, plan, request, clear, on_event).await
 }
 
+/// Binary logs of one project that are kept, counting the one about to be written.
+const KEPT_BINLOGS: usize = 10;
+
+/// An MSBuild binary log, for the binary log viewer.
+#[command(trust = trusted)]
+pub async fn build_binlog_read(host: &Host, window: &str, path: std::path::PathBuf) -> IdeResult<Binlog> {
+    host.require_trust(window)?;
+    let path = ide_core::project_roots::resolve(&host.project(window)?.root, &path);
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("binlog")) {
+        return Err(IdeError::invalid(format!("{} is not a .binlog file", path.display())));
+    }
+    host.blocking(move || ide_build::binlog::read(&path)).await
+}
+
+/// A path for the binary log of a new build of `file`; the file does not exist yet.
+#[command(trust = trusted)]
+pub async fn build_binlog_new(host: &Host, window: &str, file: std::path::PathBuf) -> IdeResult<IpcPath> {
+    host.require_trust(window)?;
+    let dir = host.project(window)?.build_cache_dir().join("binlogs");
+    host.blocking(move || new_binlog(&dir, &file)).await
+}
+
+fn new_binlog(dir: &Path, file: &Path) -> IdeResult<IpcPath> {
+    /// The last number given out: two builds may start in the same millisecond.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let at = |e: std::io::Error| {
+        let message = format!("{}: {e}", dir.display());
+        IdeError { message, ..IdeError::from(e) }
+    };
+    // MSBuild puts random characters in place of `{}`: the log would not be where it is looked for.
+    if dir.to_string_lossy().contains("{}") {
+        return Err(IdeError::invalid(format!("MSBuild cannot write a binary log under {}", dir.display())));
+    }
+    std::fs::create_dir_all(dir).map_err(at)?;
+    // Through a link, the logs of another folder would be deleted.
+    if !std::fs::symlink_metadata(dir).map_err(at)?.is_dir() {
+        return Err(IdeError::invalid(format!("{} is a link; remove it to keep binary logs", dir.display())));
+    }
+    let mut logs: Vec<_> = std::fs::read_dir(dir)
+        .map_err(at)?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "binlog"))
+        .map(|p| (p.metadata().and_then(|m| m.modified()).ok(), p))
+        .collect();
+    logs.sort();
+    for (_, old) in logs.into_iter().rev().skip(KEPT_BINLOGS - 1) {
+        // One still being read stays until a later build.
+        if let Err(e) = std::fs::remove_file(&old) {
+            tracing::debug!("binlog: cannot delete {}: {e}", old.display());
+        }
+    }
+    // MSBuild reads `;`, `{` and `}` in `-bl:`; the rest cannot be part of a Windows file name.
+    let stem: String = file
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .take(100)
+        .map(|c| if c.is_control() || r#";{}<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .collect();
+    let stem = if stem.is_empty() { "build" } else { &stem };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = u64::try_from(now.as_millis()).unwrap_or_default();
+    loop {
+        let last = LAST.update(Ordering::SeqCst, Ordering::SeqCst, |last| now.max(last + 1));
+        let number = now.max(last + 1);
+        let path = dir.join(format!("{stem}-{number}.binlog"));
+        // A clock that went back meets the logs of earlier runs.
+        if !path.exists() {
+            return Ok(path.into());
+        }
+    }
+}
+
 async fn run_dotnet_plan(
     host: &Host,
     window: &str,
@@ -4640,6 +4719,8 @@ ide_command::domain!(
     build:
     android_modules,
     android_sdk_status,
+    build_binlog_new,
+    build_binlog_read,
     build_compile_file,
     build_dotnet_command,
     build_dotnet_ef,

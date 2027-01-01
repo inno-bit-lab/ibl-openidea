@@ -679,6 +679,10 @@ export const commands = {
 	assemblyProbe: (path: string) => typedError<boolean, IdeError>(__TAURI_INVOKE("assembly_probe", { path })),
 	/**  The types of the assembly at `path`. Cancel with `cancel_request(request)`. */
 	assemblyTypes: (request: RequestId, path: string) => typedError<AssemblyType[], IdeError>(__TAURI_INVOKE("assembly_types", { request, path })),
+	/**  A path for the binary log of a new build of `file`; the file does not exist yet. */
+	buildBinlogNew: (file: string) => typedError<IpcPath, IdeError>(__TAURI_INVOKE("build_binlog_new", { file })),
+	/**  An MSBuild binary log, for the binary log viewer. */
+	buildBinlogRead: (path: string) => typedError<Binlog, IdeError>(__TAURI_INVOKE("build_binlog_read", { path })),
 	/**
 	 *  Build › Recompile: compiles one Java source file with `javac`, streaming the
 	 *  console and messages on `on_event`; cancellable with `cancel_request(request)`.
@@ -8382,6 +8386,93 @@ export type BeforeLaunchTask_Serialize = {
 	target?: string,
 	/**  Build tool project directory, relative to the opened project when possible. */
 	projectDir?: string | null,
+};
+
+export type Binlog = {
+	formatVersion: number,
+	succeeded: boolean,
+	cancelled: boolean,
+	durationMs: number,
+	/**  Projects in start order. */
+	projects: BinlogProject[],
+	/**  Errors and warnings of the whole build, in logged order. */
+	diagnostics: BinlogMessage[],
+	/**  Messages outside any project (evaluation, the build itself). */
+	messages: BinlogMessage[],
+	/**  Some messages or nodes were left out. */
+	truncated: boolean,
+	/**  The log ends early: the build that wrote it was stopped. */
+	incomplete: boolean,
+	/**  Records of an unknown kind, or that could not be read. */
+	skipped: number,
+	/**  All errors and warnings of the build, kept or not. */
+	errors: number,
+	warnings: number,
+};
+
+export type BinlogMessage = {
+	severity: BinlogSeverity,
+	text: string,
+	code: string | null,
+	file: string | null,
+	/**  1-based, 0 when unknown. */
+	line: number,
+	col: number,
+};
+
+export type BinlogProject = {
+	/**  MSBuild's project context id (unique in the build). */
+	id: number,
+	/**  The project that built this one (`MSBuild` task, solution metaproject). */
+	parent: number | null,
+	file: string,
+	/**  `Fixture.Api.csproj`. */
+	name: string,
+	targetFramework: string | null,
+	configuration: string | null,
+	/**  Targets requested (empty: default targets). */
+	entryTargets: string,
+	startMs: number,
+	durationMs: number,
+	succeeded: boolean,
+	errors: number,
+	warnings: number,
+	targets: BinlogTarget[],
+	messages: BinlogMessage[],
+};
+
+export type BinlogSeverity = "error" | "warning" | 
+/**  `MessageImportance.High` and critical messages. */
+"high" | "normal" | "low";
+
+export type BinlogSkip = {
+	reason: BinlogSkipReason,
+	condition: string | null,
+};
+
+export type BinlogSkipReason = "previouslySucceeded" | "previouslyFailed" | "outputsUpToDate" | "conditionFalse" | "other";
+
+export type BinlogTarget = {
+	name: string,
+	file: string | null,
+	/**  The target that made this one run (`DependsOnTargets`, `BeforeTargets`, …). */
+	parent: string | null,
+	startMs: number,
+	durationMs: number,
+	succeeded: boolean,
+	/**  Why it did not run; `None` when it ran. */
+	skipped: BinlogSkip | null,
+	tasks: BinlogTask[],
+	messages: BinlogMessage[],
+};
+
+export type BinlogTask = {
+	name: string,
+	startMs: number,
+	durationMs: number,
+	succeeded: boolean,
+	commandLine: string | null,
+	messages: BinlogMessage[],
 };
 
 export type BlameLine = BlameLine_Serialize | BlameLine_Deserialize;

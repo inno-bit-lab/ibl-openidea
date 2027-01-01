@@ -16852,5 +16852,10 @@
   "The agent could not suggest a commit message: {error}": "L'agente non è riuscito a suggerire un messaggio di commit: {error}",
   "Filter by Path": "Filtra per percorso",
   "File or folder": "File o cartella",
-  "Select Folders…": "Seleziona cartelle…"
+  "Select Folders…": "Seleziona cartelle…",
+  "Summary": "Riepilogo",
+  "Targets": "Destinazioni",
+  "(default)": "(predefinito)",
+  "not finished": "senza esito",
+  "skipped": "saltata"
 }
