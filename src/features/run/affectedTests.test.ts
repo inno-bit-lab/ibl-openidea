@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Location, OutlineItem, References } from "@/platform/ipc";
+import { IpcError, type Location, type OutlineItem, type References, type ServerInfo } from "@/platform/ipc";
 
 /** Documents: path → text and outline. */
 const files = new Map<string, { text: string; outline: OutlineItem[] }>();
 /** Reference results by `<path>:<line>`; no entry is no usage. */
-const refs = new Map<string, Location[] | "fail" | "indexing">();
+const refs = new Map<string, Location[] | "fail" | "indexing" | "noServer">();
+/** The language servers of every document but `/p/Other.cs`. */
+let servers: ServerInfo[] = [];
 /** Discovered tests: qualified name → node ids, one per project. */
 const tests = new Map<string, string[]>();
 const docs: string[] = [];
+const server = (id: number, name: string, status: ServerInfo["status"]) => ({ id, name, status }) as ServerInfo;
 const tree = vi.hoisted(() => ({ results: null as null | import("./testing").TestResults }));
 
 vi.mock("@/platform/ipc", async (importOriginal) => ({
@@ -19,9 +22,12 @@ vi.mock("@/platform/ipc", async (importOriginal) => ({
     docOutline: async (doc: number) => files.get(docs[doc]!)!.outline,
     lspReferences: async (_request: number, doc: number, pos: { line: number }): Promise<References> => {
       const found = refs.get(`${docs[doc]}:${pos.line}`) ?? [];
-      if (found === "fail") throw new Error("no server");
+      if (found === "fail") throw new Error("timed out");
+      if (found === "noServer") throw new IpcError({ kind: "unavailable", message: "no server", data: null });
       return found === "indexing" ? { locations: [], incomplete: "indexing" } : { locations: found, incomplete: null };
     },
+    lspDocumentServers: async (doc: number) => (docs[doc] === "/p/Other.cs" ? [] : servers.map((s) => s.id)),
+    lspServers: async () => [server(99, "taplo", "busy"), ...servers],
   },
 }));
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
@@ -58,7 +64,7 @@ vi.mock("./unitTests", () => ({
 }));
 
 const { TestResults } = await import("./testing");
-const { affectedTests, changedMembers, membersOf } = await import("./affectedTests");
+const { affectedTests, changedMembers, loadingServer, membersOf } = await import("./affectedTests");
 
 const range = (from: number, col: number, to: number, end: number) => ({
   start: { line: from, col },
@@ -126,6 +132,7 @@ beforeEach(() => {
   asked.methodIds = 0;
   asked.visited = 0;
   docs.length = 0;
+  servers = [];
   tree.results = new TestResults();
   files.set("/p/Greeter.cs", { text: GREETER, outline: greeterOutline });
 });
@@ -240,6 +247,36 @@ describe("affected tests", () => {
     expect(await affectedTests([member("/p/Greeter.cs", "Greet")])).toEqual({ ids: [], incomplete: true });
   });
 
+  it.each([
+    ["the one that is missing", [server(1, "roslyn", "missing"), server(2, "csharp-ls", "missing")], 0],
+    ["the one that is loading", [server(1, "roslyn", "missing"), server(2, "csharp-ls", "busy")], 1],
+    ["none", [], null],
+  ])("names %s when no language server can search for the callers", async (_, attached, expected) => {
+    servers = attached;
+    refs.set("/p/Greeter.cs:3", "noServer");
+    const greet = member("/p/Greeter.cs", "Greet");
+    expect(await affectedTests([greet, member(TESTS, "Welcomes")])).toEqual({
+      ids: ["A/Welcomes"],
+      incomplete: false,
+      unsearched: [{ ...greet, server: expected === null ? null : attached[expected] }],
+    });
+  });
+
+  it("is only incomplete when the server got ready after it gave no answer", async () => {
+    servers = [server(1, "roslyn", "ready")];
+    refs.set("/p/Greeter.cs:3", "noServer");
+    expect(await affectedTests([member("/p/Greeter.cs", "Greet")])).toEqual({ ids: [], incomplete: true });
+  });
+
+  it("finds the server that is loading among those of the files", async () => {
+    servers = [server(1, "roslyn", "ready")];
+    files.set("/p/Other.cs", files.get("/p/Greeter.cs")!);
+    expect(await loadingServer(["/p/Greeter.cs"])).toBeUndefined();
+    servers = [server(1, "roslyn", "starting")];
+    expect(await loadingServer(["/p/Other.cs"])).toBeUndefined();
+    expect(await loadingServer(["/p/Gone.cs", "/p/Other.cs", "/p/Greeter.cs"])).toBe(servers[0]);
+  });
+
   /** `Price() <- Total() <- Checkout() <- Pay() <- Pays()`, each on its own line; `test` is the one that is a test. */
   const chain = (test: string) => {
     const names = ["Price", "Total", "Checkout", "Pay", "Pays"];
@@ -275,6 +312,14 @@ describe("affected tests", () => {
     // `Price` is also called by `Pay` itself, so `Pays` is two calls away.
     refs.set("/p/Cart.cs:1", [at("/p/Cart.cs", 2), at("/p/Cart.cs", 4)]);
     expect((await affectedTests([price])).ids).toEqual(["Pays"]);
+  });
+
+  it("takes the shortest way also from a change that many call, followed after the others", async () => {
+    const price = chain("Pays");
+    // `Price` leads to `Pay` in three calls, too many to go on; `Greet` is called by it.
+    refs.set("/p/Greeter.cs:3", [at("/p/Cart.cs", 4), ...Array.from({ length: 41 }, () => at(TESTS, 4))]);
+    const { ids } = await affectedTests([price, member("/p/Greeter.cs", "Greet")]);
+    expect(ids).toEqual(["A/Greets", "B/Greets", "Pays"]);
   });
 
   it("stops after forty searches and says so", async () => {

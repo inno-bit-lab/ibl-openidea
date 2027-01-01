@@ -46,6 +46,10 @@ describe("rerun on save in Unit Tests", () => {
     render(<UnitTestsView />);
     fireEvent.click(toggle());
     expect(useContinuousTests.getState().mode).toBe("off");
+    const reason = "Project is in Restricted Mode. Trust the project to enable execution.";
+    expect(toggle()).toHaveAttribute("data-tooltip", reason);
+    act(() => project(true));
+    expect(toggle()).toHaveAttribute("data-tooltip", "Rerun Affected Tests on Save");
   });
 
   it("shows what it is doing and what it did", () => {

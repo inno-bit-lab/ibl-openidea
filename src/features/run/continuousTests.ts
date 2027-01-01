@@ -9,11 +9,19 @@ import { onEditorEvent, openEditorPaths } from "@/editor/api";
 import { withDocument } from "@/editor/lsp/files";
 import { getContext, useContextKeys } from "@/platform/context";
 import { tx } from "@/platform/i18n";
-import { call, commands, type OutlineItem } from "@/platform/ipc";
+import { call, commands, type OutlineItem, type ServerInfo } from "@/platform/ipc";
 import { isAbsolutePath, isSameOrInside } from "@/platform/paths";
 import { dirname, useProject } from "@/platform/project";
 import { useDebugRunSessions } from "@/workbench/contributions";
-import { affectedTests, changedMembers, membersOf, type Member } from "./affectedTests";
+import {
+  affectedTests,
+  changedMembers,
+  isLoading,
+  loadingServer,
+  membersOf,
+  type Member,
+  type Unsearched,
+} from "./affectedTests";
 import { autoTestDelay } from "./autoRerun";
 import { isActive, useContinuousTests, type ContinuousMode } from "./continuousMode";
 import { isLive, isTabLaunching, useRun } from "./store";
@@ -26,6 +34,8 @@ const DECLARES_TYPE =
   /^\s*(?:\[[^\]\n]*\]\s*)*(?:(?:public|internal|private|protected|friend|static|sealed|abstract|partial|readonly|ref|unsafe|file)\s+)*(?:class|struct|interface|record|enum|module|type)\s+@?\p{L}/imu;
 /** Runs in a row that finished no test before a project is skipped. */
 const MAX_FAILURES = 3;
+/** How long a run waits for a language server that starts or loads the project, in milliseconds. */
+const SERVER_WAIT = 60_000;
 
 /** Members of each source file as last opened or saved. */
 const baselines = new Map<string, Map<string, Member>>();
@@ -35,7 +45,7 @@ interface Change {
   path: string;
   member: Member;
 }
-/** Saved and not searched yet, by `<path>#<key>`: they wait while busy or a file does not parse. */
+/** Saved and not searched yet, by `<path>#<key>`: they wait while busy, for a server or for a file to parse. */
 const changed = new Map<string, Change>();
 /** What each project has still to run, and the changed names it is owed for. */
 const owed = new Map<string, { ids: Set<string>; names: Set<string> }>();
@@ -56,6 +66,8 @@ let reading: Promise<unknown> = Promise.resolve();
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** The delay after the last save has passed. */
 let due = false;
+/** The language server the run waits for, as last seen: since when, and whether it was only starting. */
+let awaited: { since: number; starting: boolean } | null = null;
 /** The generation the running worker belongs to. */
 let worker: number | null = null;
 /** Our own run is being launched: it may not have a session yet. */
@@ -247,6 +259,18 @@ async function rerun(at: number) {
   await reading;
   await idle(at);
   if (at !== generation) return;
+  const server = await loadingServer(new Set([...changed.values()].map((c) => c.path)));
+  if (at !== generation) return;
+  const since = awaited?.since ?? Date.now();
+  // One that has just started may not have begun to load the project: it gets another delay.
+  if ((server || awaited?.starting) && Date.now() - since < SERVER_WAIT) {
+    awaited = { since, starting: server?.status === "starting" };
+    if (server)
+      useContinuousTests.setState({ last: tx`Waiting for the language server ${nameOf(server)} to be ready` });
+    return schedule();
+  }
+  // Past the minute it is not waited for again until a run finds it ready.
+  if (!server && changed.size) awaited = null;
   if (relist) await list(at);
   // Saved files that could not be read are tried again.
   for (const path of [...unread]) {
@@ -284,7 +308,11 @@ async function rerun(at: number) {
   const members = found.flatMap((f) => f.now);
   const names = members.map((c) => (!c.member.outside && c.member.name) || fileName(c.path));
   // One search, with one request limit, for the whole save.
-  const { ids, incomplete } = members.length ? await affectedTests(members) : { ids: [], incomplete: false };
+  const {
+    ids,
+    incomplete,
+    unsearched = [],
+  } = members.length ? await affectedTests(members) : { ids: [], incomplete: false };
   if (at !== generation) return;
   // Settled, whatever the search found. Saved again meanwhile: the new change stays.
   for (const f of found) if (changed.get(f.id) === f.change) changed.delete(f.id);
@@ -368,6 +396,8 @@ async function rerun(at: number) {
       );
     }
   }
+  for (const name of new Set(unsearched.map(({ server }) => server?.name)))
+    notes.push(serverNote(unsearched.filter(({ server }) => server?.name === name)));
   const file = [...unread].map(fileName)[0];
   // Nothing changed and nothing owed, or nothing to tell about it.
   if (!waiting || (!members.length && !done && !notes.length))
@@ -386,6 +416,33 @@ async function rerun(at: number) {
   if (missing) notes.push(tx("refresh Unit Tests to run new tests"));
   if (file) notes.push(tx`${file} could not be read`);
   useContinuousTests.setState({ analysing: false, last: notes.reduce((line, note) => tx`${line}; ${note}`, head) });
+}
+
+const nameOf = (server: ServerInfo) => server.label ?? server.name;
+
+/** That the callers of members were not searched, and what their language server needs. */
+function serverNote(members: readonly Unsearched[]): string {
+  const { path, server } = members[0]!;
+  const names = namesOf(members.map(({ member }) => member.name));
+  if (!server) {
+    const file = fileName(path);
+    return tx`the callers of ${names} were not searched: no language server is turned on for ${file}`;
+  }
+  const name = nameOf(server);
+  if (isLoading(server))
+    return tx`the callers of ${names} were not searched: the language server ${name} is still loading the project`;
+  return server.status === "missing"
+    ? tx`the callers of ${names} were not searched: install the language server ${name}`
+    : tx`the callers of ${names} were not searched: start the language server ${name}`;
+}
+
+/** Runs after the delay, which starts again with each call. */
+function schedule() {
+  clearTimeout(timer);
+  timer = setTimeout(() => {
+    due = true;
+    void work();
+  }, autoTestDelay() * 1000);
 }
 
 async function work() {
@@ -414,6 +471,7 @@ export function restart(mode: ContinuousMode) {
   if (useUnitTests.getState().automatic) stopDiscovery();
   clearTimeout(timer);
   due = false;
+  awaited = null;
   for (const kept of [baselines, saves, changed, owed, touched, relisted, unread, failures]) kept.clear();
   relist = false;
   useContinuousTests.setState({ mode, analysing: false, last: null });
@@ -428,11 +486,7 @@ function onSaved(path: string) {
   const at = generation;
   queue(async () => void (at === generation && (await take(at, path))));
   due = false;
-  clearTimeout(timer);
-  timer = setTimeout(() => {
-    due = true;
-    void work();
-  }, autoTestDelay() * 1000);
+  schedule();
 }
 
 /** `saved`: files saved while this module was loading. */

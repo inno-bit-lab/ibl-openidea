@@ -7,7 +7,8 @@
  */
 import { Channel } from "@tauri-apps/api/core";
 import { withDocument } from "@/editor/lsp/files";
-import { call, commands, nextRequestId, type OutlineItem, type Pos, type Range } from "@/platform/ipc";
+import { isUnavailable } from "@/editor/lsp/lsp";
+import { call, commands, nextRequestId, type OutlineItem, type Pos, type Range, type ServerInfo } from "@/platform/ipc";
 import { csharpTargets } from "./csharpTargets";
 import { type TestNode } from "./testing";
 import { methodIds, selection, useUnitTests } from "./unitTests";
@@ -281,14 +282,48 @@ interface Change {
   member: Member;
 }
 
+/** Starting, or loading the project: it will answer soon. */
+export const isLoading = ({ status }: ServerInfo) => status === "starting" || status === "busy";
+
+/** The first language server of these files that is loading. */
+export async function loadingServer(paths: Iterable<string>): Promise<ServerInfo | undefined> {
+  const loading = (await call(commands.lspServers()).catch(() => [])).filter(isLoading);
+  if (!loading.length) return;
+  for (const path of paths) {
+    // oxlint-disable-next-line no-await-in-loop -- stops at the first
+    const own = await withDocument(path, (doc) => call(commands.lspDocumentServers(doc))).catch(
+      (): ServerInfo["id"][] => [],
+    );
+    const server = loading.find(({ id }) => own.includes(id));
+    if (server) return server;
+  }
+}
+
+/** What keeps the servers of a document from answering: one of them, null if it has none, undefined if all are ready. */
+async function silentServer(doc: number): Promise<ServerInfo | null | undefined> {
+  const [own, servers] = await Promise.all([call(commands.lspDocumentServers(doc)), call(commands.lspServers())]);
+  const all = own.flatMap((id) => servers.find((s) => s.id === id) ?? []);
+  return all.length ? (all.find(isLoading) ?? all.find(({ status }) => status !== "ready")) : null;
+}
+
+/** A member whose callers no language server could look for. */
+export interface Unsearched extends Change {
+  /** The one to install, start or wait for; null if the file has none. */
+  server: ServerInfo | null;
+}
+
 /**
  * The tests that run `changes`, directly or through calls, as Unit Tests node ids.
  * `incomplete`: usages may have been missed (indexing, a failed request, or a search limit).
  */
-export async function affectedTests(changes: readonly Change[]): Promise<{ ids: string[]; incomplete: boolean }> {
+export async function affectedTests(
+  changes: readonly Change[],
+): Promise<{ ids: string[]; incomplete: boolean; unsearched?: Unsearched[] }> {
   const ids = new Set<string>();
+  const unsearched: Unsearched[] = [];
   const outlines = new Map<string, Promise<Map<string, Member>>>();
-  const seen = new Set<string>();
+  /** The members visited, with how many calls away they were. */
+  const seen = new Map<string, number>();
   let searches = 0;
   let incomplete = false;
 
@@ -312,8 +347,15 @@ export async function affectedTests(changes: readonly Change[]): Promise<{ ids: 
   /** `alone`: what to conclude when nothing refers to the member. */
   const callers = async ({ path, member }: Change, alone: boolean): Promise<Change[]> => {
     const refs = await withDocument(path, (doc) =>
-      call(commands.lspReferences(nextRequestId(), doc, member.at, false, true, false, new Channel())),
+      call(commands.lspReferences(nextRequestId(), doc, member.at, false, true, false, new Channel())).catch(
+        async (e: unknown) => {
+          const server = isUnavailable(e) ? await silentServer(doc) : undefined;
+          if (server === undefined) throw e;
+          unsearched.push({ path, member, server });
+        },
+      ),
     ).catch(() => null);
+    if (refs === undefined) return [];
     if (!refs || refs.incomplete || (alone && !refs.locations.length)) incomplete = true;
     const found = (refs?.locations ?? []).map(async (location) => {
       const caller = DOTNET_SOURCE.test(location.path)
@@ -384,13 +426,12 @@ export async function affectedTests(changes: readonly Change[]): Promise<{ ids: 
   };
 
   // Level by level: a member several chains reach is followed from the shortest one.
-  let level = [...changes];
-  for (let depth = 0; level.length; depth++) {
+  const follow = async (level: readonly Change[], depth: number): Promise<void> => {
     const searched: Array<Promise<Change[]>> = [];
     for (const change of level) {
       const id = `${change.path}#${change.member.key}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
+      if (depth >= (seen.get(id) ?? Infinity)) continue;
+      seen.set(id, depth);
       const search = reach(change);
       if (!search) continue;
       if (depth >= MAX_DEPTH || searches >= MAX_SEARCHES) incomplete = true;
@@ -399,8 +440,13 @@ export async function affectedTests(changes: readonly Change[]): Promise<{ ids: 
         searched.push(callers(change, search.alone));
       }
     }
-    // oxlint-disable-next-line no-await-in-loop -- each level comes from the one before
-    level = (await Promise.all(searched)).flat();
-  }
-  return { ids: [...ids], incomplete };
+    const found = await Promise.all(searched);
+    const next = found.flat();
+    if (searches + next.length <= MAX_SEARCHES) return next.length ? follow(next, depth + 1) : undefined;
+    // Maybe too many: one that many call must not use up the searches of the others.
+    // oxlint-disable-next-line no-await-in-loop -- they share the searches left
+    for (const group of found.sort((a, b) => a.length - b.length)) await follow(group, depth + 1);
+  };
+  await follow(changes, 0);
+  return { ids: [...ids], incomplete, ...(unsearched.length && { unsearched }) };
 }

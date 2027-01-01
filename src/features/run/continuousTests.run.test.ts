@@ -1,7 +1,7 @@
 /* oxlint-disable no-await-in-loop -- saves and runs follow one another */
 /** The automatic run end to end: the real Unit Tests and Run stores over a fake backend. */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { OutlineItem, RunConfig } from "@/platform/ipc";
+import type { OutlineItem, RunConfig, ServerInfo } from "@/platform/ipc";
 
 interface FakeFile {
   cls: string;
@@ -18,6 +18,8 @@ interface FakeFile {
   base?: string;
   /** The server appends the parameters to the names; the syntax tree does not. */
   signatures?: boolean;
+  /** The one of `methods` that is a field. */
+  field?: string;
   noOutline?: boolean;
   gone?: boolean;
   /** Instead of the class. */
@@ -38,6 +40,10 @@ const ipc = vi.hoisted(() => ({
   runDotnetDiscoverTests: vi.fn(),
   cancelRequest: vi.fn(async () => {}),
   searched: [] as number[],
+  /** The language server of every document, as the host lists it. */
+  server: null as { id: number; name: string; status: string } | null,
+  /** What calls a method, by `<class>.<method>`, instead of its test. */
+  callers: null as ((name: string) => string[]) | null,
 }));
 /** How many members each call to `affectedTests` was given. */
 const searches = vi.hoisted(() => [] as number[]);
@@ -96,7 +102,9 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
             f.cls,
             "class",
             at,
-            f.methods.map(([name], i) => item(f.signatures ? `${name}()` : name, "method", at + 1 + i)),
+            f.methods.map(([name], i) =>
+              item(f.signatures ? `${name}()` : name, name === f.field ? "field" : "method", at + 1 + i),
+            ),
           ),
         ]);
       },
@@ -108,9 +116,21 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
         ipc.searched.push(pos.line);
         const f = file(docs[doc]!);
         const name = f.methods[pos.line - (f.pad ?? 0) - 1]?.[0];
+        if (ipc.server && ipc.server.status !== "ready")
+          return { status: "error" as const, error: { kind: "unavailable", message: "no server", data: null } };
+        if (ipc.callers) {
+          const locations = ipc.callers(`${f.cls}.${name}`).map((caller) => {
+            const [cls, method] = caller.split(".");
+            const path = `/p/${cls}.cs`;
+            return { path, range: line(file(path).methods.findIndex(([m]) => m === method) + 1) };
+          });
+          return ok({ locations, incomplete: null });
+        }
         const at = file("/p/CartTests.cs").methods.findIndex(([m]) => m === `${name}Works`);
         return ok({ locations: at < 0 ? [] : [{ path: "/p/CartTests.cs", range: line(at + 1) }], incomplete: null });
       },
+      lspDocumentServers: () => ok(ipc.server ? [ipc.server.id] : []),
+      lspServers: () => ok(ipc.server ? [ipc.server] : []),
     },
   };
 });
@@ -244,6 +264,8 @@ beforeEach(() => {
   listings.clear();
   docs.length = 0;
   ipc.searched.length = 0;
+  ipc.server = null;
+  ipc.callers = null;
   searches.length = 0;
   let runId = 0;
   ipc.runStart.mockImplementation(async () => ({ status: "ok", data: { id: ++runId, pty: false } }));
@@ -334,6 +356,201 @@ describe("changes stay until a run covers them", () => {
     edit(prices("2", "3"));
     await wait();
     expect(methodsOf(runs()[0]!)).toEqual(["CartTests.PriceWorks", "CartTests.TaxWorks"]);
+  });
+});
+
+describe("the language server of a changed file", () => {
+  const serve = (status: ServerInfo["status"]) => (ipc.server = { id: 1, name: "roslyn", status });
+  const TESTS = "/p/CartTests.cs";
+  const PRICE = "CartTests.PriceWorks";
+  const TAX = "CartTests.TaxWorks";
+  const WAITING = "Waiting for the language server roslyn to be ready";
+  /** Changes a field of the test class: its tests are found without a server, its callers are not. */
+  const cases = (body: string) => {
+    const methods: FakeFile["methods"] = [
+      ["PriceWorks", "0"],
+      ["TaxWorks", "0"],
+      ["Cases", body],
+    ];
+    files.set(TESTS, { cls: "CartTests", methods, field: "Cases" });
+  };
+  const startWithCases = async () => {
+    cases("1");
+    await start();
+    _emitEditorEvent({ type: "docOpened", doc: 2, path: TESTS, language: "csharp" });
+    await wait(10);
+    cases("2");
+    save(TESTS);
+  };
+  const BOTH = ["PriceWorks", "TaxWorks"];
+
+  it("is waited for while it loads the project, then what was saved runs once", async () => {
+    serve("busy");
+    await start();
+    edit(prices("2"));
+    await wait();
+    expect(last()).toBe(WAITING);
+    // The same text again: as a second save within the delay.
+    save();
+    await wait();
+    edit(prices("2", "2"));
+    await wait();
+    expect(last()).toBe(WAITING);
+    expect(searches).toEqual([]);
+    serve("ready");
+    await wait();
+    await finish(true, 0, BOTH);
+    expect(last()).toBe("Reran 2 tests affected by Price, Tax");
+    for (const status of ["busy", "ready", "busy", "ready"] as const) {
+      serve(status);
+      await wait(20_000);
+    }
+    save();
+    await wait();
+    expect(runs().map(methodsOf)).toEqual([[PRICE, TAX]]);
+    expect(last()).toBe("Reran 2 tests affected by Price, Tax");
+  });
+
+  it("is looked at once more when it has just started: it may not have begun to load the project", async () => {
+    serve("starting");
+    await start();
+    edit(prices("2"));
+    await wait();
+    serve("ready");
+    await wait();
+    expect(last()).toBe(WAITING);
+    serve("busy");
+    await wait();
+    serve("ready");
+    await wait();
+    expect(runs().map(methodsOf)).toEqual([[PRICE]]);
+  });
+
+  it("is waited for a minute, then the run goes on without it, once", async () => {
+    serve("busy");
+    await startWithCases();
+    await wait(60_000);
+    expect(runs()).toHaveLength(0);
+    await wait(4000);
+    expect(runs().map(methodsOf)).toEqual([[PRICE, TAX]]);
+    serve("ready");
+    await finish(true, 0, BOTH);
+    expect(last()).toBe(
+      "Reran 2 tests affected by Cases; the callers of Cases were not searched: the language server roslyn is still loading the project",
+    );
+    await wait(60_000);
+    expect(runs()).toHaveLength(1);
+    // Found ready by a run, it is waited for a full minute again.
+    edit(prices("2"));
+    await wait();
+    await finish();
+    serve("busy");
+    edit(prices("3"));
+    await wait(50_000);
+    expect(last()).toBe(WAITING);
+  });
+
+  it("is waited for once, not at every save, when it never finishes loading", async () => {
+    serve("busy");
+    await startWithCases();
+    await wait(64_000);
+    await finish(true, 0, BOTH);
+    for (const body of ["3", "4"]) {
+      // Nothing changed: this says nothing about the server.
+      save();
+      await wait();
+      cases(body);
+      save(TESTS);
+      await wait();
+      await finish(true, 0, BOTH);
+    }
+    expect(runs().map(methodsOf)).toEqual([
+      [PRICE, TAX],
+      [PRICE, TAX],
+      [PRICE, TAX],
+    ]);
+  });
+
+  it.each([
+    ["missing", "install the language server roslyn"],
+    ["stopped", "start the language server roslyn"],
+    ["crashed", "start the language server roslyn"],
+  ] as const)("is not waited for when it is %s, and nothing is kept for it", async (status, hint) => {
+    serve(status);
+    await startWithCases();
+    await wait();
+    await finish(true, 0, BOTH);
+    expect(last()).toBe(`Reran 2 tests affected by Cases; the callers of Cases were not searched: ${hint}`);
+    for (const price of ["2", "3"]) {
+      edit(prices(price));
+      await wait();
+      expect(last()).toBe(`The tests affected by Price were not run; the callers of Price were not searched: ${hint}`);
+    }
+    serve("ready");
+    save();
+    await wait(60_000);
+    expect(searches).toEqual([1, 1, 1]);
+    edit(prices("4"));
+    await wait();
+    await finish();
+    expect(runs().map(methodsOf)).toEqual([[PRICE, TAX], [PRICE]]);
+    expect(last()).toBe("Reran 1 test affected by Price");
+  });
+
+  it("leaves tests for a member saved after one that many call", async () => {
+    const calling = Array.from({ length: 60 }, (_, i): [string, string] => [`C${i}`, "1"]);
+    const cart = (wide: string, price: string): FakeFile["methods"] => [
+      ["Wide", wide],
+      ["Price", price],
+      ["Total", "1"],
+      ["Pay", "1"],
+    ];
+    files.set("/p/Callers.cs", { cls: "Callers", methods: calling });
+    files.set(CODE, { cls: "Cart", methods: cart("1", "1") });
+    ipc.callers = (name) =>
+      ({
+        "Cart.Wide": calling.map(([method]) => `Callers.${method}`),
+        "Cart.Price": ["Cart.Total"],
+        "Cart.Total": ["Cart.Pay"],
+        "Cart.Pay": [PRICE],
+      })[name] ?? [];
+    serve("busy");
+    await start();
+    edit(cart("2", "1"));
+    await wait();
+    edit(cart("2", "2"));
+    await wait();
+    serve("ready");
+    await wait();
+    expect(runs().map(methodsOf)).toEqual([[PRICE]]);
+    await finish();
+    expect(last()).toBe("Reran 1 test affected by Wide, Price; some callers were not searched");
+  });
+
+  it.each([
+    ["the option is off", () => setContinuousMode("off")],
+    ["the project is closed", () => useProject.setState({ project: null })],
+    ["trust is revoked", () => useProject.setState({ project: { root: "/p", trusted: false } as never })],
+  ])("is waited for no more once %s", async (_, end) => {
+    serve("busy");
+    await start();
+    edit(prices("2"));
+    await wait();
+    expect(last()).toBe(WAITING);
+    end();
+    const reads = docs.length;
+    expect(vi.getTimerCount()).toBe(0);
+    serve("ready");
+    await wait(120_000);
+    expect([docs.length, searches, runs(), last()]).toEqual([reads, [], [], null]);
+    // On again, the minute starts anew.
+    useProject.setState({ project: { root: "/p", trusted: true } as never });
+    setContinuousMode("save");
+    await wait(10);
+    serve("busy");
+    edit(prices("3"));
+    await wait();
+    expect(last()).toBe(WAITING);
   });
 });
 

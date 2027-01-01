@@ -165,7 +165,12 @@ export function UnitTestsView() {
           icon="rerun-automatically"
           size="small"
           iconSize={16}
-          title="Rerun Affected Tests on Save"
+          aria-label="Rerun Affected Tests on Save"
+          title={
+            trusted
+              ? "Rerun Affected Tests on Save"
+              : "Project is in Restricted Mode. Trust the project to enable execution."
+          }
           pressed={onSave}
           disabled={!trusted}
           onClick={() => setContinuousMode(onSave ? "off" : "save")}
