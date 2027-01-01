@@ -166,6 +166,8 @@ export interface RunSession {
   watching?: boolean;
   /** "Rerun Automatically": the tests run again after saves (`autoRerun.ts`). */
   autoRerun?: boolean;
+  /** The tab of a run made by itself (see `StartRunOptions.automatic`), not one the user opened. */
+  automatic?: boolean;
 }
 
 interface SessionRuntime {
@@ -1151,6 +1153,11 @@ interface StartRunOptions {
    * after the before launch tasks.
    */
   unattended?: () => boolean;
+  /**
+   * With `unattended`: the run has a tab of its own. It takes the place only of an earlier such run
+   * of the same project, and never becomes the active tab.
+   */
+  automatic?: boolean;
   /** Before launch tasks already ran (or must not run). */
   prepared?: boolean;
   /** Type-level `prepareLaunch` already ran before fallback to `startRun`. */
@@ -1417,7 +1424,20 @@ async function startRunIn(
   await waitForExit(stopping, null);
   const now = useRun.getState();
   const launch = launchOf(config, options.chain);
-  const picked = session || check ? undefined : reusableTab(now.sessions, now.activeSession, config, launch);
+  const picked =
+    session || check
+      ? undefined
+      : options.automatic
+        ? now.sessions.find(
+            (s) =>
+              s.automatic &&
+              !s.pinned &&
+              !s.autoRerun &&
+              !isLive(s) &&
+              !claimedTabs.has(s.id) &&
+              s.config.params?.project === config.params?.project,
+          )
+        : reusableTab(now.sessions, now.activeSession, config, launch);
   session ??= picked;
 
   if (picked) claimedTabs.add(picked.id);
@@ -1464,6 +1484,7 @@ async function startRunIn(
       httpPath: undefined,
       backgroundCheck: undefined,
       watching: undefined,
+      automatic: options.automatic,
       // The toggle belongs to the tab's configuration, not to whatever reuses the tab.
       autoRerun: (session.baseConfig ?? session.config).id === (baseConfig ?? config).id && session.autoRerun,
     };
@@ -1484,14 +1505,15 @@ async function startRunIn(
       stdinClosed: false,
       baseConfig,
       launch,
-      pinned: check ? undefined : workflowSettings().run.pinTabs || undefined,
+      pinned: check || options.automatic ? undefined : workflowSettings().run.pinTabs || undefined,
       backgroundCheck: !!check || undefined,
+      automatic: options.automatic,
     };
     runtimes.set(session.id, newRuntime(config));
     const created = session;
     useRun.setState((s) => ({
       sessions: [...s.sessions, created],
-      activeSession: check ? s.activeSession : created.id,
+      activeSession: check ? s.activeSession : options.automatic ? (s.activeSession ?? created.id) : created.id,
     }));
   }
   bump(session.id);

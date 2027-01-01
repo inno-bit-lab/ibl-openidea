@@ -9,9 +9,9 @@ import { executeAction } from "@/platform/actions";
 import { call, commands, nextRequestId, type RequestId, type RunConfig } from "@/platform/ipc";
 import { dirname, useProject } from "@/platform/project";
 import { tx } from "@/platform/i18n";
-import { TestResults, type TestNode, type TestStatus } from "./testing";
+import { TestResults, nodeStatus, type TestNode, type TestStatus } from "./testing";
 import { declarationLine } from "./navigate";
-import { adoptTemporary, loadConfigs, runtime, useRun, type RunSession } from "./store";
+import { adoptTemporary, isLive, loadConfigs, runtime, startRun, useRun, type RunSession } from "./store";
 
 export const UNIT_TESTS = "unitTests";
 
@@ -25,7 +25,7 @@ export interface UnitTestProject {
   config: RunConfig;
   /** The test assembly; .NET test runs name their results by it. */
   targetPath: string;
-  /** The build's errors when the project does not build. */
+  /** The build's errors when the project does not build, or `listingStopped`. */
   error: string | null;
   discovering: boolean;
 }
@@ -35,6 +35,8 @@ interface State {
   results: TestResults;
   version: number;
   discovering: boolean;
+  /** The latest discovery was started by the rerun on save, not by the user or a build. */
+  automatic: boolean;
   /** Discovered once since the project opened: builds refresh the window from then on. */
   loaded: boolean;
   /** Why discovery could not start (no test projects is not an error). */
@@ -46,6 +48,7 @@ const initial = (): State => ({
   results: new TestResults(),
   version: 0,
   discovering: false,
+  automatic: false,
   loaded: false,
   error: null,
 });
@@ -82,11 +85,14 @@ const methodId = (project: string, className: string, method: string) => testPat
 /**
  * Lists every test project's tests. A project whose test assembly is unchanged shows its last
  * listing (kept across restarts), and one a build rewrote is listed again without building;
- * `refresh` (Refresh Unit Tests) builds each project first.
+ * `refresh` (Refresh Unit Tests) builds each project first. `automatic`: see `State`.
  */
-export async function discover(refresh = false): Promise<void> {
+export async function discover(refresh = false, automatic = false): Promise<void> {
+  // Taken before the stop, which marks the projects of a listing under way.
+  const old = new Map(useUnitTests.getState().projects.map((p) => [p.project, p]));
   stopDiscovery();
   const current = ++generation;
+  useUnitTests.setState({ automatic });
   if (!useRun.getState().loaded) await loadConfigs();
   if (current !== generation) return;
   const seen = new Set<string>();
@@ -100,7 +106,6 @@ export async function discover(refresh = false): Promise<void> {
       return true;
     })
     .sort((a, b) => projectName(a).localeCompare(projectName(b)));
-  const old = new Map(useUnitTests.getState().projects.map((p) => [p.project, p]));
   for (const key of discovered.keys()) if (!seen.has(key)) discovered.delete(key);
   useUnitTests.setState({
     loaded: true,
@@ -143,12 +148,24 @@ export async function discover(refresh = false): Promise<void> {
   useUnitTests.setState({ discovering: false });
 }
 
+/** The error of a project whose first listing was stopped: it must not look like one without tests. */
+export const listingStopped = () => tx("the listing was stopped");
+
 export function stopDiscovery() {
   generation++;
   for (const request of requests) void commands.cancelRequest(request).catch(() => {});
   requests = [];
   useUnitTests.setState((s) =>
-    s.discovering ? { discovering: false, projects: s.projects.map((p) => ({ ...p, discovering: false })) } : {},
+    s.discovering
+      ? {
+          discovering: false,
+          projects: s.projects.map((p) => ({
+            ...p,
+            discovering: false,
+            error: p.error ?? (discovered.has(p.project) ? null : listingStopped()),
+          })),
+        }
+      : {},
   );
 }
 
@@ -233,44 +250,192 @@ export function selection(ids: readonly string[]): Map<UnitTestProject, string[]
   return out;
 }
 
+/** The nodes of the tests named `Namespace.Class.Method`, one per project that has it. */
+export function methodIds(qualified: string): string[] {
+  return [...methods].filter(([, m]) => m.name.replaceAll("+", ".") === qualified).map(([id]) => id);
+}
+
 export type UnitTestMode = "run" | "debug" | "coverage";
 
+/**
+ * How an automatic run of one project ended. `ran`: it exited with code 0, or a failed test explains
+ * the exit code and every method asked for has a result; `partial`: it was cut short.
+ */
+export type RunOutcome = "ran" | "partial" | "noResults" | "notStarted" | "stopped";
+/** How many methods an automatic run asked for, and the ids of those it left without a result, or a case of them. */
+export interface RunCounts {
+  asked: number;
+  left: string[];
+}
+
 /** Runs, debugs or covers the tests under `ids` (all tests without any): one run per project. */
-export async function runUnitTests(ids: readonly string[], mode: UnitTestMode): Promise<void> {
+export async function runUnitTests(
+  ids: readonly string[],
+  mode: UnitTestMode,
+  /**
+   * `unattended`: a run nobody asked for just now (see `startRun`); false once it is no longer
+   * wanted. Each project's run then ends before the next starts and before this returns, and
+   * `onOutcome` says how it went.
+   */
+  {
+    unattended,
+    onOutcome,
+  }: {
+    unattended?: () => boolean;
+    onOutcome?: (project: string, outcome: RunOutcome, counts: RunCounts) => void;
+  } = {},
+): Promise<void> {
   const { projects, results } = useUnitTests.getState();
   const chosen = ids.length ? selection(ids) : new Map(projects.map((p) => [p, null] as const));
   for (const [project, names] of chosen) {
+    if (unattended && !unattended()) return;
     const count = names?.length ?? 0;
     const name = names === null ? project.name : count === 1 ? names[0]!.split(".").at(-1)! : tx`${count} tests`;
-    const config = adoptTemporary({
+    const wanted: RunConfig = {
       ...project.config,
       id: names === null ? project.config.id : `unitTests:${project.project}:${names.join("|")}`,
       name: names === null ? project.config.name : `${project.name}: ${name}`,
       params: { ...project.config.params, ...(names === null ? {} : { testMethods: JSON.stringify(names) }) },
-    });
-    markRunning(results, project, names);
+    };
+    // An automatic run writes no run configuration.
+    const config = unattended ? wanted : adoptTemporary(wanted);
+    const asked = [...methods]
+      .filter(([, m]) => m.project === project.project && (!names || names.includes(m.name)))
+      .map(([id]) => id);
+    const marked = markRunning(results, project, names);
     useUnitTests.setState((s) => ({ version: s.version + 1 }));
     // oxlint-disable-next-line no-await-in-loop -- projects launch in order, as derived test runs do
     if (mode === "debug") await executeAction("run.debugConfig", config);
     // oxlint-disable-next-line no-await-in-loop -- see above
     else if (mode === "coverage") await executeAction("run.withExecutor", { executor: "coverage", config });
     // oxlint-disable-next-line no-await-in-loop -- see above
+    else if (unattended) {
+      // oxlint-disable-next-line no-await-in-loop -- one project's run at a time
+      const [outcome, counts] = await startUnattended(project.name, config, asked, marked, unattended);
+      onOutcome?.(project.name, outcome, counts);
+    }
+    // oxlint-disable-next-line no-await-in-loop -- see above
     else await executeAction("run.runConfig", config);
   }
 }
 
-function markRunning(results: TestResults, project: UnitTestProject, names: string[] | null) {
+/** Starts as "Rerun Automatically" does, in a tab of its own, and waits for the run to end. */
+async function startUnattended(
+  project: string,
+  config: RunConfig,
+  asked: string[],
+  marked: string[],
+  unattended: () => boolean,
+): Promise<[RunOutcome, RunCounts]> {
+  const none = { asked: asked.length, left: asked };
+  let session: RunSession | null = null;
+  try {
+    session = await startRun(
+      { ...config, showOnStdout: false, showOnStderr: false, focusToolWindow: false },
+      undefined,
+      undefined,
+      { show: false, unattended, automatic: true },
+    );
+  } finally {
+    if (!session) restore(marked);
+  }
+  if (!session) return ["notStarted", none];
+  const { id, startedAt } = session;
+  const ours = () => useRun.getState().sessions.find((s) => s.id === id && s.startedAt === startedAt);
+  await new Promise<void>((resolve) => {
+    const over = () => {
+      const now = ours();
+      return !now || !isLive(now);
+    };
+    if (over()) return resolve();
+    const off = useRun.subscribe(() => {
+      if (!over()) return;
+      off();
+      resolve();
+    });
+  });
+  const ended = ours();
+  const stopped = !ended || !!ended.stopped;
+  const tests = runtime(id)?.tests;
+  // What the run reported is on the tests already; the others get their earlier status back.
+  restore(marked);
+  if (!stopped && ended.status === "failed") return ["notStarted", none];
+  if (!stopped && ended.exitCode === 0) return ["ran", { asked: asked.length, left: [] }];
+
+  const reported = reportedIds(project, tests);
+  // It did not build, or was stopped before the first result: the earlier statuses stay.
+  if (!reported.size) return [stopped ? "stopped" : "noResults", none];
+  const left = clearUnreported(asked, reported);
+  if (stopped) return ["stopped", { asked: asked.length, left }];
+  // A theory case without a result may only be one that no longer exists, if a failed test explains the exit code.
+  const explained = !!tests?.roots.some((root) => nodeStatus(root) === "failed");
+  if (explained && asked.every((test) => reported.has(test))) return ["ran", { asked: asked.length, left: [] }];
+  return ["partial", { asked: asked.length, left }];
+}
+
+/**
+ * Clears what a run cut short did not report, so that no earlier green stands for it. Returns the
+ * methods it belongs to.
+ */
+function clearUnreported(asked: readonly string[], reported: ReadonlySet<string>): string[] {
+  const { results } = useUnitTests.getState();
+  const left = asked.filter((test) => {
+    const method = results.get(test);
+    if (!method) return !reported.has(test);
+    const cases = method.children.length ? method.children : [method];
+    const missing = cases.filter((node) => !reported.has(node.id));
+    // Still running: marked by another run.
+    for (const node of missing) if (node.own !== "running") node.own = null;
+    return missing.length > 0;
+  });
+  useUnitTests.setState((s) => ({ version: s.version + 1 }));
+  return left;
+}
+
+/** The nodes of the project that a run's report has a result for: each case, and its method. */
+function reportedIds(project: string, tests: TestResults | null | undefined): Set<string> {
+  const out = new Set<string>();
+  const visit = (n: TestNode) => {
+    if (n.children.length) return n.children.forEach(visit);
+    const [, className, method, testCase] = n.path;
+    if (!className || !method || !n.own || n.own === "running") return;
+    out.add(methodId(project, className, method));
+    out.add(testPath(project, className, method, testCase).join(SEP));
+  };
+  tests?.roots.forEach(visit);
+  return out;
+}
+
+/** Gives the tests still marked running their earlier status. */
+function restore(marked: readonly string[]) {
+  const { results } = useUnitTests.getState();
+  for (const id of marked) {
+    const node = results.get(id);
+    if (node?.own !== "running" || !before.has(id)) continue;
+    node.own = before.get(id)!;
+    before.delete(id);
+  }
+  useUnitTests.setState((s) => ({ version: s.version + 1 }));
+}
+
+/** Returns the tests this call marked: not those another run had marked already. */
+function markRunning(results: TestResults, project: UnitTestProject, names: string[] | null): string[] {
   const wanted = names && new Set(names);
+  const marked: string[] = [];
   for (const [id, method] of methods) {
     if (method.project !== project.project || (wanted && !wanted.has(method.name))) continue;
     const node = results.get(id);
     if (!node) continue;
     const leaves = node.children.length ? node.children : [node];
     for (const leaf of leaves) {
-      if (!before.has(leaf.id)) before.set(leaf.id, leaf.own);
+      if (!before.has(leaf.id)) {
+        before.set(leaf.id, leaf.own);
+        marked.push(leaf.id);
+      }
       leaf.own = "running";
     }
   }
+  return marked;
 }
 
 /** Puts a finished .NET test run's results on the nodes of its tests. */
@@ -323,8 +488,9 @@ export function watchTestRuns(): () => void {
   const done = new Set<string>();
   return useRun.subscribe((s) => {
     for (const session of s.sessions) {
-      if (session.config.kind !== "dotnet-test" || session.status !== "finished" || done.has(session.id)) continue;
-      done.add(session.id);
+      const run = `${session.id}:${session.startedAt}`;
+      if (session.config.kind !== "dotnet-test" || session.status !== "finished" || done.has(run)) continue;
+      done.add(run);
       // A run without a test report (an MTP project without its TRX extension) reports nothing.
       applyRun(session, runtime(session.id)?.tests ?? new TestResults());
     }

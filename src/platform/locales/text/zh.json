@@ -16858,6 +16858,7 @@
   "Showing {shown} of {total} threads": "显示 {total} 个线程中的 {shown} 个",
   "Parallel stacks are shown while the program is suspended": "并行堆栈仅在程序挂起时显示",
   "No threads": "没有线程",
+  "the listing was stopped": "测试发现已停止",
   "Build with Binary Log": "构建并生成二进制日志",
   "Binary log": "二进制日志",
   "Build succeeded": "构建成功",

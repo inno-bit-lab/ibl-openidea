@@ -16858,6 +16858,7 @@
   "Showing {shown} of {total} threads": "{shown} thread mostrati su {total}",
   "Parallel stacks are shown while the program is suspended": "Gli stack paralleli sono visibili quando il programma è sospeso",
   "No threads": "Nessun thread",
+  "the listing was stopped": "l'individuazione dei test è stata interrotta",
   "Build with Binary Log": "Compila con log binario",
   "Binary log": "Log binario",
   "Build succeeded": "Compilazione riuscita",
