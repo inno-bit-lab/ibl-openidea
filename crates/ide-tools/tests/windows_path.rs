@@ -7,7 +7,13 @@ use std::ffi::OsStr;
 #[test]
 fn npm_has_room_for_local_bins_and_sees_tools_installed_after_startup() {
     let data = tempfile::tempdir().unwrap();
+    // Fork: only the tool folders that exist at startup go on PATH (`prepend_existing`): here the tools
+    // are installed before it and gone after it.
+    for dir in ide_tools::tools_bin_dirs(data.path()) {
+        std::fs::create_dir_all(dir).unwrap();
+    }
     ide_tools::extend_process_path(data.path());
+    std::fs::remove_dir_all(ide_tools::tools_dir(data.path())).unwrap();
     let dirs = ide_tools::tools_bin_dirs(data.path());
     let startup = std::env::var_os("PATH").unwrap();
     let mut entries: Vec<_> = std::env::split_paths(&startup).filter(|p| dirs.contains(p)).take(10).collect();
