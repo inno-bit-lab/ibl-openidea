@@ -1,11 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AgentConfigOption, AgentProvider, CustomAgentInput, NewAgentTask, ProjectInfo } from "@/bindings";
 import { useProject } from "@/platform/project";
 import { HomeEditor } from "./HomeEditor";
 import { closeAutomationDialog, useAutomations } from "./automationsModel";
 import homeStyles from "./Home.module.css";
-import { HOME, disconnect, savedDraft, updateComposer, useAgents } from "./store";
+import { HOME, applyPreset, disconnect, savedDraft, setCompareTargets, updateComposer, useAgents } from "./store";
 
 const backend = vi.hoisted(() => ({
   providers: [] as AgentProvider[],
@@ -371,6 +371,160 @@ it("applies fitWidth on the New Task page only when fitWindowWidth is enabled", 
     expect(root).toHaveClass(homeStyles.fitWidth!);
   } finally {
     useProject.setState({ settings });
+  }
+});
+
+/** Chooses a preset of `provider`, which only plans unless told otherwise. */
+function choosePreset(provider: string, settings = { model: "big", mode: "plan" }) {
+  const preset = { id: "p", name: "Reviewer", provider, effort: "", instructions: "Review only.", ...settings };
+  useAgents.setState({ providers: backend.providers, presets: [preset] });
+  applyPreset("p");
+}
+
+const modeOption = () => option("mode", "mode", ["plan", "ask", "full-access"], "ask");
+
+function openCompareModels() {
+  fireEvent.click(screen.getByRole("button", { name: "Add Context" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Compare Models…" }));
+}
+
+/** Closes Compare Models and starts the task: the mode it is sent with, and whether it is still the preset's. */
+async function startAfterCompare() {
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  const name = screen.getByRole("button", { name: "Agent" }).textContent;
+  fireEvent.click(screen.getByRole("button", { name: "Start" }));
+  await waitFor(() => expect(backend.create).toHaveBeenCalled());
+  const { provider, config, instructions } = backend.create.mock.calls[0]![0] as NewAgentTask;
+  return { provider, mode: config?.find((c) => c.id === "mode")?.value, name, instructions };
+}
+const PRESET = { name: "Reviewer", instructions: "Review only." };
+const NO_PRESET = { name: "", instructions: null };
+
+it.each([
+  ["nothing was changed", () => {}, "fake", "plan"],
+  [
+    "another model of the agent is left",
+    () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "small" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "big" }));
+    },
+    "fake",
+    "full-access",
+  ],
+  [
+    "another agent is left",
+    () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "Other" }));
+      fireEvent.click(screen.getAllByRole("button", { name: "Remove attempt" })[0]!);
+    },
+    "other",
+    undefined,
+  ],
+])("keeps a preset after Compare Models only with all it set: %s", async (_, change, provider, mode) => {
+  const fake = backend.providers[0]!;
+  backend.providers = [
+    { ...fake, config: [...fake.config, modeOption()] },
+    { ...fake, id: "other", name: "Other", config: [], thoughtLevels: {} },
+  ];
+  const { presets } = useAgents.getState();
+  choosePreset("fake");
+  try {
+    render(<HomeEditor />);
+    openCompareModels();
+    change();
+    const preset = mode === "plan" ? PRESET : NO_PRESET;
+    expect(await startAfterCompare()).toEqual({ provider, mode, ...preset });
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+it.each([
+  ["nothing was changed", false, () => {}, "ask"],
+  [
+    "the attempt left had a mode before the preset was chosen",
+    true,
+    () => fireEvent.click(screen.getAllByRole("button", { name: "Remove attempt" })[1]!),
+    "full-access",
+  ],
+  [
+    "a mode was picked for the attempt",
+    false,
+    () => {
+      const popup = screen.getByRole("dialog", { name: "Compare Models" });
+      fireEvent.click(within(popup).getByRole("button", { name: "Approval mode" }));
+      fireEvent.click(screen.getByRole("option", { name: "full-access" }));
+    },
+    "full-access",
+  ],
+])("never gives a preset without a mode one it does not start with: %s", async (_, comparing, change, mode) => {
+  const fake = backend.providers[0]!;
+  backend.providers = [{ ...fake, config: [...fake.config, modeOption()] }];
+  const { presets } = useAgents.getState();
+  const { settings } = useProject.getState();
+  useProject.setState({
+    settings: { ...settings, agents: { ...settings?.agents, newTaskApprovals: "ask" } } as never,
+  });
+  if (comparing)
+    setCompareTargets([
+      { id: "1", provider: "fake", config: { model: "big", mode: "full-access" } },
+      { id: "2", provider: "fake", config: { model: "small" } },
+    ]);
+  choosePreset("fake", { model: "", mode: "" });
+  try {
+    render(<HomeEditor />);
+    openCompareModels();
+    change();
+    const preset = mode === "ask" ? PRESET : NO_PRESET;
+    expect(await startAfterCompare()).toEqual({ provider: "fake", mode, ...preset });
+  } finally {
+    useAgents.setState({ presets });
+    useProject.setState({ settings });
+  }
+});
+
+it("drops the preset when another Hermes profile is chosen", async () => {
+  backend.hermesProfiles = [
+    { name: "default", label: "qb" },
+    { name: "Dom 2", label: "Dom 2" },
+  ];
+  const hermes = { ...backend.providers[0]!, id: "hermes", name: "Hermes Agent", args: ["acp"] };
+  backend.providers = [hermes, { ...hermes, id: "hermes-dom-2", name: "Hermes (Dom 2)" }];
+  const { presets } = useAgents.getState();
+  choosePreset("hermes");
+  try {
+    render(<HomeEditor />);
+    expect(screen.getByRole("button", { name: "Agent" })).toHaveTextContent("Reviewer");
+    fireEvent.click(await screen.findByRole("button", { name: "Hermes profile" }));
+    fireEvent.click(screen.getByRole("option", { name: "Dom 2" }));
+    await waitFor(() => expect(useAgents.getState().draft.provider).toBe("hermes-dom-2"));
+    expect(useAgents.getState().draft.presetId).toBeNull();
+    expect(screen.getByRole("button", { name: "Agent" })).not.toHaveTextContent("Reviewer");
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+it("says why nothing starts when every agent is disabled", async () => {
+  const reason = "Every agent is disabled. Enable one in Manage Agents.";
+  const { hiddenProviders, providersLoaded } = useAgents.getState();
+  useAgents.setState({ hiddenProviders: ["fake"], providersLoaded: true, draft: savedDraft({ provider: "" }) });
+  try {
+    render(<HomeEditor />);
+    await screen.findByText(reason);
+    expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
+    // Trust comes first: until then no agent starts anyway.
+    act(() => useProject.setState({ project: { root: "/s", name: "s", trusted: false } as ProjectInfo }));
+    screen.getByText("Trust the project to start agents.");
+    expect(screen.queryByText(reason)).toBeNull();
+    act(() => useProject.setState({ project: null }));
+    screen.getByText(reason);
+    act(() => useAgents.setState({ hiddenProviders: [], draft: savedDraft({ provider: "fake" }) }));
+    expect(screen.queryByText(reason)).toBeNull();
+    expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
+  } finally {
+    useAgents.setState({ hiddenProviders, providersLoaded });
+    useProject.setState({ project: null });
   }
 });
 

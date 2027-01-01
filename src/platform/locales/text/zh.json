@@ -16968,5 +16968,6 @@
   "the callers of {names} were not searched: no language server is turned on for {file}": "未查找 {names} 的调用方：没有为 {file} 启用语言服务器",
   "cancelled": "已取消",
   "running…": "正在运行…",
-  "result unknown": "结果未知"
+  "result unknown": "结果未知",
+  "Every agent is disabled. Enable one in Manage Agents.": "所有智能体均已禁用。请在“管理智能体”中启用一个。"
 }

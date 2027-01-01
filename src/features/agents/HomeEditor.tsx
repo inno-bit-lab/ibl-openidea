@@ -585,7 +585,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                       <HermesProfilePicker
                         phone={phone}
                         provider={provider?.id}
-                        onChange={(id) => updateDraft({ provider: id, config: {} })}
+                        onChange={(id) => updateDraft({ provider: id, presetId: null, config: {} })}
                       />
                       {!remote && phone && (
                         <SwarmToggle phone on={swarmOn} available={swarmAvailable} onChange={setSwarm} />
@@ -648,8 +648,14 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                   // If only 1 model was left selected, return cleanly to single-model mode on that model.
                   if (compareTargets.length === 1) {
                     const sole = compareTargets[0]!;
+                    // Fork: a preset stays only if this starts as it did: same agent, no setting lost, changed or added.
+                    const before = (id: string) => draft.config[id] ?? config.find((o) => o.id === id)?.current;
+                    const same =
+                      sole.provider === draft.provider &&
+                      Object.keys({ ...draft.config, ...sole.config }).every((id) => sole.config[id] === before(id));
                     updateDraft({
                       provider: sole.provider,
+                      presetId: same ? draft.presetId : null,
                       config: sole.config,
                       compareTargets: [],
                       compareJudge: null,
@@ -889,6 +895,11 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
           {providerDisabled && (
             <p className={styles.warning}>
               <T>This agent is disabled. Enable it in Manage Agents.</T>
+            </p>
+          )}
+          {!restricted && providersLoaded && !draft.provider && hiddenProviders.length > 0 && (
+            <p className={styles.warning}>
+              <T>Every agent is disabled. Enable one in Manage Agents.</T>
             </p>
           )}
         </div>
