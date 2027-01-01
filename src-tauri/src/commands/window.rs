@@ -1172,6 +1172,27 @@ mod tests {
         }
     }
 
+    /// Fork: updates come from the fork's own releases only, on every channel and from every source.
+    /// With no mirror set in Tools › Download Mirrors, which is the default, these are the addresses asked.
+    #[test]
+    fn every_update_address_is_on_the_forks_releases() {
+        for channel in [UpdateChannel::Stable, UpdateChannel::Nightly] {
+            for source in [UpdateSource::Github, UpdateSource::Cnb] {
+                for version in ["0.6.0", "0.6.0-nightly.20270101"] {
+                    let endpoints = source_endpoints(vec![STABLE_ENDPOINT.into()], channel, source, version);
+                    assert!(!endpoints.is_empty());
+                    assert!(
+                        endpoints
+                            .iter()
+                            .all(|u| u.starts_with("https://github.com/inno-bit-lab/ibl-openidea/releases/")),
+                        "{endpoints:?}"
+                    );
+                    assert_eq!(urls(&mirrored(&endpoints, &Default::default())), endpoints);
+                }
+            }
+        }
+    }
+
     /// Not a `github.com` address, so no mirror carries it.
     const CUSTOM_ENDPOINT: &str = "https://updates.example.test/latest.json";
 
