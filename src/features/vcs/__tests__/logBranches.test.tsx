@@ -1824,10 +1824,16 @@ describe("Git Log branches pane with several repositories: fork features", () =>
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // An open dialog outlives its test, also one still loading (Push…): it would mount again in the
+    // next test, and a modal dialog closes the open menu when it mounts.
+    await act(() => vi.dynamicImportSettled());
+    hideContextMenu();
+    for (const _ of screen.queryAllByRole("dialog")) fireEvent.keyDown(document.body, { key: "Escape" });
     off();
     execute.mockReset();
     localStorage.removeItem("openidea.vcs.branchesPane.groupByRepository");
+    expect(screen.queryAllByRole("dialog")).toEqual([]);
   });
 
   const renderPane = () =>
@@ -1910,10 +1916,8 @@ describe("Git Log branches pane with several repositories: fork features", () =>
     const tree = screen.getByRole("tree", { name: "Branches" });
     await waitFor(() => expect(within(tree).getAllByText("back")).toHaveLength(2));
     fireEvent.contextMenu(within(tree).getAllByText("back")[1]!);
-    // Dialogs of earlier tests may still be open: one more must appear.
-    const before = screen.queryAllByRole("dialog", { name: "Git Remotes" }).length;
     fireEvent.click(await screen.findByRole("menuitem", { name: "Manage Remotes…" }));
-    await waitFor(() => expect(screen.queryAllByRole("dialog", { name: "Git Remotes" })).toHaveLength(before + 1));
+    expect(await screen.findByRole("dialog", { name: "Git Remotes" })).toBeInTheDocument();
   });
 
   it("Manage Remotes… in the toolbar opens the selected branch's repository", async () => {
