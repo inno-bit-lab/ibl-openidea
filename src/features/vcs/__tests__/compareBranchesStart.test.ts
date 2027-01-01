@@ -49,6 +49,14 @@ it("opens one and the same tab when asked twice while the editor loads", async (
   await vi.waitFor(() => expect(mocks.openInput).toHaveBeenCalledTimes(2), 5000);
   const [first, second] = mocks.openInput.mock.calls.map(([input]) => input as EditorInput);
   // The editor area activates a tab that has the key already.
-  expect(first).toMatchObject({ kind: COMPARE_BRANCHES_KIND, data: { branch: "topic", current: "main", repo: "/p" } });
+  expect(first).toMatchObject({
+    kind: COMPARE_BRANCHES_KIND,
+    data: {
+      branch: "topic",
+      current: "main",
+      repo: "/p",
+      revs: { branch: "refs/heads/topic", current: "refs/heads/main" },
+    },
+  });
   expect(second!.key).toBe(first!.key);
 });

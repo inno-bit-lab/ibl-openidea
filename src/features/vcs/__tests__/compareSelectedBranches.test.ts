@@ -188,7 +188,7 @@ describe("multi-selection menu in the Branches pane", () => {
   });
 });
 
-// Fork: its own two-pane editor opens, by branch name, with the compared revisions of a given base in `revs`.
+// Fork: its own two-pane editor opens, by branch name, with the compared revisions in `revs`.
 describe("showCompareBranches", () => {
   it("compares with the given base instead of the current branch", async () => {
     useVcs.setState({ heads: { "/p": { head: "main", headCommit: "1234" } } as never });
@@ -213,7 +213,30 @@ describe("showCompareBranches", () => {
 
     await showCompareBranches({ name: "release", rev: "refs/heads/release", repositories: ["/p"] });
     expect(mocks.openInput).toHaveBeenLastCalledWith(
-      expect.objectContaining({ data: { branch: "release", current: "main", repo: "/p", repos: undefined } }),
+      expect.objectContaining({
+        data: {
+          branch: "release",
+          current: "main",
+          repo: "/p",
+          repos: undefined,
+          revs: { branch: "refs/heads/release", current: "refs/heads/main" },
+        },
+      }),
+      { focus: true },
+    );
+  });
+
+  it.each([
+    ["each with its own HEAD", "on different branches", "develop", "HEAD", "HEAD"],
+    ["each with its own HEAD", "with one on no branch", null, "HEAD", "HEAD"],
+    ["with that branch", "on the same branch", "main", "main", "refs/heads/main"],
+  ])("compares repositories %s while they are %s", async (_how, _where, lib, current, rev) => {
+    useVcs.setState({ heads: { "/p": { head: "main" }, "/p/lib": { head: lib } } as never });
+    await showCompareBranches({ name: "release", rev: "refs/heads/release", repositories: ["/p", "/p/lib"] });
+    expect(mocks.openInput).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ current, revs: { branch: "refs/heads/release", current: rev } }),
+      }),
       { focus: true },
     );
   });

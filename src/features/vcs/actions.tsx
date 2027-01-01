@@ -340,7 +340,7 @@ function selectedPaths(arg: unknown, project = projectViewSelection()): string[]
   // The Commit dialog tree's selection is final, even when it is empty.
   if (commitDialogTreeSelection()) return [];
   if (commitWindowFocused() && useCommit.getState().selectionKeys.some((key) => key.startsWith("amend:"))) return [];
-  if (commitWindowFocused() && stagingAreaOn() && showsIgnoredFiles(useVcs.getState().root ?? "")) {
+  if (commitWindowFocused() && showsIgnoredFiles(useVcs.getState().root ?? "")) {
     const { selectionKeys } = useCommit.getState();
     if (selectionKeys.length && selectionKeys.every((key) => key === "group:ignored" || key.startsWith("ignored:")))
       return [];

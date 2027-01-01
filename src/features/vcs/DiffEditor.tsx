@@ -2425,7 +2425,11 @@ function TwoPaneDiff({
       {
         id: "help",
         label: "Help",
-        run: () => void openExternalUrl("https://openidea.sh/en/guide/vcs#diff-viewer"),
+        // Fork: its own guide; upstream's site describes upstream's latest version.
+        run: () =>
+          void openExternalUrl(
+            "https://github.com/inno-bit-lab/ibl-openidea/blob/main/docs/en/guide/vcs.mdx#diff-viewer",
+          ),
       },
       ...contribs.flatMap((c) => {
         const items = c.settingsItems?.() ?? [];

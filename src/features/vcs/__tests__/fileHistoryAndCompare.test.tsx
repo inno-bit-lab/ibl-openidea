@@ -631,11 +631,10 @@ describe("CompareBranchesEditor", () => {
     render(<VcsDialogHost />);
     run(items, "Compare with 'main'");
     expect(await screen.findByRole("dialog", { name: "Compare: origin/develop and main" })).toBeInTheDocument();
-    // The branch against HEAD in each repository.
-    await waitFor(() =>
-      expect(vcsLog).toHaveBeenCalledWith("/p/repo-a", expect.objectContaining({ range: "HEAD..origin/develop" })),
-    );
-    expect(vcsLog).toHaveBeenCalledWith("/p/repo-b", expect.objectContaining({ range: "HEAD..origin/develop" }));
+    // The branch against the one current in both repositories.
+    const range = "refs/heads/main..refs/remotes/origin/develop";
+    await waitFor(() => expect(vcsLog).toHaveBeenCalledWith("/p/repo-a", expect.objectContaining({ range })));
+    expect(vcsLog).toHaveBeenCalledWith("/p/repo-b", expect.objectContaining({ range }));
     closeDialogs("Compare: origin/develop and main");
   });
 
@@ -656,6 +655,31 @@ describe("CompareBranchesEditor", () => {
       ]),
     );
     expect(screen.getAllByRole("button", { name: "Show Diff Between Branches" })).toHaveLength(1);
+  });
+
+  it("keeps comparing with the branch it is named after when another one is checked out", async () => {
+    const openInput = vi.fn();
+    editor.current = { openInput };
+    showCompareBranches({ name: "topic", rev: "refs/heads/topic", repositories: ["/p"] });
+    const input = openInput.mock.calls[0]![0];
+    expect(compareBranchesTitle(input.data)).toBe("Compare: topic and main");
+    render(<CompareBranchesEditor input={input} />);
+    const ranges = () => vcsLog.mock.calls.map(([, opts]) => (opts as { range: string }).range);
+    await waitFor(() =>
+      expect(ranges().sort()).toEqual(["refs/heads/main..refs/heads/topic", "refs/heads/topic..refs/heads/main"]),
+    );
+
+    vcsLog.mockClear();
+    act(() =>
+      useVcs.setState((s) => ({
+        heads: { "/p": { ...s.heads["/p"]!, head: "topic" } },
+        branch: { ...s.branch!, head: "topic" },
+        version: s.version + 1,
+      })),
+    );
+    await waitFor(() =>
+      expect(ranges().sort()).toEqual(["refs/heads/main..refs/heads/topic", "refs/heads/topic..refs/heads/main"]),
+    );
   });
 
   it("opens CompareBranchesEditor via showCompareBranches fallback dialog when no editorService is mounted", async () => {
@@ -719,8 +743,9 @@ describe("CompareBranchesEditor", () => {
     render(<VcsDialogHost />);
     run(items, compare);
     expect(await screen.findByRole("dialog", { name: "Compare: develop and main" })).toBeInTheDocument();
-    await waitFor(() => expect(vcsLog).toHaveBeenCalledWith(b, expect.objectContaining({ range: "HEAD..develop" })));
-    expect(vcsLog).toHaveBeenCalledWith(a, expect.objectContaining({ range: "HEAD..develop" }));
+    const range = "refs/heads/main..refs/heads/develop";
+    await waitFor(() => expect(vcsLog).toHaveBeenCalledWith(b, expect.objectContaining({ range })));
+    expect(vcsLog).toHaveBeenCalledWith(a, expect.objectContaining({ range }));
     closeDialogs("Compare: develop and main");
   });
 

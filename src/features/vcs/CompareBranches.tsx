@@ -68,7 +68,7 @@ function menuBelow(anchor: HTMLElement, items: MenuItem[]) {
 }
 const COMPARE_LIMIT = 500;
 
-/** Two branches compared with each other by revision, instead of `branch` with each repository's `HEAD`. */
+/** The compared revisions; without them (a tab of an older session) `branch` with each repository's `HEAD`. */
 interface ComparedRevisions extends CompareBranchesData {
   revs?: { branch: string; current: string };
 }
@@ -79,7 +79,7 @@ interface ComparedRevisions extends CompareBranchesData {
  * A target with a `base` (Compare Branches of two selected branches) is compared with that instead.
  */
 export function showCompareBranches(target: string | BranchComparisonTarget, repo?: string | readonly string[]) {
-  // Upstream's callers (`vcs.log.compareBranches`) pass a target; the fork's editor compares by name.
+  // Upstream's callers (`vcs.log.compareBranches`) pass a target; a name alone is compared with `HEAD`.
   const branch = typeof target === "string" ? target : target.name;
   const base = typeof target === "string" ? undefined : target.base;
   const named = typeof target === "string" ? repo : target.repositories;
@@ -94,7 +94,9 @@ export function showCompareBranches(target: string | BranchComparisonTarget, rep
     repos?.[0] ?? currentRepo(),
     repos && repos.length > 1 ? repos : undefined,
   );
-  const revs = typeof target !== "string" && base ? { branch: target.rev, current: base.rev } : undefined;
+  // Full refs: the tab keeps comparing what it is named after, whatever is checked out later.
+  const currentRev = base?.rev ?? (current === "HEAD" ? "HEAD" : `refs/heads/${current}`);
+  const revs = typeof target !== "string" ? { branch: target.rev, current: currentRev } : undefined;
   const input: EditorInput = revs
     ? {
         ...byName,

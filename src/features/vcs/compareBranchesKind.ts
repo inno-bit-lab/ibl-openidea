@@ -7,7 +7,7 @@ export const COMPARE_BRANCHES_KIND = "vcs.compareBranches";
 
 export interface CompareBranchesData {
   branch: string;
-  /** The current branch's name, for titles; each repository compares with its own `HEAD`. */
+  /** The current branch's name, for titles; "HEAD" when each repository compares with its own. */
   current: string;
   repo: string | null;
   /** Several repositories (a branch common to them); otherwise `repo` alone. */

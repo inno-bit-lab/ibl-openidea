@@ -16969,5 +16969,6 @@
   "running…": "in corso…",
   "result unknown": "esito sconosciuto",
   "Every agent is disabled. Enable one in Manage Agents.": "Tutti gli agenti sono disabilitati. Abilitane uno in Gestisci agenti.",
-  "listing stopped, refresh to retry": "individuazione interrotta, aggiorna per riprovare"
+  "listing stopped, refresh to retry": "individuazione interrotta, aggiorna per riprovare",
+  "Turn off Swap Sides to order by risk": "Disattiva Scambia i lati per ordinare per rischio"
 }

@@ -379,6 +379,23 @@ describe("a guessed file without local changes", () => {
     expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ title: "No local changes in /repo/clean.ts" }));
   });
 
+  // Fork: ignored files are listed without the staging area too.
+  it.each([false, true])("doesn't guess while only ignored files are selected (staging area: %s)", async (staging) => {
+    useProject.setState({ settings: { vcs: { git: { stagingArea: staging } } } as Settings });
+    useCommit.setState({
+      ignoredVisibility: new Map([["/repo", true]]),
+      selection: [],
+      selectionKeys: ["ignored:/repo/out.log"],
+    });
+    setContext("activeToolWindow", "commit");
+    active.path = "/repo/b.ts";
+    await getAction("vcs.showDiff")!.run({ arg: undefined, ctx: { vcsAvailable: true } });
+    expect(opened).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: "Select a changed file to show its diff" }),
+    );
+  });
+
   it("still opens a file the action is given, changed or not", async () => {
     await getAction("vcs.showDiffInNewWindow")!.run({ arg: "/repo/clean.ts", ctx: { vcsAvailable: true } });
     expect(separateWindow.mock.calls[0]![0]).toMatchObject({ path: "/repo/clean.ts" });

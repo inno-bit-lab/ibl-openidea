@@ -1105,7 +1105,10 @@ describe("Review order in the Compare tab", () => {
   };
   const byRisk = ["src/new.ts", "src/app.ts", "src/app.test.ts", "src/skipped.ts", "a.md", "b.md", "c.md"];
   // Its name is the reason while the comparison is not ready.
-  const offeredName = /^(Order by Risk with Agent|Wait for the comparison to load, or refresh it)$/;
+  const swappedName = "Turn off Swap Sides to order by risk";
+  const offeredName = new RegExp(
+    `^(Order by Risk with Agent|Wait for the comparison to load, or refresh it|${swappedName})$`,
+  );
   const button = () => screen.getByRole("button", { name: offeredName });
   const row = (path: string) => screen.getByRole("button", { name: path });
   const queryRow = (path: string) => screen.queryByRole("button", { name: path });
@@ -1232,6 +1235,8 @@ describe("Review order in the Compare tab", () => {
     press();
     expect(screen.queryByText("Adds orders.")).not.toBeInTheDocument();
     expect(button()).toHaveAttribute("aria-pressed", "false");
+    // Not offered until the sides are back.
+    if (change === "Swap Sides") press();
 
     const late = deferred();
     await waitFor(() => expect(button()).toBeEnabled());
@@ -1517,6 +1522,21 @@ describe("Review order in the Compare tab", () => {
       useCompareTool.getState().toggleSwapped();
     });
     expect(useCompareTool.getState().reviews[first]).toBeUndefined();
+  });
+
+  // The agent reads the changes as they are, so its summary would describe the diffs shown backwards.
+  it("is disabled with its reason while the sides are swapped", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Swap Sides" }));
+    expect(button()).toBeDisabled();
+    expect(button()).toHaveAccessibleName(swappedName);
+    await act(() => toggleReviewOrder());
+    expect(mocks.review).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ title: swappedName }));
+    fireEvent.click(screen.getByRole("button", { name: "Swap Sides" }));
+    expect(button()).toBeEnabled();
+    expect(button()).toHaveAccessibleName("Order by Risk with Agent");
   });
 
   it("is disabled from Refresh until the comparison is loaded again", async () => {

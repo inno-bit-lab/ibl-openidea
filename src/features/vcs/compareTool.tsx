@@ -202,15 +202,17 @@ let reviewRuns = 0;
 
 /** True of a load under way and of one that failed. */
 const NOT_READY = "Wait for the comparison to load, or refresh it";
+/** The agent reads the changes from `from` to `to`, and would describe the diffs shown backwards. */
+const SWAPPED = "Turn off Swap Sides to order by risk";
 
 /** Order by Risk with Agent: the list of the shown comparison, or back to its tree. */
 export async function toggleReviewOrder() {
-  const { activeId, tabs, files, reviews, reloading, results } = useCompareTool.getState();
+  const { activeId, tabs, files, reviews, reloading, results, swapped } = useCompareTool.getState();
   const tab = tabs.find((t) => t.id === activeId);
   if (!tab || useProject.getState().project?.trusted === false) return;
   // The palette reaches here while the button is disabled.
-  if (reloading || !results[tab.id]) {
-    notifications().notify({ group: "vcs", level: "info", title: NOT_READY });
+  if (swapped || reloading || !results[tab.id]) {
+    notifications().notify({ group: "vcs", level: "info", title: swapped ? SWAPPED : NOT_READY });
     return;
   }
   if (!files.length) return;
@@ -523,9 +525,11 @@ export function CompareToolWindow() {
   const notReady = reloading || !results[active.id];
   const reviewTitle = restricted
     ? tx("Project is in Restricted Mode. Trust the project to enable execution.")
-    : notReady
-      ? tx(NOT_READY)
-      : tx("Order by Risk with Agent");
+    : swapped
+      ? tx(SWAPPED)
+      : notReady
+        ? tx(NOT_READY)
+        : tx("Order by Risk with Agent");
   const getItem = (chosen: readonly ComparisonFile[]): MenuItem => ({
     label: "Get",
     icon: "download",
@@ -609,7 +613,7 @@ export function CompareToolWindow() {
             icon="sort"
             title={reviewTitle}
             size="small"
-            disabled={restricted || notReady || !files.length}
+            disabled={restricted || swapped || notReady || !files.length}
             pressed={review?.status === "running" || review?.status === "ready"}
             onClick={() => void toggleReviewOrder()}
           />

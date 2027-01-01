@@ -170,7 +170,7 @@ describe("Diff toolbar", () => {
       fireEvent.click(screen.getByRole("button", { name: "Diff Options" }));
       fireEvent.click(await screen.findByRole("menuitem", { name: "Help" }));
       expect(open).toHaveBeenCalledExactlyOnceWith(
-        "https://openidea.sh/en/guide/vcs#diff-viewer",
+        "https://github.com/inno-bit-lab/ibl-openidea/blob/main/docs/en/guide/vcs.mdx#diff-viewer",
         "_blank",
         "noopener",
       );

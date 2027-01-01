@@ -48,14 +48,15 @@ test("Branch comparison reuses one editor tab and keeps both commit ranges indep
       h.vcs_diff_revisions = () => [{ path: "src/ledger.ts", kind: "modified", oldPath: null }];
       h.vcs_log_details_batch = ({ revisions }) =>
         (revisions as string[]).map(() => ({ message: "", containingBranches: [], signature: "N" }));
-      // The fork editor asks each pane's range against the current HEAD.
+      // The fork editor asks each pane's range by full ref, of the branch and of the one current at the start.
+      const [ours, theirs] = [`refs/heads/${current}`, `refs/heads/${branch}`];
       h.vcs_log = ({ query }) => {
         const { range, skip, text } = query as { range: string | null; skip: number; text: string | null };
         if (skip) return [];
         const rows =
-          range === `HEAD..${branch}`
+          range === `${ours}..${theirs}`
             ? [entry("c", incomingSubject)]
-            : range === `${branch}..HEAD`
+            : range === `${theirs}..${ours}`
               ? [entry("b", outgoingSubject)]
               : [];
         return text ? rows.filter((commit) => commit.summary.includes(text)) : rows;
