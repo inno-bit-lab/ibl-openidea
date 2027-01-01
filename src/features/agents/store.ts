@@ -1,11 +1,11 @@
 /** Agent tasks of the open project, mirrored from `ide-agent` through `agentSubscribe`. */
 import { firstEntry, historyPage, withHistoryTimeout, withPage } from "./historyPage";
 import { bindMobileImages, clearMobileImages, originalImages } from "./mobileImages";
-import { hostSupports } from "@/platform/hostCommands";
+import { commandSession, hostSupports } from "@/platform/hostCommands";
 import { phoneServes } from "@/phone/route";
 import { useActiveWorkspace } from "@/platform/phoneWorkspace";
 import { Channel } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 // Fork: the catalog overlay store (`useCatalogOverlay`).
 import { create } from "zustand";
 import type {
@@ -23,6 +23,7 @@ import type {
   AgentModelCatalog,
   AgentPrompt,
   AgentProvider,
+  AgentRecordedChange,
   AgentSkillMode,
   AgentTask,
   Isolation,
@@ -31,17 +32,34 @@ import type {
 } from "@/bindings";
 import { useChangesOptions } from "./changesOptions";
 import { auxiliaryWindow, windowLabel } from "@/platform/auxWindow";
+import { isMuted } from "@/workbench/notificationStore";
+import { playAgentSound } from "./agentSounds";
 import { flashTaskbarForRequest } from "./taskbarFlash";
 import { routeToWindow, taskWindowDraft, taskWindowFocused, updateTaskWindowDraft } from "./taskWindowRouting";
 import { clearAgentTaskFontZoom, resetAllAgentFontZoom } from "./fontZoom";
+import {
+  clearAgentDiffComments,
+  commitEditingAgentDiffComments,
+  formatAgentDiffComments,
+  resetAgentDiffComments,
+  taskDiffComments,
+} from "./diffReviewComments";
 import { clearDismissedAssets } from "./sessionAssetsModel";
+import { forgetHiddenEdits } from "./hiddenEdits";
 import { useSkillsCatalog, useSkillsCatalogSync } from "./skillsModel";
 import { basename, useProject } from "@/platform/project";
 import { isRemoteWindow, projectLocation } from "@/platform/remote";
 import { defaultTaskProject } from "./project";
-import { call, commands, isTauri, nextRequestId } from "@/platform/ipc";
+import { isWorktreeSession, parseClaudeWorktreePath } from "./worktreePath";
+import { call, commands, isErrorKind, isTauri, nextRequestId } from "@/platform/ipc";
 import { editorContext } from "./composerContext";
-import { editorService, notifications, notifyTabTitlesChanged, toolWindowService } from "@/workbench/contributions";
+import {
+  editorService,
+  maybeEditorService,
+  notifications,
+  notifyTabTitlesChanged,
+  toolWindowService,
+} from "@/workbench/contributions";
 import { tx } from "@/platform/i18n";
 import { confirm, showError } from "@/workbench/messages";
 import {
@@ -63,7 +81,9 @@ import {
 } from "./composerModel";
 import { highestImageNumber, prependImagePrompt, retainedImages } from "./composerImages";
 import { withQuote } from "./conversation";
+import { asksInCard } from "./permission";
 import { loadSwarms, onSwarmEvent, resetSwarms, stripSwarmCommand } from "./swarm";
+import { loadReview, receiveReview, resetReview, warnLeftOut } from "./review/store";
 import { receiveOrganization, startOrganizationSync, stopOrganizationSync } from "./organizationSync";
 import { EMPTY_ORGANIZE, loadOrganize, pruneOrganize, saveOrganize } from "./organize";
 import {
@@ -95,13 +115,13 @@ import {
 } from "./model";
 import { collectBatchTasks, type CompareAttemptTarget, type CompareJudgeTarget } from "./compareModel";
 
-// Fork (agent presets, disabled agents, launch arguments): `AgentPreset`, its keys and
-// `canonicalPreset` live with the other persisted New Task settings (storePersistence.ts); the
-// `presets`, `disabledProviders` and `providersLoaded` fields are in `AgentsState` (storeState.ts).
+// Fork (agent presets, launch arguments): `AgentPreset`, its keys and `canonicalPreset` live with the
+// other persisted New Task settings (storePersistence.ts); the `presets` and `providersLoaded` fields
+// are in `AgentsState` (storeState.ts). Agents disabled in Manage Agents are upstream's `hiddenProviders`.
 import {
   ARGS_KEY,
-  DISABLED_KEY,
   DRAFT_KEY,
+  HIDDEN_PROVIDERS_KEY,
   HISTORY_KEY,
   HISTORY_SIZE,
   HOME,
@@ -109,11 +129,13 @@ import {
   PINNED_MODELS_KEY,
   PRESETS_KEY,
   SESSION_LOCATION_KEY,
+  cancelPendingComposerDrafts,
   canonicalPreset,
   draftStorageKey,
   draftWorkspace,
   flushComposerDrafts,
   load,
+  loadHiddenProviders,
   loadSavedComposerDrafts,
   loadSavedStashes,
   projectDraftKey,
@@ -124,7 +146,7 @@ import {
   saveComposerDraftsImmediate,
   saveStashes,
   savedDraft,
-  scheduleSaveComposerDrafts,
+  scheduleSaveComposerDraft,
   type AgentPreset,
   setDraftWorkspace,
   type Draft,
@@ -133,6 +155,7 @@ import {
   type StashedPrompt,
 } from "./storePersistence";
 import { limitKey, sessionLocation, useAgents, type AgentsState } from "./storeState";
+import type { SessionScope } from "./sessionListOptions";
 import { moveTasksToGroup } from "./storeOrganize";
 
 export {
@@ -168,6 +191,49 @@ export function togglePinnedModel(modelValue: string) {
   save(PINNED_MODELS_KEY, next);
 }
 
+/** Keep discovery intact for settings and existing conversations. */
+export function useVisibleProviders(keep?: string) {
+  const providers = useAgents((s) => s.providers);
+  const hidden = useAgents((s) => s.hiddenProviders);
+  return useMemo(
+    () => (hidden.length ? providers.filter((p) => p.id === keep || !hidden.includes(p.id)) : providers),
+    [providers, hidden, keep],
+  );
+}
+
+function visibleDraft(draft: Draft, providers: AgentProvider[], hidden: string[]): Draft {
+  if (!hidden.length && draft.provider) return draft;
+  if (draft.compareTargets?.some((slot) => hidden.includes(slot.provider))) {
+    const targets = draft.compareTargets.filter((slot) => !hidden.includes(slot.provider));
+    draft = {
+      ...draft,
+      compareTargets: targets.length >= 2 ? targets : [],
+      compareIsolationChosen: targets.length >= 2 && draft.compareIsolationChosen,
+    };
+    if (targets.length < 2) draft.compareJudge = null;
+  }
+  if (draft.compareJudge && hidden.includes(draft.compareJudge.provider)) draft = { ...draft, compareJudge: null };
+  // Fork: no other agent stands in for one missing from the list, nor for a preset's hidden agent
+  // (its instructions are meant for that agent). Both stay in the draft and `startTask` refuses them.
+  if (draft.provider && (!hidden.includes(draft.provider) || draft.presetId)) return draft;
+  const visible = providers.filter((p) => !hidden.includes(p.id));
+  const next = visible.find((p) => p.installed) ?? visible[0];
+  return { ...draft, provider: next?.id ?? "", config: {}, thoughtLevels: {} };
+}
+
+function applyHiddenProviders(hiddenProviders: string[]) {
+  const { draft, providers } = useAgents.getState();
+  const next = visibleDraft(draft, providers, hiddenProviders);
+  if (next.provider !== draft.provider) draftGeneration++;
+  useAgents.setState({ hiddenProviders, draft: next });
+}
+
+/** Settings has a window of its own, where nothing else tracks the list: reads it now, then follows it. */
+export function followHiddenProviders(): () => void {
+  applyHiddenProviders(loadHiddenProviders());
+  return trackAgentPreferences();
+}
+
 function draftKey(member?: string | null) {
   const project = useProject.getState().project;
   const location = projectLocation(project?.root);
@@ -191,7 +257,9 @@ function restoreProjectDraft(member?: string | null) {
     draft.isolationChosen = current.isolationChosen;
   }
   draftGeneration++;
-  useAgents.setState({ draft: root ? { ...draft, projectRoot: root } : draft });
+  useAgents.setState(({ providers, hiddenProviders }) => ({
+    draft: visibleDraft(root ? { ...draft, projectRoot: root } : draft, providers, hiddenProviders),
+  }));
 }
 
 export function updateDraft(patch: Partial<Draft>) {
@@ -314,15 +382,16 @@ export function selectAgent(provider: string) {
   updateDraft({ provider, presetId: null, config: {} });
 }
 
+/** Fork: Manage Agents and Settings › Agents share one list, read again here: another window may have changed it. */
 export function toggleProviderEnabled(providerId: string, enabled?: boolean) {
   providerId = legacyAgentId(providerId);
-  const current = new Set(useAgents.getState().disabledProviders);
+  const current = new Set(loadHiddenProviders());
   const shouldEnable = enabled ?? current.has(providerId);
   if (shouldEnable) current.delete(providerId);
   else current.add(providerId);
-  const disabledProviders = [...current];
-  useAgents.setState({ disabledProviders });
-  save(DISABLED_KEY, disabledProviders);
+  const hiddenProviders = [...current];
+  save(HIDDEN_PROVIDERS_KEY, hiddenProviders);
+  applyHiddenProviders(hiddenProviders);
 }
 
 /** Splits args as typed in the editor; backslashes in Windows paths stay literal. */
@@ -518,7 +587,7 @@ export function draftAgentIcon(
   providers: readonly AgentProvider[] = useAgents.getState().providers,
   providerId: string = useAgents.getState().draft.provider,
 ): string {
-  const selected = providers.find((p) => p.id === providerId) ?? providers[0];
+  const selected = providerId && (providers.find((p) => p.id === providerId) ?? providers[0]);
   return selected ? providerLogo(selected) : "toolwindow-agents";
 }
 
@@ -659,8 +728,8 @@ export function updateComposer(key: string, patch: Partial<ComposerDraft>) {
     composers.set(key, next);
     if (!key.startsWith("edit:")) {
       const empty = !next.text.trim() && !next.files.some((f) => f.attached);
-      if (empty) saveComposerDraftsImmediate(composers);
-      else scheduleSaveComposerDrafts(composers);
+      if (empty) saveComposerDraftsImmediate(composers, [key]);
+      else scheduleSaveComposerDraft(key, next);
     }
     return {
       composers,
@@ -679,64 +748,60 @@ export function removeComposerDraft(key: string) {
   });
 }
 
-/** Clears any active queued-message edit state for `task` (e.g. when composer is consumed or stashed). */
-export function clearQueuedEdit(task: string) {
+/** Clear only the draft we stashed or scheduled, bringing back any draft behind a queued edit. */
+export function clearConsumedDraft(task: string, draft: ComposerDraft) {
+  if (composerDraft(task) !== draft) return;
+  const preserved = useAgents.getState().queuedEdits.get(task)?.stashed;
   useAgents.setState((s) => {
     if (!s.queuedEdits.has(task)) return s;
     const queuedEdits = new Map(s.queuedEdits);
     queuedEdits.delete(task);
     return { queuedEdits };
   });
+  updateComposer(task, { ...emptyDraft(), ...preserved });
 }
 
-/** Stashes the current draft from composer `key` and clears the composer. */
-export function stashComposerDraft(key: string): StashedPrompt | null {
-  const draft = composerDraft(key);
-  if (!draft.text.trim() && !draft.files.some((f) => f.attached) && draft.images.length === 0) return null;
+function stashEntry(draft: ComposerDraft): StashedPrompt {
   const id =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const entry: StashedPrompt = {
+  return {
     id,
     text: draft.text,
     files: draft.files,
     ...(draft.images.length > 0 ? { images: draft.images } : {}),
     savedAtMs: Date.now(),
   };
+}
+
+/** Stashing a queued edit brings back the draft that was in the composer before the edit. */
+export function stashComposerDraft(key: string): StashedPrompt | null {
+  const draft = composerDraft(key);
+  if (!canSend(draft)) return null;
+  const entry = stashEntry(draft);
   useAgents.setState((s) => {
     const stashes = [entry, ...s.stashes].slice(0, MAX_STASHES);
     saveStashes(stashes);
-    const queuedEdits = s.queuedEdits.has(key) ? new Map(s.queuedEdits) : s.queuedEdits;
-    queuedEdits.delete(key);
-    return { stashes, queuedEdits };
+    return { stashes };
   });
-  updateComposer(key, emptyDraft());
+  clearConsumedDraft(key, draft);
   focusComposer(key);
   return entry;
 }
 
 /** Restores a stashed prompt into composer `key`, stashing any existing unsent draft first. */
 export function restoreStashedPrompt(key: string, stashId: string): boolean {
-  const target = useAgents.getState().stashes.find((s) => s.id === stashId);
+  const state = useAgents.getState();
+  const target = state.stashes.find((s) => s.id === stashId);
   if (!target) return false;
-  const current = composerDraft(key);
-  const swap: StashedPrompt | null =
-    current.text.trim() || current.files.some((f) => f.attached) || current.images.length > 0
-      ? {
-          id:
-            typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-              ? crypto.randomUUID()
-              : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          text: current.text,
-          files: current.files,
-          ...(current.images.length > 0 ? { images: current.images } : {}),
-          savedAtMs: Date.now(),
-        }
-      : null;
+  const drafts = [composerDraft(key)];
+  const preserved = state.queuedEdits.get(key)?.stashed;
+  if (preserved) drafts.push(preserved);
+  const swap = drafts.filter(canSend).map(stashEntry);
   useAgents.setState((s) => {
     const remaining = s.stashes.filter((entry) => entry.id !== stashId);
-    const stashes = (swap ? [swap, ...remaining] : remaining).slice(0, MAX_STASHES);
+    const stashes = [...swap, ...remaining].slice(0, MAX_STASHES);
     saveStashes(stashes);
     const queuedEdits = s.queuedEdits.has(key) ? new Map(s.queuedEdits) : s.queuedEdits;
     queuedEdits.delete(key);
@@ -775,7 +840,7 @@ function clearSubmittedComposer(key: string, submitted: ComposerDraft, started: 
         removedEditor: { path: submitted.removedEditor.path, untilSend: false },
       });
     }
-    saveComposerDraftsImmediate(composers);
+    saveComposerDraftsImmediate(composers, [key]);
     return { composers, queuedEdits };
   });
 }
@@ -818,7 +883,7 @@ function takeSubmittedComposer(key: string, submitted: ComposerDraft) {
               ],
             };
       const composers = new Map(s.composers).set(key, restored);
-      saveComposerDraftsImmediate(composers);
+      saveComposerDraftsImmediate(composers, [key]);
       const queuedEdits =
         queuedEdit && !s.queuedEdits.has(key) ? new Map(s.queuedEdits).set(key, queuedEdit) : s.queuedEdits;
       return { composers, queuedEdits };
@@ -859,8 +924,8 @@ function markUnread(task: string) {
   if (current && current.status !== "archived" && !viewing(task) && !quietTasks.has(task)) setUnread(task, true);
 }
 
-// A cancelled turn can finish after deletion. Only internal, single-use task ids are never reopened.
-const retiredQuietTasks = new Set<string>();
+// A cancelled turn or refresh can deliver a late task snapshot after deletion.
+const retiredTasks = new Set<string>();
 
 /** Internal turns stay observable by their caller, outside the task list and notifications. */
 export function runQuietly(task: string): () => void {
@@ -870,7 +935,7 @@ export function runQuietly(task: string): () => void {
     const s = useAgents.getState();
     if (!s.quietTasks.has(task)) return;
     // The delete reply can arrive before the removal event.
-    retiredQuietTasks.add(task);
+    retiredTasks.add(task);
     const tasks = new Map(s.tasks);
     tasks.delete(task);
     const quietTasks = new Set(s.quietTasks);
@@ -902,7 +967,7 @@ const modelFlights = new Map<string, { launch: string; generation: number; draft
 
 const selectedProvider = () => {
   const { providers, draft } = useAgents.getState();
-  return providers.find((p) => p.id === draft.provider) ?? providers[0];
+  return draft.provider ? (providers.find((p) => p.id === draft.provider) ?? providers[0]) : undefined;
 };
 
 const launchKey = (provider: AgentProvider) =>
@@ -1058,6 +1123,7 @@ async function subscribeTasks(channel: Channel<AgentEvent>) {
 export async function connect(resume?: AbortSignal): Promise<void> {
   if (!isTauri()) return;
   for (const restore of [...pendingRestores]) restore();
+  resetReview();
   const project = useProject.getState().project;
   const key = useActiveWorkspace.getState().current ? projectLocation(project?.root) : null;
   const cached = key ? phoneDrafts.get(key) : undefined;
@@ -1159,6 +1225,7 @@ export async function connect(resume?: AbortSignal): Promise<void> {
     pendingPrompts: new Map(),
     entryLoads: new Map(),
     changes: new Map(),
+    recordedChanges: new Map(),
     groupedChanges: new Map(),
     turnChanges: new Map(),
     organizeRoot,
@@ -1174,6 +1241,7 @@ export async function connect(resume?: AbortSignal): Promise<void> {
     for (const event of pending) onEvent(event);
     pending = null;
   }
+  void loadReview();
   // The task list is usable while the host discovers installed providers. Fork: the agent list (the
   // user's profile) is read in Restricted Mode too (agent_providers answers there), so the New Task
   // page and presets show the agents; upstream skips it. The previous list stays until then.
@@ -1340,6 +1408,11 @@ function withoutTaskCache(s: AgentsState, taskId: string): Partial<AgentsState> 
     changes = new Map(s.changes);
     changes.delete(taskId);
   }
+  let recordedChanges: Map<string, AgentRecordedChange[]> | undefined;
+  if (s.recordedChanges.has(taskId)) {
+    recordedChanges = new Map(s.recordedChanges);
+    recordedChanges.delete(taskId);
+  }
   let groupedChanges: Map<string, AgentChanges> | undefined;
   if (s.groupedChanges.has(taskId)) {
     groupedChanges = new Map(s.groupedChanges);
@@ -1350,11 +1423,12 @@ function withoutTaskCache(s: AgentsState, taskId: string): Partial<AgentsState> 
     turnChanges = new Map(s.turnChanges);
     turnChanges.delete(taskId);
   }
-  if (!entries && !entryLoads && !changes && !groupedChanges && !turnChanges) return null;
+  if (!entries && !entryLoads && !changes && !recordedChanges && !groupedChanges && !turnChanges) return null;
   return {
     ...(entries ? { entries } : {}),
     ...(entryLoads ? { entryLoads } : {}),
     ...(changes ? { changes } : {}),
+    ...(recordedChanges ? { recordedChanges } : {}),
     ...(groupedChanges ? { groupedChanges } : {}),
     ...(turnChanges ? { turnChanges } : {}),
   };
@@ -1394,7 +1468,13 @@ function isTaskOpenInUi(taskId: string): boolean {
 /** Whether a background trigger should reload a task's changes: only while they are shown or still cached. */
 function wantsChanges(taskId: string): boolean {
   const s = useAgents.getState();
-  return s.changes.has(taskId) || s.groupedChanges.has(taskId) || s.turnChanges.has(taskId) || isTaskOpenInUi(taskId);
+  return (
+    s.changes.has(taskId) ||
+    s.recordedChanges.has(taskId) ||
+    s.groupedChanges.has(taskId) ||
+    s.turnChanges.has(taskId) ||
+    isTaskOpenInUi(taskId)
+  );
 }
 
 /**
@@ -1472,10 +1552,11 @@ function leaveWorkspace() {
 }
 
 export function disconnect() {
-  retiredQuietTasks.clear();
+  retiredTasks.clear();
   for (const restore of [...pendingRestores]) restore();
   leaveWorkspace();
   stopOrganizationSync();
+  resetReview();
   generation++;
   arrivedWhileLoading.clear();
   clearMobileImages();
@@ -1483,6 +1564,7 @@ export function disconnect() {
   closedTaskMru.length = 0;
   clearChangeRefreshes();
   resetAllAgentFontZoom();
+  resetAgentDiffComments();
   resetSwarms();
   useAgents.setState({
     limits: new Map(),
@@ -1498,6 +1580,7 @@ export function disconnect() {
     pendingPrompts: new Map(),
     entryLoads: new Map(),
     changes: new Map(),
+    recordedChanges: new Map(),
     groupedChanges: new Map(),
     turnChanges: new Map(),
     modelCatalogs: new Map(),
@@ -1521,11 +1604,15 @@ export function disconnect() {
 function onEvent(e: AgentEvent) {
   const s = useAgents.getState();
   switch (e.type) {
+    case "review":
+      receiveReview(e.files);
+      if (e.leftOut && !auxiliaryWindow()) warnLeftOut();
+      break;
     case "taskOrganization":
       receiveOrganization(e.revision, e.organization);
       break;
     case "task": {
-      if (retiredQuietTasks.has(e.task.id)) return;
+      if (retiredTasks.has(e.task.id)) return;
       const prev = s.tasks.get(e.task.id);
       useAgents.setState({ tasks: new Map(s.tasks).set(e.task.id, e.task) });
       if (
@@ -1557,17 +1644,20 @@ function onEvent(e: AgentEvent) {
       break;
     }
     case "attention": {
-      if (retiredQuietTasks.has(e.task)) return;
+      if (retiredTasks.has(e.task)) return;
       markUnread(e.task);
-      notifyAttention(e.task, e.reason);
+      notifyAttention(e.task, e.eventId, e.reason);
       break;
     }
     case "notice": {
-      if (auxiliaryWindow() || retiredQuietTasks.has(e.task) || s.quietTasks.has(e.task)) return;
+      if (auxiliaryWindow() || retiredTasks.has(e.task) || s.quietTasks.has(e.task)) return;
       const level = e.severity === "error" || e.severity === "warning" ? e.severity : "info";
       notifications().notify({
         level,
-        title: e.title,
+        title:
+          e.title === "Files saved in the IDE were kept during rollback"
+            ? tx("Files saved in the IDE were kept during rollback")
+            : e.title,
         body: e.description ?? undefined,
         group: "tools",
         verbatim: true,
@@ -1575,8 +1665,9 @@ function onEvent(e: AgentEvent) {
       break;
     }
     case "removed": {
-      if (s.quietTasks.has(e.id)) retiredQuietTasks.add(e.id);
+      if (s.quietTasks.has(e.id) || s.tasks.get(e.id)?.imported) retiredTasks.add(e.id);
       clearTaskMaps(e.id);
+      clearAgentDiffComments(e.id);
       const tasks = new Map(s.tasks);
       tasks.delete(e.id);
       const composers = new Map(s.composers);
@@ -1585,8 +1676,9 @@ function onEvent(e: AgentEvent) {
       const batch = s.tasks.get(e.id)?.batch?.id;
       const gone = batch && ![...tasks.values()].some((t) => t.batch?.id === batch) ? [compareKey(batch)] : [];
       for (const key of gone) composers.delete(key);
-      saveComposerDraftsImmediate(composers);
-      announceRemoved([e.id, ...gone]);
+      const removed = [e.id, ...gone];
+      saveComposerDraftsImmediate(composers, removed);
+      announceRemoved(removed);
       const queuedEdits = new Map(s.queuedEdits);
       queuedEdits.delete(e.id);
       const unread = new Set(s.unread);
@@ -1607,6 +1699,7 @@ function onEvent(e: AgentEvent) {
       });
       clearAgentTaskFontZoom(sessionKey(e.id));
       clearDismissedAssets(e.id);
+      forgetHiddenEdits(e.id);
       closeTaskTabs(e.id);
       break;
     }
@@ -1657,7 +1750,11 @@ function onEvent(e: AgentEvent) {
     }
     case "entry": {
       onEntryEvent(s, e);
-      if (e.entry.type === "tool" && e.entry.status === "completed" && e.entry.diffs.length) {
+      if (
+        e.entry.type === "tool" &&
+        e.entry.status === "completed" &&
+        (e.entry.diffs.length || e.entry.locations.some((loc) => parseClaudeWorktreePath(loc) !== null))
+      ) {
         scheduleChanges(e.task);
       }
       break;
@@ -1677,13 +1774,15 @@ function onEvent(e: AgentEvent) {
 }
 
 /** In-app balloon for an Attention event; OS delivery goes through the general balloon path. */
-function notifyAttention(taskId: string, reason: "finished" | "input" | "failed") {
+function notifyAttention(taskId: string, eventId: string, reason: "finished" | "input" | "failed") {
   // The project window remains responsible for task notifications.
   if (auxiliaryWindow() || useActiveWorkspace.getState().current) return;
   if (viewing(taskId) || useAgents.getState().quietTasks.has(taskId)) return;
-  if (reason === "input") flashTaskbarForRequest();
   const { tasks, providers } = useAgents.getState();
   const task = tasks.get(taskId);
+  // A swarm member reports to its coordinator, whose own turn end is the news.
+  if (reason === "finished" && task?.swarm && task.swarm.member !== "coordinator") return;
+  if (reason === "input") flashTaskbarForRequest();
   const title = task?.title ?? "Agent";
   const icon =
     task?.swarm?.member === "coordinator" ? "swarm" : task ? agentIcon(task.provider, providers) : "toolwindow-agents";
@@ -1693,12 +1792,16 @@ function notifyAttention(taskId: string, reason: "finished" | "input" | "failed"
       : reason === "failed"
         ? (task?.error ?? "The agent stopped")
         : "Finished";
+  const key = `agent:${taskId}`;
+  // Whatever the popup type of the group; only muting the notification itself silences it.
+  const silent = !isMuted({ key }) && playAgentSound(eventId, reason);
   notifications().notify({
     level: reason === "failed" ? "error" : "info",
     icon,
     title,
     body,
-    key: `agent:${taskId}`,
+    key,
+    silent,
     group: "tools",
     sticky: reason !== "finished",
     actions: [
@@ -1718,20 +1821,99 @@ async function decodeSnapshot<T>(encoded: string): Promise<T> {
   return new Response(stream).json();
 }
 
+/** Most entries requested per explicit range page so even older servers stay well under the JSON-RPC wire budget. */
+const MAX_HISTORY_PAGE_RANGE = 500;
+
+function isMissingRemoteCommand(error: unknown, command: string): boolean {
+  return error instanceof Error && error.message.includes(`command ${command} is not available remotely`);
+}
+
 async function readPage(task: string, subagent: string | null, before: number | null, from: number | null) {
-  const page = await call(commands.agentEntriesMobile(task, subagent, before, from));
+  const page = await withHistoryTimeout(call(commands.agentEntriesMobile(task, subagent, before, from)));
   const entries = await decodeSnapshot<AgentEntry[]>(page.entries);
   bindMobileImages(task, subagent, entries, page.images, page.start);
   return { entries, start: page.start, earlier: page.earlier };
 }
 
-async function readConversation(task: string, subagent: string | null) {
-  if (!phoneServes("agent_entries_mobile")) return call(commands.agentEntries(task, subagent));
-  const saved = useAgents.getState().scrollPositions.get(entriesKey(task, subagent));
-  const from = saved?.stick === false ? (saved.from ?? null) : null;
-  let { entries, start, earlier } = await readPage(task, subagent, null, from);
-  if (from && !entries.length) ({ entries, start, earlier } = await readPage(task, subagent, null, null));
-  return withPage(entries, { start, earlier });
+/** Over a network, pages arrive compressed and images are read as they are shown. */
+function pagesHistory() {
+  return (
+    phoneServes("agent_entries_mobile") ||
+    (!!commandSession() && hostSupports("agent_entries_mobile") && typeof DecompressionStream !== "undefined")
+  );
+}
+
+async function readUnpagedEntries(task: string, subagent: string | null): Promise<AgentEntry[]> {
+  // A host built before the command sends every image in the response.
+  if (hostSupports("agent_conversation")) {
+    try {
+      const { entries, images } = await call(commands.agentConversation(task, subagent));
+      bindMobileImages(task, subagent, entries, images, 0);
+      return entries;
+    } catch (error) {
+      if (!isMissingRemoteCommand(error, "agent_conversation")) throw error;
+    }
+  }
+  return call(commands.agentEntries(task, subagent));
+}
+
+async function readRangeBefore(
+  task: string,
+  subagent: string | null,
+  before: number,
+  from: number,
+  isCurrent: () => boolean = () => true,
+): Promise<{ entries: AgentEntry[]; start: number }> {
+  const chunks: AgentEntry[][] = [];
+  let cursor = before;
+  while (cursor > from && isCurrent()) {
+    const target = Math.max(from, cursor - MAX_HISTORY_PAGE_RANGE);
+    // oxlint-disable-next-line no-await-in-loop -- pages are read sequentially backwards so each reply stays within the wire budget
+    const older = await readPage(task, subagent, cursor, target);
+    if (older.start + older.entries.length !== cursor || !older.entries.length) {
+      throw new Error(tx("Unknown error"));
+    }
+    chunks.push(older.entries);
+    cursor = older.start;
+  }
+  return { entries: chunks.length ? chunks.reverse().flat() : [], start: cursor };
+}
+
+/** The whole conversation. When it has too many images for one response, they are read as they are shown. */
+export async function readEntries(task: string, subagent: string | null): Promise<AgentEntry[]> {
+  if (pagesHistory()) {
+    try {
+      const first = await readPage(task, subagent, null, null);
+      if (first.start === 0) return first.entries;
+      const older = await readRangeBefore(task, subagent, first.start, 0);
+      return older.entries.concat(first.entries);
+    } catch (error) {
+      if (!isMissingRemoteCommand(error, "agent_entries_mobile")) throw error;
+    }
+  }
+  return readUnpagedEntries(task, subagent);
+}
+
+async function readConversation(task: string, subagent: string | null, isCurrent: () => boolean) {
+  if (pagesHistory()) {
+    try {
+      const saved = useAgents.getState().scrollPositions.get(entriesKey(task, subagent));
+      const from = saved?.stick === false ? (saved.from ?? null) : null;
+      let { entries, start, earlier } = await readPage(task, subagent, null, null);
+      if (from !== null && from < start) {
+        const older = await readRangeBefore(task, subagent, start, from, isCurrent);
+        if (older.entries.length) {
+          entries = older.entries.concat(entries);
+          start = older.start;
+          earlier = earlier.filter(([i]) => i < start);
+        }
+      }
+      return withPage(entries, { start, earlier });
+    } catch (error) {
+      if (!isMissingRemoteCommand(error, "agent_entries_mobile")) throw error;
+    }
+  }
+  return withHistoryTimeout(readUnpagedEntries(task, subagent));
 }
 
 /** Read only the missing range, keeping live updates to the tail while the request is in flight. */
@@ -1741,43 +1923,52 @@ export async function loadEarlierEntries(
   from: number | null = null,
 ): Promise<void> {
   const key = entriesKey(task, subagent);
-  const page = historyPage(useAgents.getState().entries.get(key));
-  if (!page || (from !== null && from >= page.start)) return;
-  if (page.loading) {
+  while (true) {
+    const page = historyPage(useAgents.getState().entries.get(key));
+    if (!page || (from !== null && from >= page.start)) return;
+    if (page.loading) {
+      const before = page.start;
+      // oxlint-disable-next-line no-await-in-loop -- coalesce with the in-flight page before deciding whether another chunk is needed
+      await page.loading;
+      if (from === null || (historyPage(useAgents.getState().entries.get(key))?.start ?? 0) >= before) return;
+      continue;
+    }
+    const target = from !== null ? Math.max(from, page.start - MAX_HISTORY_PAGE_RANGE) : null;
+    let advanced = false;
+    page.loading = readPage(task, subagent, page.start, target)
+      .then(({ entries, start }) => {
+        const state = useAgents.getState();
+        const tail = state.entries.get(key);
+        if (!tail || historyPage(tail) !== page || state.entryLoads.has(key)) return;
+        if (start + entries.length !== page.start || !entries.length) throw new Error(tx("Unknown error"));
+        const combined = withPage(entries.concat(tail), { start, earlier: page.earlier.filter(([i]) => i < start) });
+        useAgents.setState({ entries: new Map(state.entries).set(key, combined) });
+        advanced = true;
+      })
+      .catch((error) => {
+        if (historyPage(useAgents.getState().entries.get(key)) === page) {
+          notifications().notify({ level: "error", title: tx`Couldn't load the conversation: ${String(error)}` });
+        }
+      })
+      .finally(() => {
+        delete page.loading;
+      });
+    // oxlint-disable-next-line no-await-in-loop -- each chunk advances `page.start` before requesting the next slice
     await page.loading;
-    if (from !== null) await loadEarlierEntries(task, subagent, from);
-    return;
+    if (!advanced || from === null) return;
   }
-  page.loading = withHistoryTimeout(readPage(task, subagent, page.start, from))
-    .then(({ entries, start }) => {
-      const state = useAgents.getState();
-      const tail = state.entries.get(key);
-      if (!tail || historyPage(tail) !== page || state.entryLoads.has(key)) return;
-      if (start + entries.length !== page.start || !entries.length) throw new Error(tx("Unknown error"));
-      const combined = withPage(entries.concat(tail), { start, earlier: page.earlier.filter(([i]) => i < start) });
-      useAgents.setState({ entries: new Map(state.entries).set(key, combined) });
-    })
-    .catch((error) => {
-      if (historyPage(useAgents.getState().entries.get(key)) === page) {
-        notifications().notify({ level: "error", title: tx`Couldn't load the conversation: ${String(error)}` });
-      }
-    })
-    .finally(() => {
-      delete page.loading;
-    });
-  await page.loading;
 }
 
 /** Loads the entries of the task's conversation, or of its subagent `subagent`'s. */
-export async function loadEntries(task: string, subagent: string | null = null): Promise<void> {
+export async function loadEntries(task: string, subagent: string | null = null, replacePending = false): Promise<void> {
   const key = entriesKey(task, subagent);
-  if (useAgents.getState().entryLoads.get(key)?.error === null) return;
+  if (!replacePending && useAgents.getState().entryLoads.get(key)?.error === null) return;
   const load = { error: null };
   useAgents.setState((s) => ({
     entryLoads: new Map(s.entryLoads).set(key, load),
   }));
   try {
-    const entries = await withHistoryTimeout(readConversation(task, subagent));
+    const entries = await readConversation(task, subagent, () => useAgents.getState().entryLoads.get(key) === load);
     if (useAgents.getState().entryLoads.get(key) !== load) return;
     let loaded = entries;
     for (const event of arrivedWhileLoading.get(key) ?? []) loaded = applyEntryEvent(loaded, event) ?? loaded;
@@ -1787,6 +1978,24 @@ export async function loadEntries(task: string, subagent: string | null = null):
       entryLoads.delete(key);
       return { entries: new Map(s.entries).set(key, loaded), entryLoads };
     });
+    // The desktop's assets, usage and prompt history cover the whole conversation.
+    if (!phoneServes("agent_entries_mobile")) void loadEarlierEntries(task, subagent, 0);
+    if (subagent === null) {
+      const taskMeta = useAgents.getState().tasks.get(task);
+      if (
+        taskMeta?.isolation === "local" &&
+        (historyPage(loaded) != null ||
+          loaded.some(
+            (entry) =>
+              entry.type === "subagent" ||
+              (entry.type === "tool" &&
+                (entry.diffs.some((d) => parseClaudeWorktreePath(d.path) !== null) ||
+                  entry.locations.some((loc) => parseClaudeWorktreePath(loc) !== null))),
+          ))
+      ) {
+        void refreshChanges(task);
+      }
+    }
   } catch (e) {
     if (useAgents.getState().entryLoads.get(key) !== load) return;
     arrivedWhileLoading.delete(key);
@@ -1839,6 +2048,7 @@ export function refreshChanges(task: string): Promise<void> {
       // The session summary needs the whole task even when the pane shows just its last turn.
       await Promise.all([
         refreshTaskChanges(task, stillWanted),
+        refreshRecordedChanges(task, stillWanted),
         useChangesOptions.getState().scope === "turn" && refreshTurnChanges(task, stillWanted),
       ]);
     } finally {
@@ -1857,10 +2067,25 @@ async function refreshTurnChanges(task: string, stillWanted: () => boolean): Pro
   useAgents.setState((s) => ({ turnChanges: new Map(s.turnChanges).set(task, changes) }));
 }
 
+async function refreshRecordedChanges(task: string, stillWanted: () => boolean): Promise<void> {
+  if (typeof commands.agentRecordedChanges !== "function") return;
+  try {
+    const recorded = await call(commands.agentRecordedChanges(task));
+    if (!stillWanted()) return;
+    useAgents.setState((s) => ({ recordedChanges: new Map(s.recordedChanges).set(task, recorded) }));
+  } catch (e) {
+    // Older remote servers without `agent_recorded_changes` return `protocol` (METHOD_NOT_FOUND)
+    // or `unavailable`: leave the entry unset so the UI falls back to conversation entries.
+    if (!stillWanted() || isErrorKind(e, "unavailable") || isErrorKind(e, "protocol")) return;
+    useAgents.setState((s) => ({ recordedChanges: new Map(s.recordedChanges).set(task, []) }));
+  }
+}
+
 async function refreshTaskChanges(task: string, stillWanted: () => boolean): Promise<void> {
   // Local tasks have no commits of their own to group: the flat list is their only view.
   const taskMeta = useAgents.getState().tasks.get(task);
-  const grouped = useChangesOptions.getState().groupByCommit && taskMeta?.isolation === "worktree";
+  const projectRoot = useProject.getState().project?.root ?? null;
+  const grouped = useChangesOptions.getState().groupByCommit && !!taskMeta && isWorktreeSession(taskMeta, projectRoot);
   if (grouped) {
     try {
       const [review, flat] = await Promise.all([
@@ -1986,7 +2211,13 @@ export async function refreshProviders() {
         modelRequestTargets.delete(id);
       }
     }
-    return { providers, providersLoaded: true, modelCatalogs, modelRequestTargets };
+    return {
+      providers,
+      providersLoaded: true,
+      modelCatalogs,
+      modelRequestTargets,
+      draft: visibleDraft(s.draft, providers, s.hiddenProviders),
+    };
   });
   // Session tabs show their agent's logo.
   if ([...before, ...providers].some(({ id }) => agentIcon(id, before) !== agentIcon(id, providers)))
@@ -2244,18 +2475,28 @@ function sessionChoices(options: AgentConfigOption[], serviceTier?: string): Age
   });
 }
 
+/**
+ * Agents read and edit the files on disk, so a selection or file sent with a message must not be
+ * older there than in the editor: unsaved documents are saved first, as before running a tool.
+ * Undefined without an editor service, so callers only wait when there is something to save.
+ */
+function saveDocumentsForAgent(): Promise<void> | undefined {
+  const editor = maybeEditorService();
+  return editor?.saveAll?.({ skipUntitled: true }).catch(() => undefined);
+}
+
 /** `isolation` overrides the draft's (a project without git can only use the local checkout). */
 export async function startTask(
   isolation: Isolation = useAgents.getState().draft.isolation,
   projectRoot: string | null = null,
   worktreePath?: string | null,
 ): Promise<void> {
-  const { draft, providers, providersLoaded, presets, disabledProviders } = useAgents.getState();
+  const { draft, providers, providersLoaded, presets, hiddenProviders } = useAgents.getState();
   const composer = composerDraft(HOME);
   // Fork: an agent missing from the list starts nothing (no fallback to another one). Before any list
   // has arrived there is nothing to fall back to, and the backend answers for the draft's agent.
   const unlisted = (providersLoaded || providers.length > 0) && !providers.some((p) => p.id === draft.provider);
-  if (!canSend(composer) || disabledProviders.includes(draft.provider) || unlisted) return;
+  if (!canSend(composer) || hiddenProviders.includes(draft.provider) || unlisted) return;
   // Fork: a preset's instructions go before the first prompt (backend `instructions`).
   const activePreset = draft.presetId
     ? presets.find((p) => p.id === draft.presetId && p.provider === draft.provider)
@@ -2267,6 +2508,7 @@ export async function startTask(
   // The agent the composer shows (fork: always the draft's, as the check above made sure).
   const provider = selectedProvider();
   const providerId = provider?.id ?? draft.provider;
+  if (!providerId) return;
   const options = draftConfig(provider, draft);
   if (
     options.some(
@@ -2290,6 +2532,8 @@ export async function startTask(
   const swarm = canStartSwarm && ((draft.swarm ?? false) || typedSwarm !== null);
   const sent = typedSwarm !== null ? { ...composer, text: typedSwarm } : composer;
   try {
+    const saving = saveDocumentsForAgent();
+    if (saving) await saving;
     const task = await call(
       commands.agentCreate({
         projectRoot,
@@ -2421,6 +2665,8 @@ export async function startCompareTasks(
     : null;
 
   try {
+    const saving = saveDocumentsForAgent();
+    if (saving) await saving;
     const created = await call(
       commands.agentCreateBatch({
         projectRoot,
@@ -2491,6 +2737,8 @@ export async function sendComparisonPrompt(
   const started = generation;
   const prompt = outgoingPrompt(composerKey, composer);
   const clearPreviews = taskIds.map((id) => previewSubmittedPrompt(id, prompt));
+  const saving = saveDocumentsForAgent();
+  if (saving) await saving;
   const results = await Promise.allSettled(taskIds.map((id) => call(commands.agentPrompt(id, prompt, now))));
   const failures: string[] = [];
   results.forEach((res, idx) => {
@@ -2512,11 +2760,23 @@ export async function sendComparisonPrompt(
   remember(composer.text.trim());
   clearSubmittedComposer(composerKey, composer, started);
 }
-export async function refreshExternalSessions() {
+
+export async function refreshSession(task: string) {
   const started = generation;
   try {
-    const external = await call(commands.agentExternalSessions());
-    if (generation === started) useAgents.setState({ external, externalError: null });
+    await call(commands.agentRefreshSession(task));
+    if (started === generation && useAgents.getState().tasks.has(task)) await loadEntries(task, null, true);
+  } catch (error) {
+    if (started === generation && useAgents.getState().tasks.has(task))
+      await showError(tx("Couldn't refresh the session"), error instanceof Error ? error.message : String(error));
+  }
+}
+
+export async function refreshExternalSessions(scope: SessionScope = useAgents.getState().externalScope) {
+  const started = generation;
+  try {
+    const external = await call(commands.agentExternalSessions(scope));
+    if (generation === started) useAgents.setState({ external, externalScope: scope, externalError: null });
   } catch (e) {
     if (generation === started) useAgents.setState({ externalError: e instanceof Error ? e.message : String(e) });
   }
@@ -2696,9 +2956,10 @@ function remember(text: string) {
   save(draftStorageKey(HISTORY_KEY), history);
 }
 
-/** Prompts sent from the project's other windows join this window's history. */
-export function trackPromptHistory(): () => void {
+/** Sync agent visibility from Settings and prompts from other project windows. */
+export function trackAgentPreferences(): () => void {
   const onStorage = (e: StorageEvent) => {
+    if (e.key === HIDDEN_PROVIDERS_KEY || e.key === null) applyHiddenProviders(loadHiddenProviders());
     if (e.key === draftStorageKey(HISTORY_KEY)) useAgents.setState({ history: load<string[]>(e.key, []) });
   };
   window.addEventListener("storage", onStorage);
@@ -2721,6 +2982,7 @@ export function trackRemovedElsewhere(): () => void {
   const onStorage = (e: StorageEvent) => {
     if (e.key !== REMOVED_KEY || !e.newValue) return;
     const { keys } = JSON.parse(e.newValue) as { keys: string[] };
+    cancelPendingComposerDrafts(keys);
     const owned = (key: string) => keys.some((k) => key === k || key.startsWith(`edit:${k}:`));
     useAgents.setState((s) => {
       if (![...s.composers.keys()].some(owned)) return s;
@@ -2980,6 +3242,8 @@ export async function sendMessage(task: string, now: boolean): Promise<void> {
   const clearPreview = previewSubmittedPrompt(task, prompt);
   const taken = takeSubmittedComposer(task, composer);
   try {
+    const saving = saveDocumentsForAgent();
+    if (saving) await saving;
     await call(commands.agentPrompt(task, prompt, now));
   } catch (error) {
     clearPreview?.();
@@ -3032,13 +3296,17 @@ function restoreComposer(task: string, text: string, images: AgentImage[]) {
   focusComposer(task);
 }
 
+function turnActive(id: string) {
+  const task = useAgents.getState().tasks.get(id);
+  return !!task && isBusy(task.status) && !task.turnEnded;
+}
+
 /** Waits until a running turn has stopped, so it can be dropped. */
 async function stopForEdit(task: string) {
-  const busy = () => isBusy(useAgents.getState().tasks.get(task)?.status ?? "ready");
-  if (!busy()) return;
+  if (!turnActive(task)) return;
   await cancelTask(task);
   await settled(task);
-  if (busy()) throw new Error(tx("The agent is still stopping. Try again once it has stopped."));
+  if (turnActive(task)) throw new Error(tx("The agent is still stopping. Try again once it has stopped."));
 }
 
 /**
@@ -3084,6 +3352,8 @@ export async function rerunFrom(
   try {
     await stopForEdit(task);
     await call(commands.agentRollback(task, turn, true));
+    const saving = saveDocumentsForAgent();
+    if (saving) await saving;
     await call(commands.agentPrompt(task, { text, files, images }, false));
   } catch (e) {
     restoreComposer(task, text, images);
@@ -3112,7 +3382,7 @@ export async function rollBackTo(task: string, turn: number, text: string, image
 
 /** Resolves once the task's turn has ended (or after a while). */
 function settled(task: string, timeoutMs = 15_000): Promise<void> {
-  const done = () => !isBusy(useAgents.getState().tasks.get(task)?.status ?? "ready");
+  const done = () => !turnActive(task);
   if (done()) return Promise.resolve();
   return new Promise((resolve) => {
     const finish = () => {
@@ -3133,13 +3403,10 @@ export const resendMessage = (task: string, text: string) =>
 export async function editQueued(task: string, queued: string): Promise<void> {
   const item = await call(commands.agentUnqueue(task, queued));
   const prior = useAgents.getState().queuedEdits.get(task);
-  if (prior) {
-    const status = useAgents.getState().tasks.get(task)?.status;
-    if (status && isBusy(status)) {
-      await call(commands.agentPrompt(task, prior.original.prompt, false)).catch(() => {
-        /* best-effort re-queue of prior item before opening the next one */
-      });
-    }
+  if (prior && turnActive(task)) {
+    await call(commands.agentPrompt(task, prior.original.prompt, false)).catch(() => {
+      /* best-effort re-queue of prior item before opening the next one */
+    });
   }
   const current = composerDraft(task);
   const cwd = useAgents.getState().tasks.get(task)?.cwd ?? "";
@@ -3166,10 +3433,9 @@ export async function editQueued(task: string, queued: string): Promise<void> {
 export async function cancelQueuedEdit(task: string): Promise<void> {
   const edit = useAgents.getState().queuedEdits.get(task);
   if (!edit) return;
-  const status = useAgents.getState().tasks.get(task)?.status;
-  // Only re-queue when the task is still running/busy; if the task went idle while editing,
-  // calling `agentPrompt` would unexpectedly start a new turn instead of canceling.
-  if (status && isBusy(status)) {
+  // Only re-queue while the turn still runs; once it has ended, calling `agentPrompt` would
+  // unexpectedly start a new turn instead of canceling.
+  if (turnActive(task)) {
     await call(commands.agentPrompt(task, edit.original.prompt, false));
   }
   useAgents.setState((s) => {
@@ -3414,12 +3680,78 @@ export function appendToComposer(
   return files.length;
 }
 
+/**
+ * Formats all queued diff review comments for `taskId` using Send to Agent `@file:lines`
+ * references, appends them to that task's composer draft (never another task's), clears the
+ * sent comments, and opens/focuses the task's composer (#8979). Returns how many comments were sent.
+ */
+export function sendAgentDiffComments(taskId: string): number {
+  const s = useAgents.getState();
+  const task = s.tasks.get(taskId);
+  if (!task || task.status === "archived") return 0;
+  commitEditingAgentDiffComments(taskId);
+  const comments = taskDiffComments(taskId);
+  if (!comments.length) return 0;
+  const project = useProject.getState().project;
+  const root = task.cwd || project?.root || "";
+  const roots = {
+    root,
+    projectRoot: task.projectRoot ?? project?.root ?? root,
+    members: project?.workspace?.projects,
+  };
+  const grouped = s.groupedChanges.get(taskId);
+  const flat = s.changes.get(taskId);
+  const fileOrder = [
+    ...(flat?.map((c) => c.path) ?? []),
+    ...(grouped?.uncommitted.map((c) => c.path) ?? []),
+    ...(grouped?.commits.flatMap((c) => c.files.map((f) => f.path)) ?? []),
+  ];
+  const formatted = formatAgentDiffComments(comments, roots, fileOrder);
+  if (!formatted.text) return 0;
+  const current = composerDraft(taskId);
+  const prefix = current.text.trimEnd();
+  const text = `${prefix ? `${prefix}\n\n` : ""}${formatted.text}\n`;
+  const added = formatted.files.filter(
+    (f, i) =>
+      !current.files.some((c) => c.path === f.path && c.rel === f.rel) &&
+      formatted.files.findIndex((o) => o.path === f.path && o.rel === f.rel) === i,
+  );
+  updateComposer(taskId, { text, files: [...current.files, ...added] });
+  clearAgentDiffComments(taskId, { keepDrafts: true });
+  openTask(taskId);
+  focusComposer(taskId);
+  return formatted.count;
+}
+
 /** Stops the task's turn, or with `subagent` only that subagent's work. */
 export const cancelTask = (task: string, subagent: string | null = null) => call(commands.agentCancel(task, subagent));
 export const stopBackgroundTask = (task: string, background: string) =>
   call(commands.agentStopBackground(task, background));
+/** What a background task printed after byte `from`; `null`: its last part. */
+export const backgroundOutput = (task: string, background: string, from: number | null) =>
+  call(commands.agentBackgroundOutput(task, background, from));
 export const respond = (task: string, permission: number, option: string | null) =>
   call(commands.agentRespond(task, permission, option));
+
+/**
+ * Denies the pending permission requests of `task` that aren't in `denied` yet: the first reject
+ * option of each, else a cancel. Resolves to whether something else waits for a person (a question,
+ * a form), which is left unanswered.
+ */
+export async function denyPendingPermissions(task: string, denied: Set<number>): Promise<boolean> {
+  const entries = useAgents.getState().entries.get(task) ?? (await readEntries(task, null).catch(() => []));
+  const pending = entries.filter(
+    (entry): entry is Extract<AgentEntry, { type: "permission" }> =>
+      entry.type === "permission" && entry.chosen === null && !denied.has(entry.id),
+  );
+  for (const entry of pending) {
+    if (asksInCard(entry)) continue;
+    denied.add(entry.id);
+    const reject = entry.options.find((o) => o.kind.startsWith("reject"))?.id ?? null;
+    respond(task, entry.id, reject).catch(() => denied.delete(entry.id));
+  }
+  return pending.some(asksInCard);
+}
 export const answerQuestion = (task: string, question: string, answer: string | null) =>
   call(commands.agentAnswerQuestion(task, question, answer));
 export const unarchiveTask = (task: string) => call(commands.agentUnarchive(task));

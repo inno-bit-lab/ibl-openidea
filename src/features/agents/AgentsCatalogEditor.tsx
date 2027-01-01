@@ -378,7 +378,7 @@ export function AgentsCatalogOverlay() {
 export function AgentsCatalogEditor(_props: { input?: { data?: unknown } }) {
   const tx = useTx();
   const providers = useAgents((s) => s.providers);
-  const disabledProviders = useAgents((s) => s.disabledProviders);
+  const hiddenProviders = useAgents((s) => s.hiddenProviders);
   const presetsRequested = useCatalogOverlay((s) => s.presetsRequested);
   const [search, setSearch] = useState("");
   const [presetsOpen, setPresetsOpen] = useState(false);
@@ -437,7 +437,7 @@ export function AgentsCatalogEditor(_props: { input?: { data?: unknown } }) {
             </div>
             <div className={styles.providerActions}>
               <Checkbox
-                checked={!disabledProviders.includes(provider.id)}
+                checked={!hiddenProviders.includes(provider.id)}
                 aria-label={tx`Enable ${provider.name}`}
                 onChange={(enabled) => toggleProviderEnabled(provider.id, enabled)}
               />

@@ -12,6 +12,11 @@ pub struct TrustDecisions {
     pub projects: Vec<PathBuf>,
     pub locations: Vec<PathBuf>,
     pub restricted: Vec<PathBuf>,
+    /// Files trusted on their own, for editing them without a project. They grant nothing to their folder.
+    /// Optional for the UI: an older server of a remote window doesn't send it.
+    #[serde(default)]
+    #[specta(optional)]
+    pub files: Vec<PathBuf>,
 }
 
 pub struct TrustStore {
@@ -52,12 +57,6 @@ fn remote_parent(root: &str) -> Option<&str> {
     Some(if parent.is_empty() { "/" } else { parent })
 }
 
-fn remote_under(root: &str, folder: &str) -> bool {
-    let root = root.trim_end_matches('/');
-    let folder = folder.trim_end_matches('/');
-    root == folder || root.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
-}
-
 /// Set by the desktop when it starts the server in a dev container of a folder the user trusts
 /// there: the project folder in the container, trusted without asking again. Never persisted.
 pub const TRUSTED_ROOT_ENV: &str = "OPENIDEA_TRUSTED_ROOT";
@@ -71,7 +70,7 @@ impl TrustStore {
                 let projects = ide_workspace::RecentProjects::load(config)
                     .paths()
                     .into_iter()
-                    .filter_map(|p| dunce::canonicalize(p).ok())
+                    .filter_map(|p| ide_core::canonicalize(p).ok())
                     .collect();
                 let migrated = TrustDecisions { projects, ..Default::default() };
                 persist(&file, &migrated).map(|()| migrated)
@@ -89,18 +88,29 @@ impl TrustStore {
 
     /// The decision made on this machine for the remote project `root` of `target` (the
     /// target's JSON; `None`: none yet). Commands a remote window runs here follow it, not the
-    /// server's own trust. A project under a trusted folder of the same target is trusted.
+    /// server's own trust. A project under a trusted folder of the same target is trusted, unless a
+    /// restricted project is nearer to it.
     pub fn remote_decision(&self, target: &str, root: &str) -> IdeResult<Option<bool>> {
         let remote = self.remote.lock().clone()?;
         let location = remote_key(target, root);
         Ok(if remote.restricted.contains(&location) {
             Some(false)
-        } else if remote.trusted.contains(&location)
-            || remote.locations.iter().any(|l| l.target == target && remote_under(root, &l.folder))
-        {
+        } else if remote.trusted.contains(&location) {
             Some(true)
         } else {
-            None
+            let location = |folder: &str| {
+                let folder = folder.trim_end_matches('/');
+                remote.locations.iter().any(|l| l.target == target && l.folder.trim_end_matches('/') == folder)
+            };
+            let mut folder = Some(root);
+            loop {
+                match folder {
+                    Some(at) if remote.restricted.contains(&remote_key(target, at)) => break None,
+                    Some(at) if location(at) => break Some(true),
+                    Some("/") | None => break None,
+                    Some(at) => folder = remote_parent(at),
+                }
+            }
         })
     }
 
@@ -146,8 +156,8 @@ impl TrustStore {
     /// OpenIDEA process (e.g. desktop revoking trust while `--scheduler` or `--daemon` runs)
     /// take effect immediately before scheduled execution.
     pub fn reload(&self) -> IdeResult<()> {
-        // Fork (trust): read under the lock, as `decide` persists under it, so a decision taken
-        // at the same moment is never replaced by the file's older content.
+        // Held over the read: a decision made meanwhile must not be replaced by the file
+        // as it was before it.
         let mut state = self.state.lock();
         let loaded = match std::fs::read(&self.file) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| IdeError::invalid(e.to_string())),
@@ -159,13 +169,26 @@ impl TrustStore {
         res
     }
 
+    /// Whether the project at `path` is trusted: by its own decision, else by the nearest folder
+    /// around it that is a trusted location or a restricted project.
     pub fn trusted(&self, path: &Path) -> IdeResult<bool> {
         let root = project_folder(path)?;
         let decisions = self.decisions()?;
-        Ok(!decisions.restricted.contains(&root)
-            && (decisions.projects.contains(&root)
-                || decisions.locations.iter().any(|p| root.starts_with(p))
-                || self.inherited.lock().contains(&root)))
+        if decisions.restricted.contains(&root) {
+            return Ok(false);
+        }
+        if decisions.projects.contains(&root) || self.inherited.lock().contains(&root) {
+            return Ok(true);
+        }
+        for folder in root.ancestors() {
+            if decisions.restricted.iter().any(|p| p == folder) {
+                return Ok(false);
+            }
+            if decisions.locations.iter().any(|p| p == folder) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Nearest trusted root enclosing `path` (`projects`, `inherited`, then `locations`),
@@ -190,14 +213,16 @@ impl TrustStore {
         Ok(None)
     }
 
+    /// Whether the window of `root` may run things, which decides for all of its projects. A project
+    /// attached to another one has to be trusted itself. Trusting a workspace folder covers the
+    /// projects inside the folder, except one the user put in Restricted Mode.
     pub fn window_trusted(&self, root: &Path) -> IdeResult<bool> {
         if !self.trusted(root)? {
             return Ok(false);
         }
-        // Fork (trust): a container workspace too is trusted only with all its existing members
-        // (upstream skipped them), so revoking a member restricts the container's window. A member
-        // inside the container's own folder is part of the tree the user trusted, unless it was
-        // restricted on its own; a member elsewhere needs its own trust.
+        // Fork (trust): a container workspace is trusted only with all its existing members, as
+        // `member_trusted` decides on them: one elsewhere needs its own trust (upstream covers it
+        // until the user restricts it), so revoking a member restricts the container's window.
         if let Some(workspace) = ide_workspace::workspace::Workspace::load(root)? {
             for member in workspace.projects.iter().filter(|p| *p != root && p.exists()) {
                 if !self.member_trusted(root, member)? {
@@ -209,17 +234,22 @@ impl TrustStore {
     }
 
     /// Fork (trust): whether `member` is trusted in the window of the trusted workspace `root`:
-    /// the rule of [`Self::window_trusted`], for the code that decides on one member.
+    /// the rule of [`Self::window_trusted`], for the code that decides on one member. A member inside
+    /// the workspace's folder is part of the tree the user trusted, unless it or a folder between the
+    /// two was restricted: the nearest decision applies, as in [`Self::trusted`].
     pub(crate) fn member_trusted(&self, root: &Path, member: &Path) -> IdeResult<bool> {
-        let container = dunce::canonicalize(root)?;
+        let container = ide_core::canonicalize(root)?;
         let restricted = self.decisions()?.restricted;
-        let inside = dunce::canonicalize(member).is_ok_and(|m| m.starts_with(&container) && !restricted.contains(&m));
+        let inside = ide_core::canonicalize(member).is_ok_and(|m| {
+            m.starts_with(&container)
+                && !m.ancestors().take_while(|p| *p != container).any(|p| restricted.iter().any(|r| r == p))
+        });
         Ok(inside || self.trusted(member)?)
     }
 
     /// Trusts `path` for this process without recording a decision (see [`TRUSTED_ROOT_ENV`]).
     pub fn inherit(&self, path: &Path) -> IdeResult<()> {
-        let root = dunce::canonicalize(path)?;
+        let root = ide_core::canonicalize(path)?;
         let mut inherited = self.inherited.lock();
         if !inherited.contains(&root) {
             inherited.push(root);
@@ -228,7 +258,7 @@ impl TrustStore {
     }
 
     pub fn decide(&self, path: &Path, trusted: bool, folder: bool) -> IdeResult<()> {
-        let root = match dunce::canonicalize(path) {
+        let root = match ide_core::canonicalize(path) {
             Ok(root) => root,
             Err(_) if !trusted && path.is_absolute() => path.to_path_buf(),
             Err(error) => return Err(error.into()),
@@ -253,8 +283,53 @@ impl TrustStore {
         Ok(())
     }
 
+    /// Whether loose file `path` may use language servers and external formatters: trusted itself, or
+    /// in a trusted project or location. The folder nearest to the file decides, so a restricted
+    /// project inside a trusted location isn't covered.
+    pub fn file_trusted(&self, path: &Path) -> bool {
+        let (Ok(files), Ok(decisions)) = (trust_identity(path), self.decisions()) else { return false };
+        files.iter().all(|file| covers_file(&decisions, file))
+    }
+
+    /// Records or removes the trust in loose file `path`; `folder` trusts its folder instead, as a
+    /// trusted location.
+    pub fn decide_file(&self, path: &Path, trusted: bool, folder: bool) -> IdeResult<()> {
+        let files = match trust_identity(path) {
+            Ok(files) => files,
+            // A file that is gone is still listed, and can be taken off the list.
+            Err(_) if !trusted => vec![path.to_path_buf()],
+            Err(error) => return Err(error),
+        };
+        let mut state = self.state.lock();
+        let mut next = state.clone()?;
+        if !trusted {
+            next.files.retain(|f| f != path && !files.contains(f));
+        } else {
+            if !files[0].is_file() {
+                return Err(IdeError::invalid(format!("{} is not a file", path.display())));
+            }
+            if folder && let Some(parent) = path.parent() {
+                let folders = trust_identity(parent)?;
+                next.restricted.retain(|p| !folders.contains(p));
+                for folder in folders {
+                    if !next.locations.contains(&folder) {
+                        next.locations.push(folder);
+                    }
+                }
+            }
+            for file in files {
+                if !covers_file(&next, &file) {
+                    next.files.push(file);
+                }
+            }
+        }
+        persist(&self.file, &next)?;
+        *state = Ok(next);
+        Ok(())
+    }
+
     pub fn add_location(&self, path: &Path) -> IdeResult<()> {
-        let root = dunce::canonicalize(path)?;
+        let root = ide_core::canonicalize(path)?;
         if !root.is_dir() {
             return Err(IdeError::invalid("trusted location must be an existing directory"));
         }
@@ -278,9 +353,51 @@ impl TrustStore {
     }
 }
 
+/// What has to be trusted to trust `path`: where it really is and, when a symlink leads there, the
+/// path as it is open too, because tools look for their configuration in the folders of that path.
+/// Links in the root folder (macOS's `/tmp`, `/var`) are the system's and don't count.
+fn trust_identity(path: &Path) -> IdeResult<Vec<PathBuf>> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(IdeError::invalid("not a full path"));
+    }
+    let real = dunce::canonicalize(path)?;
+    let mut opened = PathBuf::new();
+    let mut linked = false;
+    for part in path.components() {
+        opened.push(part);
+        if !std::fs::symlink_metadata(&opened)?.is_symlink() {
+            continue;
+        }
+        // On Windows any user may add to the root folder.
+        if cfg!(unix) && opened.parent().is_some_and(|dir| dir.parent().is_none()) {
+            opened = dunce::canonicalize(&opened)?;
+        } else {
+            linked = true;
+        }
+    }
+    Ok(if linked { vec![opened, real] } else { vec![real] })
+}
+
+fn covers_file(decisions: &TrustDecisions, file: &Path) -> bool {
+    if decisions.files.iter().any(|f| f == file) {
+        return true;
+    }
+    for folder in file.ancestors().skip(1) {
+        let decided = |folders: &[PathBuf]| folders.iter().any(|p| p == folder);
+        if decided(&decisions.restricted) {
+            return false;
+        }
+        if decided(&decisions.projects) || decided(&decisions.locations) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `path` without symlinks. The error for a missing folder names it.
 fn project_folder(path: &Path) -> IdeResult<PathBuf> {
-    dunce::canonicalize(path).map_err(|e| match e.kind() {
+    ide_core::canonicalize(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
             IdeError::not_found(format!("Project folder does not exist: {}", path.display()))
         }
@@ -390,6 +507,14 @@ impl crate::Host {
         self.refresh_project_trust().await
     }
 
+    /// Trusts loose file `path` (with `folder`, its whole folder) or takes the trust back. Its open
+    /// editors follow at once.
+    pub async fn set_file_trust(&self, path: &Path, trusted: bool, folder: bool) -> IdeResult<()> {
+        self.trust.decide_file(path, trusted, folder)?;
+        self.refresh_project_trust().await
+    }
+
+    /// Applies the trust decisions to the open projects, and to the files of LightEdit windows.
     pub async fn refresh_project_trust(&self) -> IdeResult<()> {
         // A background project that is being opened read the trust before this decision and
         // is not among the projects yet: once its open is over, the loop below corrects it.
@@ -466,8 +591,8 @@ impl crate::Host {
                     project.agents.set_execution_allowed(true);
                 }
             }
-            // Upstream: notify workspace windows when an attached-only member's trust changes, even
-            // if the container window's own `window_trusted` boolean did not flip.
+            // Notify workspace windows when a member's trust changes, even if the window's own
+            // `window_trusted` boolean did not flip.
             let mut member_trust_changed = false;
             if let Ok(Some(workspace)) = Self::in_place(|| ide_workspace::workspace::Workspace::load(&project.root)) {
                 let mut known = project.member_trust.write();
@@ -574,6 +699,10 @@ impl crate::Host {
             crate::ops::sdk::container_python::ensure(self, &project);
             project.sink.emit(ide_core::IdeEvent::ProjectTrustChanged { root: project.root.clone().into(), trusted });
         }
+        for light in self.projects().into_iter().filter(|p| p.light) {
+            light.lsp.reconfigure().await;
+            light.sink.emit(ide_core::IdeEvent::FileTrustChanged);
+        }
         // Trust decides which projects are served without a window. The step waits for a
         // background open under way and reads files: not on an async worker.
         Self::in_place(|| self.apply_background_policy());
@@ -618,6 +747,19 @@ impl crate::Host {
             Err(_) if matches!(trust, TrustClass::OutsideRestricted | TrustClass::OutsideProject) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// [`Self::authorize`] for a call with `args`: a window editing loose files is never trusted, so
+    /// there the document of a [`TrustClass::TrustedFile`] command decides.
+    pub fn authorize_call(&self, window: &str, trust: TrustClass, args: &serde_json::Value) -> IdeResult<()> {
+        if trust == TrustClass::TrustedFile
+            && let Ok(project) = self.project(window)
+            && project.light
+            && let Some(doc) = args.get("doc").and_then(|doc| ide_core::DocId::deserialize(doc).ok())
+        {
+            return project.require_file_trust(&project.documents.identity(doc)?.0);
+        }
+        self.authorize(window, trust)
     }
 }
 
@@ -808,11 +950,13 @@ mod races {
         let base = dunce::canonicalize(tmp.path()).unwrap();
         let root = base.join("project");
         std::fs::create_dir_all(&root).unwrap();
-        // In place of the JVM: answers one request, then waits for the next.
+        // In place of the JVM: answers the two requests of a render, then waits for the next.
         let (java, script) = if cfg!(windows) {
-            (base.join("java.cmd"), "@echo off\r\nset /p line=\r\necho {\"id\":-1,\"ok\":true}\r\nset /p line=\r\n")
+            let answer = "set /p line=\r\necho {\"id\":-1,\"ok\":true}\r\n";
+            (base.join("java.cmd"), format!("@echo off\r\n{answer}{answer}set /p line=\r\n"))
         } else {
-            (base.join("java"), "#!/bin/sh\nread -r line\necho '{\"id\":-1,\"ok\":true}'\nread -r line\n")
+            let answer = "read -r line\necho '{\"id\":-1,\"ok\":true}'\n";
+            (base.join("java"), format!("#!/bin/sh\n{answer}{answer}read -r line\n"))
         };
         std::fs::write(&java, script).unwrap();
         #[cfg(unix)]
@@ -845,8 +989,10 @@ mod races {
 
         // 2. The waiting render starts a worker, finishes and leaves it ready for the next one
         let worker = project.android_preview.clone();
+        let (layout, png) = (base.join("layout.xml"), base.join("out.png"));
+        let config = ide_android_preview::worker::RenderConfig::default();
         let rendered = tokio::task::spawn_blocking(move || {
-            worker.list_compose_previews(&spec, &[], None, None, false, &ide_core::CancellationToken::new())
+            worker.render_xml(&spec, &layout, &png, &config, false, &ide_core::CancellationToken::new())
         })
         .await
         .unwrap();
@@ -857,7 +1003,8 @@ mod races {
         revoke.await.unwrap().unwrap();
         let left_running = project.android_preview.is_running();
         host.shutdown().await;
-        rendered.unwrap();
+        // Both answers came, but nothing drew the image.
+        assert_eq!(rendered.unwrap_err().kind, ide_core::error::ErrorKind::NotFound);
         assert!(started, "the late render must have started a worker");
         assert!(!left_running, "a preview worker of the revoked project is still running");
     }
@@ -1014,6 +1161,18 @@ mod races {
         assert!(host.trust.window_trusted(&outer).unwrap(), "a member inside the trusted container is covered");
         host.set_project_trust(&inner, false, false).await.unwrap();
         assert!(!host.trust.window_trusted(&outer).unwrap(), "a member restricted on its own restricts the window");
+
+        // Restricting a folder between the two takes the container's cover away; the member's own
+        // trust still wins, as upstream's #13596 has it for a folder in a restricted project.
+        let (tree, app, api) = (base.join("tree"), base.join("tree/app"), base.join("tree/app/api"));
+        std::fs::create_dir_all(&api).unwrap();
+        ide_workspace::workspace::Workspace::save(&tree, "Tree", vec![api.clone()], true).unwrap();
+        host.set_project_trust(&tree, true, false).await.unwrap();
+        assert!(host.trust.window_trusted(&tree).unwrap());
+        host.set_project_trust(&app, false, false).await.unwrap();
+        assert!(!host.trust.window_trusted(&tree).unwrap(), "the restricted folder covers the member");
+        host.set_project_trust(&api, true, false).await.unwrap();
+        assert!(host.trust.window_trusted(&tree).unwrap());
         host.shutdown().await;
     }
 
@@ -1075,5 +1234,32 @@ mod tests {
         assert_eq!(load().remote_decision(target, "/srv/work/app").unwrap(), Some(true));
         store.decide_remote(target, "/app", true, true).unwrap();
         assert_eq!(store.remote_decision(target, "/anything").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn a_folder_inside_a_restricted_project_is_not_covered_by_a_location_around_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = ide_core::canonicalize(tmp.path()).unwrap();
+        let store = super::TrustStore::load(&base.join("config"), &base.join("data"));
+        let (work, app) = (base.join("work"), base.join("work/app"));
+        let api = app.join("services/api");
+        std::fs::create_dir_all(&api).unwrap();
+        store.decide(&work.join("app"), true, true).unwrap();
+        assert!(store.trusted(&api).unwrap());
+        store.decide(&app, false, false).unwrap();
+        let status = store.status(&api).unwrap();
+        assert!(!status.trusted && !status.decided, "asks for a decision of its own");
+        store.decide(&api, true, false).unwrap();
+        assert!(store.trusted(&api).unwrap());
+        assert!(!store.trusted(&app).unwrap());
+
+        let target = r#"{"kind":"ssh","config":"box"}"#;
+        store.decide_remote(target, "/srv/work/app", true, true).unwrap();
+        assert_eq!(store.remote_decision(target, "/srv/work/app/api").unwrap(), Some(true));
+        store.decide_remote(target, "/srv/work/app", false, false).unwrap();
+        assert_eq!(store.remote_decision(target, "/srv/work/app/api").unwrap(), None);
+        assert_eq!(store.remote_decision(target, "/srv/work/lib/").unwrap(), Some(true));
+        store.decide_remote(target, "/srv/work/app/api", true, false).unwrap();
+        assert_eq!(store.remote_decision(target, "/srv/work/app/api").unwrap(), Some(true));
     }
 }

@@ -311,7 +311,7 @@ async fn serves_projects_files_documents_search_and_runs() {
 
     // Real project-host ignore writes travel through the remote command dispatcher.
     assert!(Dispatcher::standard().commands().contains(&"vcs_add_to_ignore"));
-    let ignore_root = dunce::canonicalize(&project).unwrap();
+    let ignore_root = ide_core::canonicalize(&project).unwrap();
     // Not `.tmp`: a machine's global excludes file (often `*.tmp`) already
     // ignores those, so the backend never writes the entry anywhere.
     for (name, destination) in [("shared.ignore-me", "gitignore"), ("private.ignore-me", "localExclude")] {
@@ -516,7 +516,7 @@ async fn local_deployment_runs_on_the_project_host() {
     let target = tmp.path().join("mounted");
     std::fs::create_dir(&project).unwrap();
     std::fs::create_dir(&target).unwrap();
-    let project = dunce::canonicalize(project).unwrap();
+    let project = ide_core::canonicalize(project).unwrap();
     let file = project.join("local.txt");
     std::fs::write(&file, "host file").unwrap();
     let slot = Arc::new(OnceLock::new());
@@ -529,6 +529,8 @@ async fn local_deployment_runs_on_the_project_host() {
     for cmd in [
         "deploy_coverage",
         "deploy_upload",
+        "deploy_overwrite",
+        "deploy_upload_revisions",
         "deploy_download",
         "deploy_delete_remote",
         "deploy_compare",
@@ -544,11 +546,17 @@ async fn local_deployment_runs_on_the_project_host() {
         "remote_mkdir",
         "remote_rename",
         "remote_download_into",
+        "http_environment_sources",
         "http_environments",
         "http_execute",
+        "http_execute_stream",
         "http_history",
         "http_history_get",
         "http_history_clear",
+        "http_save_response",
+        "http_cookies",
+        "http_cookie_delete",
+        "http_cookies_clear",
         "http_curl",
         "http_environment_file",
         "http_variable_definitions",
@@ -607,7 +615,9 @@ async fn local_deployment_runs_on_the_project_host() {
     assert!(host.ssh.connected().is_empty());
     invoke(&peer, "project_trust_set", json!({"path": project, "trusted": true, "folder": false})).await.unwrap();
     invoke(&peer, "open_project", json!({"path": project})).await.unwrap();
-    let deployment = json!({"servers": [{"id":"local", "kind":"local", "rootPath":target}], "defaultServer":"local"});
+    let deployment = json!({
+        "servers": [{"id":"local", "kind":"local", "rootPath":target}], "defaultServer":"local", "warnOnOverwrite":true
+    });
     invoke(&peer, "settings_set", json!({"scope":"project", "key":"deployment", "value":deployment.to_string()}))
         .await
         .unwrap();
@@ -624,6 +634,14 @@ async fn local_deployment_runs_on_the_project_host() {
     let report = invoke(&peer, "deploy_download", json!({"paths":[file], "request":1002})).await.unwrap();
     assert_eq!(report["files"], 1);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "host download");
+    std::fs::write(target.join("local.txt"), "remote edit").unwrap();
+    let blocked = invoke(&peer, "deploy_upload", json!({"paths":[file], "request":1003})).await.unwrap();
+    assert_eq!(blocked["files"], 0, "{blocked}");
+    assert_eq!(std::fs::read_to_string(target.join("local.txt")).unwrap(), "remote edit");
+    let approved =
+        invoke(&peer, "deploy_overwrite", json!({"conflict":blocked["conflicts"][0], "request":1004})).await.unwrap();
+    assert_eq!(approved["files"], 1, "{approved}");
+    assert_eq!(std::fs::read_to_string(target.join("local.txt")).unwrap(), "host download");
     invoke(&peer, "deploy_delete_remote", json!({"paths":[file]})).await.unwrap();
     assert!(!target.join("local.txt").exists());
     invoke(&peer, "close_project", json!({})).await.unwrap();
@@ -760,7 +778,7 @@ async fn serves_builtin_mcp_over_remote_dispatch_and_routes_ui_requests() {
     let root = tmp.path().join("remote-mcp");
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/hello.txt"), "from remote mcp\n").unwrap();
-    let root = dunce::canonicalize(root).unwrap();
+    let root = ide_core::canonicalize(root).unwrap();
     let base = tmp.path().join("server");
     let data_dir = base.join("data");
 
@@ -923,7 +941,11 @@ async fn a_paired_phone_cannot_change_project_trust() {
     };
     let call = |window: &str, cmd: &str, args: Value| Invoke { window: window.into(), cmd: cmd.into(), args };
     let set = json!({ "path": project, "trusted": true, "folder": false });
-    let calls = [("project_trust_set", set.clone()), ("project_trust_remove_location", json!({ "path": tmp.path() }))];
+    let calls = [
+        ("project_trust_set", set.clone()),
+        ("project_trust_remove_location", json!({ "path": tmp.path() })),
+        ("file_trust_set", json!({ "path": project.join("a.sql"), "trusted": true, "folder": true })),
+    ];
     // The desktop's phone connection, and a phone's window on an unscoped (server) connection.
     for (peer, window) in [(connect(Some("mobile-abc-".into())), "mobile-abc-1"), (connect(None), "mobile-abc-2")] {
         for (cmd, args) in &calls {
@@ -949,7 +971,7 @@ async fn a_paired_phone_cannot_change_project_trust() {
 async fn a_second_client_window_joins_the_servers_project() {
     const PHONE: &str = "mobile-0123456789ab-main";
     let tmp = tempfile::tempdir().unwrap();
-    let project = dunce::canonicalize(tmp.path()).unwrap().join("demo");
+    let project = ide_core::canonicalize(tmp.path()).unwrap().join("demo");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("a.txt"), "hello\n").unwrap();
     let peer_slot = Arc::new(OnceLock::new());
@@ -1074,7 +1096,7 @@ async fn a_build_sync_without_its_reply_answers_null() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
-    let project = dunce::canonicalize(tmp.path()).unwrap().join("app");
+    let project = ide_core::canonicalize(tmp.path()).unwrap().join("app");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
         project.join("pom.xml"),

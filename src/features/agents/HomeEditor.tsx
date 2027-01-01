@@ -55,6 +55,7 @@ import {
   updateDraft,
   useAgentCommands,
   useAgents,
+  useVisibleProviders,
 } from "./store";
 import { useGitEnabled } from "@/platform/gitEnabled";
 import { useAgentSettings } from "@/platform/agentSettings";
@@ -134,10 +135,11 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const tx = useTx();
   const txTemplate = useTxTemplate();
   const draft = useAgents((s) => s.draft);
-  const providers = useAgents((s) => s.providers);
+  // Fork: a hidden agent that the draft still names (a preset's) stays listed, and is refused below.
+  const providers = useVisibleProviders(draft.provider);
   const providersLoaded = useAgents((s) => s.providersLoaded);
   const presets = useAgents((s) => s.presets);
-  const disabledProviders = useAgents((s) => s.disabledProviders);
+  const hiddenProviders = useAgents((s) => s.hiddenProviders);
   const history = useAgents((s) => s.history);
   const composer = useAgents((s) => s.composers.get(HOME)) ?? emptyDraft();
   const group = useAgents((s) => s.organize.groups.find((g) => g.id === s.homeGroup?.id));
@@ -303,14 +305,12 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
           ],
     [rawAgentCommands, remote, tx],
   );
-  // Fork: agents disabled in the catalog are left out, and presets are listed under their own title.
+  // Fork: presets are listed under their own title, without those of a hidden agent.
   const agents = agentOptions(
-    providers.filter(
-      (p) => (providersLoaded || p.installed) && (!disabledProviders.includes(p.id) || p.id === provider?.id),
-    ),
+    providers.filter((p) => providersLoaded || p.installed),
     tx,
   );
-  const availablePresets = presets.filter((p) => !disabledProviders.includes(p.provider));
+  const availablePresets = presets.filter((p) => !hiddenProviders.includes(p.provider));
   const providerOptions: SelectOption[] = [
     ...agents.slice(0, -1),
     ...(availablePresets.length ? [{ value: "__presets__", label: tx("Presets"), section: true }] : []),
@@ -341,7 +341,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
     draft.presetId && availablePresets.some((p) => p.id === draft.presetId)
       ? `preset:${draft.presetId}`
       : (provider?.id ?? draft.provider);
-  const providerDisabled = !!provider && disabledProviders.includes(provider.id);
+  const providerDisabled = !!provider && hiddenProviders.includes(provider.id);
 
   // When the editor area focuses this tab's wrapper ([data-editor-focus]), hand focus on to the
   // Composer so typing goes straight into the prompt box (#8736). The same pattern is used by
@@ -486,7 +486,6 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
           mentions={mentions}
           className={docked ? styles.dockedComposer : styles.composer}
           autoFocus={shown && !phone}
-          showDraft={!!phone && canSend(composer)}
           placeholder={docked ? "Describe a task…" : "Describe a task. @ for files, / for commands"}
           root={root}
           projectRoot={root}
@@ -876,13 +875,13 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               {error ?? txTemplate(`${provider?.command ?? ""} was not found on PATH`)}
             </p>
           )}
-          {/* Fork: trust, a preset's missing agent and disabled agents (Manage Agents). */}
+          {/* Fork: trust, a missing agent and a preset's hidden agent (Manage Agents). */}
           {restricted && (
             <p className={styles.note}>
               <T>Trust the project to start agents.</T>
             </p>
           )}
-          {providersLoaded && !provider && (
+          {providersLoaded && !provider && draft.provider && (
             <p className={styles.warning}>
               <T>Not installed</T>
             </p>

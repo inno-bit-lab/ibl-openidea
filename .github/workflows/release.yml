@@ -27,7 +27,7 @@ on:
       macos_arm64: { description: "macOS arm64 (DMG, Apple Silicon)", type: boolean, default: true }
       macos_x64: { description: "macOS x64", type: boolean, default: false }
       servers:
-        description: "Remote dev servers: linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64, all or none"
+        description: "Remote dev servers: linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64, windows-x86_64, windows-aarch64, all or none"
         default: linux-x86_64,linux-aarch64
       add_to_published:
         description: "Build into the release even if it is already published (adds the ticked targets)"

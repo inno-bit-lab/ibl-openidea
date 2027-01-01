@@ -472,6 +472,56 @@ describe("CompareBranchesEditor", () => {
     expect(within(bottomList).getAllByRole("option")).toHaveLength(1);
   });
 
+  it("filters a pane by the authors chosen with User › Select…", async () => {
+    const incoming = ["Elena", "Marco", "Nadia"].map((author, i) =>
+      makeCommit(`d${i}444444`, `by ${author}`, ["c0000000"], author),
+    );
+    const outgoing = [makeCommit("c3333333", "by Nadia, on main", ["c0000000"], "Nadia")];
+    vcsLog.mockImplementation((_repo: string | null, opts: { range?: string }) =>
+      ok(opts.range === "HEAD..origin/develop" ? incoming : outgoing),
+    );
+    render(
+      <>
+        <CompareBranchesEditor input={compareBranchesInput("origin/develop", "main", "/p")} />
+        <ContextMenuHost />
+      </>,
+    );
+    const topList = screen.getByRole("listbox", { name: "Commits in origin/develop not in main" });
+    const bottomList = screen.getByRole("listbox", { name: "Commits in main not in origin/develop" });
+    await waitFor(() => expect(within(topList).getAllByRole("option")).toHaveLength(3));
+    await waitFor(() => expect(within(bottomList).getAllByRole("option")).toHaveLength(1));
+    const toolbar = screen.getByRole("toolbar", { name: "Compare origin/develop with main" });
+    const choose = async (...authors: string[]) => {
+      fireEvent.click(within(toolbar).getByRole("button", { name: /^User/ }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Select…" }));
+      const list = await screen.findByRole("group", { name: "Filter by User" });
+      for (const name of authors) fireEvent.click(within(list).getByRole("checkbox", { name }));
+    };
+    const closed = () => waitFor(() => expect(screen.queryByRole("group", { name: "Filter by User" })).toBeNull());
+
+    // Cancelled: nothing is asked again and nothing is hidden.
+    vcsLog.mockClear();
+    await choose("Elena");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await closed();
+    expect(vcsLog).not.toHaveBeenCalled();
+    expect(within(topList).getAllByRole("option")).toHaveLength(3);
+    expect(toolbar).not.toHaveTextContent("Elena");
+
+    await choose("Elena", "Marco");
+    fireEvent.click(screen.getByRole("button", { name: "OK" }));
+    await closed();
+    await waitFor(() => expect(within(topList).getAllByRole("option")).toHaveLength(2));
+    expect(topList).toHaveTextContent("by Elena");
+    expect(topList).toHaveTextContent("by Marco");
+    expect(toolbar).toHaveTextContent("Elena, Marco");
+    // This pane alone asks Git for them; the other one keeps its commit.
+    expect(vcsLog.mock.calls.map(([, opts]) => [opts.range, opts.authors])).toEqual([
+      ["HEAD..origin/develop", ["Elena", "Marco"]],
+    ]);
+    expect(within(bottomList).getAllByRole("option")).toHaveLength(1);
+  });
+
   it("queries only the compared repository, filters by a typed path and shows a file's history", async () => {
     const backend = "/p/open-idea-backend";
     useVcs.setState({
@@ -628,11 +678,12 @@ describe("CompareBranchesEditor", () => {
     expect(actsOnSelection(item(items, "Checkout")!)).toBe(true);
     expect(count(items, compare)).toBe(1);
     expect(actsOnSelection(item(items, compare)!)).toBe(true);
-    // Different branches: the entries act on the right-clicked branch only.
+    // Different branches: the menu has only actions of the whole selection, neither of these two.
     const apart = [develop(a), develop(b, "feature")];
     const apartItems = branchMenu(apart[0]!.branch, "main", undefined, { selected: apart });
-    expect(actsOnSelection(item(apartItems, "Checkout")!)).toBe(false);
-    expect(actsOnSelection(item(apartItems, compare)!)).toBe(false);
+    expect(count(apartItems, "Update Selected")).toBe(1);
+    expect(count(apartItems, "Checkout")).toBe(0);
+    expect(count(apartItems, compare)).toBe(0);
     // Current in one repository only: still compared in each, but not checked out.
     const currentInA = develop(a, "develop", true);
     const partial = branchMenu(currentInA.branch, "develop", undefined, { selected: [currentInA, develop(b)] });
@@ -716,10 +767,16 @@ describe("CompareBranchesEditor", () => {
       expect(count(currentItems, "Push…")).toBe(1);
       run(currentItems, "Push…");
       await waitFor(() => expect(push).toHaveBeenCalledWith({ repositories: [a, b] }));
-      // A selection with a non-current branch keeps the right-clicked branch's Push….
+      // One branch, current in several repositories: one Push…, of each of them.
+      const sameCurrent = [target(a, "main", true), target(b, "main", true)];
+      const sameItems = branchMenu(sameCurrent[0]!.branch, "main", undefined, { selected: sameCurrent });
+      expect(count(sameItems, "Push…")).toBe(1);
+      expect(actsOnSelection(item(sameItems, "Push…"))).toBe(true);
+      // With a non-current branch, the menu of the whole selection has no Push….
       const mixed = [target(a, "main", true), target(b)];
       const mixedItems = branchMenu(mixed[0]!.branch, "main", undefined, { selected: mixed });
-      expect(actsOnSelection(item(mixedItems, "Push…"))).toBe(false);
+      expect(count(mixedItems, "Update Selected")).toBe(1);
+      expect(count(mixedItems, "Push…")).toBe(0);
 
       // A merged row (a branch in several repositories) with another branch selected too.
       const merged = [target(a), target(b), target(a, "feature")];

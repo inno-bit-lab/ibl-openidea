@@ -48,7 +48,7 @@ import styles from "./Swarm.module.css";
 
 type Tab = "overview" | "board" | "members" | "graph";
 
-const PRODUCT = "OpenIDEA";
+const PRODUCT = "IBLOpenIdea";
 
 const failed = (e: unknown) => void showError("Swarm", e instanceof Error ? e.message : String(e));
 
@@ -455,7 +455,7 @@ async function memberMenu(
   const items: MenuItem[] = [];
   const canSwitch = member.task && state !== "working" && state !== "starting" && state !== "queued";
   if (canSwitch) {
-    const { modelCatalogs, providers, disabledProviders } = useAgents.getState();
+    const { modelCatalogs, providers, hiddenProviders } = useAgents.getState();
     const currentModel = task?.model ?? member.model ?? "";
     const options =
       task?.config ??
@@ -481,9 +481,8 @@ async function memberMenu(
         })),
       });
     }
-    // Fork: agents disabled in Manage Agents are not offered.
     const otherAgents = providers.filter(
-      (p) => p.installed && p.id !== member.provider && !disabledProviders.includes(p.id),
+      (p) => p.installed && p.id !== member.provider && !hiddenProviders.includes(p.id),
     );
     if (otherAgents.length > 0) {
       items.push({

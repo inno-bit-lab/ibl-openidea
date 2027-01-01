@@ -5,21 +5,21 @@ import { useTx } from "@/platform/i18n";
 import { shortcutLabel } from "@/platform/keymap";
 import { useChromeIconSize } from "@/ui/density";
 import { providerLogo } from "./model";
-import { draftAgentIcon, openHome, selectAgent, useAgents } from "./store";
+import { draftAgentIcon, openHome, selectAgent, useAgents, useVisibleProviders } from "./store";
 import styles from "./NewTaskTitleItem.module.css";
 
 /** Main toolbar: New Agent Task with the selected agent, and ▾ to start one with another agent. */
 export function NewTaskTitleItem() {
   const tx = useTx();
   const iconSize = useChromeIconSize();
-  const providers = useAgents((s) => s.providers);
   const selectedId = useAgents((s) => s.draft.provider);
-  // Fork: agents disabled in Manage Agents are left out.
-  const disabled = useAgents((s) => s.disabledProviders);
+  // Fork: the button shows the draft's agent even when it is hidden (a preset's); the menu doesn't list it.
+  const providers = useVisibleProviders(selectedId);
+  const hidden = useAgents((s) => s.hiddenProviders);
   const presetId = useAgents((s) => s.draft.presetId);
   const [open, setOpen] = useState(false);
   const chevron = useRef<HTMLButtonElement>(null);
-  const installed = providers.filter((p) => p.installed && !disabled.includes(p.id));
+  const installed = providers.filter((p) => p.installed && !hidden.includes(p.id));
   const selected = providers.find((p) => p.id === selectedId) ?? providers[0];
 
   const items: MenuItem[] = [

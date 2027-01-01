@@ -118,14 +118,14 @@ async fn a_restricted_projects_toolchain_is_not_checked() {
     assert!(!host.open_project("main", &root).unwrap().is_trusted());
     // The page shows the effective settings until the user's own ones are read.
     for toolchain in ops::project::settings_get(&host, "main").await.toolchains {
-        ops::build::toolchain_check(toolchain).await.unwrap();
+        ops::build::toolchain_check(&host, toolchain).await.unwrap();
     }
     let project_ran = project_marker.exists();
     let script = witness(&base, "user-env", &user_marker);
     let own = serde_json::json!([{ "name": "Cross", "environmentFile": script }]).to_string();
     ops::project::settings_set(&host, "main", SettingsScope::Global, "toolchains".into(), own).await.unwrap();
     for toolchain in ops::project::settings_get(&host, "main").await.toolchains {
-        ops::build::toolchain_check(toolchain).await.unwrap();
+        ops::build::toolchain_check(&host, toolchain).await.unwrap();
     }
     let user_ran = user_marker.exists();
     host.shutdown().await;

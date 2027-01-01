@@ -103,7 +103,7 @@ On Windows, on the merged tree.
   - 9 pass when run alone: 5 depend on the Git Bash environment, 2 on the load, and 2 on `core.autocrlf` being forced through the environment by the local test script.
   - `lsp_server_context_isolates_untrusted_members_and_external_roots` is the fixture above; it passes now.
   - `workspace_models_use_member_settings_paths_and_caches` counts a profile from the user's own Maven settings, as in the v0.1.60 resync.
-  - `searching_a_big_file_holds_a_bounded_part_of_it` fails alone too. The test is the same as in v0.5.0, and upstream corrects it in v0.1.64 (#12084).
+  - `searching_a_big_file_holds_a_bounded_part_of_it` fails alone too. The test is the same as in v0.5.0. See Stage 2 for the reason.
   - `thousands_of_icons_install_and_reload_within_budget` needs 41 to 44 s against a limit of 30 s. It uses 12 s of CPU and waits for the rest. The install code has not changed. To be read again in the first full CI run.
 - After the review fixes: `ide-agent` 917 passed, `ide-vcs` roots 18, `ide-workspace` settings 60, `trust_fork` 10.
 - Vitest: 27,802 passed, 60 failed. The regressions among them (text catalogs, the product name in two tests, `startTask`) are fixed and pass. 21 fail in the same way on upstream's own tree: the it-IT number format, CRLF, bash and paths. The rest pass with LF files or a longer timeout, except two `watch.cli` tests, which probably read the first-run message of `dotnet`.
@@ -113,3 +113,76 @@ On Windows, on the merged tree.
 - The preset selected in v0.5.0 is dropped once at the update. The list of presets stays. It goes into the release notes.
 - English, Chinese and other catalogs still say OpenIDEA in new texts. One script changes them after the last merge.
 - Toolchains in a project's `settings.toml` and the usage-limit command's child processes are fixed in their own commits after the merge.
+
+## Stage 2: v0.1.64
+
+57 files needed a person, in four groups. Two reviewers read the result, one for Rust and one for the frontend.
+
+### Host, trust, settings, manifests
+
+- `Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `src-tauri/Info.plist`: upstream's versions and features, the fork's identity and version 0.5.0. `Cargo.lock` was regenerated: only the fork's own versions and the mobile crate differ from upstream's. `notify` is 9.0.0.
+- `trust.rs`: the fork's rule stays, so a workspace is trusted only if every member outside its folder is trusted. The trust banner now names such a member, which upstream's banner did not. The order of a revocation is unchanged, and upstream's new loop over loose-file windows follows it.
+- `rpc.rs`: upstream's new `file_trust_set` can trust a whole folder, and a paired phone could call it. It is now among the commands a phone is refused, on every platform.
+- `encoding.rs`: upstream has its own fix for escapes in properties files, with the same results as the fork's, so the fork's is gone. The tests of both stay.
+- `ide-account`: upstream's development builds talk to its staging service. The fork has no account service in any build.
+- Remote server: upstream also builds it for Windows. In the fork the two Windows builds are optional in `scripts/release-plan.ts`. A host whose server is not in the release now gets that reason, without the advice to download the missing file.
+- Updates: `source_endpoints` gives only the fork's addresses. Upstream's download mirror is a user setting, empty by default. A package that comes through it is still checked against the fork's key.
+- `ci.yml`, `release-build.yml`: the fork's rules for pull requests and its choice of servers, with upstream's longer limits. The Frontend job has a new step, `pnpm check:bundle`.
+- The 57 new commands that need no trust were read one by one. None runs a program of the project.
+
+### Agents backend
+
+- `ide-jsonrpc/src/lib.rs`, `native/claude/cli.rs`: upstream's stop, which also ends the commands of the CLI, and the fork's job object. The new stop closes the job too, so a grandchild whose parent has gone ends as well.
+- `lib.rs`: all the new ways to start an agent go through the fork's admission: listing sessions, loading the history of an imported task, refreshing a session, `claude auth status`. A revocation also ends the new wait of a rewind.
+- `lib.rs`: a revocation, and the deletion of a task at work, now close the turn in upstream's review queue. Without this the user's later edits would have counted as the agent's.
+- In Restricted Mode an imported task opens without its history and without a message. A notice needs a new field from the backend.
+
+### Version control UI
+
+- `BranchWidget.tsx`: upstream moved the popup to `BranchesPopup.tsx`, and Manage Remotes… moved with it.
+- `CompareBranches.tsx`, `operations.tsx` merged without a conflict but were wrong. The first imported a dialog that upstream had removed; its user filter is now upstream's popup. In the second, the tabs of Show Diff with Working Tree could open in the wrong order.
+- With different branches selected, the menu is upstream's plus the fork's two entries. It no longer lists the actions of the branch under the pointer.
+- `HunkPopup.tsx`: upstream adds a commit field to the gutter popup. The field stays and its agent button does not, because Suggest is the fork's only entry for commit messages. In Restricted Mode the commit is refused with its reason.
+
+### Agents UI and the rest of the frontend
+
+- One list of switched-off agents. Upstream added its own, and the fork's is copied into it once. Settings and Manage Agents write the same list, and an Apply in Settings no longer undoes a change made in Manage Agents.
+- A switched-off agent is now also left out of automations, Compare Models and swarm mentions.
+- `src-tauri/src/commands/plugin.rs` (macOS) merged without a conflict but did not compile: upstream's list of secrets used a function the fork had removed. It lists the fork's entries and the old service's.
+- `src/platform/i18n.ts`: upstream now ships Italian too, so the locale was listed twice.
+- `CookiesDialog.tsx`: a refused action now shows its reason. Before, a refused list read as "No cookies".
+- `Menu.tsx`: a name the user wrote, such as a Quick List's, is no longer translated in the label for screen readers.
+
+### Italian
+
+1,858 texts came from upstream's release and 14 from its `main`; 8 were translated here. 15 texts are the same in both languages and are listed in `SAME_IN_IT`.
+
+### Checks
+
+On Windows, on the merged tree with the follow-up commits below.
+
+- `cargo fmt --check` and clippy with `-D warnings` on the whole workspace pass. `pnpm typecheck` and `pnpm knip` pass. `bindings.ts` and `commands.snap` were regenerated, and only the fork's entries differ from upstream's.
+- Guard: no token count is below its baseline.
+- `cargo test --workspace`: 11,886 passed, 20 failed, 328 ignored.
+  - 15 of the tests pass when run alone from PowerShell: 7 depend on the Git Bash environment, 7 on the load, and 1 on the clean Maven settings that the local script sets for the other tests.
+  - `workspace_models_use_member_settings_paths_and_caches`: the user's own Maven settings, as before.
+  - `searching_a_big_file_holds_a_bounded_part_of_it` counts the memory of every search thread together. It passes with 4 CPUs and exceeds its 4 MiB with the 32 of this machine.
+  - `npm_has_room_for_local_bins_and_sees_tools_installed_after_startup` is new in upstream and expects folders that do not exist yet on `PATH`. The fork puts only the existing ones there, so the test now creates them.
+  - `observers_hear_before_and_after_files_are_put_back`: upstream corrected the test after the release (#14634). The same lines are taken here.
+- Windows hangs: the four suspect tests ran 5,000 times, 14 at a time on 4 CPUs. None hung, and the longest run took 9.1 s. Before notify 9 and #11605 there were 2 hangs in about 1,460 runs. `typing_is_debounced…` failed 8 times at an assertion that gives the test 100 ms to occupy a plugin, which the load can use up.
+- Vitest: 46,247 passed, 28 failed. 25 fail in the same way on upstream's own tree and one passes with LF files. The other two were the fork's and are corrected in the merge: the translated name of a Quick List, and hand cursors on five buttons, which upstream keeps for links. Stage 1 had put the second down to CRLF by mistake.
+- `pnpm check:bundle`: three windows were over their start-up budget. They pass now, and no budget was raised.
+
+### Follow-up commits
+
+- `fix(trust)`: on a mapped network drive a loose file could count as trusted inside a restricted project. Restrictions saved by v0.5.0 under the share's name keep holding. A revocation reaches loose files at once.
+- `fix(remote)`: only a 404 is reported as a release without a server.
+- `perf(vcs)`: the branch comparison editor loads on first use.
+- Tests: the fork's update source, the handle reuse test, and the two test fixes above.
+
+### Left for later
+
+- The Kotlin compiler of the Android preview can outlive a revocation by up to 105 seconds (upstream's code).
+- The IDE's MCP tools refuse a workspace member that its window trusts.
+- A review turn can be written just after a revocation, and stays until the next grant.
+- Only CI can check the Unix branches, `plugin.rs` and the Dock tile on macOS, the workflows, and the e2e specs.

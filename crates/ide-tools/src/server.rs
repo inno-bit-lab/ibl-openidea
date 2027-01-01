@@ -33,8 +33,14 @@ impl ReleaseSource {
 }
 
 /// Host platforms with a published server (Rust's `OS`-`ARCH` names).
-pub const PLATFORMS: &[(&str, &str)] =
-    &[("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64"), ("macos", "x86_64")];
+pub const PLATFORMS: &[(&str, &str)] = &[
+    ("linux", "x86_64"),
+    ("linux", "aarch64"),
+    ("macos", "aarch64"),
+    ("macos", "x86_64"),
+    ("windows", "x86_64"),
+    ("windows", "aarch64"),
+];
 
 /// The release asset of the server for `os`-`arch` (gzip-compressed binary).
 pub fn asset_name(os: &str, arch: &str) -> String {
@@ -72,6 +78,7 @@ pub fn fetch(
     let staging = tempfile_dir(dir)?;
     let result = (|| {
         let http = Http::new(&ide_core::tool_path::search_path())?.https_only();
+        ensure_published(&http, &url, version, os, arch, cancel)?;
         if let Some(pubkey) = source.updater_pubkey.as_deref()
             && let Some(archive) = fetch_signed(&http, source.bases(), version, &name, pubkey, &staging, cancel, emit)?
         {
@@ -96,6 +103,25 @@ pub fn fetch(
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Fork: a release has only the servers it was asked to build (`scripts/release-plan.ts`). Fails
+/// with `NotFound` when the one at `url` is not among them: each is published with its `.sha256`.
+fn ensure_published(
+    http: &Http,
+    url: &str,
+    version: &str,
+    os: &str,
+    arch: &str,
+    cancel: &CancellationToken,
+) -> IdeResult<()> {
+    // A 404 reads as `[]`. Any other failure is for the download to report.
+    if http.get_text_or_empty_on_404(&format!("{url}.sha256"), cancel).is_ok_and(|text| text == "[]") {
+        return Err(IdeError::not_found(format!(
+            "release v{version} has no remote development server for {os}-{arch} hosts"
+        )));
+    }
+    Ok(())
 }
 
 /// The archive from the first of `bases` that has a signature for it, verified against
@@ -276,6 +302,42 @@ mod tests {
             std::fs::write(&archive, &invalid).unwrap();
             assert!(matching_archive(&binary, expected).is_none());
         }
+    }
+
+    /// Fork: the macOS and Windows servers are only in the releases asked to build them.
+    #[test]
+    fn a_release_without_the_server_of_a_platform_says_so() {
+        use std::io::{BufRead as _, Write as _};
+        let http = Http::new(&ide_core::tool_path::search_path()).unwrap().allow_insecure();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = std::io::BufReader::new(&stream).lines().map(Result::unwrap);
+                let request = lines.next().unwrap();
+                lines.find(|line| line.is_empty()).unwrap();
+                let status = if request.starts_with("GET /published.gz.sha256 ") {
+                    "200 OK"
+                } else if request.starts_with("GET /refused.gz.sha256 ") {
+                    "403 Forbidden"
+                } else {
+                    "404 Not Found"
+                };
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let check = |name: &str| {
+            let url = format!("{base}/{name}.gz");
+            ensure_published(&http, &url, "0.5.0", "windows", "x86_64", &CancellationToken::new())
+        };
+        let e = check("missing").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        assert_eq!(e.message, "release v0.5.0 has no remote development server for windows-x86_64 hosts");
+        assert!(check("published").is_ok());
+        // Not an answer about the release: the download reports it.
+        assert!(check("refused").is_ok());
     }
 
     #[test]

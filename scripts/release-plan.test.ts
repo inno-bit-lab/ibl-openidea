@@ -86,7 +86,19 @@ describe("release plan", () => {
       "linux-aarch64",
       "macos-aarch64",
       "macos-x86_64",
+      "windows-x86_64",
+      "windows-aarch64",
     ]);
+    // Cargo names the Windows servers `openidea-server.exe`; the release asset has no extension.
+    expect(all.servers.filter(({ ext }) => ext).map(({ target, ext }) => [target, ext])).toEqual([
+      ["x86_64-pc-windows-msvc", ".exe"],
+      ["aarch64-pc-windows-msvc", ".exe"],
+    ]);
+  });
+
+  it("names every server in the manual run's input", () => {
+    const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+    expect(workflow).toContain(`"Remote dev servers: ${Object.keys(SERVERS).join(", ")}, all or none"`);
   });
 
   it("follows the repository variables on a tag push", () => {
@@ -97,6 +109,10 @@ describe("release plan", () => {
     expect(selection({ RELEASE_TARGETS: "all", RELEASE_SERVERS: "macos-aarch64,linux-x86_64" }).servers).toEqual([
       "linux-x86_64",
       "macos-aarch64",
+    ]);
+    expect(selection({ RELEASE_SERVERS: "windows-aarch64,windows-x86_64" }).servers).toEqual([
+      "windows-x86_64",
+      "windows-aarch64",
     ]);
     expect(() => selection({ RELEASE_TARGETS: "windows-x64,android" })).toThrow(/unknown target android/);
   });

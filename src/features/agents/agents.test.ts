@@ -286,6 +286,24 @@ describe("agent composer", () => {
     ]);
   });
 
+  it("keeps full-width parentheses in a reference's file name", () => {
+    expect(messageTokens("路由 /my-route @设计文档-库存管理（终稿）.md")).toEqual([
+      { kind: "text", value: "路由 " },
+      { kind: "command", value: "/my-route" },
+      { kind: "text", value: " " },
+      { kind: "file", value: "@设计文档-库存管理（终稿）.md" },
+    ]);
+  });
+
+  it("ends a reference at a full-width parenthetical note after the path", () => {
+    expect(messageTokens("看 @a.md（见附件） 和 @报告（终稿）")).toEqual([
+      { kind: "text", value: "看 " },
+      { kind: "file", value: "@a.md" },
+      { kind: "text", value: "（见附件） 和 " },
+      { kind: "file", value: "@报告（终稿）" },
+    ]);
+  });
+
   it("completes @files and /commands anywhere at a word boundary", () => {
     expect(completionAt("fix @src/le", 11)).toEqual({
       kind: "file",
@@ -610,7 +628,7 @@ describe("agent composer", () => {
         "x",
         "https://agentclientprotocol.com/protocol/session-modes#agent",
         "https://agentclientprotocol.com/protocol/session-modes#autopilot",
-      ].map(modeIcon),
+      ].map((mode) => modeIcon(mode)),
     ).toEqual(["lock", "edit", "todo", "run", "unlock", "edit", "eye", "toolwindow-inspection", "lock", "run", "run"]);
     expect(bypassDefaults([...config, permissions])).toEqual({
       allow_all: "on",
@@ -626,6 +644,19 @@ describe("agent composer", () => {
       name: "a.png",
     });
     expect(imageFromDataUrl("data:text/plain;base64,AAA")).toBeNull();
+  });
+
+  it("keeps the eye off Codex's Ask mode, which edits after asking", () => {
+    const modes = ["read-only", "ask", "auto", "auto-review", "full-access"];
+    expect(modes.map((mode) => modeIcon(mode, "codex"))).toEqual([
+      "eye",
+      "lock",
+      "run",
+      "toolwindow-inspection",
+      "unlock",
+    ]);
+    expect(modeIcon("ask")).toBe("eye");
+    expect(modeIcon("ask", "cursor")).toBe("eye");
   });
 
   it("renders an ACP boolean config option as a two-state setting", () => {
@@ -847,9 +878,9 @@ describe("agents model", () => {
 
   it("gives the text of a list item with a nested list its own block", () => {
     const html = markdownHtml("- **parent** text:\n  - child\n- plain");
-    expect(html).toContain("<li><div><strong>parent</strong> text:</div><ul>");
-    expect(html).toContain("<li>child</li>");
-    expect(html).toContain("<li>plain</li>");
+    expect(html).toContain('<li dir="ltr"><div><strong>parent</strong> text:</div><ul dir="ltr">');
+    expect(html).toContain('<li dir="ltr">child</li>');
+    expect(html).toContain('<li dir="ltr">plain</li>');
   });
 });
 
@@ -979,7 +1010,7 @@ describe("fork agent selections and arguments", () => {
     const saved = vi.spyOn(Storage.prototype, "setItem");
     const { useAgents, applyPreset } = await import("./store");
     expect(useAgents.getState().presets.map((p) => p.provider)).toEqual(["antigravity-acp", "pi-acp"]);
-    expect(useAgents.getState().disabledProviders).toEqual(["antigravity-acp", "pi-acp"]);
+    expect(useAgents.getState().hiddenProviders).toEqual(["antigravity-acp", "pi-acp"]);
     // Upstream: only the agent and model follow from the global entry; presets are picked per project.
     expect(useAgents.getState().draft).toMatchObject({ provider: "pi-acp", config: { model: "saved" } });
     expect(useAgents.getState().history).toEqual(["ask agy about pi"]);
@@ -1109,10 +1140,38 @@ describe("fork agent selections and arguments", () => {
     const { useAgents, updateComposer, startTask, HOME } = await import("./store");
     useAgents.setState({
       providers: backend,
-      disabledProviders: ["codex"],
+      hiddenProviders: ["codex"],
       draft: { provider: "codex", config: {}, isolation: "local", base: null },
     });
     updateComposer(HOME, { text: "Do something" });
+    await startTask();
+    expect(argsApi.agentCreate).not.toHaveBeenCalled();
+  });
+
+  it("takes over the agents disabled in v0.5.0 once, and from then on reads only the shared list", async () => {
+    localStorage.setItem("openidea.agents.disabled.v1", JSON.stringify(["pi"]));
+    const { useAgents, toggleProviderEnabled } = await import("./store");
+    expect(useAgents.getState().hiddenProviders).toEqual(["pi-acp"]);
+    toggleProviderEnabled("pi-acp", true);
+    expect(useAgents.getState().hiddenProviders).toEqual([]);
+    vi.resetModules();
+    expect((await import("./store")).useAgents.getState().hiddenProviders).toEqual([]);
+  });
+
+  it("moves a plain draft off a disabled agent, but never a preset to another agent", async () => {
+    const { useAgents, toggleProviderEnabled, applyPreset, updateComposer, startTask, HOME } = await import("./store");
+    useAgents.setState({
+      providers: backend,
+      presets: [preset("a", "codex")],
+      draft: { provider: "codex", config: {}, isolation: "local", base: null },
+    });
+    toggleProviderEnabled("codex", false);
+    expect(useAgents.getState().draft.provider).toBe("antigravity-acp");
+    toggleProviderEnabled("codex", true);
+    applyPreset("a");
+    toggleProviderEnabled("codex", false);
+    expect(useAgents.getState().draft).toMatchObject({ provider: "codex", presetId: "a" });
+    updateComposer(HOME, { text: "Work" });
     await startTask();
     expect(argsApi.agentCreate).not.toHaveBeenCalled();
   });
@@ -1228,7 +1287,7 @@ describe("fork agent selections and arguments", () => {
       store.useAgents.setState({
         providers: [claude(levels)],
         presets: [effortPreset("high", "high"), effortPreset("plain", "low"), effortPreset("small", "high", "small")],
-        disabledProviders: [],
+        hiddenProviders: [],
         draft: { provider: "claude", config: {}, isolation: "local", base: null },
       });
       steps(store);

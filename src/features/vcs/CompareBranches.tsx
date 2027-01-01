@@ -36,7 +36,7 @@ import {
 import { useRowHeight } from "@/ui/density";
 import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
 import { compareBranchesInput, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
-import { chooseDateRange, chooseMany, openDialog, promptText } from "./dialogs";
+import { ChooseManyPopup, chooseDateRange, openDialog, promptText } from "./dialogs";
 import { commitFileDiffData, openDiff, revisionChangeDiffData, withChain } from "./diffInput";
 import { buildFileTree, dirKeys, type FileTreeNode } from "./fileTree";
 import { computeGraph } from "./graph";
@@ -186,6 +186,7 @@ function RangeDialog({
             range: `${from}..${to}`,
             skip: 0,
             limit: 2000,
+            listOnly: true,
           }),
         );
         return entries.map((commit) => ({ ...commit, repo }));
@@ -584,7 +585,13 @@ function BranchComparisonPane({
     if (target) pickCommit(commitKey(target));
   };
 
+  // User › Select…, under the filter it was opened from (as in the Git log).
+  const [userChooser, setUserChooser] = useState<{ anchor: HTMLElement; options: string[] } | null>(null);
   const openUserMenu = (anchor: HTMLElement) => {
+    if (userChooser) {
+      setUserChooser(null);
+      return;
+    }
     const authors = [...new Set(commits.map((c) => c.author))].sort((a, b) => a.localeCompare(b)).slice(0, 30);
     menuBelow(anchor, [
       { label: ME, checked: filters.authors.includes(ME), run: () => setFilters((f) => ({ ...f, authors: [ME] })) },
@@ -597,14 +604,10 @@ function BranchComparisonPane({
       { kind: "separator" },
       {
         label: "Select…",
-        run: async () => {
-          const r = await chooseMany({
-            title: "Filter by User",
-            options: [ME, ...authors],
-            initial: filters.authors,
-            customLabel: "Other names or emails (comma-separated):",
-          });
-          if (r) setFilters((f) => ({ ...f, authors: r }));
+        run: () => {
+          // The popup hands focus back to what had it when it opened.
+          anchor.focus({ preventScroll: true });
+          setUserChooser({ anchor, options: [ME, ...authors] });
         },
       },
     ]);
@@ -719,6 +722,18 @@ function BranchComparisonPane({
                 disabled={!files?.length}
                 onClick={() => openFileDiff()}
               />
+              {userChooser && (
+                <ChooseManyPopup
+                  {...userChooser}
+                  title="Filter by User"
+                  initial={filters.authors}
+                  customLabel="Other names or emails (comma-separated):"
+                  onDone={(authors) => {
+                    setUserChooser(null);
+                    if (authors) setFilters((f) => ({ ...f, authors }));
+                  }}
+                />
+              )}
             </div>
 
             <div className={logStyles.compareBanner} role="status">

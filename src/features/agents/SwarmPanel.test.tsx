@@ -10,7 +10,7 @@ const provider = (id: string) => ({ id, name: id, installed: true, config: [] })
 
 afterEach(() => {
   resetSwarms();
-  useAgents.setState({ tasks: new Map(), providers: [], disabledProviders: [] });
+  useAgents.setState({ tasks: new Map(), providers: [], hiddenProviders: [] });
   useContextMenuStore.setState({ menu: null });
 });
 
@@ -30,7 +30,7 @@ it("does not offer a disabled agent in Switch Agent", async () => {
   useAgents.setState({
     tasks: new Map([["a", { id: "a", status: "ready", provider: "claude", config: [] } as unknown as AgentTask]]),
     providers: [provider("claude"), provider("codex"), provider("gemini")],
-    disabledProviders: ["gemini"],
+    hiddenProviders: ["gemini"],
   });
   render(<SwarmEditor input={{ kind: "swarm", key: "swarm:s1", data: { swarmId: "s1" } }} />);
   fireEvent.click(screen.getByRole("tab", { name: /Members/ }));
