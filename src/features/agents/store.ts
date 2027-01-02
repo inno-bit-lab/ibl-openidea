@@ -2651,27 +2651,35 @@ export function clearCompareTargets() {
 }
 
 /**
- * Fork: Compare Models closed with one attempt left: the page goes on with its agent and settings. What belongs
- * to the model (its effort) is kept by model there, not in `config`.
+ * Fork: Compare Models closed with one attempt left: the page goes on with its agent and settings, as its row
+ * showed them. What belongs to the model (its effort) is kept by model there, not in `config`.
  */
 export function keepOneTarget({ provider, config }: CompareAttemptTarget, keepPreset: boolean) {
   const { draft, providers } = useAgents.getState();
-  const options = compareTargetOptions(
-    providers.find((p) => p.id === provider),
-    config,
-    draft,
-  );
+  const agent = providers.find((p) => p.id === provider);
+  const options = compareTargetOptions(agent, config, draft);
   const model = options.find((o) => o.category === "model")?.current;
   const perModel = options.filter(isPerModelOption);
-  const picked = perModel.filter((o) => o.current !== null && o.current === config[o.id]);
   const earlier = provider === draft.provider ? draft.thoughtLevels : {};
-  updateDraft({
+  const page = {
     provider,
     presetId: keepPreset ? draft.presetId : null,
     config: Object.fromEntries(Object.entries(config).filter(([id]) => !perModel.some((o) => o.id === id))),
+    thoughtLevels: earlier,
+  };
+  // Besides what was picked in the row, the effort it took from what the page leaves behind (the preset).
+  const left = draftConfig(agent, { ...draft, ...page });
+  const kept = perModel.filter(
+    (o) =>
+      o.current !== null &&
+      (o.current === config[o.id] ||
+        (o.category === "thought_level" && o.current !== left.find((l) => l.id === o.id)?.current)),
+  );
+  updateDraft({
+    ...page,
     thoughtLevels:
-      model && picked.length
-        ? { ...earlier, [model]: { ...earlier?.[model], ...Object.fromEntries(picked.map((o) => [o.id, o.current!])) } }
+      model && kept.length
+        ? { ...earlier, [model]: { ...earlier?.[model], ...Object.fromEntries(kept.map((o) => [o.id, o.current!])) } }
         : earlier,
     compareTargets: [],
     compareJudge: null,

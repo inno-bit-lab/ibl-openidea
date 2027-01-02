@@ -1,11 +1,22 @@
-import { beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AgentConfigOption, AgentProvider, CustomAgentInput, NewAgentTask, ProjectInfo } from "@/bindings";
+import { setLocale } from "@/platform/i18n";
 import { useProject } from "@/platform/project";
 import { HomeEditor } from "./HomeEditor";
 import { closeAutomationDialog, useAutomations } from "./automationsModel";
 import homeStyles from "./Home.module.css";
-import { HOME, applyPreset, disconnect, savedDraft, setCompareTargets, updateComposer, useAgents } from "./store";
+import {
+  HOME,
+  applyPreset,
+  disconnect,
+  savedDraft,
+  setCompareTargets,
+  updateComposer,
+  updateDraft,
+  useAgents,
+  type AgentPreset,
+} from "./store";
 
 const backend = vi.hoisted(() => ({
   providers: [] as AgentProvider[],
@@ -375,8 +386,9 @@ it("applies fitWidth on the New Task page only when fitWindowWidth is enabled", 
 });
 
 /** Chooses a preset of `provider`, which only plans unless told otherwise. */
-function choosePreset(provider: string, settings = { model: "big", mode: "plan" }) {
-  const preset = { id: "p", name: "Reviewer", provider, effort: "", instructions: "Review only.", ...settings };
+function choosePreset(provider: string, settings: Partial<AgentPreset> = { model: "big", mode: "plan" }) {
+  const none = { model: "", mode: "", effort: "" };
+  const preset = { id: "p", name: "Reviewer", provider, ...none, instructions: "Review only.", ...settings };
   useAgents.setState({ providers: backend.providers, presets: [preset] });
   applyPreset("p");
 }
@@ -481,6 +493,114 @@ it.each([
     useAgents.setState({ presets });
     useProject.setState({ settings });
   }
+});
+
+it("shows a preset's name as written, beside its icon", async () => {
+  onTestFinished(async () => void (await setLocale("en")));
+  await setLocale("it");
+  const { presets } = useAgents.getState();
+  choosePreset("fake", { name: "Other" });
+  try {
+    render(<HomeEditor />);
+    const agent = screen.getByRole("button", { name: "Agente" });
+    expect(agent).toHaveTextContent("Other");
+    // The icon is a block: only a row of their own puts the two side by side.
+    expect(agent.querySelector(`.${homeStyles.agentValue}`)?.children).toHaveLength(2);
+    fireEvent.click(agent);
+    expect(screen.getByRole("option", { name: "Other" })).toBeInTheDocument();
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+/** Picks `value` in the list `label` of the only attempt of Compare Models. */
+function pickInAttempt(label: string, value: string) {
+  fireEvent.click(within(screen.getByTestId("compare-slot-0")).getByRole("button", { name: label }));
+  fireEvent.click(screen.getByRole("option", { name: value }));
+}
+
+it.each([
+  [
+    "its mode was changed",
+    () => pickInAttempt("Approval mode", "full-access"),
+    { model: "big", effort: "low", mode: "full-access", allow_all: "on" },
+  ],
+  [
+    "a permission was changed",
+    () => pickInAttempt("Allow All", "Allow All: off"),
+    { model: "big", effort: "low", mode: "plan", allow_all: "off" },
+  ],
+  [
+    "another model of the agent is left",
+    () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "small" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "big" }));
+    },
+    { model: "small", effort: "low", mode: "full-access", allow_all: "on" },
+  ],
+  [
+    "its effort was changed too",
+    () => {
+      pickInAttempt("Approval mode", "ask");
+      pickInAttempt("Effort Level", "medium");
+    },
+    { model: "big", effort: "medium", mode: "ask", allow_all: "on" },
+  ],
+])("starts the one attempt left with what its row showed of the preset: %s", async (_, change, sent) => {
+  const fake = backend.providers[0]!;
+  const allowAll = { ...option("allow_all", "permissions", ["off", "on"], "off"), name: "Allow All" };
+  const effort = [option("effort", "thought_level", ["low", "medium", "high"], "medium")];
+  backend.providers = [
+    { ...fake, config: [...fake.config, modeOption(), allowAll], thoughtLevels: { big: effort, small: effort } },
+  ];
+  const { presets } = useAgents.getState();
+  choosePreset("fake", { model: "big", mode: "plan", effort: "low" });
+  try {
+    render(<HomeEditor />);
+    openCompareModels();
+    change();
+    const row = within(screen.getByTestId("compare-slot-0"));
+    const shown = (label: string) => row.getByRole("button", { name: label }).textContent;
+    expect([shown("Effort Level"), shown("Approval mode"), shown("Allow All")]).toEqual([
+      sent.effort,
+      sent.mode,
+      `Allow All: ${sent.allow_all}`,
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    const page = settingsButton().textContent;
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(backend.create).toHaveBeenCalled());
+    const { config, instructions } = backend.create.mock.calls[0]![0] as NewAgentTask;
+    expect(Object.fromEntries(config!.map((c) => [c.id, c.value]))).toEqual(sent);
+    expect(page).toContain(sent.effort);
+    expect(instructions).toBeNull();
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+it("starts another agent, left alone in Compare Models, with the effort its row showed", async () => {
+  const fake = backend.providers[0]!;
+  const effort = [option("effort", "thought_level", ["low", "medium"], "medium")];
+  const both = { ...fake, thoughtLevels: { big: effort } };
+  backend.providers = [both, { ...both, id: "other", name: "Other" }];
+  useAgents.setState({ providers: backend.providers });
+  updateDraft({ thoughtLevels: { big: { effort: "low" } } });
+  setCompareTargets([{ id: "1", provider: "other", config: { model: "big" } }]);
+  render(<HomeEditor />);
+  openCompareModels();
+  const row = within(screen.getByTestId("compare-slot-0"));
+  expect(row.getByRole("button", { name: "Effort Level" })).toHaveTextContent("low");
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start" }));
+  await waitFor(() => expect(backend.create).toHaveBeenCalled());
+  expect(backend.create.mock.calls[0]![0]).toMatchObject({
+    provider: "other",
+    config: [
+      { id: "model", value: "big" },
+      { id: "effort", value: "low" },
+    ],
+  });
 });
 
 it("drops the preset when another Hermes profile is chosen", async () => {

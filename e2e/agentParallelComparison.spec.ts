@@ -25,6 +25,16 @@ const effortOpt = (current: string) => ({
   ],
 });
 
+const setting = (id: string, category: string, name: string, values: string[]) => ({
+  id,
+  name,
+  category,
+  description: null,
+  current: values[0]!,
+  via: "option" as const,
+  values: values.map((value) => ({ value, name: value, description: null })),
+});
+
 const providers: AgentProvider[] = [
   {
     id: "claude",
@@ -589,5 +599,73 @@ for (const theme of ["light", "dark"] as const) {
     await expect(agentsTree.getByRole("treeitem", { name: "Rate limiter v2" })).toBeVisible();
     await expect(page.getByTestId("comparison-header")).toContainText("Rate limiter v2");
     await expect(page.getByRole("tab", { name: "Compare: Rate limiter v2" })).toBeVisible();
+  });
+}
+
+/** An agent with two settings that let it act without asking, with the longer texts that agents give them. */
+const careful: AgentProvider = {
+  ...providers[0]!,
+  config: [
+    ...providers[0]!.config!,
+    setting("mode", "mode", "Mode", ["Ask before edits and commands", "Ask first"]),
+    setting("allow_all", "permissions", "Permissions", ["Approve everything", "Ask first"]),
+  ],
+  thoughtLevels: { "claude-opus-4-6": [effortOpt("high")] },
+};
+
+for (const width of [1280, 480]) {
+  test(`what each attempt may do can be read in its row, ${width} px wide`, async ({ workbench: page }, testInfo) => {
+    await page.setViewportSize({ width, height: 900 });
+    const open = (modes: string[]) =>
+      page.evaluate(
+        async ({ providers, modes }) => {
+          const storePath = "/src/features/agents/store.ts";
+          const localePath = "/src/platform/i18n.ts";
+          const store = await import(storePath);
+          await (await import(localePath)).setLocale("it");
+          store.useAgents.setState({
+            connected: true,
+            loaded: true,
+            error: null,
+            providers,
+            modelCatalogs: new Map(),
+            sessionLocation: "editor",
+            draft: {
+              ...store.useAgents.getState().draft,
+              provider: "claude",
+              compareTargets: modes.map((mode, i) => ({
+                id: `${i}`,
+                provider: "claude",
+                config: { model: "claude-opus-4-6", mode },
+              })),
+              compareJudge: null,
+            },
+          });
+          store.openHome();
+        },
+        { providers: [careful, providers[1]!], modes },
+      );
+
+    const popup = page.getByRole("dialog", { name: "Confronta modelli" });
+    const long = "Ask before edits and commands";
+    for (const modes of [[long], [long, "Ask first", "Ask first", "Ask first"]]) {
+      await open(modes);
+      await page.getByRole("button", { name: "Aggiungi contesto" }).click();
+      await page.getByRole("menuitem", { name: "Confronta modelli…" }).click();
+      await expect(popup.getByTestId(/^compare-slot-/)).toHaveCount(modes.length);
+      const file = testInfo.outputPath(`compare-${width}-${modes.length}.png`);
+      await page.screenshot({ path: file, animations: "disabled" });
+      for (const [i, mode] of modes.entries()) {
+        for (const text of ["High", mode, "Permessi: Approve everything"]) {
+          const value = popup.getByTestId(`compare-slot-${i}`).getByText(text, { exact: true });
+          expect(await value.evaluate((el) => el.scrollWidth <= el.clientWidth), text).toBe(true);
+          // Not cut by the list of attempts either.
+          await expect(value).toBeInViewport({ ratio: 1 });
+        }
+      }
+      await expect(popup.getByRole("button", { name: "Fatto" })).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press("Escape");
+      await expect(popup).toHaveCount(0);
+    }
   });
 }

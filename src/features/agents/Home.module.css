@@ -96,6 +96,13 @@
   flex: none;
 }
 
+/* Fork: a preset shows its name beside the agent's icon. */
+.agentValue {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
 .compareAnchor {
   display: inline-flex;
   align-items: center;

@@ -329,34 +329,6 @@ export function CompareModelsPopup({
                     >
                       {modelName}
                     </span>
-                    {effortOpt && (
-                      <Select
-                        variant="ghost"
-                        aria-label="Effort Level"
-                        value={effortOpt.current}
-                        options={effortOpt.values.map((v) => ({
-                          value: v.value,
-                          label: v.name,
-                          verbatim: true,
-                        }))}
-                        onChange={(v) => updateSlotOption(slot.id, effortOpt.id, v)}
-                      />
-                    )}
-                    {approvalOpts.map((o, i) => (
-                      <Select
-                        key={o.id}
-                        variant="ghost"
-                        aria-label={i === 0 ? "Approval mode" : o.name}
-                        value={o.current}
-                        options={o.values.map((v) => ({
-                          value: v.value,
-                          // "On" alone would not say what is on.
-                          label: o.category === "permissions" ? `${tx(o.name)}: ${v.name}` : v.name,
-                          verbatim: !isClientApproval(o),
-                        }))}
-                        onChange={(v) => updateSlotOption(slot.id, o.id, v)}
-                      />
-                    ))}
                     <IconButton
                       size="small"
                       icon="copy"
@@ -365,6 +337,38 @@ export function CompareModelsPopup({
                       onClick={() => duplicateSlot(slot)}
                     />
                     <IconButton size="small" icon="close" title="Remove attempt" onClick={() => removeSlot(slot.id)} />
+                    {(effortOpt || approvalOpts.length > 0) && (
+                      <div className={styles.attemptSettings}>
+                        {effortOpt && (
+                          <Select
+                            variant="ghost"
+                            aria-label="Effort Level"
+                            value={effortOpt.current}
+                            options={effortOpt.values.map((v) => ({
+                              value: v.value,
+                              label: v.name,
+                              verbatim: true,
+                            }))}
+                            onChange={(v) => updateSlotOption(slot.id, effortOpt.id, v)}
+                          />
+                        )}
+                        {approvalOpts.map((o, i) => (
+                          <Select
+                            key={o.id}
+                            variant="ghost"
+                            aria-label={i === 0 ? "Approval mode" : o.name}
+                            value={o.current}
+                            options={o.values.map((v) => ({
+                              value: v.value,
+                              // "On" alone would not say what is on.
+                              label: o.category === "permissions" ? `${tx(o.name)}: ${v.name}` : v.name,
+                              verbatim: !isClientApproval(o),
+                            }))}
+                            onChange={(v) => updateSlotOption(slot.id, o.id, v)}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               })}

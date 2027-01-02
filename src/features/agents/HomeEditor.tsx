@@ -318,6 +318,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
     ...availablePresets.map((preset) => ({
       value: `preset:${preset.id}`,
       label: preset.name,
+      verbatim: true,
       icon: agentIcon(preset.provider, providers),
       disabled: !providers.some((p) => p.id === preset.provider && p.installed),
       detail:
@@ -566,10 +567,10 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                             phone ? (
                               (o?.label ?? agentTitle) // Fork: a preset shows its name, an agent that isn't installed its id; agents show as their icon.
                             ) : o && (o.value.startsWith("preset:") || !o.icon) ? (
-                              <>
+                              <span className={styles.agentValue}>
                                 {o.icon && <Icon name={o.icon} size={14} />}
-                                {o.label}
-                              </>
+                                <span>{o.label}</span>
+                              </span>
                             ) : o?.icon ? (
                               <Icon name={o.icon} size={14} />
                             ) : (
