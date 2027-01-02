@@ -221,3 +221,49 @@ An earlier version kept such a change until a server answered. It ran tests twic
 - On Windows the first run of the `dotnet` CLI adds the tools folder of its home to the user's `PATH` in the registry. The tests use temporary homes, so each run left entries for deleted folders. They now set `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false`.
 - The agent automation tests saved agents with an environment, which is a secret, and left entries in the Windows Credential Manager. The shared host configuration of the tests now keeps secrets in memory.
 - The debug app was driven by hand-written scripts with a stand-in for the C# server, the debugger, the agents and the model provider. That found 23 defects, most of them small. 22 are fixed; the viewer of binary logs still breaks its summary labels in a window of 620 px. The last three fixes have tests but were not tried in the app. Nothing has been tried yet with a real C# server, debugger, agent or provider.
+
+## The app's name and the final review
+
+The branch stops at v0.1.64. The owner decided not to wait for v0.1.65, so the file name and the branch name promise one release more than they hold.
+
+### The app's name
+
+- The interface says IBLOpenIdea in every language. The source texts still say OpenIDEA, because they are the keys of the catalogs. `pnpm gen:brand-texts` rewrites the values of the eleven catalogs and a small table for English. Run it after each merge: `brandTexts.test.ts` fails when a text was missed.
+- The backend's messages and the tools of the MCP server say IBLOpenIdea too. Names that other programs see, such as the one given to a database, stay as they were.
+- Some things belong to upstream and keep their name: the Unity package, the phone app, the account service, the MCP header and the copyright line. The Italian text about the account service said that IBLOpenIdea receives the GitHub data. It is upstream's service that receives it.
+- A project, folder or branch called OpenIDEA keeps its name.
+
+### Final review
+
+Four reviewers read the whole branch, one area each. They found nothing critical and three important defects, all fixed:
+
+- The installer wrote its "Open with" entries under upstream's registry key, so installing one app took over the entries of the other.
+- Compare with Current followed `HEAD`. After a checkout of the other branch it kept its title and showed no differences.
+- Every attempt in Compare Models ran with the effort of the New Task page, whatever its row said.
+
+The last two are also in v0.5.0. Most of the minor findings are fixed too, in the same commits. Another reviewer then checked every fix. For most of them that reviewer also put the old code back, and the new tests failed.
+
+### Checks
+
+- `pnpm typecheck`, `pnpm knip` and `pnpm lint` pass, and so does clippy on the whole workspace.
+- `pnpm check:bundle` passes. The main window loads 15,962 KB at the start, out of 16,000.
+- Vitest: 46,862 passed, 27 failed. 26 of them failed in the run before the names too. The last one, in `multiPushTarget.test.tsx`, passes alone.
+- `cargo test --workspace`: 11,914 passed, 30 failed.
+  - 14 need a Maven plugin that is not on this machine, and the run was offline. Their code has not changed since all 125 Maven tests passed.
+  - One compared a message that had just been renamed. It is corrected and passes.
+  - `the_repository_placeholder_follows_the_maven_options_of_the_project` fails because of the `MAVEN_ARGS` of that run, and passes without them.
+  - `workspace_models_use_member_settings_paths_and_caches` and `a_recording_dumped_before_the_jvm_is_killed_opens_like_one_written_on_exit` fail because of this machine's Maven settings and `JAVA_HOME`, as before.
+  - The others pass alone, two of them not every time. `thousands_of_icons_install_and_reload_within_budget` takes about 30 s here, which is its limit. `a_later_spawned_root_joins_the_job` lets its `cmd` start a child before the job takes it, and failed in 2 of the last 6 runs. The test is the same in v0.5.0.
+- With 20 parallel jobs the build of the tests ran out of virtual memory on this machine. It needs `CARGO_BUILD_JOBS=8`.
+- The debug app was driven by scripts again, with the same stand-ins: the fixes above, the names in Italian, English and French, and a profile with the data of v0.5.0. All of it worked. That run found six more defects, and five are fixed. The row of an attempt in Compare Models is one of them: what an attempt may do without asking could not be read. Those five fixes have tests, and the changes to the page were seen in screenshots of the e2e setup, but they were not tried in the app.
+
+### Left for later
+
+- Only CI can compile the installer, the Unix and macOS branches, and run `scripts/smoke-paths.test.ts`, which needs `jq`.
+- The macOS release build has not run since the merges. The Dock tile plug-in is new in it.
+- A long answer of a model that is asked directly can stop at 4,096 tokens. The merge editor then says that the reply was cut off.
+- Cancel in the merge editor and in the review order stops waiting, but the agent goes on for up to 180 seconds.
+- Leaving the merge tab drops the resolutions not applied yet, without a question.
+- The commit made from the gutter popup ignores the author, the date and the checks before a commit. That is upstream's design.
+- A few progress sentences and error messages of the backend are still in English.
+- After a change of language, the tree row "Database Consoles" keeps the old one until a restart.
