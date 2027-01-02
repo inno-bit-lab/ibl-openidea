@@ -15,7 +15,7 @@ import {
   EditorState,
   Prec,
   StateEffect,
-  type Transaction,
+  Transaction,
   type ChangeSet,
   type TransactionSpec,
 } from "@codemirror/state";
@@ -32,19 +32,38 @@ import {
   type EditorDocContext,
   type TextEditorHandle,
 } from "@/editor/api";
+import { updateFocusedContext, clearFocusedContext, type FocusedEditorContext } from "@/editor/focusedContext";
+import { insertionContext } from "../cm/literals";
 import { showContextMenu } from "@/ui";
+import { isVirtualUri } from "@/platform/virtualDocs";
 import { usePlatform } from "@/platform/platformInfo";
 import { alignScrollOnWayland } from "../cm/alignScrollOnWayland";
-import { appearanceEffects, baseExtensions, compartments, contributionExtensions, prefsOf } from "../cm/setup";
-import { effectiveAppearance, localAppearanceField, setLocalAppearance, type LocalAppearanceKey } from "../cm/prefs";
+import {
+  appearanceEffects,
+  baseExtensions,
+  compartments,
+  contributionExtensions,
+  prefsOf,
+  type BuiltContributions,
+} from "../cm/setup";
+import {
+  effectiveAppearance,
+  fontZoomVersion,
+  localAppearanceField,
+  setLocalAppearance,
+  showSharedFontZoom,
+  type LocalAppearanceKey,
+} from "../cm/prefs";
 import { highlightingLevelOf, setHighlightingLevel, type HighlightingLevel } from "../cm/localAppearance";
-import { openideaHighlightStyle } from "../cm/highlight";
-import { syntaxHighlighting } from "@codemirror/language";
+import { boundedSyntaxHighlighting } from "../cm/boundedHighlighting";
 import { markdownImageFolds } from "../cm/folding";
 import { keepRevealed, revealAnchor } from "../cm/revealAnchor";
 import { gutterMenuItems, inGutterMenuArea } from "../gutterMenu";
 import { offerMakeWritable } from "../fileAttributes";
+import { isRemote } from "../cm/lineMarks";
+import { followLinkedSaveCleanup } from "../cm/saveCleanupHistory";
 import { restoresVcsText, type DocModel } from "./document";
+import { TransientDoc } from "./transient";
 import type { WorkspaceHistoryTarget } from "./workspaceHistory";
 import { isNavigation } from "./navHistory";
 
@@ -104,6 +123,11 @@ function tooltipHostElement(): HTMLElement {
   return tooltipHost;
 }
 
+/** Destroys all detached background views, keeping their EditorState. */
+export function releaseKeptViews(): number {
+  return EditorSlot.releaseKeptViews();
+}
+
 export class EditorSlot {
   private stored: EditorState;
   private historyTarget: WorkspaceHistoryTarget;
@@ -124,12 +148,17 @@ export class EditorSlot {
   private pendingReveal: Reveal | null = null;
   /** `restoreView` scrolled the view (a reopened tab); a navigation may still reveal its target after. */
   private restoredScroll = false;
+  /** `fontZoomVersion` when the view was last shown. */
+  private zoomVersion = fontZoomVersion();
   /** First visible line (0-based) when the view was last unmounted. */
   private savedTopLine: number | undefined;
   private contributionsVersion: number;
+  private readonly contributions: BuiltContributions = new Map();
   disposed = false;
   /** Focus the view as soon as it is mounted. */
   wantsFocus = false;
+  /** Temporary changes (an IME composition's preedit) carried by the view but not the model. */
+  private readonly transient = new TransientDoc();
   /** View update observers (find bar counter, etc.). */
   readonly listeners = new Set<(u: ViewUpdate) => void>();
 
@@ -170,6 +199,7 @@ export class EditorSlot {
           wrapOverride: model.softWrapOverride,
           renderedDocsOverride: model.renderedDocsOverride,
           extra: this.slotExtensions(),
+          contributions: contributionExtensions(model.ctx(), this.contributions),
         }),
       ],
     });
@@ -231,7 +261,7 @@ export class EditorSlot {
   setHighlightingLevel(level: HighlightingLevel): void {
     this.reconfigure([
       setHighlightingLevel.of(level),
-      compartments.highlighting.reconfigure(level === "none" ? [] : syntaxHighlighting(openideaHighlightStyle)),
+      compartments.highlighting.reconfigure(level === "none" ? [] : boundedSyntaxHighlighting()),
     ]);
   }
 
@@ -249,6 +279,21 @@ export class EditorSlot {
     return true;
   }
 
+  private readonly readContext = (): FocusedEditorContext | null | undefined => {
+    const view = this.view;
+    if (!view?.hasFocus || this.disposed || this.model.closed || this.model.virtual || isVirtualUri(this.model.path))
+      return null;
+    if (this.transient.active) return undefined;
+    return {
+      view,
+      doc: this.model.doc,
+      path: this.model.path,
+      language: this.model.getMeta().language,
+      context: insertionContext(view.state, view.state.selection.main.head),
+      documentVersion: this.model.changeCounter,
+    };
+  };
+
   private slotExtensions() {
     return [
       usePlatform.getState().os === "linux" ? alignScrollOnWayland : [],
@@ -257,8 +302,14 @@ export class EditorSlot {
       EditorView.updateListener.of((u) => {
         for (const l of this.listeners) l(u);
         if (u.focusChanged) {
-          if (u.view.hasFocus) this.host.onFocus(this);
-          else this.host.onBlur(this);
+          if (u.view.hasFocus) {
+            this.host.onFocus(this);
+            // Document updates publish after the model accepts this transaction below.
+            if (!u.docChanged) updateFocusedContext(this.readContext);
+          } else {
+            clearFocusedContext(this.readContext);
+            this.host.onBlur(this);
+          }
         }
       }),
       Prec.highest(keymap.of([{ key: "Escape", run: () => this.host.onEscape?.(this) ?? false }])),
@@ -266,6 +317,7 @@ export class EditorSlot {
       // Ahead of the shared `document.body` parent (the tooltip space still comes from it).
       this.tooltipLayer ? Prec.highest(tooltips({ parent: this.tooltipLayer })) : [],
       EditorView.domEventObservers({
+        blur: () => clearFocusedContext(this.readContext),
         scroll: (_e, view) => {
           if (view === this.view) this.scrollPos = { top: view.scrollDOM.scrollTop, left: view.scrollDOM.scrollLeft };
         },
@@ -284,10 +336,19 @@ export class EditorSlot {
         // Gutters sit outside the content DOM. Gutter extensions with their own menu (breakpoints,
         // annotations) handle the event first and prevent its default.
         const onContextMenu = (e: MouseEvent) => {
-          if (e.defaultPrevented || !inGutterMenuArea(e.target)) return;
-          e.preventDefault();
-          const block = view.lineBlockAtHeight(e.clientY - view.documentTop);
-          showContextMenu(e, gutterMenuItems(this, view.state.doc.lineAt(block.from).number - 1));
+          if (e.defaultPrevented) return;
+          if (inGutterMenuArea(e.target)) {
+            e.preventDefault();
+            const block = view.lineBlockAtHeight(e.clientY - view.documentTop);
+            showContextMenu(e, gutterMenuItems(this, view.state.doc.lineAt(block.from).number - 1));
+            return;
+          }
+          // The content DOM's own handler opens the menu over text. Widgets that ignore events
+          // (Code Vision rows, inlay hints) and blank space beside or below the text leave it
+          // unhandled; they still belong to the editor menu, not the generic text-field menu.
+          const target = e.target instanceof Element ? e.target : null;
+          if (!target || !view.scrollDOM.contains(target) || target.closest("input, textarea")) return;
+          this.host.onContextMenu(this, e);
         };
         view.dom.addEventListener("contextmenu", onContextMenu);
         return { destroy: () => view.dom.removeEventListener("contextmenu", onContextMenu) };
@@ -306,9 +367,10 @@ export class EditorSlot {
       this.kept = null;
       keptSlots.splice(keptSlots.indexOf(this), 1);
       parent.appendChild(kept.dom);
-      // Detached, it lost its scroll offset.
-      kept.scrollDOM.scrollTop = this.scrollPos.top;
-      kept.scrollDOM.scrollLeft = this.scrollPos.left;
+      // Detached, it lost its scroll offset. A zero offset needs no restore: writing scrollTop
+      // forces a layout of the reattached editor even when it stays at the top.
+      if (this.scrollPos.top) kept.scrollDOM.scrollTop = this.scrollPos.top;
+      if (this.scrollPos.left) kept.scrollDOM.scrollLeft = this.scrollPos.left;
       view = this.view = kept;
       this.syncContributions();
       // Plugins that skipped work while it was hidden catch up.
@@ -323,6 +385,7 @@ export class EditorSlot {
       if (this.scroll) view.dispatch({ effects: this.scroll });
     }
     this.scroll = null;
+    showSharedFontZoom(view, this.zoomVersion);
     const path = this.host.locateTab?.(this.tabId)?.tab.input.path;
     this.handle = {
       view,
@@ -343,9 +406,12 @@ export class EditorSlot {
   unmount(keep = true) {
     const view = this.view;
     if (!view) return;
+    clearFocusedContext(this.readContext);
+    this.restoreTransient(view);
     if (this.handle) _removeEditor(this.handle);
     this.handle = null;
     this.view = null;
+    this.zoomVersion = fontZoomVersion();
     this.kept = view;
     if (!keep) return this.release();
     view.dom.remove();
@@ -354,10 +420,18 @@ export class EditorSlot {
     if (keptSlots.length > KEPT_VIEWS) keptSlots.shift()!.release();
   }
 
+  /** Destroys every hidden tab's detached view while preserving its EditorState. */
+  static releaseKeptViews(): number {
+    const count = keptSlots.length;
+    while (keptSlots.length) keptSlots[0]!.release();
+    return count;
+  }
+
   /** Destroys the kept view, keeping its state. */
   private release() {
     const view = this.kept;
     if (!view) return;
+    this.restoreTransient(view);
     this.kept = null;
     const i = keptSlots.indexOf(this);
     if (i >= 0) keptSlots.splice(i, 1);
@@ -406,22 +480,32 @@ export class EditorSlot {
           navigatedFrom = { line: line.number - 1, col: head - line.from };
         }
       }
-      if (tr.docChanged && !isExternalChange(tr) && !tr.annotation(transientChange)) {
-        this.model.onLocal(tr.changes, this, restoresVcsText(tr));
-        if (
-          tr.isUserEvent("input") ||
-          tr.isUserEvent("delete") ||
-          tr.isUserEvent("move") ||
-          tr.isUserEvent("undo") ||
-          tr.isUserEvent("redo")
-        )
-          this.host.onUserEdit(this, tr);
+      if (tr.docChanged && !isExternalChange(tr)) {
+        const changes = this.transient.local(tr, this.model.sync.localText);
+        if (changes && !changes.empty) {
+          this.model.onLocal(changes, this, restoresVcsText(tr), isRemote(tr));
+          if (
+            tr.isUserEvent("input") ||
+            tr.isUserEvent("delete") ||
+            tr.isUserEvent("move") ||
+            tr.isUserEvent("undo") ||
+            tr.isUserEvent("redo")
+          )
+            this.host.onUserEdit(this, tr);
+        }
       }
       if (rewritesIndents(tr)) reindented = true;
       if (tr.selection || tr.docChanged) selection = true;
     }
     if (reindented) this.model.redetectIndent();
+    // After model.onLocal (so a changed buffer has its actual revision), not
+    // the animation-frame status notification. Async parser/reconfiguration
+    // transactions can resolve unknown or change language without moving.
+    if (view === this.view && view.hasFocus && !trs.some((tr) => tr.annotation(transientChange))) {
+      updateFocusedContext(this.readContext);
+    }
     if (selection) this.host.onSelection(this, navigatedFrom, vimOnlyJump);
+    followLinkedSaveCleanup(trs, view);
   }
 
   /** Applies a transaction as if the user made it (synced, undoable). */
@@ -432,13 +516,30 @@ export class EditorSlot {
     }
     const tr = "startState" in spec ? spec : this.stored.update(spec);
     this.stored = tr.state;
-    if (tr.docChanged) this.model.onLocal(tr.changes, this, restoresVcsText(tr));
+    if (tr.docChanged) this.model.onLocal(tr.changes, this, restoresVcsText(tr), isRemote(tr));
     if (rewritesIndents(tr)) this.model.redetectIndent();
+    followLinkedSaveCleanup([tr], { state: this.stored, dispatch: (next) => this.dispatchLocal(next) });
+  }
+
+  /** Removes a composition's temporary preedit before the view is detached or discarded. */
+  private restoreTransient(view: EditorView) {
+    if (!this.transient.active) return;
+    const changes = this.transient.restore(this.model.sync.localText);
+    if (!changes || changes.empty) {
+      this.transient.reset();
+      return;
+    }
+    view.dispatch({
+      changes,
+      userEvent: "input.type.compose",
+      annotations: [Transaction.addToHistory.of(false), transientChange.of(true)],
+    });
   }
 
   /** Applies changes that are already in the model (other slot / backend). */
   applyExternal(changes: ChangeSet, annotations: Annotation<unknown>[]) {
-    const spec: TransactionSpec = { changes, annotations };
+    const viewChanges = this.transient.external(changes);
+    const spec: TransactionSpec = { changes: viewChanges, annotations };
     if (this.live) this.live.dispatch(spec);
     else this.stored = this.stored.update(spec).state;
   }
@@ -451,12 +552,15 @@ export class EditorSlot {
     if (this.handle) this.handle.ctx = this.model.ctx();
   }
 
-  /** Re-applies editor contributions if the registry changed since this state was built. */
+  /** Applies what was registered and removed since; `force` rebuilds all, for a changed document context. */
   syncContributions(force = false) {
     const version = this.model.manager.contributionsVersion;
     if (!force && version === this.contributionsVersion) return;
     this.contributionsVersion = version;
-    this.reconfigure([compartments.contributions.reconfigure(contributionExtensions(this.model.ctx()))]);
+    if (force) this.contributions.clear();
+    this.reconfigure([
+      compartments.contributions.reconfigure(contributionExtensions(this.model.ctx(), this.contributions)),
+    ]);
   }
 
   // --- selection --------------------------------------------------------------

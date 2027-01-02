@@ -11,7 +11,7 @@ on:
     inputs:
       tag: { type: string, required: true }
       release_id: { type: string, required: true }
-      # JSON arrays: [{name, os, target, bundles}], [{runner, target, os, arch}], ["<platform key>"].
+      # JSON arrays: [{name, os, target, bundles}], [{runner, target, os, arch, ext?}], ["<platform key>"].
       desktop: { type: string, required: true }
       servers: { type: string, required: true }
       updater: { type: string, required: true }
@@ -55,6 +55,8 @@ jobs:
     env:
       OPENIDEA_OFFICIAL_PLUGIN_KEYS: ${{ needs.plugin-keys.outputs.keys }}
       OPENIDEA_BUILD: ${{ github.sha }}
+      # The account and plugin review service. Forks' builds offer no account.
+      OPENIDEA_CLOUD_URL: ${{ github.repository == 'l0ng-ai/openidea' && 'https://api.openidea.sh' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -71,7 +73,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { targets: "${{ matrix.target }}" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with: { key: "${{ matrix.target }}", cache-on-failure: true }
+        # IBLOpenIdea fork: GitHub lets no other tag read a cache saved on this one, so every release
+        # starts cold and the five saved caches only push main's out of the 10 GB limit.
+        with: { key: "${{ matrix.target }}", save-if: false }
       # The release link of the arm64 app outgrows the 16 GB runner (killed mid-link in
       # v0.1.60): give it swap.
       - name: Swap
@@ -201,7 +205,7 @@ jobs:
   # The remote development server, per host platform it can run on. The desktop
   # app downloads the one for the host (ide-tools `server`) and installs it over SSH.
   # Linux builds are static (musl), so they run whatever the host's glibc.
-  # IBLOpenIdea fork: Linux by default; the macOS hosts are opt-in (release.yml `servers`).
+  # IBLOpenIdea fork: Linux by default; the macOS and Windows hosts are opt-in (release.yml `servers`).
   server:
     permissions:
       contents: write
@@ -212,13 +216,16 @@ jobs:
       matrix:
         include: ${{ fromJSON(inputs.servers) }}
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ env.TAG }}", persist-credentials: false }
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { targets: "${{ matrix.target }}" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with: { key: "server-${{ matrix.target }}", cache-on-failure: true }
+        with: { key: "server-${{ matrix.target }}", save-if: false }
       - name: musl toolchain
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -234,13 +241,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ASSET: openidea-server-${{ matrix.os }}-${{ matrix.arch }}.gz
         run: |
-          gzip -9 -c target/${{ matrix.target }}/release/openidea-server > "$ASSET"
+          gzip -9 -c target/${{ matrix.target }}/release/openidea-server${{ matrix.ext }} > "$ASSET"
           if command -v sha256sum >/dev/null; then sha256sum "$ASSET"; else shasum -a 256 "$ASSET"; fi > "$ASSET.sha256"
           gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
 
-  # Signs every server archive with the updater key (`<asset>.sig`), so the app verifies a
-  # server from the CNB mirror as it does from GitHub (ide-tools `server::fetch`). Only this job
-  # gets the key; without it the archives keep only their .sha256.
+  # Signs every server archive with the updater key (`<asset>.sig`), so the app verifies the
+  # server it downloads (ide-tools `server::fetch`). Only this job gets the key; without it the
+  # archives keep only their .sha256.
   server-signatures:
     permissions:
       contents: write

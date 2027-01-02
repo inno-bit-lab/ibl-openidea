@@ -467,6 +467,17 @@ pub static TOOLS: &[ToolSpec] = &[
         homepage: "https://github.com/bash-lsp/bash-language-server",
         needs: &[],
     },
+    ToolSpec {
+        name: "fish-lsp",
+        display: "fish-lsp",
+        kind: LanguageServer,
+        commands: &["fish-lsp"],
+        method: Method::Npm { packages: &["fish-lsp"] },
+        fallback: None,
+        version: ver("fish-lsp"),
+        homepage: "https://github.com/ndonfris/fish-lsp",
+        needs: &[("fish", "fish-lsp runs fish (https://fishshell.com)")],
+    },
     // Rust linter/formatter for bash, zsh and POSIX sh; `shuck server` speaks LSP over stdio.
     ToolSpec {
         name: "shuck",
@@ -581,7 +592,8 @@ pub static TOOLS: &[ToolSpec] = &[
         display: "Svelte Language Server",
         kind: LanguageServer,
         commands: &["svelteserver"],
-        method: Method::Npm { packages: &["svelte-language-server", TYPESCRIPT] },
+        // `typescript-svelte-plugin`: vtsls loads it in Svelte projects (`.svelte` imports in TS/JS).
+        method: Method::Npm { packages: &["svelte-language-server", TYPESCRIPT, "typescript-svelte-plugin"] },
         fallback: None,
         version: V,
         homepage: "https://github.com/sveltejs/language-tools",
@@ -795,8 +807,15 @@ pub static TOOLS: &[ToolSpec] = &[
         display: "sqls",
         kind: LanguageServer,
         commands: &["sqls"],
-        method: Method::Go { module: "github.com/sqls-server/sqls@latest" },
-        fallback: None,
+        // `go install` needs a C compiler (its Oracle driver uses cgo), which Windows hosts rarely
+        // have: take the release build there and on Linux. Those are x64 only, and the macOS one
+        // would need Rosetta, so the other hosts keep building it.
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "sqls-server/sqls" },
+            assets: &[rule(Linux, X64, "sqls-linux-*.zip"), rule(Windows, X64, "sqls-windows-*.zip")],
+            locate: &["sqls"],
+        },
+        fallback: Some(Method::Go { module: "github.com/sqls-server/sqls@latest" }),
         version: Some(("sqls", &["--version"])),
         homepage: "https://github.com/sqls-server/sqls",
         needs: &[],
@@ -881,6 +900,27 @@ pub static TOOLS: &[ToolSpec] = &[
         fallback: None,
         version: ver("marksman"),
         homepage: "https://github.com/artempyanykh/marksman",
+        needs: &[],
+    },
+    ToolSpec {
+        name: "clif",
+        display: "Clif (CFML)",
+        kind: LanguageServer,
+        commands: &["clif"],
+        method: Method::Release {
+            source: ReleaseSource::GitHub { repo: "cfmleditor/clif" },
+            assets: &[
+                rule(Mac, Arm64, "clif-darwin-arm64.tar.gz"),
+                rule(Mac, X64, "clif-darwin-amd64.tar.gz"),
+                rule(Linux, Arm64, "clif-linux-arm64.tar.gz"),
+                rule(Linux, X64, "clif-linux-amd64.tar.gz"),
+                rule(Windows, X64, "clif-windows-amd64.zip"),
+            ],
+            locate: &["clif"],
+        },
+        fallback: None,
+        version: ver("clif"),
+        homepage: "https://github.com/cfmleditor/clif",
         needs: &[],
     },
     ToolSpec {
@@ -1649,12 +1689,31 @@ mod tests {
     #[test]
     fn every_release_tool_covers_mac_linux_windows() {
         for t in TOOLS {
-            if let Method::Release { assets, .. } = t.method {
+            // A platform without an asset installs through the fallback.
+            if let Method::Release { assets, .. } = t.method
+                && t.fallback.is_none()
+            {
                 for os in [Mac, Linux, Windows] {
                     assert!(assets.iter().any(|r| r.os == os), "{} has no {os:?} asset", t.name);
                 }
             }
         }
+    }
+
+    /// sqls' release zips are x64 builds for Linux, macOS and Windows; macOS and arm64 hosts
+    /// build it with `go install` instead.
+    #[test]
+    fn sqls_takes_the_release_build_on_x64_linux_and_windows() {
+        use crate::platform::{Platform, select_asset};
+        let spec = find("sqls").unwrap();
+        assert!(matches!(spec.fallback, Some(Method::Go { .. })));
+        let names = ["sqls-darwin-0.2.48.zip", "sqls-linux-0.2.48.zip", "sqls-windows-0.2.48.zip"];
+        let pick = |os, arch| select_asset(&names, spec.asset_rules(), Platform { os, arch });
+        assert_eq!(pick(Linux, X64), Some("sqls-linux-0.2.48.zip"));
+        assert_eq!(pick(Windows, X64), Some("sqls-windows-0.2.48.zip"));
+        assert_eq!(pick(Mac, Arm64), None);
+        assert_eq!(pick(Mac, X64), None);
+        assert_eq!(pick(Linux, Arm64), None);
     }
 
     #[test]

@@ -2,10 +2,18 @@ import clsx from "clsx";
 import type { Branch } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
-import { call, commands } from "@/platform/ipc";
 import { hasPrimaryModifier } from "@/platform/keymap";
 import { IconButton, SearchField, T, Tree, copyText, showContextMenu, type MenuItem } from "@/ui";
-import { useCallback, useContext, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   branchFolderKeys,
   branchGroupKeys,
@@ -17,7 +25,7 @@ import {
   favoritesInAny,
   isFavoriteBranch,
   isTagLine,
-  mergedRefTooltip,
+  branchRefTooltip,
   resolveRefName,
   shortRefName,
   type BranchTreeNode,
@@ -36,7 +44,7 @@ import { canUpdateBranch, useBranchesPane, type BranchTarget } from "../logPaneA
 import { reloadLog, scopedLogRepositories, setLogBranches, setLogFilters, useGitLog } from "../logStore";
 import { branchesByRepo } from "../multiRoot";
 import { branchRepositoryRoots, commonBranches, repoColorOf } from "../repoBranches";
-import { currentRepo, loadBranches, repoName, sameBranches, useVcs, useVcsKind } from "../store";
+import { currentRepo, loadBranches, repoName, sameBranches, tagLines, useVcs, useVcsKind, vcsKindOf } from "../store";
 import { useBranchWorktrees } from "../worktrees";
 import { RepoSwatch } from "../RepoColor";
 import { useDropdownMenu, useLogRepositories, useReadOnlyLog } from "./logHooks";
@@ -164,6 +172,11 @@ export function BranchesPanel() {
   const readOnly = useReadOnlyLog();
   const worktreeFor = useBranchWorktrees(active && !readOnly);
   const refsVersion = useVcs((s) => s.refsVersion);
+  const statusLoaded = useVcs((s) => s.statusLoaded);
+  const storeLoading = useVcs((s) => s.loading);
+  const serverRefsKeys = useVcs((s) => s.serverRefsKeys);
+  const repoRefsVersion = useVcs((s) => s.repoRefsVersion);
+  const repoHasTags = useVcs((s) => s.repoHasTags);
   const [allBranches, setAllBranches] = useState<Record<string, Branch[]>>({});
   const [allTags, setAllTags] = useState<Record<string, string[]>>({});
   const [grouped, setGrouped] = useState(loadGrouped);
@@ -221,6 +234,17 @@ export function BranchesPanel() {
   const queriedOther = useMemo(() => queriedRepositories.filter((repo) => !isGit(repo)), [queriedRepositories, isGit]);
   // External read-only logs poll for moved refs instead of receiving the project's watcher events.
   const externalGeneration = readOnly ? logGeneration : 0;
+  // Re-query only when a listed Git repository's server refs token advances (or on fallback refsVersion).
+  const gitRefsToken = useMemo(
+    () =>
+      queriedGit
+        .map((r) => {
+          const serverKey = serverRefsKeys[r];
+          return serverKey !== undefined ? `${r}:${serverKey}#${repoRefsVersion[r] ?? 0}` : `${r}:v${refsVersion}`;
+        })
+        .join("\n"),
+    [queriedGit, serverRefsKeys, repoRefsVersion, refsVersion],
+  );
   useEffect(() => {
     let live = true;
     void branchesByRepo(queriedGit)
@@ -228,29 +252,10 @@ export function BranchesPanel() {
         if (live) setAllBranches((old) => mergeBranchLists(old, value));
       })
       .catch(() => undefined);
-    void Promise.all(
-      queriedGit.map(async (r) => [r, await call(commands.vcsTags(r)).catch(() => [] as string[])] as const),
-    ).then((entries) => {
-      if (!live) return;
-      setAllTags((old) => {
-        const next = Object.fromEntries(
-          entries.map(([repo, tags]) => {
-            const prev = old[repo];
-            return [
-              repo,
-              prev && prev.length === tags.length && prev.every((name, i) => name === tags[i]) ? prev : tags,
-            ];
-          }),
-        );
-        return entries.length === Object.keys(old).length && entries.every(([repo]) => old[repo] === next[repo])
-          ? old
-          : next;
-      });
-    });
     return () => {
       live = false;
     };
-  }, [root, queriedGit, refsVersion, externalGeneration]);
+  }, [root, queriedGit, gitRefsToken, externalGeneration]);
   useEffect(() => {
     let live = true;
     if (!queriedOther.length) return;
@@ -275,9 +280,11 @@ export function BranchesPanel() {
               name: repoName(repo),
               branches: singleBranches,
               favorites: favoritesOf(listedRepo),
-              tags: (listedRepo ? allBranches[listedRepo] : branchesLoaded)
-                ? (allTags[repo] ?? EMPTY_TAGS)
-                : EMPTY_TAGS,
+              tags:
+                (listedRepo ? allBranches[listedRepo] : branchesLoaded) && repoHasTags[repo] !== false
+                  ? (allTags[repo] ?? EMPTY_TAGS)
+                  : EMPTY_TAGS,
+              hasTags: (listedRepo ? !!allBranches[listedRepo] : branchesLoaded) && repoHasTags[repo] === true,
             },
           ]
         : repositories.map((repo) => ({
@@ -285,7 +292,8 @@ export function BranchesPanel() {
             name: repoName(branchRoots[repo] ?? repo),
             branches: allBranches[repo] ?? EMPTY_BRANCHES,
             favorites: favoritesOf(repo),
-            tags: allBranches[repo] ? (allTags[repo] ?? EMPTY_TAGS) : EMPTY_TAGS,
+            tags: allBranches[repo] && repoHasTags[repo] !== false ? (allTags[repo] ?? EMPTY_TAGS) : EMPTY_TAGS,
+            hasTags: !!allBranches[repo] && repoHasTags[repo] === true,
           }));
     return {
       repositories: lines || allUnavailable || (!repositories.length && availableRepositories.length) ? [] : list,
@@ -303,6 +311,7 @@ export function BranchesPanel() {
     branchRoots,
     allBranches,
     allTags,
+    repoHasTags,
     singleBranches,
     favoritesOf,
     listedRepo,
@@ -331,7 +340,7 @@ export function BranchesPanel() {
   };
   const defaultExpanded = useMemo(
     () => [
-      ...branchGroupKeys(allRoots),
+      ...branchGroupKeys(allRoots).filter((k) => k !== "g:tags" && !k.startsWith("g:tags:")),
       "g:local",
       "g:remote",
       "f:branches",
@@ -382,6 +391,79 @@ export function BranchesPanel() {
     }
     saveCollapsedKeys(root, collapsed);
   };
+  const tagsExpanded = expandedKeys.has("g:tags") || queriedGit.some((r) => expandedKeys.has(`g:tags:${r}`));
+  const branchesReady =
+    repositories.length <= 1
+      ? listedRepo
+        ? listedRepo in allBranches
+        : branchesLoaded
+      : queriedGit.every((r) => r in allBranches);
+  const filterNeedsTags = useMemo(() => {
+    if (!filterBranches.length) return false;
+    const known = new Set(
+      queriedGit.flatMap((r) =>
+        (r === currentRepository && !listedRepo ? selectedBranches : (allBranches[r] ?? [])).map((b) => b.name),
+      ),
+    );
+    return filterBranches.some(
+      (ref) =>
+        ref !== "HEAD" &&
+        (ref.startsWith("tags/") || ref.startsWith("refs/tags/") || (branchesReady && !known.has(ref))),
+    );
+  }, [filterBranches, queriedGit, currentRepository, listedRepo, selectedBranches, allBranches, branchesReady]);
+  const wantTags = tagsExpanded || query.trim().length > 0 || filterNeedsTags;
+  const tagTokenFor = useCallback(
+    (r: string) => {
+      const serverKey = serverRefsKeys[r];
+      const base = serverKey !== undefined ? `${serverKey}#${repoRefsVersion[r] ?? 0}` : `v${refsVersion}`;
+      return `${root ?? ""}\0${base}\0${externalGeneration}`;
+    },
+    [root, serverRefsKeys, repoRefsVersion, refsVersion, externalGeneration],
+  );
+  const loadedTagsTokens = useRef(new Map<string, string>());
+  useEffect(() => {
+    // Wait for the initial vcsRoots scan so we know `repoHasTags` before eagerly fetching tags.
+    if (!readOnly && !statusLoaded && storeLoading) return;
+    let live = true;
+    for (const r of queriedGit) {
+      if (repoHasTags[r] === false || (repoHasTags[r] === true && !wantTags)) {
+        loadedTagsTokens.current.delete(r);
+      }
+    }
+    const toFetch = queriedGit.filter((r) => {
+      const has = repoHasTags[r];
+      if (has === false) return false;
+      if (has === true && !wantTags) return false;
+      return loadedTagsTokens.current.get(r) !== tagTokenFor(r);
+    });
+    if (!toFetch.length) return;
+    const tokens = new Map(toFetch.map((r) => [r, tagTokenFor(r)]));
+    void Promise.all(toFetch.map(async (r) => [r, await tagLines(r).catch(() => [] as string[])] as const)).then(
+      (entries) => {
+        if (!live) return;
+        for (const [repo] of entries) {
+          const tok = tokens.get(repo);
+          if (tok !== undefined) loadedTagsTokens.current.set(repo, tok);
+        }
+        setAllTags((old) => {
+          let changed = false;
+          const next = { ...old };
+          for (const [repo, tags] of entries) {
+            const prev = old[repo];
+            const same = prev && prev.length === tags.length && prev.every((name, i) => name === tags[i]);
+            if (!same) {
+              next[repo] = tags;
+              changed = true;
+            }
+          }
+          return changed ? next : old;
+        });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [queriedGit, gitRefsToken, tagTokenFor, repoHasTags, wantTags, readOnly, statusLoaded, storeLoading]);
   // Refs in tree order, for Copy: full refs, so the folder path comes along
   // (`feat/x`, `origin/main`).
   const refs = useMemo(() => {
@@ -413,11 +495,26 @@ export function BranchesPanel() {
     return rows?.has(fullRef(r)) ? shortRefName(fullRef(r), rows) : r.ref;
   };
   const filterTo = (picked: readonly (typeof refs)[number][]) => {
-    const branchTargets = picked.map((r) => ({ ref: filterRef(r), repo: r.repo }));
+    const branchTargets = picked.map((r) => {
+      const targetRepo = r.repo ?? repositories[0] ?? currentRepository;
+      // When Tags has not been loaded for the current refs token on a tagged repo, send the
+      // unambiguous full ref to Git so a same-named tag cannot shadow the branch while keeping
+      // the short branch name in the filter bar.
+      const unloadedTags =
+        r.kind === "branch" &&
+        targetRepo !== null &&
+        repoHasTags[targetRepo] === true &&
+        loadedTagsTokens.current.get(targetRepo) !== tagTokenFor(targetRepo);
+      return {
+        ref: filterRef(r),
+        repo: r.repo,
+        ...(unloadedTags ? { fullRef: fullRef(r) } : {}),
+      };
+    });
     if (!branchTargets.length) return;
     setLogFilters({
       branches: [...new Set(branchTargets.map(({ ref }) => ref))],
-      branchTargets: branchTargets.some(({ repo }) => repo) ? branchTargets : undefined,
+      branchTargets: branchTargets.some(({ repo, fullRef }) => repo || fullRef) ? branchTargets : undefined,
     });
   };
   // Highlighted rows: a click only selects (IDEA), and only a double click or
@@ -662,6 +759,7 @@ export function BranchesPanel() {
         </div>
         <Tree<BranchTreeNode>
           key={treeId}
+          horizontalScroll
           roots={roots}
           getKey={(n) => n.key}
           getLabel={(n) => (n.kind === "head" || n.kind === "group" ? tx(n.label) : n.label)}
@@ -697,7 +795,11 @@ export function BranchesPanel() {
                 : undefined;
             return branchDetail(n, availableRepositories.length, sync);
           }}
-          getTooltip={(n) => mergedRefTooltip(n, (r) => repoName(branchRoots[r] ?? r))}
+          getTooltip={(n) => {
+            const repo = n.repo ?? n.repos?.[0] ?? scopedRepo ?? currentRepository;
+            if ((!n.repos || n.repos.length < 2) && vcsKindOf(repo) !== "git") return undefined;
+            return branchRefTooltip(n, (r) => repoName(branchRoots[r] ?? r));
+          }}
           selected={selected}
           onSelectionChange={(sel, _lead, reason) => {
             setManual({ branches: filterBranches, key: filterKey, rows: sel });
@@ -709,7 +811,6 @@ export function BranchesPanel() {
             const activated = selected.has(n.key) ? selected : new Set([n.key]);
             filterTo(refs.filter((r) => activated.has(r.key)));
           }}
-          showPhoneMenu={(n) => !!n.branch || n.kind === "tag"}
           onContextMenu={(n, _sel, e) => {
             if (readOnly) {
               if (!n?.ref) return;
@@ -791,14 +892,18 @@ export function BranchesPanel() {
               : n?.kind === "remote" || (n?.kind === "group" && n.key.endsWith("g:remote"))
                 ? REMOTES_MENU
                 : [];
-            // Update Selected and Delete scope each selected target themselves and must preserve the original focus
+            // Update Selected, Delete and Compare Branches scope each selected target themselves and must preserve the original focus
             // (fork: so do Push… and Show Diff with Working Tree of several selected branches).
             const items =
               repo && repo !== currentRepository
                 ? menu.flatMap((item) =>
                     n?.branch &&
                     (actsOnSelection(item) ||
-                      ("label" in item && (item.label === "Delete" || item.label === "Update Selected")))
+                      ("label" in item &&
+                        (item.label === "Delete" ||
+                          item.label === "Update Selected" ||
+                          item.label === "Compare Branches" ||
+                          item.label === "Show File Differences")))
                       ? [item]
                       : inRepo(repo, [item]),
                   )

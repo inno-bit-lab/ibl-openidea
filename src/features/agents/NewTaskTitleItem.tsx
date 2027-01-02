@@ -4,19 +4,22 @@ import { executeAction } from "@/platform/actions";
 import { useTx } from "@/platform/i18n";
 import { shortcutLabel } from "@/platform/keymap";
 import { useChromeIconSize } from "@/ui/density";
-import { providerIcon } from "./model";
-import { openHome, updateDraft, useAgents } from "./store";
+import { providerLogo } from "./model";
+import { draftAgentIcon, openHome, selectAgent, useAgents, useVisibleProviders } from "./store";
 import styles from "./NewTaskTitleItem.module.css";
 
 /** Main toolbar: New Agent Task with the selected agent, and ▾ to start one with another agent. */
 export function NewTaskTitleItem() {
   const tx = useTx();
   const iconSize = useChromeIconSize();
-  const providers = useAgents((s) => s.providers);
   const selectedId = useAgents((s) => s.draft.provider);
+  // Fork: the button shows the draft's agent even when it is hidden (a preset's); the menu doesn't list it.
+  const providers = useVisibleProviders(selectedId);
+  const hidden = useAgents((s) => s.hiddenProviders);
+  const presetId = useAgents((s) => s.draft.presetId);
   const [open, setOpen] = useState(false);
   const chevron = useRef<HTMLButtonElement>(null);
-  const installed = providers.filter((p) => p.installed);
+  const installed = providers.filter((p) => p.installed && !hidden.includes(p.id));
   const selected = providers.find((p) => p.id === selectedId) ?? providers[0];
 
   const items: MenuItem[] = [
@@ -24,10 +27,11 @@ export function NewTaskTitleItem() {
       id: p.id,
       label: p.name,
       verbatim: true,
-      icon: providerIcon(p.id, p.base),
+      icon: providerLogo(p),
       checked: p.id === selected?.id,
       run: () => {
-        if (p.id !== selected?.id) updateDraft({ provider: p.id, config: {} });
+        // Fork: as on the New Task page, picking an agent leaves the preset.
+        if (p.id !== selectedId || presetId) selectAgent(p.id);
         openHome();
       },
     })),
@@ -44,7 +48,7 @@ export function NewTaskTitleItem() {
         shortcut={shortcutLabel("agents.newTask")}
         onClick={() => void executeAction("agents.newTask")}
       >
-        <Icon name={selected ? providerIcon(selected.id, selected.base) : "toolwindow-agents"} size={iconSize} />
+        <Icon name={draftAgentIcon(providers, selectedId)} size={iconSize} />
         <span className={styles.label} data-toolbar-label="">
           {tx("New Task")}
         </span>

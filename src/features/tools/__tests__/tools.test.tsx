@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ToolInfo } from "@/bindings";
 import { useFormFactor } from "@/platform/formFactor";
 import { SheetNavContext, type SheetNav } from "@/ui";
 import { emitLocalIdeEvent } from "@/platform/ipc";
@@ -77,6 +78,8 @@ describe("tool updates (#7365)", () => {
 
     // Installing the update drops it, from the stored copy too.
     await refreshTools();
+    expect(useToolUpdates.getState().canInstall["rust-analyzer"]).toBe(true);
+    expect(useToolUpdates.getState().canInstall["solargraph"]).toBe(false);
     await installTool("rust-analyzer");
     expect(useToolUpdates.getState().latest).toEqual({});
     expect(JSON.parse(localStorage.getItem("openidea.tools.updates.v1")!).updates).toEqual([]);
@@ -448,6 +451,32 @@ describe("missing language server prompt", () => {
       body: "Extract Method needs pylsp-rope (Python refactorings). Install it via uv (virtualenv)?",
       key: missingKey("pylsp"),
     });
+  });
+
+  it("says why an invoked action can't run when its tool can't be installed here", async () => {
+    const template = sampleTools()[0]!;
+    backend.tools.push({
+      ...template,
+      name: "t4",
+      displayName: "T4 (dotnet-t4)",
+      command: "t4",
+      kind: "cli",
+      languages: ["T4 Template"],
+      status: "missing",
+      installMethod: "dotnet tool",
+      canInstall: false,
+      unavailableReason: ".NET SDK is required",
+      alternatives: [],
+    });
+    // Opening files stays quiet: only an action the user invoked explains itself.
+    expect(await promptInstall("t4")).toBe(false);
+    expect(await promptInstall("t4", true, new Set(), { refactoring: "Run T4 Template" })).toBe(true);
+    expect(notes.at(-1)).toMatchObject({
+      title: "T4 (dotnet-t4) is not installed",
+      body: "Run T4 Template needs T4 (dotnet-t4): .NET SDK is required",
+      key: missingKey("t4"),
+    });
+    expect(notes.at(-1)!.actions!.map((a) => a.label)).toEqual(["Language Servers…"]);
   });
 
   it("offers a primary analyzer despite installed Python supplemental servers", async () => {
@@ -842,6 +871,48 @@ describe("LanguageServersPage", () => {
     renderPage();
     expect(await screen.findByRole("alert")).toHaveTextContent("boom");
   });
+
+  it("shows the language list before the tool status list finishes, then loads details", async () => {
+    let resolveList!: (tools: ToolInfo[]) => void;
+    vi.spyOn(backend, "list").mockImplementationOnce(
+      () =>
+        new Promise<ToolInfo[]>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(language("Go")).not.toBeNull());
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show Only Languages Missing Tools" })).toBeDisabled();
+    await user.click(language("Go")!);
+    expect(language("Go")).toHaveAttribute("aria-current", "true");
+    await act(async () => {
+      resolveList(sampleTools());
+    });
+    await waitFor(() => expect(toolItem("gopls")).toHaveAttribute("aria-current", "true"));
+    expect(screen.getByLabelText("Go tools")).toContainElement(toolItem("gopls"));
+  });
+
+  it("shows the selected language's tools without waiting for the whole list", async () => {
+    const real = backend.list.bind(backend);
+    let finish!: () => void;
+    const whole = new Promise<ToolInfo[]>((resolve) => (finish = () => resolve(sampleTools())));
+    const list = vi.spyOn(backend, "list").mockImplementation((names) => (names ? real(names) : whole));
+    const user = userEvent.setup();
+    renderPage();
+    await waitFor(() => expect(language("Go")).not.toBeNull());
+    await user.click(language("Go")!);
+    await waitFor(() => expect(toolItem("gopls")).toBeInTheDocument());
+    expect(screen.queryByText("Loading…")).toBeNull();
+    const named = list.mock.calls.map(([names]) => names).filter((names) => names !== undefined);
+    expect(named.at(-1)).toContain("gopls");
+    expect(named.flat()).not.toContain("zls");
+    const missingOnly = screen.getByRole("button", { name: "Show Only Languages Missing Tools" });
+    expect(missingOnly).toBeDisabled();
+    await act(async () => finish());
+    await waitFor(() => expect(missingOnly).toBeEnabled());
+  });
 });
 
 describe("tools.install action", () => {
@@ -917,6 +988,29 @@ describe("language server capability warning", () => {
     try {
       emitLocalIdeEvent(event);
       await waitFor(() => expect(notes).toHaveLength(1));
+      expect(notes[0]!.actions!.map((a) => a.label)).toEqual(["Language Servers…"]);
+    } finally {
+      off();
+    }
+  });
+
+  it("deduplicates warnings without installTool by message", async () => {
+    const off = installServerWarningPrompts();
+    const first = {
+      type: "languageServerWarning" as const,
+      name: "vtsls",
+      message:
+        "Found node_modules in an ancestor directory outside this project (/Users/demo/node_modules). TypeScript's language server indexes ancestor node_modules, which can cause high memory usage and unrelated auto-imports. Move or remove it if it is not needed, then restart the language server.",
+      installTool: "",
+    };
+    const second = { ...first, message: first.message.replace("/Users/demo", "/opt/demo") };
+    try {
+      emitLocalIdeEvent(first);
+      emitLocalIdeEvent(first);
+      emitLocalIdeEvent(second);
+      await waitFor(() => expect(notes).toHaveLength(2));
+      expect(notes[0]!.body).toContain("/Users/demo/node_modules");
+      expect(notes[1]!.body).toContain("/opt/demo/node_modules");
       expect(notes[0]!.actions!.map((a) => a.label)).toEqual(["Language Servers…"]);
     } finally {
       off();

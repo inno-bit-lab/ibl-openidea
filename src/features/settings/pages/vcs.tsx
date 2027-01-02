@@ -4,7 +4,7 @@
  * Behaviour lives in the vcs feature, which reads `vcs.*` through
  * `platform/workflowSettings`.
  */
-import { useCallback, useEffect, useId, useMemo, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import clsx from "clsx";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
@@ -12,6 +12,7 @@ import { WORKFLOW_LIMITS, type IssueLinkValid, type VcsSettingsValid } from "@/p
 import { showInFileManagerLabel } from "@/platform/fileManager";
 import {
   Button,
+  HighlightedText,
   Icon,
   IconButton,
   Input,
@@ -22,9 +23,11 @@ import {
   type SelectOption,
   T,
 } from "@/ui";
+import { TableSpeedSearch, useTableSpeedSearch } from "@/ui/TableSpeedSearch";
 import { choosePath } from "@/platform/choosePath";
+import { useMergeEditors } from "@/workbench/contributions";
 import { Row, SearchLabel, SettingSelect } from "../components/Form";
-import { useSetting } from "../components/context";
+import { useBackgroundOption, useSetting } from "../components/context";
 import type { AgentModelCatalog, AgentProvider, FetchTagsMode, VcsKind } from "@/bindings";
 import type { PageSpec } from "./spec";
 import { MESSAGE_SUGGESTION_SECTION } from "./MessageSuggestion";
@@ -38,6 +41,31 @@ const L = WORKFLOW_LIMITS;
 
 // ---------------------------------------------------------------------------
 // Version Control
+
+/**
+ * Built-in, or the merge editor of an enabled plugin (`[[contributes.mergeEditor]]`). Installing a
+ * plugin never changes it; a chosen plugin that is disabled or gone leaves the built-in editor.
+ */
+function MergeEditorRow() {
+  const editors = useMergeEditors((s) => s.editors);
+  const [chosen] = useSetting<string>("vcs.mergeEditor");
+  const options = useMemo(() => {
+    const out: SelectOption[] = [{ value: "", label: "Built-in" }];
+    for (const editor of [...editors.values()].sort((a, b) => a.label.localeCompare(b.label)))
+      out.push({ value: editor.id, label: editor.label, verbatim: true });
+    if (chosen && !editors.has(chosen))
+      out.push({ value: chosen, label: chosen, verbatim: true, detail: "Not available", disabled: true });
+    return out;
+  }, [editors, chosen]);
+  return (
+    <SettingSelect
+      k="vcs.mergeEditor"
+      label="Merge editor"
+      options={options}
+      hint="Resolve Conflicts opens files in this editor. Plugins that provide a merge editor are listed once enabled; the built-in editor opens while the chosen plugin is unavailable."
+    />
+  );
+}
 
 function HistoryLimitRow() {
   return (
@@ -160,7 +188,11 @@ function MappingsTable() {
 
   const activeRows = rows.filter((row) => !row.unregistered);
   const unregisteredRows = rows.filter((row) => row.unregistered);
-  const displayedRows = [...activeRows, ...unregisteredRows];
+  const displayedRows = [...activeRows, ...unregisteredRows].map((row) => {
+    const directory = mappingKey(root!.replaceAll("\\", "/"), row.path.replaceAll("\\", "/"));
+    return { ...row, name: directory === "." ? tx("<Project>") : directory };
+  });
+  const search = useTableSpeedSearch(displayedRows.map((row) => row.name));
   const selected = displayedRows.filter((row) => selection.keys.has(row.key));
   const selectedUnregistered = selected.filter((row) => row.unregistered);
   const canAdd = !selectedUnregistered.length || selectedUnregistered.length === selected.length;
@@ -209,16 +241,31 @@ function MappingsTable() {
   const revealRow = useCallback((row: HTMLTableRowElement | null) => {
     row?.scrollIntoView({ block: "nearest" });
   }, []);
-
   return (
     <div className={clsx(styles.tableBox, styles.mappingsTable)}>
       {root && (
         <div className={styles.toolbar} role="toolbar" aria-label={tx("Directory mappings actions")}>
           <IconButton icon="plus" title="Add" size="small" disabled={!canAdd} onClick={() => void add()} />
           <IconButton icon="minus" title="Remove" size="small" disabled={!canRemove} onClick={remove} />
+          <TableSpeedSearch search={search} />
         </div>
       )}
-      <div className={styles.mappingRows}>
+      <div
+        className={styles.mappingRows}
+        tabIndex={root ? 0 : undefined}
+        role="group"
+        aria-label={tx("Directory mappings")}
+        onKeyDown={(e) => {
+          const active = displayedRows.findIndex((row) => row.key === selection.anchor);
+          search.onKeyDown(e, active, (index, extend) => selectMapping(index, extend ? "range" : "single"));
+        }}
+        onBlur={search.clear}
+        onClick={(event) => {
+          if (root && event.target instanceof Element && !event.target.closest("button")) {
+            event.currentTarget.focus({ preventScroll: true });
+          }
+        }}
+      >
         <table className={styles.table} aria-label={tx("Directory mappings")}>
           <colgroup>
             <col />
@@ -236,7 +283,7 @@ function MappingsTable() {
           </thead>
           <tbody>
             {root ? (
-              activeRows.map(renderRow)
+              activeRows.map((_, index) => renderRow(index))
             ) : (
               <tr>
                 <td colSpan={2} className={styles.empty}>
@@ -252,7 +299,7 @@ function MappingsTable() {
                   <T>Unregistered roots</T>
                 </td>
               </tr>
-              {unregisteredRows.map(renderRow)}
+              {unregisteredRows.map((_, index) => renderRow(activeRows.length + index))}
             </tbody>
           )}
         </table>
@@ -260,9 +307,10 @@ function MappingsTable() {
     </div>
   );
 
-  function renderRow(row: (typeof rows)[number]) {
-    const directory = mappingKey(root!.replaceAll("\\", "/"), row.path.replaceAll("\\", "/"));
-    const name = directory === "." ? tx("<Project>") : directory;
+  function renderRow(index: number) {
+    const row = displayedRows[index]!;
+    const { name } = row;
+    const hit = search.matches[index];
     const leaf = name.lastIndexOf("/") + 1;
     const isSelected = selection.keys.has(row.key);
     return (
@@ -271,14 +319,29 @@ function MappingsTable() {
         ref={isSelected && selection.anchor === row.key ? revealRow : undefined}
         aria-selected={isSelected}
         className={clsx(isSelected && styles.selectedRow)}
-        onClick={(event) => selectMapping(event, row)}
+        onClick={(event) => {
+          if (event.currentTarget.contains(event.target as Node)) {
+            search.clear();
+            selectMapping(index, rowSelectionMode(event));
+          }
+        }}
       >
         <td title={row.path}>
           <span className={styles.mappingDirectory}>
             <Icon name="folder" size={16} className={styles.mappingIcon} />
             <span className={styles.mappingPath}>
-              {leaf > 0 && <span className={styles.mappingParent}>{name.slice(0, leaf)}</span>}
-              <span className={styles.mappingName}>{name.slice(leaf)}</span>
+              {leaf > 0 && (
+                <HighlightedText
+                  className={styles.mappingParent}
+                  text={name.slice(0, leaf)}
+                  indices={hit?.filter((i) => i < leaf)}
+                />
+              )}
+              <HighlightedText
+                className={styles.mappingName}
+                text={name.slice(leaf)}
+                indices={hit?.filter((i) => i >= leaf).map((i) => i - leaf)}
+              />
             </span>
           </span>
         </td>
@@ -314,14 +377,12 @@ function MappingsTable() {
     );
   }
 
-  function selectMapping(event: MouseEvent<HTMLTableRowElement>, row: (typeof rows)[number]) {
-    if (!event.currentTarget.contains(event.target as Node)) return;
-    const mode = rowSelectionMode(event);
+  function selectMapping(index: number, mode: ReturnType<typeof rowSelectionMode>) {
+    const row = displayedRows[index]!;
     setSelection(({ keys, anchor }) => {
       if (mode === "toggle" && keys.size === 1 && keys.has(row.key)) {
         return { keys: new Set(), anchor: null };
       }
-      const index = displayedRows.indexOf(row);
       const anchorIndex = displayedRows.findIndex((entry) => entry.key === anchor);
       const next = selectRow(
         displayedRows,
@@ -652,12 +713,49 @@ const PATCH_CREATED: SelectOption[] = [
   { value: "reveal", label: showInFileManagerLabel() },
 ];
 
+const ON_CREATE: SelectOption[] = [
+  { value: "ask", label: "Ask" },
+  { value: "silently", label: "Add silently" },
+  { value: "never", label: "Do not add" },
+];
+
+function CreationConfirmationRows() {
+  const [onCreate] = useSetting<"ask" | "silently" | "never">("vcs.confirmation.onCreate");
+  return (
+    <>
+      <SettingSelect k="vcs.confirmation.onCreate" label="When files are created" options={ON_CREATE} />
+      <Indented>
+        <BoundToggle
+          k="vcs.confirmation.applyToExternalFiles"
+          label="Apply to files created outside OpenIDEA"
+          hint="Automatically add files created by other programs inside the project to Git. Ignored files and files that were already unversioned when this option was enabled or the project opened are left alone. Only available when Add silently is selected."
+          disabled={onCreate !== "silently"}
+        />
+      </Indented>
+    </>
+  );
+}
+
 const INCOMING: SelectOption[] = [
   { value: "auto", label: "Auto" },
   { value: "always", label: "Always" },
   { value: "check", label: "Check without fetching" },
   { value: "never", label: "Never" },
 ];
+
+function IncomingCheckRow() {
+  const background = useBackgroundOption(
+    "Check without fetching looks up remote branch tips. Auto and Always fetch in the background. Auto skips a failing remote for one check before retrying.",
+  );
+  return (
+    <SettingSelect
+      k="vcs.git.incomingCheck"
+      label="Explicitly check for incoming commits on remotes"
+      options={INCOMING}
+      {...background}
+    />
+  );
+}
 
 const FETCH_TAGS: SelectOption<FetchTagsMode>[] = [
   { value: "auto", label: "Auto", detail: "Follow Git config" },
@@ -695,146 +793,44 @@ function MessageLimits() {
   );
 }
 
-const AUTOMATIC = "";
-
-/** The installed coding agents, as the agents feature reports them; empty where agents can't run. */
-function useInstalledAgents(): AgentProvider[] {
-  const [agents, setAgents] = useState<AgentProvider[]>([]);
-  useEffect(() => {
-    if (!isTauri()) return;
-    let live = true;
-    call(commands.agentProviders())
-      .then((all) => live && setAgents(all.filter((p) => p.installed)))
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, []);
-  return agents;
-}
-
 type ModelCatalog = Pick<AgentModelCatalog, "config" | "thoughtLevels">;
 
-/** The models `agent` offers, from its catalog; asks the agent for it once when it hasn't reported one. */
+/** Reports the model catalog of agent `id`, asking the agent for it once when it hasn't reported one; returns the stop. */
+function watchCatalog(id: string, report: (catalog: AgentModelCatalog) => void): () => void {
+  let live = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let polls = 0;
+  const load = () =>
+    call(commands.agentRefreshModels(id, false, null))
+      .then((c) => {
+        if (!live) return;
+        report(c);
+        if (c.refreshing && ++polls < CATALOG_POLLS) timer = setTimeout(load, CATALOG_POLL_MS);
+      })
+      .catch(() => {});
+  void load();
+  return () => {
+    live = false;
+    clearTimeout(timer);
+  };
+}
+
+/** `catalog` once it lists models, else what `agent` itself reports. */
+const catalogOf = (agent: AgentProvider, catalog: ModelCatalog | undefined): ModelCatalog =>
+  catalog?.config.some((o) => o.category === "model")
+    ? catalog
+    : { config: agent.config, thoughtLevels: agent.thoughtLevels ?? {} };
+
+/** The models `agent` offers, from its catalog. */
 export function useModelCatalog(agent: AgentProvider | undefined): ModelCatalog | undefined {
-  const [catalog, setCatalog] = useState<{ provider: string } & ModelCatalog>();
+  const [catalog, setCatalog] = useState<AgentModelCatalog>();
   const id = agent?.id;
-  useEffect(() => {
-    if (!id) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let polls = 0;
-    const load = () =>
-      call(commands.agentRefreshModels(id, false, null))
-        .then((c) => {
-          if (!live) return;
-          setCatalog(c);
-          if (c.refreshing && ++polls < CATALOG_POLLS) timer = setTimeout(load, CATALOG_POLL_MS);
-        })
-        .catch(() => {});
-    void load();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [id]);
-  if (!agent) return undefined;
-  const fresh = catalog?.provider === agent.id && catalog.config.some((o) => o.category === "model");
-  return fresh ? catalog : { config: agent.config, thoughtLevels: agent.thoughtLevels ?? {} };
+  useEffect(() => (id ? watchCatalog(id, setCatalog) : undefined), [id]);
+  return agent && catalogOf(agent, catalog?.provider === agent.id ? catalog : undefined);
 }
 
 const CATALOG_POLL_MS = 1_500;
 const CATALOG_POLLS = 40;
-
-/** `values` as options after `automatic`, keeping a saved value the agent no longer lists. */
-function choiceOptions(
-  automatic: string,
-  values: readonly { value: string; name: string }[],
-  saved: string,
-): SelectOption<string>[] {
-  const options = [
-    { value: AUTOMATIC, label: automatic },
-    ...values.map((v) => ({ value: v.value, verbatim: true, label: v.name })),
-  ];
-  return saved && !values.some((v) => v.value === saved)
-    ? [...options, { value: saved, verbatim: true, label: saved }]
-    : options;
-}
-
-function CommitAgentRows() {
-  const agents = useInstalledAgents();
-  const [agent, setAgent] = useSetting<string>("vcs.commit.agent");
-  const [model, setModel] = useSetting<string>("vcs.commit.agentModel");
-  const [effort, setEffort] = useSetting<string>("vcs.commit.agentEffort");
-  const catalog = useModelCatalog(agents.find((p) => p.id === agent));
-  const models = catalog?.config.find((o) => o.category === "model");
-  const shown = model || models?.current;
-  const levels = (shown ? catalog?.thoughtLevels[shown] : undefined)?.find((o) => o.category === "thought_level");
-  const agentOptions = choiceOptions(
-    tx("Automatic (the agent of the latest task)"),
-    agents.map((p) => ({ value: p.id, name: p.name })),
-    agent,
-  );
-  const pick = (next: string) => {
-    if (next === agent) return;
-    setAgent(next);
-    setModel(AUTOMATIC);
-    setEffort(AUTOMATIC);
-  };
-  return (
-    <>
-      <Row label="Agent" hint="Commit messages are short: a fast model with low effort is usually enough.">
-        <Select value={agent} options={agentOptions} onChange={pick} aria-label={tx("Agent")} />
-      </Row>
-      <Row label="Model" disabled={!agent}>
-        <Select
-          value={model}
-          options={choiceOptions(tx("The agent's current model"), models?.values ?? [], model)}
-          onChange={(next) => {
-            setModel(next);
-            setEffort(AUTOMATIC);
-          }}
-          disabled={!agent}
-          aria-label={tx("Model")}
-        />
-      </Row>
-      <Row label="Effort" disabled={!agent}>
-        <Select
-          value={effort}
-          options={choiceOptions(tx("The agent's default"), levels?.values ?? [], effort)}
-          onChange={setEffort}
-          disabled={!agent}
-          aria-label={tx("Effort")}
-        />
-      </Row>
-    </>
-  );
-}
-
-function AgentInstructionsRow() {
-  const [value, set] = useSetting<string>("vcs.commit.agentInstructions");
-  const id = useId();
-  return (
-    <Row
-      label="Instructions for Generate Commit Message with Agent"
-      htmlFor={id}
-      hint="Added to the agent's prompt, e.g. a commit format, issue key prefixes or the language to write in."
-      stacked
-    >
-      <textarea
-        id={id}
-        className={styles.instructions}
-        rows={4}
-        spellCheck={false}
-        placeholder={tx(
-          "Use Conventional Commits (feat:, fix:, …) and start with the issue key if the branch has one.",
-        )}
-        value={value}
-        onChange={(e) => set(e.target.value)}
-      />
-    </Row>
-  );
-}
 
 function CommitChecks() {
   const [nonModal] = useSetting<boolean>("vcs.commit.nonModal");
@@ -853,6 +849,11 @@ function CommitChecks() {
             k="vcs.commit.fixOnCommit"
             label="Fix Ruff safe lint issues"
             hint="Runs ruff check --fix-only on Python files before composing the commit. This does not format code."
+          />
+          <BoundToggle
+            k="vcs.commit.goFix"
+            label="Run go fix"
+            hint="Applies the fixes go fix suggests to Go files before composing the commit. Needs Go 1.26 or later."
           />
         </>
       }
@@ -995,29 +996,8 @@ export const VCS_PAGES: PageSpec[] = [
           },
         ],
       },
+      // Fork: in place of upstream's Commit Message Generation section, whose button and action are not offered.
       MESSAGE_SUGGESTION_SECTION,
-      {
-        title: "Commit Message Generation",
-        options: [
-          {
-            kind: "toggle",
-            key: "vcs.commit.agentButton",
-            label: "Show the Generate Commit Message with Agent button",
-          },
-          {
-            kind: "custom",
-            label: "Agent",
-            keywords: ["agent", "ai", "model", "effort", "thinking", "reasoning", "generate commit message"],
-            component: CommitAgentRows,
-          },
-          {
-            kind: "custom",
-            label: "Instructions for Generate Commit Message with Agent",
-            keywords: ["agent", "ai", "prompt", "conventional commits"],
-            component: AgentInstructionsRow,
-          },
-        ],
-      },
       {
         title: "Commit Checks",
         options: [
@@ -1049,14 +1029,10 @@ export const VCS_PAGES: PageSpec[] = [
         title: "Confirmation",
         options: [
           {
-            kind: "select",
-            key: "vcs.confirmation.onCreate",
+            kind: "custom",
             label: "When files are created",
-            options: [
-              { value: "ask", label: "Ask" },
-              { value: "silently", label: "Add silently" },
-              { value: "never", label: "Do not add" },
-            ],
+            keywords: ["Add silently", "Apply to files created outside OpenIDEA", "external", "unversioned"],
+            component: CreationConfirmationRows,
           },
           {
             kind: "select",
@@ -1090,6 +1066,12 @@ export const VCS_PAGES: PageSpec[] = [
             key: "vcs.diffAsEditorTab",
             label: "Open diff as editor tab",
             hint: "When off, diffs you open (changes, history, Compare) show in a separate window.",
+          },
+          {
+            kind: "custom",
+            label: "Merge editor",
+            keywords: ["Built-in", "merge tool", "conflicts", "resolve", "plugin"],
+            component: MergeEditorRow,
           },
         ],
       },
@@ -1198,6 +1180,12 @@ export const VCS_PAGES: PageSpec[] = [
             key: "vcs.git.showBranchInProjectView",
             label: "Show the current branch beside repository roots in the Project view",
             hint: "Only applies to projects with several Git repositories.",
+          },
+          {
+            kind: "toggle",
+            key: "vcs.git.showSyncDetailsInProjectView",
+            label: "Also show incoming/outgoing commits and local changes in the Project view",
+            hint: "Only applies to projects with several Git repositories and when the branch is shown.",
           },
           {
             kind: "toggle",
@@ -1315,14 +1303,7 @@ export const VCS_PAGES: PageSpec[] = [
             kind: "custom",
             label: "Explicitly check for incoming commits on remotes",
             keywords: ["Auto", "Always", "Never", "fetch", "check remote refs"],
-            component: () => (
-              <SettingSelect
-                k="vcs.git.incomingCheck"
-                label="Explicitly check for incoming commits on remotes"
-                options={INCOMING}
-                hint="Check without fetching looks up remote branch tips. Auto and Always fetch in the background. Auto skips a failing remote for one check before retrying."
-              />
-            ),
+            component: IncomingCheckRow,
           },
           {
             kind: "number",

@@ -4,9 +4,9 @@
  */
 import { readClipboardPlainText, writeClipboardText } from "@/platform/clipboard";
 import { createElement, Fragment } from "react";
-import { askUsagesDetected, fileUsages, showFileUsages, viewUsages } from "@/editor/refactor";
 import { executeAction, getAction } from "@/platform/actions";
 import {
+  archiveContainerPath,
   canRevealInFileManager,
   fileManagerName,
   fileManagerPath,
@@ -19,15 +19,15 @@ import { deleteNotice, deleteToTrash, overwriteNotice } from "@/workbench/trashD
 import { hostTrash, type TrashSupport } from "@/platform/trash";
 import { osClipboard } from "./clipboard";
 import { lastFileRefactoring, nextFileOperation, runFileRefactoring, undoFileRefactoring } from "./fileRefactor";
-import { openFileRefactorDialog, rememberedOptions } from "./FileRefactorDialogs";
-import { beginLocalImport, projectFs } from "./fs";
+import { openFileRefactorDialog, rememberedOptions } from "./fileRefactorState";
+import { beginCopy, beginDelete, beginLocalImport, projectFs } from "./fs";
 import { renameCopiedJavaType } from "./javaCopy";
 import { javaPackageAt, pastedJavaClass, withJavaPackage } from "./javaPaste";
 import { currentRoots } from "@/platform/projectRoots";
 import { notifyFileOperation } from "@/platform/fileOps";
 import { ipcPath } from "@/platform/paths";
 import { IpcError, isCancelled } from "@/platform/ipc";
-import { MEMBER_PREFIX, type ProjectNode } from "./model";
+import { MEMBER_PREFIX, unityAssetsRoot, type ProjectNode } from "./model";
 import {
   isInside,
   isSameOrInside,
@@ -121,16 +121,19 @@ function assetPaths(paths: string[]): string[] {
 
 function isUnityAssetFolder(path: string): boolean {
   const { root, unity } = get();
-  return !!(root && unity && isSameOrInside(path, joinPath(root, "Assets")));
+  return !!(root && unity && isSameOrInside(path, unityAssetsRoot(root)));
 }
 
 /** Folder that receives new / pasted items: the selected folder or the selected file's parent. */
 export function targetFolder(node: ProjectNode | null = leadNode()): string | null {
   if (node?.virtualFolder) return null;
   if (!node && get().lead?.startsWith(MEMBER_PREFIX)) return null;
-  const { root } = get();
+  const { root, members, mode, unity } = get();
   if (!root) return null;
-  if (!node) return get().members?.[0] ?? (get().members ? null : root);
+  if (!node) {
+    if (members) return members[0] ?? null;
+    return mode === "unity" && unity ? unityAssetsRoot(root) : root;
+  }
   return node.dir ? node.path : parentOf(node.path);
 }
 
@@ -179,8 +182,23 @@ export async function openFile(
   }
 }
 
+/**
+ * The file a project view node stands for, when Jump to Source or its row opens it: a file's own
+ * path, the project or solution file of a generated root (`menuPath`), or the file of a leaf node
+ * (a project reference's `.csproj`).
+ */
+export function jumpFile(node: ProjectNode): string | null {
+  if (node.placeholder || node.virtualFolder) return null;
+  if (node.menuPath) return node.menuPath;
+  if (node.target) return node.target;
+  return node.dir || node.group ? null : node.path;
+}
+
 export function openSelection() {
-  for (const n of selectedNodes()) if (!n.dir) void openFile(n.path);
+  for (const n of selectedNodes()) {
+    const file = jumpFile(n);
+    if (file) void openFile(file);
+  }
 }
 
 /** Files among the selected nodes, for actions that open them. */
@@ -461,6 +479,7 @@ export async function safeToDelete(files: string[]): Promise<boolean> {
   }, SAFE_DELETE_PROGRESS_DELAY_MS);
   let result;
   try {
+    const { fileUsages } = await import("@/editor/refactor");
     result = await fileUsages(files, abort.signal);
   } catch {
     if (user.choice) return user.choice === "skip";
@@ -479,6 +498,7 @@ export async function safeToDelete(files: string[]): Promise<boolean> {
   if (result.status !== "ok" || !result.usages.length) return true;
   const name = files.length === 1 ? nameOf(files[0]!) : `${files.length} files`;
   const subject = files.length === 1 ? tx`File '${name}'` : tx`The ${files.length} files`;
+  const { askUsagesDetected, viewUsages } = await import("@/editor/refactor");
   const answer = await askUsagesDetected(subject, result.usages, files.length > 1);
   if (answer === "view") viewUsages(name, result.usages);
   return answer === "delete";
@@ -486,10 +506,13 @@ export async function safeToDelete(files: string[]): Promise<boolean> {
 
 /** Find Usages (⌥F7) on a file: its imports and usages of its top-level symbols from other files. */
 export function findFileUsages(path: string) {
-  return showFileUsages(path);
+  return import("@/editor/refactor").then((m) => m.showFileUsages(path));
 }
 
-/** Reload from Disk: re-reads the selected folders (and the folders of selected files) and their open documents. */
+/**
+ * Reload from Disk: re-reads the selected folders (and the folders of selected files) and their open documents,
+ * and reports what changed below them without the file watcher seeing it, as IDEA's Synchronize does.
+ */
 export async function reloadFromDisk(nodes: ProjectNode[] = selectedNodes()) {
   const targets = nodes.filter((n) => !n.placeholder);
   if (!targets.length) return;
@@ -501,7 +524,8 @@ export async function reloadFromDisk(nodes: ProjectNode[] = selectedNodes()) {
       ? [...unavailableRoots].filter((r) => [...dirs].some((d) => isSameOrInside(d, r)) && !listings.has(r))
       : [];
   if (missingRoots.length) await Promise.all(missingRoots.map((r) => loadDir(r, true)));
-  await reloadLoadedDirs([...loaded, ...dirs]);
+  const available = targets.filter((n) => !isUnavailablePath(n.path)).map((n) => n.path);
+  await Promise.all([reloadLoadedDirs([...loaded, ...dirs]), projectFs(get().root ?? "/").refresh(available)]);
   const files = targets.filter((n) => !n.dir && !isUnavailablePath(n.path)).map((n) => n.path);
   if (files.length) delegate("file.reloadFromDisk", files);
 }
@@ -515,6 +539,7 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
   const top = new Set(paths);
   const folders = nodes.filter((n) => n.dir && top.has(n.path)).length;
   const files = nodes.filter((n) => !n.dir && top.has(n.path)).map((n) => n.path);
+  const subpackages = nodes.some((n) => n.subpackages && top.has(n.path));
   // IDEA's Delete dialog: "Safe delete (with usage search)", remembered.
   const searchable = files.length > 0 && files.length <= SAFE_DELETE_MAX_FILES;
   const trash = await hostTrash();
@@ -522,6 +547,8 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
   const answer = await confirmChecked({
     title: "Delete",
     ok: "Delete",
+    // On macOS Cancel has the focus and Delete stays the default; elsewhere Delete has it.
+    focusCancel: usePlatform.getState().os === "macos",
     presentation: searchable ? "form" : undefined,
     checkbox: searchable ? "Safe delete (with usage search)" : undefined,
     checked: searchable && safeDeleteEnabled(),
@@ -529,7 +556,11 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
       Fragment,
       null,
       deleteQuestion(paths, folders > 0),
-      ...deleteNotice(trash).flatMap((line) => [createElement("br"), line]),
+      ...[
+        // Flattened, the subpackages are rows of their own.
+        ...(subpackages ? [tx`Subpackages are deleted too.`] : []),
+        ...deleteNotice(trash),
+      ].flatMap((line) => [createElement("br"), line]),
     ),
   });
   if (!answer) return;
@@ -544,7 +575,15 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
   const rows = visibleNodes();
   const fs = projectFs(root);
   // Snapshots and errors keep path order for Undo.
-  const result = await deleteToTrash(paths, (p, permanent) => fs.delete(p, permanent), permanently);
+  const task = beginDelete(paths.length);
+  const result = await deleteToTrash(
+    paths,
+    (p, permanent) => {
+      task.start(p);
+      return fs.delete(p, permanent);
+    },
+    permanently,
+  ).finally(() => task.finish());
   const deleted = result.deleted.map(({ path, value }) => ({ path, restore: value }));
   const parents = new Set(deleted.map(({ path }) => parentOf(path)));
   const errors = result.failed.map(({ path, error }) => `${nameOf(path)}: ${errorMessage(error)}`);
@@ -615,9 +654,9 @@ export async function undoDelete(): Promise<boolean> {
 // ---------------------------------------------------------------------------
 // Clipboard / move / copy
 
-export function copySelection(cut: boolean) {
+export function copySelection(cut: boolean, nodes?: ProjectNode[]) {
   const paths = topLevelPaths(
-    selectedNodes().filter((n) => (cut ? mutable(n) : !n.root && !n.group && !isUnavailablePath(n.path))),
+    (nodes ?? selectedNodes()).filter((n) => (cut ? mutable(n) : !n.root && !n.group && !isUnavailablePath(n.path))),
   );
   if (!paths.length) return;
   // Remote paths are useful as text, but do not name files on the client.
@@ -964,7 +1003,7 @@ export async function transfer(
   let first: string | null = null;
   const newName = name;
   const local = source !== "project";
-  const upload = local && isRemoteWindow() ? beginLocalImport() : undefined;
+  const upload = local && isRemoteWindow();
   const ask = local && !(paths.length === 1 && newName);
   const conflicts = ask ? paths.filter((p) => isTaken(nameOf(p))) : [];
   const own = new Set<string>();
@@ -989,9 +1028,11 @@ export async function transfer(
   let conflictsLeft = conflicts.length - own.size;
   const trash: TrashSupport = conflictsLeft > 0 ? await hostTrash() : "trash";
   let forAll: ConflictChoice | null = null;
+  const copies: { from: string; to: string; dir: boolean }[] = [];
+  const task = upload ? beginLocalImport() : beginCopy(paths.length);
   try {
     for (const src of paths) {
-      if (upload?.cancelled) break;
+      if (task.cancelled) break;
       const name = nameOf(src);
       if (!upload && isSameOrInside(target, src) && target !== parentOf(src) && src !== target) {
         errors.push(`${name}: cannot copy a folder into itself`);
@@ -1020,7 +1061,7 @@ export async function transfer(
       const to = joinPath(target, finalName);
       try {
         if (local) {
-          const write = () => fs.importLocal(src, to, upload);
+          const write = () => fs.importLocal(src, to, task);
           // oxlint-disable-next-line no-await-in-loop -- cancellation is checked per source; each import feeds the taken-name set
           const skipped = await (replace ? replaceFile(to, write, trash) : write());
           // Kept when asked to delete it permanently.
@@ -1028,21 +1069,35 @@ export async function transfer(
           errors.push(...skipped);
           if (replace && skipped.length) continue;
         } else {
-          // oxlint-disable-next-line no-await-in-loop -- copies pick conflict-free names from the shared taken set
-          await fs.copy(src, to);
-          if (!srcIsDir)
-            // oxlint-disable-next-line no-await-in-loop -- the Java type rename follows this copy, before the next source
-            await renameCopiedJavaType(src, to).catch(() => undefined);
+          copies.push({ from: src, to, dir: srcIsDir });
         }
         taken.add(caseInsensitive ? finalName.toLowerCase() : finalName);
-        first ??= to;
+        if (local) first ??= to;
       } catch (e) {
         if (isCancelled(e)) break;
         errors.push(`${name}: ${errorMessage(e)}`);
       }
     }
+    if (copies.length && !task.cancelled) {
+      const failed = await fs.copyAll(
+        copies.map(({ from, to }) => ({ from, to })),
+        task,
+      );
+      for (const [i, { from, to, dir }] of copies.entries()) {
+        const error = failed[i];
+        if (error) {
+          if (error.kind !== "cancelled") errors.push(`${nameOf(from)}: ${error.message}`);
+          continue;
+        }
+        // oxlint-disable-next-line no-await-in-loop -- one copied type is renamed at a time
+        if (!dir) await renameCopiedJavaType(from, to).catch(() => undefined);
+        first ??= to;
+      }
+    }
+  } catch (e) {
+    if (!isCancelled(e)) errors.push(errorMessage(e));
   } finally {
-    upload?.finish();
+    task.finish();
   }
   if (errors.length)
     notifications().notify({ level: "error", title: "Some items could not be copied", body: errors.join("\n") });
@@ -1165,12 +1220,13 @@ async function copyText(text: string) {
 }
 
 /**
- * The path the local OS's file manager can open: in a WSL session the node
- * paths are inside the distro (`/home/…`), which `revealItemInDir` reads as
- * local paths — translate them to `\\wsl.localhost\<distro>\…` UNC shares.
+ * The path the local OS's file manager can open: library entries are replaced
+ * by their archive, and in a WSL session the node paths are inside the distro
+ * (`/home/…`), which `revealItemInDir` reads as local paths — translate them
+ * to `\\wsl.localhost\<distro>\…` UNC shares.
  */
 export function revealablePath(path: string): string {
-  return fileManagerPath(path);
+  return fileManagerPath(archiveContainerPath(path) ?? path);
 }
 
 /** For a reveal invoked where the menus hide it (shortcut, Search Everywhere) in an SSH or dev-container window. */
@@ -1179,13 +1235,46 @@ export function notifyRevealUnavailable() {
   notifications().notify({ level: "warning", title: tx`Remote project files cannot be shown in ${fileManager}` });
 }
 
+/**
+ * Reveal targets of a selection, split by origin: real files/folders first,
+ * then the archives behind External Libraries entries. A path selected both
+ * as a jar and as a class inside it counts once, and belongs to the library
+ * group. Groups are revealed separately so a mixed selection never hands the
+ * OS a virtual entry alongside real files.
+ */
+export function revealTargets(nodes: readonly ProjectNode[]): string[][] {
+  const archiveByPath = new Map<string, boolean>();
+  for (const node of nodes) {
+    const container = archiveContainerPath(node.path);
+    const target = container ?? node.path;
+    archiveByPath.set(target, (archiveByPath.get(target) ?? false) || container !== null);
+  }
+  const real: string[] = [];
+  const library: string[] = [];
+  for (const [path, fromArchive] of archiveByPath) (fromArchive ? library : real).push(path);
+  return [real, library].filter((group) => group.length > 0);
+}
+
 export async function revealInFinder(nodes: ProjectNode[] = selectedNodes()) {
   if (!canRevealInFileManager()) return notifyRevealUnavailable();
-  try {
-    await revealInFileManager(nodes.map((n) => n.path));
-  } catch (e) {
+  let failed = false;
+  let failure: unknown;
+  for (const group of revealTargets(nodes)) {
+    try {
+      // Each group has already been mapped to real paths; the platform layer
+      // repeats the mapping for direct callers and applies OS path syntax.
+      // oxlint-disable-next-line no-await-in-loop -- reveal real files before library archives
+      await revealInFileManager(group);
+    } catch (e) {
+      if (!failed) {
+        failed = true;
+        failure = e;
+      }
+    }
+  }
+  if (failed) {
     const fileManager = txPart(fileManagerName());
-    fail(tx`Cannot reveal in ${fileManager}`, e);
+    fail(tx`Cannot reveal in ${fileManager}`, failure);
   }
 }
 

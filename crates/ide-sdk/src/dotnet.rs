@@ -231,6 +231,8 @@ mod tests {
         let mut command = std::process::Command::new("dotnet");
         command.args(["user-secrets", "set", "Key", "value", "--project"]).arg(&project).current_dir(tmp.path());
         command.env("HOME", tmp.path()).env("DOTNET_CLI_HOME", tmp.path()).env_remove("APPDATA");
+        // On Windows the first run would add the home's tools folder to the user's PATH in the registry.
+        command.env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false");
         if let Some(dir) = &appdata {
             command.env("APPDATA", dir);
         }
@@ -321,7 +323,7 @@ mod tests {
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
-        let parent = dunce::canonicalize(tmp.path()).unwrap();
+        let parent = ide_core::canonicalize(tmp.path()).unwrap();
         let project = parent.join("app");
         std::fs::create_dir(&project).unwrap();
         let read = || status_with(&project, Some(&dotnet));

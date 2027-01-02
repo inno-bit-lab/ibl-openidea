@@ -60,6 +60,8 @@ export function sandbox(sdk: string, extraEnv: (home: string) => Record<string, 
     DOTNET_NOLOGO: "1",
     DOTNET_CLI_TELEMETRY_OPTOUT: "1",
     DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "1",
+    // On Windows the first run would add the home's tools folder to the user's PATH in the registry.
+    DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: "false",
     MSBUILDDISABLENODEREUSE: "1",
     ...extraEnv(home),
   };

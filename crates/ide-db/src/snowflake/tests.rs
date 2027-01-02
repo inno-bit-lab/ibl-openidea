@@ -645,10 +645,12 @@ async fn browser_sign_in_presents_the_token_and_proof_key_then_reuses_the_id_tok
     );
     let opened = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
     let pages = opened.clone();
+    let tabs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let open_tabs = tabs.clone();
     // The stand-in browser: the identity provider sends it back to the listener with a token.
     *browser::TEST_OPENER.lock() = Some(Box::new(move |url, redirect_port| {
         pages.lock().push(url.to_owned());
-        tokio::spawn(async move {
+        open_tabs.lock().push(tokio::spawn(async move {
             let mut stream = TcpStream::connect(("127.0.0.1", redirect_port)).await.unwrap();
             // A browser also asks for the tab's icon; that request must not end the sign-in.
             stream.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
@@ -661,8 +663,9 @@ async fn browser_sign_in_presents_the_token_and_proof_key_then_reuses_the_id_tok
             stream.read_to_end(&mut reply).await.unwrap();
             let reply = String::from_utf8_lossy(&reply).into_owned();
             assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
-            assert!(reply.contains("return to OpenIDEA"), "{reply}");
-        });
+            assert!(reply.contains("<title>IBLOpenIdea</title>"), "{reply}");
+            assert!(reply.contains("return to IBLOpenIdea"), "{reply}");
+        }));
         Ok(())
     }));
     let mut source = source(port);
@@ -673,6 +676,10 @@ async fn browser_sign_in_presents_the_token_and_proof_key_then_reuses_the_id_tok
         pool.close().await;
     }
     *browser::TEST_OPENER.lock() = None;
+    let tabs = std::mem::take(&mut *tabs.lock());
+    for tab in tabs {
+        tab.await.unwrap();
+    }
     let seen = server.await.unwrap();
     assert_eq!(*opened.lock(), ["https://idp.example/sso?SAMLRequest=abc"; 2]);
 

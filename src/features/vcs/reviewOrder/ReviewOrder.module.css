@@ -1,0 +1,116 @@
+.root {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--fs-ui);
+}
+.overview {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+.heading {
+  margin: var(--space-3) 0 var(--space-1);
+  color: var(--fg-subtle);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+.list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.row {
+  padding: var(--space-1) var(--space-1-5);
+  border-radius: var(--radius-small);
+}
+.current {
+  background: var(--bg-selected);
+}
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--space-2);
+  font-size: var(--fs-small);
+}
+.viewed {
+  margin-inline-start: auto;
+}
+.risk {
+  color: var(--fg-secondary);
+}
+.high {
+  color: var(--danger);
+  font-weight: 600;
+}
+.medium {
+  color: var(--warning);
+}
+.path,
+.fold {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: var(--fg);
+  text-align: start;
+  cursor: default;
+}
+/* A line of its own: beside anything that does not shrink, a path is squeezed to a letter a line. */
+.path {
+  display: block;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.dir {
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+}
+.fold {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: inherit;
+}
+.path:focus-visible,
+.fold:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.added {
+  color: var(--success);
+}
+.removed {
+  color: var(--danger);
+}
+.summary,
+.focus,
+.note {
+  overflow-wrap: anywhere;
+  color: var(--fg-secondary);
+  font-size: var(--fs-small);
+}
+.focus {
+  color: var(--fg);
+}
+p.note {
+  margin: 0 0 var(--space-2);
+}
+/* On the selection the quiet and the status colours fall under 4.5:1. */
+.current .dir,
+.current .summary,
+.current .note,
+.current .risk {
+  color: var(--fg);
+}
+.current .high,
+.current .removed {
+  color: color-mix(in srgb, var(--danger) 60%, var(--fg));
+}
+.current .medium {
+  color: color-mix(in srgb, var(--warning) 60%, var(--fg));
+}
+.current .added {
+  color: color-mix(in srgb, var(--success) 60%, var(--fg));
+}

@@ -5,11 +5,32 @@ test("a module evaluation failure replaces the splash with copyable details", as
     route.fulfill({ contentType: "text/javascript", body: 'throw new Error("Simulated startup failure");' }),
   );
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "OpenIDEA could not start" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "IBLOpenIdea could not start" })).toBeVisible();
   await expect(page.locator("#splash")).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "Startup error details" })).toHaveValue(/Simulated startup failure/);
   await expect(page.getByRole("button", { name: "Copy details" })).toBeFocused();
   await expect(page.getByRole("link", { name: "Report an issue" })).toHaveAttribute("href", /github.com/);
+});
+
+test("a startup script that fails to load once doesn't stop the app from starting", async ({ page }) => {
+  let failures = 1;
+  await page.route("**/src/main.tsx", (route) => (failures-- > 0 ? route.abort() : route.continue()));
+  await page.goto("/");
+  await expect(page.locator("#splash")).toHaveCount(0, { timeout: 30_000 });
+  await expect(page.locator("#boot-error")).toHaveCount(0);
+  expect(failures).toBeLessThan(0);
+});
+
+test("a startup script that keeps failing shows the failure, and Try again starts over", async ({ page }) => {
+  let broken = true;
+  await page.route("**/src/main.tsx", (route) => (broken ? route.abort() : route.continue()));
+  await page.goto("/");
+  await expect(page.getByRole("textbox", { name: "Startup error details" })).toHaveValue(
+    /Could not load startup script: .*main\.tsx/,
+  );
+  broken = false;
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.locator("#splash, #boot-error")).toHaveCount(0, { timeout: 30_000 });
 });
 
 test("an unresolved module gets a startup timeout", async ({ page }) => {
@@ -36,7 +57,7 @@ test("a rejected boot shows Chinese diagnostics without application modules", as
       route.fulfill({ contentType: "text/javascript", body: 'await Promise.reject(new Error("Boot rejected"));' }),
     );
     await page.goto("/");
-    await expect(page.getByRole("heading", { name: "OpenIDEA 无法启动" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "IBLOpenIdea 无法启动" })).toBeVisible();
     await expect(page.getByRole("textbox", { name: "启动错误详情" })).toHaveValue(/Boot rejected/);
     await page.evaluate(() => {
       Object.defineProperty(navigator, "clipboard", {

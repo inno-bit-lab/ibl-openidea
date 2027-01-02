@@ -6,11 +6,13 @@ import {
   evaluateProject,
   dotnetTestArgs,
   jsonOutput,
+  parseSolution,
   type DotnetProject,
+  type DotnetSolution,
   type DotnetWorkspace,
 } from "@/platform/dotnet";
 import { dirname, useProject } from "@/platform/project";
-import type { RunConfig } from "@/platform/ipc";
+import { call, commands, type RunConfig } from "@/platform/ipc";
 import { tx } from "@/platform/i18n";
 import { maybeEditorService, projectViewSelection } from "@/workbench/contributions";
 import { contextDotnetTarget, isDotnetProjectPath, isDotnetSolutionPath } from "./target";
@@ -23,6 +25,11 @@ export interface Package {
 }
 interface State {
   model: DotnetWorkspace;
+  /**
+   * The solutions of a scan still evaluating its projects: read from the solution files alone,
+   * for the Solution pane. Every other use waits for `model`.
+   */
+  discovered: DotnetSolution[];
   selected: string;
   framework: string;
   configuration: string;
@@ -36,6 +43,7 @@ interface State {
 }
 const initial: State = {
   model: { projects: [], solutions: [] },
+  discovered: [],
   selected: "",
   framework: "",
   configuration: "Debug",
@@ -124,12 +132,16 @@ async function contextProject(): Promise<DotnetProject | null> {
   return isDotnetProjectPath(path) ? evaluateProject(path, s.configuration, "") : null;
 }
 
+/** Clears `discovered` without a new (equal) state when it is empty already. */
+const noDiscovered = (): Partial<State> => (useDotnet.getState().discovered.length ? { discovered: [] } : {});
+
 async function task(work: (signal: AbortSignal) => Promise<Partial<State>>, afterSuccess?: () => Promise<unknown>) {
   controller?.abort();
   const current = ++generation;
   const abort = new AbortController();
   controller = abort;
-  useDotnet.setState({ busy: true, error: "" });
+  // `discovered` belongs to the scan of a running reload: any new task aborts it.
+  useDotnet.setState({ busy: true, error: "", ...noDiscovered() });
   try {
     const patch = await work(abort.signal);
     if (current === generation && !abort.signal.aborted) {
@@ -141,9 +153,20 @@ async function task(work: (signal: AbortSignal) => Promise<Partial<State>>, afte
   } finally {
     if (current === generation) {
       controller = undefined;
-      useDotnet.setState({ busy: false });
+      // A failed or cancelled scan must not leave its solutions for the next one.
+      useDotnet.setState({ busy: false, ...noDiscovered() });
     }
   }
+}
+/** Resolves when the running task ends. */
+function taskEnd() {
+  return new Promise<void>((resolve) => {
+    const off = useDotnet.subscribe((s) => {
+      if (s.busy) return;
+      off();
+      resolve();
+    });
+  });
 }
 export function cancelDotnet() {
   controller?.abort();
@@ -154,7 +177,11 @@ export function reloadDotnet() {
   if (!root) return;
   const old = useDotnet.getState();
   return task(async (signal) => {
-    const model = await dotnetWorkspace(root, signal);
+    const model = await dotnetWorkspace(root, signal, (discovered) => {
+      // A loaded model stays shown until this scan replaces it: the tree ignores `discovered` then.
+      const loaded = useDotnet.getState().model;
+      if (!signal.aborted && !loaded.projects.length && !loaded.solutions.length) useDotnet.setState({ discovered });
+    });
     let project = model.projects.find((p) => p.path === old.selected) ?? model.projects[0];
     const sameProject = project?.path === old.selected;
     const configurations = project?.configurations ?? [];
@@ -183,6 +210,32 @@ export function reloadDotnet() {
     };
   });
 }
+/**
+ * Shows a solution's folders as its file has them now, without an MSBuild evaluation; other
+ * projects in it need a scan. One that is running may have read the file before the change.
+ */
+export async function rereadSolution(path: string) {
+  const root = useProject.getState().project?.root;
+  const reread = async () => {
+    const solution = parseSolution(path, await call(commands.fsReadText(path)));
+    if (useProject.getState().project?.root !== root) return;
+    const projects = JSON.stringify(solution.projects.toSorted());
+    useDotnet.setState(({ model }) => ({
+      model: {
+        ...model,
+        solutions: model.solutions.map((s) =>
+          s.path === path && JSON.stringify(s.projects.toSorted()) === projects ? solution : s,
+        ),
+      },
+    }));
+  };
+  const scanning = useDotnet.getState().busy;
+  await reread();
+  if (scanning && useDotnet.getState().busy) {
+    await taskEnd();
+    await reread();
+  }
+}
 export function selectDotnet(path: string, configuration?: string, framework?: string) {
   const state = useDotnet.getState();
   return task(async (signal) => {
@@ -205,37 +258,65 @@ export function selectDotnet(path: string, configuration?: string, framework?: s
   });
 }
 
+/** A solution or project and what it builds with; `framework` is empty for the project's own. */
+export interface DotnetBuild {
+  file: string;
+  configuration: string;
+  framework: string;
+}
+
 /**
- * Build, clean or restore a solution or project in the Build tool window. The selected project
- * keeps its chosen configuration and framework; another project builds with its own defaults.
- * A project is evaluated again afterwards; a solution has no project to re-evaluate.
+ * What a solution or project builds with now. The selected project keeps its chosen configuration
+ * and framework; another project builds with its own defaults.
  */
+export function chosenBuild(file: string): DotnetBuild {
+  const { configuration, framework } = useDotnet.getState();
+  if (isDotnetSolutionPath(file)) return { file, configuration, framework: "" };
+  return selectedProject()?.path === file
+    ? { file, configuration, framework }
+    : { file, configuration: "Debug", framework: "" };
+}
+
+/**
+ * What `build.dotnetCommand` runs for a build. A project is evaluated again afterwards; a solution
+ * has no project to re-evaluate.
+ */
+export function buildCommand(
+  operation: "build" | "restore" | "clean",
+  { file: target, configuration, framework }: DotnetBuild,
+  afterRestore?: (target: string) => Promise<unknown>,
+) {
+  const root = useProject.getState().project?.root;
+  const options =
+    operation === "restore"
+      ? [`-p:Configuration=${configuration}`]
+      : ["--configuration", configuration, ...(framework ? ["--framework", framework] : [])];
+  const onDone = async (success: boolean) => {
+    if (!success || isDotnetSolutionPath(target)) return;
+    // A build doesn't make the store busy, so a package change can be running: `task` would abort it.
+    // Checked here, not in an async helper: a second finished build must see the task the first one starts.
+    // oxlint-disable-next-line no-await-in-loop -- another task can start before this one resumes
+    while (useDotnet.getState().busy) await taskEnd();
+    if (useProject.getState().project?.root !== root) return;
+    const afterSuccess = operation === "restore" && afterRestore ? () => afterRestore(target) : undefined;
+    return task(async (signal) => {
+      const model = useDotnet.getState().model;
+      if (!model.projects.some((p) => p.path === target)) return {};
+      const project = await evaluateProject(target, configuration, framework, signal);
+      return { model: { ...model, projects: model.projects.map((item) => (item.path === target ? project : item)) } };
+    }, afterSuccess);
+  };
+  return { file: target, command: operation, options, onDone };
+}
+
+/** Build, clean or restore a solution or project in the Build tool window. */
 export async function buildDotnet(
   operation: "build" | "restore" | "clean",
   arg?: unknown,
   afterRestore?: (target: string) => Promise<unknown>,
 ) {
   const target = await contextTarget(arg);
-  if (!target) return;
-  const solution = isDotnetSolutionPath(target);
-  const { configuration, framework } = useDotnet.getState();
-  const own = !solution && selectedProject()?.path === target;
-  const chosen = solution || own ? configuration : "Debug";
-  const options =
-    operation === "restore"
-      ? [`-p:Configuration=${chosen}`]
-      : ["--configuration", chosen, ...(own && framework ? ["--framework", framework] : [])];
-  const onDone = (success: boolean) => {
-    if (!success || solution) return;
-    const afterSuccess = operation === "restore" && afterRestore ? () => afterRestore(target) : undefined;
-    return task(async (signal) => {
-      const model = useDotnet.getState().model;
-      if (!model.projects.some((p) => p.path === target)) return {};
-      const project = await evaluateProject(target, own ? configuration : "Debug", own ? framework : "", signal);
-      return { model: { ...model, projects: model.projects.map((item) => (item.path === target ? project : item)) } };
-    }, afterSuccess);
-  };
-  await executeAction("build.dotnetCommand", { file: target, command: operation, options, onDone });
+  if (target) await executeAction("build.dotnetCommand", buildCommand(operation, chosenBuild(target), afterRestore));
 }
 
 interface PackageJson {

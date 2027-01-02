@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { splitCommandLine } from "./commandLine";
 import { usePlatform } from "./platformInfo";
 import { DEFAULT_WORKFLOW, validateVcs, validateWorkflow } from "./workflowSettings";
 
@@ -52,6 +51,15 @@ describe("validateWorkflow", () => {
     expect(enabled("off")).toBe(true);
   });
 
+  it("defaults applying creation confirmation to external files off", () => {
+    const external = (value: unknown) =>
+      validateVcs({ confirmation: { applyToExternalFiles: value } }).confirmation.applyToExternalFiles;
+    expect(DEFAULT_WORKFLOW.vcs.confirmation.applyToExternalFiles).toBe(false);
+    expect(external(undefined)).toBe(false);
+    expect(external(true)).toBe(true);
+    expect(external("yes")).toBe(false);
+  });
+
   it("recurses into submodules when cloning unless switched off", () => {
     const recurse = (cloneSubmodules: unknown) =>
       validateWorkflow({ vcs: { git: { cloneSubmodules } } }).vcs.git.cloneSubmodules;
@@ -97,6 +105,15 @@ describe("validateWorkflow", () => {
     expect(show(undefined)).toBe(true);
     expect(show(false)).toBe(false);
     expect(show("on")).toBe(true);
+  });
+
+  it("keeps incoming/outgoing counts and working-tree markers off unless switched on", () => {
+    const details = (showSyncDetailsInProjectView: unknown) =>
+      validateWorkflow({ vcs: { git: { showSyncDetailsInProjectView } } }).vcs.git.showSyncDetailsInProjectView;
+    expect(DEFAULT_WORKFLOW.vcs.git.showSyncDetailsInProjectView).toBe(false);
+    expect(details(undefined)).toBe(false);
+    expect(details(true)).toBe(true);
+    expect(details("yes")).toBe(false);
   });
 
   it("records the cherry-pick origin unless explicitly turned off", () => {
@@ -151,6 +168,16 @@ describe("validateWorkflow", () => {
     expect(validateWorkflow({ vcs: { commit: { fixOnCommit: "true" } } }).vcs.commit.fixOnCommit).toBe(false);
   });
 
+  it("keeps go fix on commit opt-in", () => {
+    expect(DEFAULT_WORKFLOW.vcs.commit.goFix).toBe(false);
+    expect(validateWorkflow({ vcs: { commit: { goFix: true } } }).vcs.commit).toMatchObject({
+      goFix: true,
+      fixOnCommit: false,
+      reformat: false,
+    });
+    expect(validateWorkflow({ vcs: { commit: { goFix: "true" } } }).vcs.commit.goFix).toBe(false);
+  });
+
   it("keeps the double-click choice unset until it is made", () => {
     expect(DEFAULT_WORKFLOW.vcs.commit.doubleClickOpensDiff).toBeNull();
     expect(validateWorkflow(undefined).vcs.commit.doubleClickOpensDiff).toBeNull();
@@ -166,18 +193,37 @@ describe("validateWorkflow", () => {
       openToolWindow: "onError",
       focusToolWindow: "never",
       xcodeIndexBuild: true,
+      javacVmOptions: "",
+      javacOptions: "",
     });
     expect(
-      validateWorkflow({ build: { openToolWindow: "always", focusToolWindow: "always", xcodeIndexBuild: false } })
-        .build,
+      validateWorkflow({
+        build: {
+          openToolWindow: "always",
+          focusToolWindow: "always",
+          xcodeIndexBuild: false,
+          javacVmOptions: "-Xss8m",
+          javacOptions: "-g",
+        },
+      }).build,
     ).toEqual({
       openToolWindow: "always",
       focusToolWindow: "always",
       xcodeIndexBuild: false,
+      javacVmOptions: "-Xss8m",
+      javacOptions: "-g",
     });
     expect(
       validateWorkflow({ build: { openToolWindow: "sometimes", focusToolWindow: 1, xcodeIndexBuild: "no" } }).build,
     ).toEqual(DEFAULT_WORKFLOW.build);
+  });
+
+  it("accepts only positive whole MiB values for the resident javac heap", () => {
+    const heap = (javacHeapMb: unknown) => validateWorkflow({ build: { javacHeapMb } }).build.javacHeapMb;
+    expect(heap(4096)).toBe(4096);
+    for (const value of [undefined, null, 0, -1, 1.5, "4096", "4g", Infinity, 2 ** 32]) {
+      expect(heap(value)).toBeUndefined();
+    }
   });
 
   it("defaults debugger hotSwapAfterCompile to ask and validates enum options", () => {
@@ -242,7 +288,9 @@ describe("validateWorkflow", () => {
       debug: "var(--ansi-cyan)",
       trace: "var(--ansi-magenta)",
     });
-    expect(v.terminal).toMatchObject({ cursorShape: "bar", env: { A: "1" }, tabName: "Local" });
+    expect(v.terminal).toMatchObject({ cursorShape: "bar", env: { A: "1" }, tabName: "" });
+    // A typed "Local" is not the default: a remote window would otherwise replace it.
+    expect(validateWorkflow({ terminal: { tabName: "Local" } }).terminal.tabName).toBe("Local");
     expect(v.externalTools.map((t) => [t.id, t.name])).toEqual([
       ["x", "Lint"],
       ["x_", "Again"],
@@ -288,13 +336,5 @@ describe("validateWorkflow", () => {
     expect(validateWorkflow({ vcs: { confirmation: { showUpdateOptions: true } } }).vcs.confirmation).toMatchObject({
       showUpdateOptions: true,
     });
-  });
-});
-
-describe("splitCommandLine", () => {
-  it("honours quotes and escapes", () => {
-    expect(splitCommandLine(`/bin/zsh --login`)).toEqual(["/bin/zsh", "--login"]);
-    expect(splitCommandLine(`sh -c "echo 'a b'" x\\ y ''`)).toEqual(["sh", "-c", "echo 'a b'", "x y", ""]);
-    expect(splitCommandLine("  ")).toEqual([]);
   });
 });

@@ -2,6 +2,7 @@
 import clsx from "clsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentProbe, AgentTask, Branch, Worktree } from "@/bindings";
+import { useActiveWorkspace } from "@/platform/phoneWorkspace";
 import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
 import { formatMessage, useTx, useTxTemplate } from "@/platform/i18n";
@@ -27,18 +28,23 @@ import { stripSwarmCommand } from "./swarm";
 const SWARM_HINT = "<task>";
 import { useEffortFocus } from "./effortFocus";
 import { useAgentFontZoomSurface } from "./fontZoom";
-import { HOME_KEY, providerIcon } from "./model";
+import { AgentFontZoomIndicator } from "./AgentFontZoomIndicator";
+import { HOME_KEY, isBusy, providerLogo } from "./model";
 import { ADD_AGENT, providerOptions as agentOptions } from "./providerOptions";
 import {
   HOME,
   NO_COMMANDS,
+  agentIcon,
   applyPreset,
   clearCompareTargets,
+  customModels,
   draftConfig,
   focusComposer,
+  keepOneTarget,
   openCatalog,
   refreshProviders,
   refreshModels,
+  selectAgent,
   setCompareTargets,
   setDraftMcpOverrides,
   setDraftMemoryOverrides,
@@ -50,6 +56,7 @@ import {
   updateDraft,
   useAgentCommands,
   useAgents,
+  useVisibleProviders,
 } from "./store";
 import { useGitEnabled } from "@/platform/gitEnabled";
 import { useAgentSettings } from "@/platform/agentSettings";
@@ -129,15 +136,18 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const tx = useTx();
   const txTemplate = useTxTemplate();
   const draft = useAgents((s) => s.draft);
-  const providers = useAgents((s) => s.providers);
+  // Fork: a hidden agent that the draft still names (a preset's) stays listed, and is refused below.
+  const providers = useVisibleProviders(draft.provider);
   const providersLoaded = useAgents((s) => s.providersLoaded);
   const presets = useAgents((s) => s.presets);
-  const disabledProviders = useAgents((s) => s.disabledProviders);
+  const hiddenProviders = useAgents((s) => s.hiddenProviders);
   const history = useAgents((s) => s.history);
   const composer = useAgents((s) => s.composers.get(HOME)) ?? emptyDraft();
+  const group = useAgents((s) => s.organize.groups.find((g) => g.id === s.homeGroup?.id));
   const remote = useRemote((s) => s.session !== null);
   const project = useProject((s) => s.project);
   const restricted = project?.trusted === false;
+  const phone = useActiveWorkspace((s) => docked && s.current);
   const [selected, setSelected] = useState(() =>
     defaultTaskProject(project, maybeEditorService()?.activePath() ?? null, draft.projectRoot),
   );
@@ -250,6 +260,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   const unknownModelSettings =
     !!selectedModel &&
     !!model?.values.some((v) => v.value === selectedModel) &&
+    !customModels(provider)?.includes(selectedModel) &&
     !Object.hasOwn((catalog ?? provider)?.thoughtLevels ?? {}, selectedModel);
   useEffect(() => {
     if (restricted || !provider?.installed || !selectedModel || !unknownModelSettings) return;
@@ -272,7 +283,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
   ]);
   const currentModelRequest = requestTarget === undefined || requestTarget === selectedModel;
   const homeRoot = useRef<HTMLDivElement>(null);
-  const { zoomStyle } = useAgentFontZoomSurface(homeRoot, input?.key ?? HOME_KEY, docked);
+  const { zoomStyle, customChat, indicator } = useAgentFontZoomSurface(homeRoot, input?.key ?? HOME_KEY, docked);
   const unavailableModel = config.some(
     (o) =>
       o.category === "model" &&
@@ -295,22 +306,20 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
           ],
     [rawAgentCommands, remote, tx],
   );
-  // Fork: agents disabled in the catalog are left out, and presets are listed under their own title.
+  // Fork: presets are listed under their own title, without those of a hidden agent.
   const agents = agentOptions(
-    providers.filter(
-      (p) => (providersLoaded || p.installed) && (!disabledProviders.includes(p.id) || p.id === provider?.id),
-    ),
+    providers.filter((p) => providersLoaded || p.installed),
     tx,
-    providerIcon,
   );
-  const availablePresets = presets.filter((p) => !disabledProviders.includes(p.provider));
+  const availablePresets = presets.filter((p) => !hiddenProviders.includes(p.provider));
   const providerOptions: SelectOption[] = [
     ...agents.slice(0, -1),
     ...(availablePresets.length ? [{ value: "__presets__", label: tx("Presets"), section: true }] : []),
     ...availablePresets.map((preset) => ({
       value: `preset:${preset.id}`,
       label: preset.name,
-      icon: providerIcon(preset.provider),
+      verbatim: true,
+      icon: agentIcon(preset.provider, providers),
       disabled: !providers.some((p) => p.id === preset.provider && p.installed),
       detail:
         providersLoaded && !providers.some((p) => p.id === preset.provider && p.installed)
@@ -334,7 +343,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
     draft.presetId && availablePresets.some((p) => p.id === draft.presetId)
       ? `preset:${draft.presetId}`
       : (provider?.id ?? draft.provider);
-  const providerDisabled = !!provider && disabledProviders.includes(provider.id);
+  const providerDisabled = !!provider && hiddenProviders.includes(provider.id);
 
   // When the editor area focuses this tab's wrapper ([data-editor-focus]), hand focus on to the
   // Composer so typing goes straight into the prompt box (#8736). The same pattern is used by
@@ -371,10 +380,25 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
         null)
       : null;
   const isolationValue = selectedWorktree ? `wt:${selectedWorktree.cwd}` : isolation;
+  const checkout = selectedWorktree?.cwd ?? root;
+  const shared =
+    phone &&
+    isGit &&
+    [...tasks.values()].find(
+      (task) =>
+        !task.remote && isBusy(task.status) && normalizeWorktreePath(task.cwd) === normalizeWorktreePath(checkout),
+    );
+  const chooseAgent = (id: string) => {
+    if (id === ADD_AGENT) void executeAction("agents.addAgent");
+    else if (id === "__manage__") openCatalog();
+    else if (id.startsWith("preset:")) applyPreset(id.slice("preset:".length));
+    else selectAgent(id);
+  };
+  const createInWorktree = () => updateDraft({ isolation: "worktree", isolationChosen: true, worktreePath: null });
   const swarmPrompt = remote || compareActive ? null : stripSwarmCommand(composer.text);
   const swarmOn = !remote && !compareActive && (!!draft.swarm || swarmPrompt !== null);
   const mentions = useSwarmMentions(swarmOn);
-  const swarmAvailable = useSwarmAvailable();
+  const swarmAvailable = useSwarmAvailable(!remote);
   const setSwarm = (on: boolean) => {
     if (on && compareActive) clearCompareTargets();
     updateDraft({ swarm: on });
@@ -435,9 +459,10 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
       ref={homeRoot}
       className={clsx(styles.home, docked && styles.docked, fitWindowWidth && styles.fitWidth)}
       style={zoomStyle}
+      data-agent-custom-chat={customChat ? "" : undefined}
     >
       {/* In the tool window the box sits at the bottom, with the question as a hint line just above it. */}
-      {docked && (
+      {docked && !phone && (
         <div className={styles.dockedIntro}>
           <h1 className={styles.heading}>
             <T>What should the agent do?</T>
@@ -445,10 +470,13 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
         </div>
       )}
       <div className={styles.inner}>
-        {!docked && (
-          <h1 className={styles.heading}>
-            <T>What should the agent do?</T>
-          </h1>
+        {(!docked || phone) && (
+          <div className={styles.hero}>
+            {phone && provider && <Icon name={providerLogo(provider)} size={28} />}
+            <h1 className={styles.heading}>
+              <T>What should the agent do?</T>
+            </h1>
+          </div>
         )}
         <Composer
           id={HOME}
@@ -458,8 +486,8 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               : undefined
           }
           mentions={mentions}
-          className={docked ? undefined : styles.composer}
-          autoFocus={shown}
+          className={docked ? styles.dockedComposer : styles.composer}
+          autoFocus={shown && !phone}
           placeholder={docked ? "Describe a task…" : "Describe a task. @ for files, / for commands"}
           root={root}
           projectRoot={root}
@@ -525,7 +553,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                   agentName={provider?.name ?? tx("Agent")}
                   agentPicker={(phone) => (
                     <>
-                      {!remote && !phone && <SwarmToggle on={swarmOn} onChange={setSwarm} />}
+                      {!remote && !phone && <SwarmToggle on={swarmOn} available={swarmAvailable} onChange={setSwarm} />}
                       <span
                         className={styles.agentPicker}
                         {...tooltipAttrs(swarmOn ? `${tx("Coordinator")}: ${agentTitle}` : agentTitle, undefined, true)}
@@ -539,22 +567,17 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                             phone ? (
                               (o?.label ?? agentTitle) // Fork: a preset shows its name, an agent that isn't installed its id; agents show as their icon.
                             ) : o && (o.value.startsWith("preset:") || !o.icon) ? (
-                              <>
+                              <span className={styles.agentValue}>
                                 {o.icon && <Icon name={o.icon} size={14} />}
-                                {o.label}
-                              </>
+                                <span>{o.label}</span>
+                              </span>
                             ) : o?.icon ? (
                               <Icon name={o.icon} size={14} />
                             ) : (
                               <T>Agent</T>
                             )
                           }
-                          onChange={(id) => {
-                            if (id === ADD_AGENT) void executeAction("agents.addAgent");
-                            else if (id === "__manage__") openCatalog();
-                            else if (id.startsWith("preset:")) applyPreset(id.slice("preset:".length));
-                            else updateDraft({ provider: id, presetId: null, config: {} });
-                          }}
+                          onChange={chooseAgent}
                         />
                       </span>
                     </>
@@ -564,9 +587,11 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                       <HermesProfilePicker
                         phone={phone}
                         provider={provider?.id}
-                        onChange={(id) => updateDraft({ provider: id, config: {} })}
+                        onChange={(id) => updateDraft({ provider: id, presetId: null, config: {} })}
                       />
-                      {!remote && phone && <SwarmToggle phone on={swarmOn} onChange={setSwarm} />}
+                      {!remote && phone && (
+                        <SwarmToggle phone on={swarmOn} available={swarmAvailable} onChange={setSwarm} />
+                      )}
                     </>
                   )}
                   config={config}
@@ -625,13 +650,12 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
                   // If only 1 model was left selected, return cleanly to single-model mode on that model.
                   if (compareTargets.length === 1) {
                     const sole = compareTargets[0]!;
-                    updateDraft({
-                      provider: sole.provider,
-                      config: sole.config,
-                      compareTargets: [],
-                      compareJudge: null,
-                      compareIsolationChosen: false,
-                    });
+                    // Fork: a preset stays only if this starts as it did: same agent, no setting lost, changed or added.
+                    const before = (id: string) => draft.config[id] ?? config.find((o) => o.id === id)?.current;
+                    const same =
+                      sole.provider === draft.provider &&
+                      Object.keys({ ...draft.config, ...sole.config }).every((id) => sole.config[id] === before(id));
+                    keepOneTarget(sole, same);
                   }
                   setCompareOpen(false);
                 }}
@@ -680,7 +704,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               </Button>
             ) : (
               <SubmitButton
-                label={starting ? "Starting…" : swarmOn ? "Start Swarm" : "Start"}
+                label={starting ? "Starting…" : swarmOn ? "Start Swarm" : phone ? "Create Task" : "Start"}
                 pending={starting}
                 disabled={!canStart}
                 onClick={start}
@@ -690,6 +714,20 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
         />
         {/* Under the box: where the agent works. Project and checkout on the left, the branch on the right. */}
         <div className={styles.where}>
+          {group && (
+            <span className={styles.project} title={`${tx("Group")}: ${group.name}`}>
+              <Icon name="folder" size={14} />
+              <span className={styles.label}>
+                {tx("Group")}: {group.name}
+              </span>
+              <IconButton
+                size="small"
+                icon="close"
+                title="No Group"
+                onClick={() => useAgents.setState({ homeGroup: null })}
+              />
+            </span>
+          )}
           {members.length > 1 ? (
             <Select
               variant="ghost"
@@ -705,10 +743,10 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               }))}
               onChange={(path) => {
                 setSelected(path);
-                updateDraft({ base: null, worktreePath: null });
+                updateDraft({ projectRoot: path });
               }}
             />
-          ) : projectLabel ? (
+          ) : projectLabel && !phone ? (
             <span className={styles.project} title={root}>
               <Icon name="folder" size={14} />
               <span className={styles.label}>{projectLabel}</span>
@@ -792,6 +830,19 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
             </span>
           )}
         </div>
+        {shared && (
+          <div className={styles.shared} role="status">
+            <strong>{tx`${shared.title} is using ${shared.branch || current || checkout}`}</strong>
+            <span>
+              <T>A separate worktree keeps the changes apart.</T>
+            </span>
+            {reusableWorktrees.length > 0 && !compareActive && (isolation === "local" || selectedWorktree) && (
+              <Button variant="ghost" icon="branch" onClick={createInWorktree}>
+                New Git worktree
+              </Button>
+            )}
+          </div>
+        )}
         {/* Notes under the box don't take part in centring, so the box stays put as they come and go. */}
         <div className={styles.notes}>
           {swarmOn && (
@@ -825,13 +876,13 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               {error ?? txTemplate(`${provider?.command ?? ""} was not found on PATH`)}
             </p>
           )}
-          {/* Fork: trust, a preset's missing agent and disabled agents (Manage Agents). */}
+          {/* Fork: trust, a missing agent and a preset's hidden agent (Manage Agents). */}
           {restricted && (
             <p className={styles.note}>
               <T>Trust the project to start agents.</T>
             </p>
           )}
-          {providersLoaded && !provider && (
+          {providersLoaded && !provider && draft.provider && (
             <p className={styles.warning}>
               <T>Not installed</T>
             </p>
@@ -841,8 +892,14 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               <T>This agent is disabled. Enable it in Manage Agents.</T>
             </p>
           )}
+          {!restricted && providersLoaded && !draft.provider && hiddenProviders.length > 0 && (
+            <p className={styles.warning}>
+              <T>Every agent is disabled. Enable one in Manage Agents.</T>
+            </p>
+          )}
         </div>
       </div>
+      <AgentFontZoomIndicator indicator={indicator} />
     </div>
   );
 }

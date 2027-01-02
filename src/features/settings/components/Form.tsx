@@ -230,6 +230,8 @@ export interface SelectProps<V extends string> {
   alignDetails?: boolean;
   /** A search box in the popup, for long lists. */
   searchable?: boolean;
+  /** Custom trigger content. */
+  renderValue?: () => ReactNode;
   className?: string;
   "aria-label"?: string;
 }
@@ -242,6 +244,7 @@ export function Select<V extends string>({
   onPreview,
   alignDetails,
   searchable,
+  renderValue,
   className,
   ...aria
 }: SelectProps<V>) {
@@ -254,6 +257,7 @@ export function Select<V extends string>({
       onPreview={onPreview}
       alignDetails={alignDetails}
       searchable={searchable}
+      renderValue={renderValue}
       className={clsx(styles.select, className)}
       aria-label={aria["aria-label"]}
     />
@@ -593,6 +597,7 @@ export function SettingSelect<V extends string>({
   options,
   disabled,
   alignDetails,
+  onPick,
 }: {
   k: string;
   label: string;
@@ -600,6 +605,7 @@ export function SettingSelect<V extends string>({
   options: readonly SelectOption<V>[];
   disabled?: boolean;
   alignDetails?: boolean;
+  onPick?: (value: V) => void;
 }) {
   const [value, set] = useSetting<V>(k);
   return (
@@ -608,7 +614,10 @@ export function SettingSelect<V extends string>({
         alignDetails={alignDetails}
         value={value}
         options={options}
-        onChange={set}
+        onChange={(next) => {
+          set(next);
+          onPick?.(next);
+        }}
         disabled={disabled}
         aria-label={label}
       />

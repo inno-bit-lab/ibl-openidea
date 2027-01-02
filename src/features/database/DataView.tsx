@@ -5,12 +5,49 @@
  * Record / Value / Aggregates side panel following the selection.
  */
 import { writeClipboardText } from "@/platform/clipboard";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import clsx from "clsx";
+import type { GroupImperativeHandle } from "react-resizable-panels";
 import { create } from "zustand";
-import { Button, Checkbox, Icon, IconButton, Input, Popup, SearchField, Select, Tabs, T, type MenuItem } from "@/ui";
+import {
+  Button,
+  Checkbox,
+  Icon,
+  IconButton,
+  Input,
+  Menu,
+  Popup,
+  SearchField,
+  Select,
+  SplitGroup,
+  SplitHandle,
+  SplitPanel,
+  Tabs,
+  T,
+  type MenuItem,
+} from "@/ui";
 import { EXPORT_FORMATS, SQL_FORMATS, exportData, selectionWhere, type ExportData, type ExportFormat } from "./export";
-import { Grid, type CopyFormat, type GridColumn, type GridProps, type GridRange } from "./Grid";
+import {
+  boundRange,
+  Grid,
+  rangeRows,
+  useEditingReport,
+  type CopyFormat,
+  type GridColumn,
+  type GridProps,
+  type GridRange,
+} from "./Grid";
 import type { Cell } from "./model";
 import {
   AGGREGATE_ROWS,
@@ -26,8 +63,9 @@ import {
   type LocalSort,
   type SearchOptions,
 } from "./resultView";
-import { openDialog } from "./store";
+import { openDialog, TABLE_COLOR_MAPPING_SCOPES, TABLE_COLOR_MAPPINGS } from "./store";
 import { hasLineBreak } from "./cellPreview";
+import { displayedBoolean, writtenBoolean } from "./cellEditors";
 import {
   initialJsonText,
   isJsonColumn,
@@ -39,6 +77,7 @@ import {
 import { JsonValueEditor, JsonValueWindow, type JsonEditorApi } from "./JsonValueEditor";
 import styles from "./Database.module.css";
 import { tx, txPart } from "@/platform/i18n";
+import { formatBinding } from "@/platform/keymap";
 
 export type DataPanel = "record" | "value" | "aggregates";
 
@@ -177,6 +216,42 @@ function setPanelPosition(position: PanelPosition): void {
   }
 }
 
+/** The rows of Table Coloring Options, as in IDEA's group: the mapping, its range, boolean columns. Each row is checked by its action. */
+const TABLE_COLORING_ITEMS: MenuItem[] = [
+  { kind: "header", label: "Table Color Mapping" },
+  ...TABLE_COLOR_MAPPINGS.map(({ action, label }): MenuItem => ({ kind: "action", action, label })),
+  { kind: "header", label: "Options" },
+  ...TABLE_COLOR_MAPPING_SCOPES.map(({ action, label }): MenuItem => ({ kind: "action", action, label })),
+  { kind: "separator" },
+  { kind: "action", action: "db.toggleColorBooleanColumns" },
+];
+
+/** The toolbar's Table Coloring Options menu (IDEA's TableViewColoringGroup, which follows its record view toggle). */
+export function TableColoringMenu() {
+  const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <IconButton
+        ref={button}
+        icon="db-table-coloring"
+        title="Table Coloring Options"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      />
+      <Menu
+        open={open}
+        anchor={button}
+        items={TABLE_COLORING_ITEMS}
+        placement="bottom-end"
+        onClose={() => setOpen(false)}
+        aria-label="Table Coloring Options"
+      />
+    </>
+  );
+}
+
 /** The Record / Value / Aggregates panel's toggle (IDEA's "Show Value Editor"). */
 export function PanelToggle({ panel, onChange }: { panel: DataPanel | null; onChange: (p: DataPanel | null) => void }) {
   const bottom = usePanelPosition((s) => s.position === "bottom");
@@ -204,15 +279,20 @@ export interface DataViewProps extends Pick<
   | "editable"
   | "plainText"
   | "onEdit"
+  | "onEditingChange"
   | "onResetCell"
   | "driver"
+  | "pasteInsertTarget"
+  | "pasteInsertColumns"
   | "sort"
   | "onSort"
   | "rowMenu"
+  | "columnReference"
   | "truncated"
   | "loadFull"
   | "initialScrollLeft"
   | "onHorizontalScroll"
+  | "onReachEnd"
 > {
   columns: readonly GridColumn[];
   rowCount: number;
@@ -224,6 +304,11 @@ export interface DataViewProps extends Pick<
   /** The side panel shown (`null`: hidden). */
   panel: DataPanel | null;
   onPanelChange: (panel: DataPanel | null) => void;
+  /**
+   * The selected rows, as `rowMenu` gets them (the loaded rows), for the owner's toolbar (Delete Rows): called when
+   * they change or a new callback comes, and with none when the grid unmounts.
+   */
+  onSelectedRowsChange?: (rows: number[]) => void;
   /** Plain ⌘C's copy format (the toolbar's extractor; TSV by default). */
   copyFormat?: CopyFormat;
   /** The toolbar's extractor, also offered in the grid's context menu with the whole table to copy. */
@@ -280,6 +365,21 @@ export function DataView(props: DataViewProps) {
     [rowCount, value, filter, local, localSort, fixedRows],
   );
 
+  // The search bar and the side panel read a cell as the grid shows it.
+  const { driver } = props;
+  // What each column shows for `t` and `f`, decided once: a search reads every loaded cell.
+  const shownLiterals = useMemo(
+    () => columns.map((c) => ({ t: displayedBoolean("t", c.type, driver), f: displayedBoolean("f", c.type, driver) })),
+    [columns, driver],
+  );
+  const shownValue = useCallback(
+    (row: number, col: number) => {
+      const cell = value(row, col);
+      return cell === "t" || cell === "f" ? (shownLiterals[col]?.[cell] ?? cell) : cell;
+    },
+    [value, shownLiterals],
+  );
+
   // Search covers the loaded rows only (the page shown).
   const { searchOpen = false, onSearchOpenChange } = props;
   const [ownSearch, setOwnSearch] = useState<DataSearch>(EMPTY_SEARCH);
@@ -298,8 +398,8 @@ export function DataView(props: DataViewProps) {
   const order = useMemo(() => {
     if (!test || !search.filterRows) return shaped;
     const base = shaped ?? Array.from({ length: rowCount }, (_, i) => i);
-    return base.filter((r) => rowMatches(r, columns.length, value, test));
-  }, [shaped, test, search.filterRows, rowCount, columns.length, value]);
+    return base.filter((r) => rowMatches(r, columns.length, shownValue, test));
+  }, [shaped, test, search.filterRows, rowCount, columns.length, shownValue]);
   const at = (r: number) => (order ? order[r]! : r);
   const { revealCell } = props;
   const gridReveal = useMemo(() => {
@@ -310,14 +410,27 @@ export function DataView(props: DataViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revealCell]);
   const shown = order ? order.length : rowCount;
+  const activeRange = useMemo(() => boundRange(range, shown, columns.length), [range, shown, columns.length]);
+  const { onSelectedRowsChange } = props;
+  const selectedRows = useMemo(
+    () => (activeRange ? rangeRows(activeRange).map((r) => (order ? order[r]! : r)) : []),
+    [activeRange, order],
+  );
+  // The owner passes a new callback when what it can do with the rows changes, so it hears the same rows again.
+  useEffect(() => onSelectedRowsChange?.(selectedRows), [selectedRows, onSelectedRowsChange]);
+  // Without the grid nothing is selected: the owner's toolbar must not act on rows it no longer shows. Cleared on
+  // unmount only, since clearing before each report would re-render the owner on every selection move.
+  const clearSelectedRows = useEffectEvent(() => onSelectedRowsChange?.([]));
+  useEffect(() => () => clearSelectedRows(), []);
   const extractor = props.extractor;
   const copySelectedCells =
     extractor && SQL_FORMATS.has(extractor.value)
       ? (rows: number[], cols: number[]) => void copySelectionAs(extractor, rows.map(at), cols, extractor.value)
       : undefined;
   const matches = useMemo(
-    () => (test ? findCells(order ?? Array.from({ length: rowCount }, (_, i) => i), columns.length, value, test) : []),
-    [test, order, rowCount, columns.length, value],
+    () =>
+      test ? findCells(order ?? Array.from({ length: rowCount }, (_, i) => i), columns.length, shownValue, test) : [],
+    [test, order, rowCount, columns.length, shownValue],
   );
   const matchSet = useMemo(() => new Set(matches.map((m) => `${m.row}:${m.col}`)), [matches]);
   const currentMatch = matches.length ? matches[Math.min(search.current, matches.length - 1)]! : null;
@@ -365,9 +478,49 @@ export function DataView(props: DataViewProps) {
     : props.sort;
 
   const panelAtBottom = usePanelPosition((s) => s.position === "bottom");
+  const split = useRef<GroupImperativeHandle>(null);
+  const host = useRef<HTMLDivElement>(null);
+  const storageKey = panel ? `openidea.database.panelSize.v1.${panelAtBottom ? "bottom" : "right"}` : undefined;
+  // Until the first resize keep the original 38% default capped at 300px (360px below).
+  const reset = useCallback(() => {
+    const element = host.current;
+    if (!element) return;
+    const extent = panelAtBottom ? element.clientHeight : element.clientWidth;
+    const value = Math.min(38, ((panelAtBottom ? 360 : 300) * 100) / extent);
+    split.current?.setLayout({ grid: 100 - value, value });
+  }, [panelAtBottom]);
+  useLayoutEffect(() => {
+    const element = host.current;
+    if (!storageKey || !element) return;
+    const update = () => {
+      try {
+        if (localStorage.getItem(storageKey)) return;
+      } catch {
+        // The splitter also works with storage disabled.
+      }
+      reset();
+    };
+    // Let SplitGroup recalculate its pixel minimums for the new container size first.
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(update);
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [storageKey, reset]);
   return (
-    <div className={clsx(styles.dataView, panelAtBottom && styles.dataViewStacked)}>
-      <div className={styles.dataMain}>
+    <SplitGroup
+      className={styles.dataView}
+      orientation={panelAtBottom ? "vertical" : "horizontal"}
+      storageKey={storageKey}
+      groupRef={split}
+      elementRef={host}
+    >
+      <SplitPanel id="grid" title="Grid" className={styles.dataMain}>
         {searchOpen && (
           <GridSearchBar
             inputRef={searchInput}
@@ -393,6 +546,8 @@ export function DataView(props: DataViewProps) {
             columns={columns}
             rowCount={shown}
             value={(r, c) => value(at(r), c)}
+            loadedValue={value}
+            loadedRowCount={rowCount}
             truncated={props.truncated && ((r, c) => props.truncated!(at(r), c))}
             loadFull={
               props.loadFull && ((cells) => props.loadFull!(cells.map(({ row, col }) => ({ row: at(row), col }))))
@@ -403,10 +558,14 @@ export function DataView(props: DataViewProps) {
             plainText={props.plainText}
             onResetCell={props.onResetCell && ((r, c) => props.onResetCell!(at(r), c))}
             onEdit={props.onEdit && ((r, c, v) => props.onEdit!(at(r), c, v))}
+            onEditingChange={props.onEditingChange}
             driver={props.driver}
+            pasteInsertTarget={props.pasteInsertTarget}
+            pasteInsertColumns={props.pasteInsertColumns}
             sort={sort}
             onSort={onSort}
             copySelectedCells={copySelectedCells}
+            columnReference={props.columnReference}
             copyAs={extractor && ((rows) => sqlCopies(rows.map(at), extractor))}
             rowMenu={(rows, cols) => {
               const own = props.rowMenu?.(rows.map(at), cols) ?? [];
@@ -414,12 +573,14 @@ export function DataView(props: DataViewProps) {
               return own.length ? [...own, { kind: "separator" }, ...view] : view;
             }}
             rowNumber={(r) => (props.firstRowNumber ?? 1) + at(r)}
+            loadedRow={at}
             copyFormat={props.copyFormat}
             onSelectionChange={setRange}
             onFilter={(col, anchor) => setFilterAt({ col, anchor })}
             filtered={(col) => filter.has(col)}
             initialScrollLeft={props.initialScrollLeft}
             onHorizontalScroll={props.onHorizontalScroll}
+            onReachEnd={!order ? props.onReachEnd : undefined}
           />
           {filter.size > 0 && (
             <div className={styles.filterPill} role="status">
@@ -431,12 +592,13 @@ export function DataView(props: DataViewProps) {
           )}
         </div>
         {props.pager && <div className={styles.pagerDock}>{props.pager}</div>}
-      </div>
+      </SplitPanel>
       {filterAt && (
         <FilterPopup
           anchor={filterAt.anchor}
           column={columns[filterAt.col]?.name ?? ""}
           values={distinctValues(Math.min(rowCount, fixedRows), value, filterAt.col)}
+          shown={(v) => displayedBoolean(v, columns[filterAt.col]?.type ?? "", driver)}
           checked={filter.get(filterAt.col) ?? null}
           onToggle={(v, on) => setFilter((f) => toggleFilterValue(f, filterAt.col, v, on))}
           onClear={() =>
@@ -451,21 +613,45 @@ export function DataView(props: DataViewProps) {
         />
       )}
       {panel && (
-        <SidePanel
-          panel={panel}
-          onPanelChange={onPanelChange}
-          columns={columns}
-          range={range}
-          value={(r, c) => value(at(r), c)}
-          truncated={props.truncated && ((r, c) => props.truncated!(at(r), c))}
-          loadFull={
-            props.loadFull && ((cells) => props.loadFull!(cells.map(({ row, col }) => ({ row: at(row), col }))))
-          }
-          editable={!!props.editable && !!props.onEdit && !!range && props.rowState?.(at(range.lead.row)) !== "deleted"}
-          onEdit={(r, c, v) => props.onEdit?.(at(r), c, v)}
-        />
+        <>
+          <SplitHandle
+            aria-label={tx("Resize value panel")}
+            onDoubleClick={(event) => {
+              event.preventDefault();
+              reset();
+            }}
+          />
+          <SplitPanel
+            id="value"
+            title="Value panel"
+            defaultSize="38%"
+            minSize={panelAtBottom ? "120px" : "160px"}
+            maxSize={panelAtBottom ? "60%" : "50%"}
+          >
+            <SidePanel
+              panel={panel}
+              onPanelChange={onPanelChange}
+              columns={columns}
+              driver={driver}
+              range={activeRange}
+              value={(r, c) => shownValue(at(r), c)}
+              truncated={props.truncated && ((r, c) => props.truncated!(at(r), c))}
+              loadFull={
+                props.loadFull && ((cells) => props.loadFull!(cells.map(({ row, col }) => ({ row: at(row), col }))))
+              }
+              editable={
+                !!props.editable &&
+                !!props.onEdit &&
+                !!activeRange &&
+                props.rowState?.(at(activeRange.lead.row)) !== "deleted"
+              }
+              onEdit={(r, c, v) => props.onEdit?.(at(r), c, writtenBoolean(v, columns[c]?.type ?? "", driver))}
+              onEditingChange={props.onEditingChange}
+            />
+          </SplitPanel>
+        </>
       )}
-    </div>
+    </SplitGroup>
   );
 }
 
@@ -520,7 +706,7 @@ function GridSearchBar(props: {
             id: "case",
             icon: "case",
             title: "Match Case",
-            shortcut: "⌥C",
+            shortcut: formatBinding("Alt+C"),
             pressed: search.options.caseSensitive,
             onToggle: () => toggle("caseSensitive"),
           },
@@ -528,7 +714,7 @@ function GridSearchBar(props: {
             id: "word",
             icon: "word",
             title: "Words",
-            shortcut: "⌥W",
+            shortcut: formatBinding("Alt+W"),
             pressed: search.options.wholeWord,
             onToggle: () => toggle("wholeWord"),
           },
@@ -536,7 +722,7 @@ function GridSearchBar(props: {
             id: "regex",
             icon: "regex",
             title: "Regex",
-            shortcut: "⌥X",
+            shortcut: formatBinding("Alt+X"),
             pressed: search.options.regex,
             onToggle: () => toggle("regex"),
           },
@@ -548,7 +734,7 @@ function GridSearchBar(props: {
       <IconButton
         icon="arrow-up"
         title="Previous Occurrence"
-        shortcut="⇧↵"
+        shortcut={formatBinding("Shift+Enter")}
         size="small"
         disabled={count === 0}
         onClick={onPrevious}
@@ -576,6 +762,8 @@ function FilterPopup(props: {
   anchor: HTMLElement;
   column: string;
   values: Array<{ value: Cell; count: number }>;
+  /** A value as its cells show it: the list names it so, the filter keeps the value itself. */
+  shown: (v: Cell) => Cell;
   checked: ReadonlySet<Cell> | null;
   onToggle: (v: Cell, on: boolean) => void;
   onClear: () => void;
@@ -584,7 +772,9 @@ function FilterPopup(props: {
 }) {
   const [query, setQuery] = useState("");
   const q = query.trim().toLowerCase();
-  const list = q ? props.values.filter((v) => (v.value ?? "<null>").toLowerCase().includes(q)) : props.values;
+  const list = q
+    ? props.values.filter((v) => (props.shown(v.value) ?? "<null>").toLowerCase().includes(q))
+    : props.values;
   return (
     <Popup
       open
@@ -608,7 +798,7 @@ function FilterPopup(props: {
             <Checkbox
               checked={props.checked?.has(v) ?? false}
               onChange={(on) => props.onToggle(v, on)}
-              label={v === null ? <span className={styles.null}>&lt;null&gt;</span> : v}
+              label={v === null ? <span className={styles.null}>&lt;null&gt;</span> : props.shown(v)}
             />
             <span className={styles.filterCount}>{count}</span>
           </div>
@@ -635,17 +825,19 @@ function SidePanel(props: {
   panel: DataPanel;
   onPanelChange: (p: DataPanel | null) => void;
   columns: readonly GridColumn[];
+  driver?: GridProps["driver"];
   range: GridRange | null;
   value: (row: number, col: number) => Cell;
   truncated?: GridProps["truncated"];
   loadFull?: GridProps["loadFull"];
   editable: boolean;
   onEdit: (row: number, col: number, v: Cell) => void;
+  onEditingChange?: GridProps["onEditingChange"];
 }) {
   const { range, value, columns } = props;
   const bottom = usePanelPosition((s) => s.position === "bottom");
   return (
-    <aside className={clsx(styles.sidePanel, bottom && styles.sidePanelBottom)} aria-label={tx("Value panel")}>
+    <aside className={styles.sidePanel} aria-label={tx("Value panel")}>
       <div className={styles.sidePanelHead}>
         <Tabs
           variant="compact"
@@ -684,6 +876,7 @@ function SidePanel(props: {
             onLoad={() => void props.loadFull?.([{ row: range.lead.row, col: range.lead.col }])}
             editable={props.editable}
             onCommit={(v) => props.onEdit(range.lead.row, range.lead.col, v)}
+            onEditingChange={props.onEditingChange}
           />
         ) : (
           <AggregatesView range={range} value={value} />
@@ -696,12 +889,14 @@ function SidePanel(props: {
 /** One field per column of the lead row; edits apply on Enter / leaving the field. */
 function RecordView(props: {
   columns: readonly GridColumn[];
+  driver?: GridProps["driver"];
   row: number;
   value: (row: number, col: number) => Cell;
   truncated?: GridProps["truncated"];
   loadFull?: GridProps["loadFull"];
   editable: boolean;
   onEdit: (row: number, col: number, v: Cell) => void;
+  onEditingChange?: GridProps["onEditingChange"];
 }) {
   return (
     <div className={styles.recordFields}>
@@ -710,11 +905,13 @@ function RecordView(props: {
           // A new value (another row, an edit elsewhere) starts the field over.
           key={`${c.name}\u0000${props.value(props.row, i) ?? "\u0001"}`}
           column={c}
+          driver={props.driver}
           cell={props.value(props.row, i)}
           cut={props.truncated?.(props.row, i) ?? null}
           onLoad={() => void props.loadFull?.([{ row: props.row, col: i }])}
           editable={props.editable}
           onCommit={(v) => props.onEdit(props.row, i, v)}
+          onEditingChange={props.onEditingChange}
         />
       ))}
     </div>
@@ -736,18 +933,24 @@ function CutNotice(props: { shown: number; total: number; onLoad: () => void }) 
 
 function RecordField(props: {
   column: GridColumn;
+  driver?: GridProps["driver"];
   cell: Cell;
   cut: number | null;
   onLoad: () => void;
   editable: boolean;
   onCommit: (v: Cell) => void;
+  onEditingChange?: GridProps["onEditingChange"];
 }) {
   const [text, setText] = useState(props.cell ?? "");
-  const commit = () => {
-    if (text !== (props.cell ?? "") || (props.cell === null && text !== "")) props.onCommit(text);
-  };
   const c = props.column;
+  const commit = () => {
+    // A boolean spelled another way (`t`, `TRUE`) then reads as its cell does, also when it is the value already there.
+    const shown = displayedBoolean(writtenBoolean(text, c.type, props.driver), c.type, props.driver);
+    setText(shown);
+    if (shown !== (props.cell ?? "") || (props.cell === null && shown !== "")) props.onCommit(shown);
+  };
   const editable = props.editable && props.cut === null;
+  useEditingReport(editable && text !== (props.cell ?? ""), props.onEditingChange);
   return (
     <>
       <label className={styles.recordField}>
@@ -794,6 +997,7 @@ function ValueView(props: {
   onLoad: () => void;
   editable: boolean;
   onCommit: (v: Cell) => void;
+  onEditingChange?: GridProps["onEditingChange"];
 }) {
   const name = props.column.name;
   const editable = props.editable && props.cut === null;
@@ -807,11 +1011,14 @@ function ValueView(props: {
   );
   const [pending, setPending] = useState(json && initial.length > JSON_INLINE_LIMIT);
   const editor = useRef<JsonEditorApi | null>(null);
-  const dirty = text !== initial;
+  // The text editor reads lines back joined with LF: other line endings alone are no edit.
+  const lines = (t: string) => (json ? t : t.replace(/\r\n?/g, "\n"));
+  const dirty = lines(text) !== lines(initial);
   const commit = () => {
     if (editable && dirty && !error && !pending) props.onCommit(text);
   };
   const [windowOpen, setWindowOpen] = useState(false);
+  useEditingReport(editable && (dirty || windowOpen), props.onEditingChange);
   return (
     <div className={styles.valueView}>
       {props.cut !== null && <CutNotice shown={props.cell?.length ?? 0} total={props.cut} onLoad={props.onLoad} />}
@@ -847,17 +1054,15 @@ function ValueView(props: {
           </div>
         </>
       ) : (
-        <textarea
-          className={styles.valueText}
-          aria-label={tx`Value of ${name}`}
-          value={text}
+        <JsonValueEditor
+          plain
+          initial={initial}
+          validate={false}
+          emptyIsNull={props.cell === null}
           readOnly={!editable}
-          placeholder={props.cell === null ? "<null>" : undefined}
-          spellCheck={false}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && dirty) props.onCommit(text);
-          }}
+          ariaLabel={tx`Value of ${name}`}
+          onChange={(t) => setText(t)}
+          onSubmit={commit}
         />
       )}
       {editable && (

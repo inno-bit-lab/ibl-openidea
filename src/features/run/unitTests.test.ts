@@ -32,9 +32,11 @@ import {
   applyRun,
   classPath,
   discover,
+  methodIds,
   resetUnitTests,
   runUnitTests,
   selection,
+  stopDiscovery,
   testPath,
   useUnitTests,
 } from "./unitTests";
@@ -137,6 +139,29 @@ describe("unit tests tree", () => {
     expect(refreshes).toEqual([false, false, true, true]);
   });
 
+  it("marks the projects never listed when the listing is stopped", async () => {
+    const errors = () => useUnitTests.getState().projects.map((p) => p.error);
+    const first = discover();
+    stopDiscovery();
+    await first;
+    expect(errors()).toEqual(["listing stopped, refresh to retry", "listing stopped, refresh to retry"]);
+    await discover();
+    expect(errors()).toEqual(["BrokenTests.cs(9,40): error CS0103", null]);
+    // One that has a listing, or an error of its own, keeps it.
+    const again = discover(true);
+    stopDiscovery();
+    await again;
+    expect(errors()).toEqual(["BrokenTests.cs(9,40): error CS0103", null]);
+  });
+
+  it("marks nothing as stopped when a listing takes the place of another", async () => {
+    const first = discover();
+    const second = discover();
+    expect(useUnitTests.getState().projects.map((p) => p.error)).toEqual([null, null]);
+    await Promise.all([first, second]);
+    expect(useUnitTests.getState().projects.map((p) => p.error)).toEqual(["BrokenTests.cs(9,40): error CS0103", null]);
+  });
+
   it("runs a node's tests only, one run per project", async () => {
     await discover();
     const { results } = useUnitTests.getState();
@@ -214,6 +239,36 @@ describe("unit tests tree", () => {
     expect(names(useUnitTests.getState().results.roots)).toEqual([
       "Broken.Tests",
       { "XUnit.Tests": [{ "Shop.Tests": [{ CartTests: ["SumsPrices"] }] }] },
+    ]);
+  });
+
+  it("finds a test by its qualified name only", async () => {
+    await discover();
+    expect(methodIds("Shop.Tests.CartTests.SumsPrices")).toHaveLength(1);
+    expect(methodIds("Other.CartTests.SumsPrices")).toEqual([]);
+    // The outline names a nested class with a dot, discovery with a plus.
+    expect(methodIds("Shop.Tests.CartTests.Discounts.TakesTenPercentFromHundred")).toHaveLength(1);
+  });
+
+  it("finds a test in every project that has one, and leaves the class of another namespace alone", async () => {
+    const OTHER = "Other.Tests/Other.Tests.csproj";
+    discovery.set(OTHER, {
+      targetPath: "",
+      error: null,
+      tests: [test("Shop.Tests.CartTests", "SumsPrices"), test("Other.CartTests", "SumsPrices")],
+    });
+    useRun.setState({ configs: [config(XUNIT), config(OTHER)] });
+    await discover();
+    const ids = methodIds("Shop.Tests.CartTests.SumsPrices");
+    const { results } = useUnitTests.getState();
+    expect(ids.map((id) => results.get(id)!.path)).toEqual([
+      ["Other.Tests", "Shop.Tests", "CartTests", "SumsPrices"],
+      ["XUnit.Tests", "Shop.Tests", "CartTests", "SumsPrices"],
+    ]);
+    await runUnitTests(ids, "run");
+    expect(executed.map((e) => JSON.parse((e.arg as RunConfig).params!.testMethods!))).toEqual([
+      ["Shop.Tests.CartTests.SumsPrices"],
+      ["Shop.Tests.CartTests.SumsPrices"],
     ]);
   });
 });

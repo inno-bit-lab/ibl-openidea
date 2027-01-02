@@ -35,8 +35,13 @@ import {
 } from "@/ui";
 import { useRowHeight } from "@/ui/density";
 import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
-import { compareBranchesInput, compareBranchesTitle, type CompareBranchesData } from "./compareBranchesKind";
-import { chooseDateRange, chooseMany, openDialog, promptText } from "./dialogs";
+import {
+  compareBranchesInput,
+  compareBranchesTitle,
+  type BranchComparisonTarget,
+  type CompareBranchesData,
+} from "./compareBranchesKind";
+import { ChooseManyPopup, chooseDateRange, openDialog, promptText } from "./dialogs";
 import { commitFileDiffData, openDiff, revisionChangeDiffData, withChain } from "./diffInput";
 import { buildFileTree, dirKeys, type FileTreeNode } from "./fileTree";
 import { computeGraph } from "./graph";
@@ -63,25 +68,42 @@ function menuBelow(anchor: HTMLElement, items: MenuItem[]) {
 }
 const COMPARE_LIMIT = 500;
 
+/** The compared revisions; without them (a tab of an older session) `branch` with each repository's `HEAD`. */
+interface ComparedRevisions extends CompareBranchesData {
+  revs?: { branch: string; current: string };
+}
+
 /**
  * Opens the `Compare: <branch> and <current>` editor tab (a dialog when there is no editor
  * area): `branch` against the current branch of `repo`, or of each of several repositories.
+ * A target with a `base` (Compare Branches of two selected branches) is compared with that instead.
  */
 export function showCompareBranches(target: string | BranchComparisonTarget, repo?: string | readonly string[]) {
-  // Upstream's callers (`vcs.log.compareBranches`) pass a target; the fork's editor compares by name.
+  // Upstream's callers (`vcs.log.compareBranches`) pass a target; a name alone is compared with `HEAD`.
   const branch = typeof target === "string" ? target : target.name;
+  const base = typeof target === "string" ? undefined : target.base;
   const named = typeof target === "string" ? repo : target.repositories;
   const repos = typeof named === "string" ? [named] : named?.length ? named : null;
   const { heads, branch: info } = useVcs.getState();
   // Named after the current branch when every repository has the same one checked out.
   const names = new Set(repos ? repos.map((r) => heads[r]?.head ?? "HEAD") : [info?.head ?? "HEAD"]);
-  const current = names.size === 1 ? [...names][0]! : "HEAD";
-  const input = compareBranchesInput(
+  const current = base?.name ?? (names.size === 1 ? [...names][0]! : "HEAD");
+  const byName = compareBranchesInput(
     branch,
     current,
     repos?.[0] ?? currentRepo(),
     repos && repos.length > 1 ? repos : undefined,
   );
+  // Full refs: the tab keeps comparing what it is named after, whatever is checked out later.
+  const currentRev = base?.rev ?? (current === "HEAD" ? "HEAD" : `refs/heads/${current}`);
+  const revs = typeof target !== "string" ? { branch: target.rev, current: currentRev } : undefined;
+  const input: EditorInput = revs
+    ? {
+        ...byName,
+        key: `${byName.key}:${revs.current}..${revs.branch}`,
+        data: { ...(byName.data as CompareBranchesData), revs } satisfies ComparedRevisions,
+      }
+    : byName;
   const editor = maybeEditorService();
   if (editor) {
     void editor.openInput(input, { focus: true });
@@ -100,35 +122,6 @@ export function showCompareBranches(target: string | BranchComparisonTarget, rep
       </div>
     </Dialog>
   ));
-}
-
-/**
- * Upstream's branch comparison editor kind and data (`BranchComparisonEditor.tsx`). Fork: kept so restored
- * tabs and upstream callers compile; Compare with Current opens the fork's two-pane editor below instead.
- */
-export const BRANCH_COMPARISON_KIND = "git-branch-comparison";
-
-interface ComparisonRef {
-  name: string;
-  rev: string;
-}
-
-export interface BranchComparisonTarget extends ComparisonRef {
-  repositories?: readonly string[];
-}
-
-export interface BranchComparisonData {
-  branch: ComparisonRef;
-  current: ComparisonRef;
-  repositories: string[];
-}
-
-export function branchComparisonTitle({ branch, current }: BranchComparisonData) {
-  return tx`Compare ${current.name} with ${branch.name}`;
-}
-
-export function comparisonPaneIds(key: string): [string, string] {
-  return [`${key}:incoming`, `${key}:outgoing`];
 }
 
 interface CommitRange {
@@ -169,6 +162,7 @@ function RangeDialog({
             range: `${from}..${to}`,
             skip: 0,
             limit: 2000,
+            listOnly: true,
           }),
         );
         return entries.map((commit) => ({ ...commit, repo }));
@@ -247,11 +241,13 @@ function RangeDialog({
 }
 
 export function CompareBranchesEditor({ input }: { input: EditorInput }) {
-  const { branch, current, repo, repos } = (input.data ?? {
+  const { branch, current, repo, repos, revs } = (input.data ?? {
     branch: "HEAD",
     current: "HEAD",
     repo: currentRepo(),
-  }) as CompareBranchesData;
+  }) as ComparedRevisions;
+  const branchRev = revs?.branch ?? branch;
+  const currentRev = revs?.current ?? "HEAD";
   const targets = useMemo(() => (repos?.length ? repos : [repo]), [repos, repo]);
   return (
     <div className={logStyles.compareRoot}>
@@ -261,7 +257,8 @@ export function CompareBranchesEditor({ input }: { input: EditorInput }) {
             paneId="top"
             fromBranch={current}
             toBranch={branch}
-            range={`HEAD..${branch}`}
+            fromRev={currentRev}
+            toRev={branchRev}
             repos={targets}
           />
         </SplitPanel>
@@ -271,7 +268,8 @@ export function CompareBranchesEditor({ input }: { input: EditorInput }) {
             paneId="bottom"
             fromBranch={branch}
             toBranch={current}
-            range={`${branch}..HEAD`}
+            fromRev={branchRev}
+            toRev={currentRev}
             repos={targets}
           />
         </SplitPanel>
@@ -316,20 +314,23 @@ function matchesCommitQuery(c: Commit, rawQuery: string, regex: boolean, matchCa
   return haystacks.some((h) => (matchCase ? h : h.toLowerCase()).includes(needle));
 }
 
-/** One side of the comparison: the commits of `range` in each of `repos`. */
+/** One side of the comparison: the commits of `toRev` not in `fromRev`, in each of `repos`. */
 function BranchComparisonPane({
   paneId,
   fromBranch,
   toBranch,
-  range,
+  fromRev,
+  toRev,
   repos,
 }: {
   paneId: string;
   fromBranch: string;
   toBranch: string;
-  range: string;
+  fromRev: string;
+  toRev: string;
   repos: readonly (string | null)[];
 }) {
+  const range = `${fromRev}..${toRev}`;
   const version = useVcs((s) => s.version);
   const root = useVcs((s) => s.root);
   const branches = useVcs((s) => s.branches);
@@ -450,7 +451,9 @@ function BranchComparisonPane({
     () => visibleCommits.filter((c) => selectedSet.has(commitKey(c))),
     [visibleCommits, selectedSet],
   );
-  const activeCommit = (selected ? visibleCommits.find((c) => commitKey(c) === selected) : visibleCommits[0]) ?? null;
+  // A filter can hide the lead and leave other selected commits.
+  const activeCommit =
+    (selected ? (visibleCommits.find((c) => commitKey(c) === selected) ?? chosen[0]) : visibleCommits[0]) ?? null;
   const many = chosen.length > 1;
   const commitRoot = activeCommit ? commitRepo(activeCommit) : null;
   const idsKey = many ? chosen.map(commitKey).join(" ") : activeCommit ? commitKey(activeCommit) : "";
@@ -560,7 +563,13 @@ function BranchComparisonPane({
     if (target) pickCommit(commitKey(target));
   };
 
+  // User › Select…, under the filter it was opened from (as in the Git log).
+  const [userChooser, setUserChooser] = useState<{ anchor: HTMLElement; options: string[] } | null>(null);
   const openUserMenu = (anchor: HTMLElement) => {
+    if (userChooser) {
+      setUserChooser(null);
+      return;
+    }
     const authors = [...new Set(commits.map((c) => c.author))].sort((a, b) => a.localeCompare(b)).slice(0, 30);
     menuBelow(anchor, [
       { label: ME, checked: filters.authors.includes(ME), run: () => setFilters((f) => ({ ...f, authors: [ME] })) },
@@ -573,14 +582,10 @@ function BranchComparisonPane({
       { kind: "separator" },
       {
         label: "Select…",
-        run: async () => {
-          const r = await chooseMany({
-            title: "Filter by User",
-            options: [ME, ...authors],
-            initial: filters.authors,
-            customLabel: "Other names or emails (comma-separated):",
-          });
-          if (r) setFilters((f) => ({ ...f, authors: r }));
+        run: () => {
+          // The popup hands focus back to what had it when it opened.
+          anchor.focus({ preventScroll: true });
+          setUserChooser({ anchor, options: [ME, ...authors] });
         },
       },
     ]);
@@ -677,7 +682,7 @@ function BranchComparisonPane({
                   title="Show Diff Between Branches"
                   size="small"
                   onClick={() => {
-                    for (const r of repos) showCompareRevisions(toBranch, "HEAD", toBranch, fromBranch, r ?? undefined);
+                    for (const r of repos) showCompareRevisions(toRev, fromRev, toBranch, fromBranch, r ?? undefined);
                   }}
                 />
               )}
@@ -695,6 +700,18 @@ function BranchComparisonPane({
                 disabled={!files?.length}
                 onClick={() => openFileDiff()}
               />
+              {userChooser && (
+                <ChooseManyPopup
+                  {...userChooser}
+                  title="Filter by User"
+                  initial={filters.authors}
+                  customLabel="Other names or emails (comma-separated):"
+                  onDone={(authors) => {
+                    setUserChooser(null);
+                    if (authors) setFilters((f) => ({ ...f, authors }));
+                  }}
+                />
+              )}
             </div>
 
             <div className={logStyles.compareBanner} role="status">

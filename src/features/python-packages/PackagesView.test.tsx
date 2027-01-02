@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   pip: vi.fn(),
   container: vi.fn(),
   index: vi.fn(),
-  cancel: vi.fn(),
+  cancel: vi.fn(async () => {}),
   menu: vi.fn(),
   openUrl: vi.fn(),
   active: null as string | null,
@@ -48,7 +48,11 @@ vi.mock("@/workbench/contributions", async (importOriginal) => ({
 }));
 
 const { useProject } = await import("@/platform/project");
+const { registerAction } = await import("@/platform/actions");
 const { PackagesView } = await import("./PackagesView");
+
+const reloadLibraries = vi.fn();
+let unregisterLibraries: () => void;
 
 const ok = <T,>(data: T) => ({ status: "ok" as const, data });
 const INSTALLED = [
@@ -92,9 +96,15 @@ beforeEach(() => {
   mocks.container.mockResolvedValue(ok(null));
   mocks.index.mockResolvedValue(ok(null));
   mocks.active = null;
+  unregisterLibraries = registerAction({
+    id: "libraries.reload",
+    title: "Reload External Libraries",
+    run: reloadLibraries,
+  });
 });
 afterEach(() => {
   cleanup();
+  unregisterLibraries();
   vi.clearAllMocks();
 });
 
@@ -128,6 +138,7 @@ describe("Python Packages", () => {
     );
     // The list is read again once pip is done.
     await waitFor(() => expect(mocks.packages.mock.calls.filter((c) => c[1] === false)).toHaveLength(2));
+    await waitFor(() => expect(reloadLibraries).toHaveBeenCalledTimes(1));
   });
 
   it("installs a repository URL or a local directory, in editable mode when asked", async () => {
@@ -268,6 +279,16 @@ describe("Python Packages", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Uninstall" }));
     expect(await screen.findByText("pip failed")).toBeInTheDocument();
     await waitFor(() => expect(mocks.packages.mock.calls.filter((c) => c[1] === false)).toHaveLength(2));
+    expect(reloadLibraries).not.toHaveBeenCalled();
+  });
+
+  it("does not reload external libraries after a cancelled pip run", async () => {
+    mocks.pip.mockResolvedValue({ status: "error", error: { kind: "cancelled", message: "cancelled" } });
+    open();
+    select(await screen.findByText("requests"));
+    fireEvent.click(await screen.findByRole("button", { name: "Uninstall" }));
+    await waitFor(() => expect(mocks.packages.mock.calls.filter((c) => c[1] === false)).toHaveLength(2));
+    expect(reloadLibraries).not.toHaveBeenCalled();
   });
 
   it("lists PyPI projects whose names contain the search text", async () => {
@@ -332,6 +353,67 @@ describe("Python Packages", () => {
       expect.anything(),
       expect.anything(),
     );
+  });
+
+  it("upgrades, uninstalls and installs a package from its context menu", async () => {
+    const menu = () => (mocks.menu.mock.lastCall![1] as { label: string; disabled?: boolean }[]).map((i) => i.label);
+    const row = (name: string) => screen.getByRole("option", { name: new RegExp(`^${name}`) });
+    open();
+    await screen.findByTitle("Upgrade available: 2.34.2");
+    fireEvent.contextMenu(row("urllib3"));
+    // Up to date: nothing to upgrade to.
+    expect(menu()).toEqual(["Uninstall"]);
+    // The row is selected, so the details pane shows the package the menu acts on.
+    expect(row("urllib3")).toHaveAttribute("aria-selected", "true");
+    fireEvent.contextMenu(row("requests"));
+    expect(menu()).toEqual(["Upgrade to 2.34.2", "Uninstall"]);
+    act(() => pick("Upgrade to 2.34.2"));
+    expect(mocks.pip).toHaveBeenLastCalledWith(
+      "/p/.venv/bin/python",
+      "requests",
+      false,
+      true,
+      false,
+      expect.anything(),
+      expect.anything(),
+    );
+    // While pip runs, the menu offers nothing to start.
+    fireEvent.contextMenu(row("requests"));
+    expect((mocks.menu.mock.lastCall![1] as { disabled?: boolean }[]).every((i) => i.disabled)).toBe(true);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Uninstall" })).toBeEnabled());
+    fireEvent.contextMenu(row("requests"));
+    act(() => pick("Uninstall"));
+    expect(mocks.pip).toHaveBeenLastCalledWith(
+      "/p/.venv/bin/python",
+      "requests",
+      true,
+      false,
+      false,
+      expect.anything(),
+      expect.anything(),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Uninstall" })).toBeEnabled());
+
+    search("six");
+    fireEvent.contextMenu(await screen.findByRole("option", { name: /^six/ }));
+    expect(menu()).toEqual(["Install"]);
+    act(() => pick("Install"));
+    expect(mocks.pip).toHaveBeenLastCalledWith(
+      "/p/.venv/bin/python",
+      "six",
+      false,
+      false,
+      false,
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it("offers no package context menu for a read-only container interpreter", async () => {
+    mocks.container.mockResolvedValue(ok({ packages: [{ name: "Django", version: "5.1.3" }] }));
+    open("target:web");
+    fireEvent.contextMenu(await screen.findByText("Django"));
+    expect(mocks.menu).not.toHaveBeenCalled();
   });
 
   it("says so when the project has no interpreter", async () => {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { EditorInput } from "@/workbench/contributions";
 
 const mocks = vi.hoisted(() => ({
   worktree: vi.fn(),
@@ -12,11 +13,17 @@ const mocks = vi.hoisted(() => ({
   openFile: vi.fn(),
   openTabs: vi.fn(),
   closeInput: vi.fn(),
+  activeInput: vi.fn<() => EditorInput | null>(() => null),
+  onActiveInputChange: vi.fn<(fn: (input: EditorInput | null) => void) => () => void>(() => () => {}),
   diffWindow: vi.fn(),
   openComparison: vi.fn(),
   comparePaths: vi.fn(),
   getFiles: vi.fn(),
+  review: vi.fn(),
+  cancel: vi.fn(),
+  notify: vi.fn(),
 }));
+vi.mock("../reviewOrder/request", () => ({ requestReviewOrder: mocks.review }));
 vi.mock("../logChanges", async (original) => ({
   ...(await original<typeof import("../logChanges")>()),
   getFilesFromRevision: mocks.getFiles,
@@ -38,6 +45,7 @@ vi.mock("@/platform/ipc", async (original) => {
       vcsDiffWithWorktree: mocks.worktree,
       vcsDiffRevisions: mocks.revisions,
       vcsComparePaths: mocks.comparePaths,
+      cancelRequest: mocks.cancel,
       jvmFilePresentations: mocks.presentations,
       windowOpenComparison: mocks.openComparison,
     },
@@ -58,7 +66,14 @@ vi.mock("@/workbench/contributions", async (original) => {
   const real = await original<typeof import("@/workbench/contributions")>();
   return {
     ...real,
-    maybeEditorService: () => ({ openFile: mocks.openFile, openTabs: mocks.openTabs, closeInput: mocks.closeInput }),
+    maybeEditorService: () => ({
+      openFile: mocks.openFile,
+      openTabs: mocks.openTabs,
+      closeInput: mocks.closeInput,
+      activeInput: mocks.activeInput,
+      onActiveInputChange: mocks.onActiveInputChange,
+    }),
+    notifications: () => ({ notify: mocks.notify }),
   };
 });
 import { ContextMenuHost } from "@/ui";
@@ -67,7 +82,8 @@ import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
-import { isToolWindowVisible } from "@/workbench/toolwindows/store";
+import { isToolWindowVisible, moveToolWindow, resetToolWindowPlacements } from "@/workbench/toolwindows/store";
+import { ToolWindowLayout } from "@/workbench/toolwindows/ToolWindows";
 import { useContributions } from "@/workbench/contributions";
 import {
   ChangesBetweenDialog,
@@ -76,7 +92,14 @@ import {
   showPathComparison,
   type ComparisonFile,
 } from "../operations";
-import { CompareTabs, CompareToolWindow, showWorktreeComparison, useCompareTool } from "../compareTool";
+import {
+  CompareTabs,
+  CompareToolWindow,
+  showWorktreeComparison,
+  toggleReviewOrder,
+  useCompareTool,
+} from "../compareTool";
+import { focusedDiffSource } from "../diffSource";
 import { registerVcsActions } from "../actions";
 import { registerCompareActions } from "../compare";
 import { combinedDiffInput, diffInput, type DiffData } from "../diffInput";
@@ -141,6 +164,8 @@ describe("CompareToolWindow", () => {
     vi.clearAllMocks();
     mocks.openTabs.mockReturnValue([]);
     mocks.closeInput.mockResolvedValue(true);
+    mocks.activeInput.mockReturnValue(null);
+    mocks.onActiveInputChange.mockReturnValue(() => {});
     useProject.setState({ project: { root: "/workspace", name: "workspace" } as never });
     useVcs.setState({ available: true, root: "/workspace", roots: ["/workspace/client"], repo: "/workspace/client" });
     mocks.worktree.mockResolvedValue({
@@ -167,6 +192,51 @@ describe("CompareToolWindow", () => {
     expect(jump).toBeEnabled();
     fireEvent.click(jump);
     expect(mocks.openFile).toHaveBeenCalledWith("/workspace/client/src/app.ts", { focus: true });
+  });
+
+  it("highlights the file of the active diff tab in the tree as the tab changes", async () => {
+    render(<CompareToolWindow />);
+    const jump = screen.getByRole("button", { name: "Jump to Source" });
+    expect(jump).toBeDisabled();
+    expect(await screen.findByText("app.ts")).toBeInTheDocument();
+    await waitFor(() => expect(useCompareTool.getState().files).toHaveLength(3));
+    const emitActiveInput = (input: EditorInput | null) => {
+      mocks.activeInput.mockReturnValue(input);
+      const calls = mocks.onActiveInputChange.mock.calls;
+      const listener = calls[calls.length - 1]?.[0];
+      act(() => listener?.(input));
+    };
+    const files = useCompareTool.getState().files;
+    emitActiveInput(
+      diffInput(
+        comparisonDiffData(
+          files.find((f) => f.path === "src/app.ts")!,
+          from,
+          null,
+          false,
+        ),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByText("app.ts").closest('[role="treeitem"]')).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(jump).toBeEnabled();
+    emitActiveInput(
+      diffInput(
+        comparisonDiffData(
+          files.find((f) => f.path === "src/new.ts")!,
+          from,
+          null,
+          false,
+        ),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByText("new.ts").closest('[role="treeitem"]')).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(screen.getByText("app.ts").closest('[role="treeitem"]')).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(jump);
+    expect(mocks.openFile).toHaveBeenCalledWith("/workspace/client/src/new.ts", { focus: true });
   });
 
   it("opens a file's diff with the listed files as its chain, so F7 goes on to the next file (IDEA)", async () => {
@@ -434,6 +504,113 @@ describe("CompareToolWindow", () => {
     expect(screen.queryByRole("button", { name: "Get" })).toBeNull();
   });
 
+  const revisionFile = (name: string) => {
+    const path = `/workspace/client/src/${name}`;
+    return { path, from: { path, rev: "main" } };
+  };
+
+  it("gets every file under a right-clicked folder from the compared revision", async () => {
+    mocks.getFiles.mockResolvedValue(true);
+    render(
+      <>
+        <CompareToolWindow />
+        <ContextMenuHost />
+      </>,
+    );
+    await screen.findByText("app.ts");
+    fireEvent.contextMenu(screen.getByText("src"));
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Get"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Get" }));
+    // The added file is deleted; the others take the revision's content.
+    expect(mocks.getFiles).toHaveBeenCalledWith([
+      revisionFile("app.ts"),
+      { path: "/workspace/client/src/new.ts" },
+      revisionFile("old.ts"),
+    ]);
+    await waitFor(() => expect(mocks.worktree).toHaveBeenCalledTimes(2));
+  });
+
+  it("gets the files under a selected folder from the toolbar, and nothing after the reload", async () => {
+    mocks.getFiles.mockResolvedValue(true);
+    render(<CompareToolWindow />);
+    await screen.findByText("app.ts");
+    const get = screen.getByRole("button", { name: "Get" });
+    fireEvent.mouseDown(screen.getByText("src"), { button: 0 });
+    expect(get).toBeEnabled();
+    fireEvent.click(get);
+    await waitFor(() => expect(mocks.worktree).toHaveBeenCalledTimes(2));
+    expect(mocks.getFiles.mock.calls[0]![0]).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Get" })).toBeDisabled();
+  });
+
+  it("gets all selected files from a file's context menu, and only the clicked one outside the selection", async () => {
+    mocks.getFiles.mockResolvedValue(false);
+    render(
+      <>
+        <CompareToolWindow />
+        <ContextMenuHost />
+      </>,
+    );
+    fireEvent.mouseDown(await screen.findByText("app.ts"), { button: 0 });
+    fireEvent.mouseDown(screen.getByText("old.ts"), { button: 0, metaKey: true });
+    fireEvent.contextMenu(screen.getByText("old.ts"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Get" }));
+    expect(mocks.getFiles).toHaveBeenLastCalledWith([revisionFile("app.ts"), revisionFile("old.ts")]);
+    fireEvent.click(screen.getByRole("button", { name: "Get" }));
+    expect(mocks.getFiles).toHaveBeenLastCalledWith([revisionFile("app.ts"), revisionFile("old.ts")]);
+    fireEvent.contextMenu(screen.getByText("new.ts"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Get" }));
+    expect(mocks.getFiles).toHaveBeenLastCalledWith([{ path: "/workspace/client/src/new.ts" }]);
+  });
+
+  it("gets only the right-clicked repository's files in a multi-repository comparison", async () => {
+    const roots = ["/workspace/client", "/workspace/server"];
+    useVcs.setState({ roots, repo: "/workspace/client" });
+    useCompareTool.getState().show(from, null, roots);
+    mocks.worktree.mockResolvedValue({ status: "ok", data: [modified] });
+    mocks.getFiles.mockResolvedValue(false);
+    render(
+      <>
+        <CompareToolWindow />
+        <ContextMenuHost />
+      </>,
+    );
+    await screen.findAllByText("app.ts");
+    fireEvent.contextMenu(screen.getByText("server"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Get" }));
+    const path = "/workspace/server/src/app.ts";
+    expect(mocks.getFiles).toHaveBeenCalledWith([{ path, from: { path, rev: "main" } }]);
+  });
+
+  it("has no folder context menu between two revisions", async () => {
+    mocks.revisions.mockResolvedValue({ status: "ok", data: [modified] });
+    act(() => useCompareTool.getState().show(from, { rev: "next", label: "next" }));
+    render(
+      <>
+        <CompareToolWindow />
+        <ContextMenuHost />
+      </>,
+    );
+    await screen.findByText("app.ts");
+    fireEvent.contextMenu(screen.getByText("src"));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(mocks.getFiles).not.toHaveBeenCalled();
+  });
+
+  it("gets the files under a selected folder from the comparison dialog", async () => {
+    mocks.getFiles.mockResolvedValue(true);
+    render(<ChangesBetweenDialog from={from} to={null} repo="/workspace/client" onClose={() => {}} native />);
+    await screen.findByText("app.ts");
+    const get = screen.getByRole("button", { name: "Get" });
+    expect(get).toBeDisabled();
+    fireEvent.mouseDown(screen.getByText("src"), { button: 0 });
+    expect(get).toBeEnabled();
+    fireEvent.click(get);
+    await waitFor(() => expect(mocks.worktree).toHaveBeenCalledTimes(2));
+    expect(mocks.getFiles.mock.calls[0]![0]).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Get" })).toBeDisabled();
+  });
+
   it("has no Jump to Source for a file deleted from the working tree", async () => {
     render(<CompareToolWindow />);
     fireEvent.mouseDown(await screen.findByText("old.ts"), { button: 0 });
@@ -447,7 +624,7 @@ describe("CompareToolWindow", () => {
     act(() => useCompareTool.getState().show({ rev: "dev", label: "dev" }, null));
     fireEvent.mouseDown(await screen.findByText("new.ts"), { button: 0 });
     act(() => useCompareTool.getState().activate(first));
-    expect(screen.getByRole("button", { name: "Show Diff" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Jump to Source" })).toBeDisabled();
   });
 
   it("refreshes through its action, clearing the selection and keeping the repository", async () => {
@@ -671,6 +848,41 @@ describe("comparison tabs", () => {
     expect(screen.queryByRole("tablist", { name: "Comparisons" })).toBeNull();
   });
 
+  it("shows a tab's loaded comparison again without reloading it when switching back", async () => {
+    useCompareTool.getState().show({ rev: "main", label: "main" }, { rev: "next", label: "next" });
+    useCompareTool.getState().show({ rev: "dev", label: "dev" }, null);
+    renderCompare();
+    expect(await screen.findByText("app.ts")).toBeInTheDocument();
+    expect(mocks.worktree).toHaveBeenCalledTimes(1);
+    const tabs = () => within(strip()).getAllByRole("tab");
+    fireEvent.click(tabs()[0]!);
+    expect(await screen.findByText("app.ts")).toBeInTheDocument();
+    expect(mocks.revisions).toHaveBeenCalledTimes(1);
+    fireEvent.click(tabs()[1]!);
+    expect(await screen.findByText("app.ts")).toBeInTheDocument();
+    expect(mocks.worktree).toHaveBeenCalledTimes(1);
+    expect(mocks.revisions).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the shown list up while Refresh rereads the comparison", async () => {
+    let finish: (value: { status: "ok"; data: ComparisonFile[] }) => void = () => {};
+    const pending = new Promise<{ status: "ok"; data: ComparisonFile[] }>((resolve) => {
+      finish = resolve;
+    });
+    useCompareTool.getState().show({ rev: "dev", label: "dev" }, null);
+    renderCompare();
+    expect(await screen.findByText("app.ts")).toBeInTheDocument();
+    mocks.worktree.mockReturnValueOnce(pending);
+    const offs = registerCompareActions();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(mocks.worktree).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("app.ts")).toBeInTheDocument();
+    finish({ status: "ok", data: [{ ...modified, path: "src/next.ts" }] });
+    expect(await screen.findByText("next.ts")).toBeInTheDocument();
+    expect(screen.queryByText("app.ts")).toBeNull();
+    offs();
+  });
+
   it("hides the window when its last header tab closes", async () => {
     showWorktreeComparison("main", "main");
     renderCompare();
@@ -865,5 +1077,529 @@ describe("the Compare trees' Show Diff shortcuts", () => {
       path: "/workspace/client/src/app.ts",
       left: { type: "rev", rev: "main" },
     });
+  });
+});
+
+describe("Review order in the Compare tab", () => {
+  const paths = ["src/app.ts", "src/new.ts", "src/app.test.ts", "src/skipped.ts", "a.md", "b.md", "c.md"];
+  const listed = paths.map((path) => ({ path, kind: "modified", oldPath: null, root: "/workspace/client" }));
+  const rated = (path: string, risk: string, focus: string | null = null) => ({
+    path,
+    risk,
+    summary: `summary of ${path}`,
+    focus,
+  });
+  const order = {
+    summary: "Adds orders.",
+    unseen: 2,
+    nameOnly: ["src/app.ts"],
+    counts: { "src/new.ts": { added: 12, removed: 4 } },
+    files: [
+      rated("a.md", "trivial"),
+      rated("src/app.test.ts", "high"),
+      rated("src/app.ts", "low"),
+      rated("src/new.ts", "high", "Check the limit."),
+      rated("b.md", "trivial"),
+      rated("c.md", "trivial"),
+    ],
+  };
+  const byRisk = ["src/new.ts", "src/app.ts", "src/app.test.ts", "src/skipped.ts", "a.md", "b.md", "c.md"];
+  // Its name is the reason while the comparison is not ready.
+  const swappedName = "Turn off Swap Sides to order by risk";
+  const offeredName = new RegExp(
+    `^(Order by Risk with Agent|Wait for the comparison to load, or refresh it|${swappedName})$`,
+  );
+  const button = () => screen.getByRole("button", { name: offeredName });
+  const row = (path: string) => screen.getByRole("button", { name: path });
+  const queryRow = (path: string) => screen.queryByRole("button", { name: path });
+  /** The tree is up and reports its files; then the button is pressed and the list shows. */
+  async function ready() {
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.click(button());
+    await screen.findByText("Adds orders.");
+  }
+  function deferred() {
+    let resolve!: (value: unknown) => void;
+    let reject!: (error: unknown) => void;
+    mocks.review.mockReturnValue(
+      new Promise((done, fail) => {
+        resolve = done;
+        reject = fail;
+      }),
+    );
+    return { resolve, reject };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.openTabs.mockReturnValue([]);
+    mocks.closeInput.mockResolvedValue(true);
+    mocks.activeInput.mockReturnValue(null);
+    mocks.onActiveInputChange.mockReturnValue(() => {});
+    mocks.openDiff.mockResolvedValue(undefined);
+    mocks.review.mockResolvedValue(order);
+    useProject.setState({ project: { root: "/workspace", name: "workspace" } as never });
+    useVcs.setState({
+      available: true,
+      root: "/workspace",
+      roots: ["/workspace/client"],
+      repo: "/workspace/client",
+      kinds: {},
+    });
+    mocks.worktree.mockResolvedValue({ status: "ok", data: listed });
+    mocks.revisions.mockResolvedValue({ status: "ok", data: listed });
+    useCompareTool.getState().show(from, null);
+  });
+  afterEach(() => {
+    cleanup();
+    useCompareTool.getState().close();
+    useProject.setState({ project: null });
+  });
+
+  it("orders the files by risk and steps through the diffs in that order", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    expect(mocks.review).toHaveBeenCalledWith({
+      repo: "/workspace/client",
+      before: "main",
+      after: null,
+      files: expect.arrayContaining([expect.objectContaining({ path: "src/app.ts" })]),
+      wanted: expect.any(Function),
+    });
+    const groups = screen.getAllByRole("heading").map((h) => h.textContent);
+    expect(groups).toEqual(["Code (2)", "Tests (1)", "Not rated (1)", "Trivial changes (3)"]);
+    fireEvent.click(row("src/app.ts"));
+    const data = mocks.openDiff.mock.calls[0]![0] as DiffData;
+    expect(data.path).toBe("/workspace/client/src/app.ts");
+    expect(data.chain?.map((d) => d.path)).toEqual(byRisk.map((p) => `/workspace/client/${p}`));
+  });
+
+  it("shows what to check in each file and folds the trivial ones", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    const first = within(row("src/new.ts").closest("li")!);
+    expect(first.getByText("High risk")).toBeInTheDocument();
+    expect(first.getByText("+12")).toBeInTheDocument();
+    expect(first.getByText("−4")).toBeInTheDocument();
+    expect(first.getByText("summary of src/new.ts")).toBeInTheDocument();
+    expect(first.getByText("Check: Check the limit.")).toBeInTheDocument();
+    // Only the name of this one was sent: what the agent says about its change is not shown.
+    const named = within(row("src/app.ts").closest("li")!);
+    expect(named.getByText("Rated from the file name only")).toBeInTheDocument();
+    expect(named.queryByText("summary of src/app.ts")).not.toBeInTheDocument();
+    expect(screen.getByText("The agent did not see 2 files")).toBeInTheDocument();
+    expect(queryRow("a.md")).not.toBeInTheDocument();
+    const fold = screen.getByRole("button", { name: "Trivial changes (3)" });
+    expect(fold).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(fold);
+    expect(row("a.md")).toBeInTheDocument();
+  });
+
+  it("goes back to the tree with the same button", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    expect(button()).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("tree")).not.toBeInTheDocument();
+    fireEvent.click(button());
+    expect(screen.getByRole("tree")).toBeInTheDocument();
+    expect(screen.queryByText("Adds orders.")).not.toBeInTheDocument();
+    // The order is kept: showing it again does not ask the agent again.
+    fireEvent.click(button());
+    expect(await screen.findByText("Adds orders.")).toBeInTheDocument();
+    expect(mocks.review).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks a file as viewed and keeps the mark until the comparison changes", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    const viewed = () => screen.getByRole("checkbox", { name: "Viewed: src/new.ts" });
+    fireEvent.click(viewed());
+    expect(viewed()).toBeChecked();
+    fireEvent.click(button());
+    fireEvent.click(button());
+    await screen.findByText("Adds orders.");
+    expect(viewed()).toBeChecked();
+    act(() => useCompareTool.getState().refresh());
+    await ready();
+    expect(viewed()).not.toBeChecked();
+    expect(mocks.review).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["Refresh", "Swap Sides"])("discards the order after %s, a late one included", async (change) => {
+    const press = () =>
+      change === "Refresh"
+        ? act(() => useCompareTool.getState().refresh())
+        : fireEvent.click(screen.getByRole("button", { name: "Swap Sides" }));
+    render(<CompareToolWindow />);
+    await ready();
+    press();
+    expect(screen.queryByText("Adds orders.")).not.toBeInTheDocument();
+    expect(button()).toHaveAttribute("aria-pressed", "false");
+    // Not offered until the sides are back.
+    if (change === "Swap Sides") press();
+
+    const late = deferred();
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.click(button());
+    await waitFor(() => expect(mocks.review).toHaveBeenCalledTimes(2));
+    press();
+    await act(async () => late.resolve(order));
+    expect(screen.queryByText("Adds orders.")).not.toBeInTheDocument();
+    expect(screen.getByRole("tree")).toBeInTheDocument();
+  });
+
+  it("drops the answer for a closed tab, also when its id is used again", async () => {
+    const late = deferred();
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.click(button());
+    await waitFor(() => expect(mocks.review).toHaveBeenCalled());
+    const closed = useCompareTool.getState().activeId!;
+    act(() => {
+      useCompareTool.getState().closeTab(closed);
+      useCompareTool.getState().show(from, null);
+    });
+    expect(useCompareTool.getState().activeId).toBe(closed);
+    await act(async () => late.resolve(order));
+    expect(useCompareTool.getState().reviews).toEqual({});
+  });
+
+  it("shows the error and keeps the tree usable", async () => {
+    mocks.review.mockRejectedValue(new Error("The agent refused to answer."));
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.click(button());
+    expect(await screen.findByRole("alert")).toHaveTextContent("The agent refused to answer.");
+    fireEvent.doubleClick(screen.getByText("new.ts"));
+    expect(mocks.openDiff).toHaveBeenCalled();
+    // Pressing again asks again.
+    mocks.review.mockResolvedValue(order);
+    fireEvent.click(button());
+    expect(await screen.findByText("Adds orders.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("is disabled with its reason in Restricted Mode", async () => {
+    useProject.setState({ project: { root: "/workspace", name: "workspace", trusted: false } as never });
+    // A project change closes the comparisons.
+    useCompareTool.getState().show(from, null);
+    render(<CompareToolWindow />);
+    await screen.findByText("new.ts");
+    // The reason is the button's name, for a screen reader too.
+    const disabled = screen.getByRole("button", { name: /Restricted Mode/ });
+    expect(disabled).toBeDisabled();
+    await act(() => toggleReviewOrder());
+    expect(mocks.review).not.toHaveBeenCalled();
+  });
+
+  it("offers the button for one Git repository only", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const offered = () => screen.queryByRole("button", { name: offeredName });
+    mocks.comparePaths.mockResolvedValue({ status: "ok", data: { repositories: [], skippedPaths: [] } });
+    act(() => useCompareTool.getState().show(from, null, undefined, { paths: ["/workspace"], repositories: null }));
+    expect(offered()).not.toBeInTheDocument();
+    act(() => useCompareTool.getState().show(from, null, ["/workspace/client", "/workspace/server"]));
+    expect(offered()).not.toBeInTheDocument();
+    act(() => {
+      useVcs.setState({ kinds: { "/workspace/client": "subversion" } });
+      useCompareTool.getState().show(from, null);
+    });
+    await screen.findByText("new.ts");
+    expect(offered()).not.toBeInTheDocument();
+  });
+
+  const chainOf = (data: DiffData) => data.chain?.map((d) => d.path);
+  const inRepository = (list: readonly string[]) => list.map((p) => `/workspace/client/${p}`);
+
+  it("opens every diff in the list's order while the list is up, and in the tree's after", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const treeOrder = useCompareTool.getState().files.map((f) => `/workspace/client/${f.path}`);
+    await ready();
+    fireEvent.click(row("src/app.ts"));
+    const showDiff = () => fireEvent.click(screen.getByRole("button", { name: "Show Diff" }));
+    showDiff();
+    expect(chainOf(mocks.openDiff.mock.calls.at(-1)![0] as DiffData)).toEqual(inRepository(byRisk));
+    // The source of the shortcut and of Show Diff in New Window.
+    const source = focusedDiffSource(row("src/app.ts"))!;
+    const diff = (await source.diff!())!;
+    expect(diff.path).toBe("/workspace/client/src/app.ts");
+    expect(chainOf(diff)).toEqual(inRepository(byRisk));
+    await act(async () => source.show!());
+    expect(chainOf(mocks.openDiff.mock.calls.at(-1)![0] as DiffData)).toEqual(inRepository(byRisk));
+    fireEvent.click(button());
+    showDiff();
+    expect(chainOf(mocks.openDiff.mock.calls.at(-1)![0] as DiffData)).toEqual(treeOrder);
+  });
+
+  it("gives a path a line of its own, the file name first, breaking at separators only", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    const path = row("src/new.ts");
+    // Its name is the whole path; a title would be read out a second time.
+    expect(path).not.toHaveAttribute("title");
+    expect([...path.children].map((part) => part.textContent)).toEqual(["new.ts", "src"]);
+    // Risk, counts and Viewed are beside the path, not in it nor on its line.
+    const rest = within(path.nextElementSibling as HTMLElement);
+    expect(rest.getByText("High risk")).toBeInTheDocument();
+    expect(rest.getByText("+12")).toBeInTheDocument();
+    expect(rest.getByRole("checkbox", { name: "Viewed: src/new.ts" })).toBeInTheDocument();
+    // A name too long for the line wraps before a dot.
+    expect(path.firstElementChild!.querySelectorAll("wbr")).toHaveLength(1);
+  });
+
+  it("lets a long folder wrap after each separator", async () => {
+    const deep = "src/features/vcs/reviewOrder/model.ts";
+    mocks.worktree.mockResolvedValue({ status: "ok", data: [{ ...listed[0]!, path: deep }] });
+    mocks.review.mockResolvedValue({ ...order, files: [], counts: {}, nameOnly: [] });
+    render(<CompareToolWindow />);
+    await ready();
+    const folder = row(deep).lastElementChild!;
+    expect(folder.textContent).toBe("src/features/vcs/reviewOrder");
+    expect(folder.querySelectorAll("wbr")).toHaveLength(3);
+  });
+
+  const tree = () => screen.getByRole("tree", { hidden: true });
+
+  it("moves the focus from the tree it hides to the list, and back again", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const answer = deferred();
+    fireEvent.click(button());
+    act(() => tree().focus());
+    await act(async () => answer.resolve(order));
+    await screen.findByText("Adds orders.");
+    expect(row("src/new.ts")).toHaveFocus();
+    fireEvent.click(button());
+    expect(tree()).toHaveFocus();
+    // The current row, when there is one.
+    act(() => useCompareTool.getState().select(useCompareTool.getState().files.find((f) => f.path === "src/app.ts")!));
+    fireEvent.click(button());
+    await screen.findByText("Adds orders.");
+    expect(row("src/app.ts")).toHaveFocus();
+    act(() => useCompareTool.getState().refresh());
+    expect(tree()).toHaveFocus();
+  });
+
+  it("moves the focus the same way in a detached window, which has its own document", async () => {
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    const body = frame.contentDocument!.body;
+    const view = render(<CompareToolWindow />, {
+      container: body.appendChild(body.ownerDocument.createElement("div")),
+    });
+    const detached = within(body);
+    const offered = () => detached.getByRole("button", { name: offeredName });
+    await waitFor(() => expect(offered()).toBeEnabled());
+    const answer = deferred();
+    fireEvent.click(offered());
+    act(() => detached.getByRole("tree").focus());
+    await act(async () => answer.resolve(order));
+    await detached.findByText("Adds orders.");
+    expect(detached.getByRole("button", { name: "src/new.ts" })).toHaveFocus();
+    fireEvent.click(offered());
+    expect(detached.getByRole("tree")).toHaveFocus();
+    view.unmount();
+    frame.remove();
+  });
+
+  it("keeps the tree laid out behind the list, out of reach", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    // Shown from display: none, the tree resizes itself while it is measured (ResizeObserver loop).
+    expect(screen.queryByRole("tree")).not.toBeInTheDocument();
+    expect(tree().closest("[hidden]")).toBeNull();
+    expect(tree().closest('[aria-hidden="true"]')).not.toBeNull();
+    fireEvent.click(button());
+    expect(screen.getByRole("tree").closest('[aria-hidden="true"]')).toBeNull();
+  });
+
+  it("leaves the focus alone when it is not in what gets hidden", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const answer = deferred();
+    fireEvent.click(button());
+    act(() => button().focus());
+    await act(async () => answer.resolve(order));
+    await screen.findByText("Adds orders.");
+    expect(button()).toHaveFocus();
+    fireEvent.click(button());
+    expect(button()).toHaveFocus();
+  });
+
+  it("follows Next File: brings the current row into view and unfolds the trivial ones", async () => {
+    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+    render(<CompareToolWindow />);
+    await ready();
+    const select = (path: string) =>
+      act(() => useCompareTool.getState().select(useCompareTool.getState().files.find((f) => f.path === path)!));
+    scrolled.mockClear();
+    select("src/app.test.ts");
+    expect(scrolled).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrolled.mock.contexts.at(-1)).toBe(row("src/app.test.ts").closest("li"));
+    expect(queryRow("a.md")).not.toBeInTheDocument();
+    select("b.md");
+    expect(row("b.md")).toHaveAttribute("aria-current", "true");
+    expect(scrolled.mock.contexts.at(-1)).toBe(row("b.md").closest("li"));
+    // Folded by hand it stays folded, until Next File goes to another of them.
+    fireEvent.click(screen.getByRole("button", { name: "Trivial changes (3)" }));
+    expect(queryRow("b.md")).not.toBeInTheDocument();
+    select("c.md");
+    expect(row("c.md")).toBeInTheDocument();
+    scrolled.mockRestore();
+  });
+
+  const treeItem = (name: string) => within(tree()).getByText(name, { selector: "span" }).closest('[role="treeitem"]');
+
+  it("leaves the hidden tree where it is during Next File, and moves it on the way back", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.mouseDown(screen.getByText("new.ts"), { button: 0 });
+    await ready();
+    fireEvent.click(row("src/app.ts"));
+    expect(row("src/app.ts")).toHaveAttribute("aria-current", "true");
+    expect(treeItem("new.ts")).toHaveAttribute("aria-selected", "true");
+    expect(treeItem("app.ts")).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(button());
+    expect(treeItem("new.ts")).toHaveAttribute("aria-selected", "false");
+    expect(treeItem("app.ts")).toHaveAttribute("aria-selected", "true");
+    expect(useCompareTool.getState().current?.path).toBe("src/app.ts");
+  });
+
+  it("gets the current file of the list, not what is selected in the hidden tree", async () => {
+    mocks.getFiles.mockResolvedValue(false);
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.mouseDown(screen.getByText("src"), { button: 0 });
+    expect(useCompareTool.getState().selection).toHaveLength(4);
+    await ready();
+    const get = screen.getByRole("button", { name: "Get" });
+    expect(get).toBeDisabled();
+    fireEvent.click(row("src/app.ts"));
+    fireEvent.click(get);
+    const path = "/workspace/client/src/app.ts";
+    expect(mocks.getFiles.mock.calls).toEqual([[[{ path, from: { path, rev: "main" } }]]]);
+  });
+
+  it("does not call an unrated file rated", async () => {
+    mocks.review.mockResolvedValue({ ...order, nameOnly: ["src/app.ts", "src/skipped.ts"] });
+    render(<CompareToolWindow />);
+    await ready();
+    const unrated = within(row("src/skipped.ts").closest("li")!);
+    expect(unrated.getByText("Only the file name was sent")).toBeInTheDocument();
+    expect(unrated.queryByText("Rated from the file name only")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Viewed").length).toBeGreaterThan(0);
+  });
+
+  it.each(["the button", "Refresh", "Swap Sides", "closing the tab", "loading the comparison again"])(
+    "tells a running request it is not wanted any more after %s",
+    async (way) => {
+      deferred();
+      render(<CompareToolWindow />);
+      await waitFor(() => expect(button()).toBeEnabled());
+      fireEvent.click(button());
+      await waitFor(() => expect(mocks.review).toHaveBeenCalled());
+      const { wanted } = mocks.review.mock.calls[0]![0] as { wanted: () => boolean };
+      expect(wanted()).toBe(true);
+      const id = useCompareTool.getState().activeId!;
+      act(() => {
+        if (way === "the button") fireEvent.click(button());
+        else if (way === "Refresh") useCompareTool.getState().refresh();
+        else if (way === "Swap Sides") useCompareTool.getState().toggleSwapped();
+        else if (way === "closing the tab") useCompareTool.getState().closeTab(id);
+        else useCompareTool.getState().setResult(id, { repositories: [], skippedPaths: [] });
+      });
+      expect(wanted()).toBe(false);
+    },
+  );
+
+  it("drops the order of every tab when the sides are swapped", async () => {
+    render(<CompareToolWindow />);
+    await ready();
+    const first = useCompareTool.getState().activeId!;
+    act(() => {
+      useCompareTool.getState().show(from, null);
+      useCompareTool.getState().toggleSwapped();
+    });
+    expect(useCompareTool.getState().reviews[first]).toBeUndefined();
+  });
+
+  // The agent reads the changes as they are, so its summary would describe the diffs shown backwards.
+  it("is disabled with its reason while the sides are swapped", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Swap Sides" }));
+    expect(button()).toBeDisabled();
+    expect(button()).toHaveAccessibleName(swappedName);
+    await act(() => toggleReviewOrder());
+    expect(mocks.review).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith(expect.objectContaining({ title: swappedName }));
+    fireEvent.click(screen.getByRole("button", { name: "Swap Sides" }));
+    expect(button()).toBeEnabled();
+    expect(button()).toHaveAccessibleName("Order by Risk with Agent");
+  });
+
+  it("is disabled from Refresh until the comparison is loaded again", async () => {
+    render(<CompareToolWindow />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    let loaded!: (value: unknown) => void;
+    mocks.worktree.mockReturnValue(new Promise((resolve) => (loaded = resolve)));
+    act(() => useCompareTool.getState().refresh());
+    // The old list is still up: an order of it would be dropped when the new one lands.
+    expect(screen.getByText("new.ts")).toBeInTheDocument();
+    expect(button()).toBeDisabled();
+    expect(button()).toHaveAccessibleName("Wait for the comparison to load, or refresh it");
+    await act(() => toggleReviewOrder());
+    expect(mocks.review).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Wait for the comparison to load, or refresh it" }),
+    );
+    await act(async () => loaded({ status: "ok", data: listed }));
+    await ready();
+  });
+
+  it("loads the comparison again when the tool window is moved during a reload", async () => {
+    showWorktreeComparison("main", "main");
+    render(<ToolWindowLayout editor={null} />);
+    await waitFor(() => expect(button()).toBeEnabled());
+    const side = () => button().closest("[data-anchor]")!.getAttribute("data-anchor");
+    expect(side()).toBe("left");
+    let late!: (value: unknown) => void;
+    mocks.worktree.mockReturnValueOnce(new Promise((resolve) => (late = resolve)));
+    act(() => useCompareTool.getState().refresh());
+    expect(button()).toBeDisabled();
+    mocks.worktree.mockClear();
+    act(() => moveToolWindow("compare", "right"));
+    expect(side()).toBe("right");
+    await waitFor(() => expect(button()).toBeEnabled());
+    expect(mocks.worktree).toHaveBeenCalledTimes(1);
+    // The answer the old window was waiting for comes too late to replace the new one.
+    await act(async () => late({ status: "ok", data: [] }));
+    expect(screen.getByText("new.ts")).toBeInTheDocument();
+    resetToolWindowPlacements();
+  });
+
+  it("gives the same reason when the comparison could not be loaded", async () => {
+    mocks.worktree.mockResolvedValue({ status: "error", error: { kind: "other", message: "bad revision" } });
+    render(<CompareToolWindow />);
+    await screen.findByText("bad revision");
+    expect(button()).toBeDisabled();
+    expect(button()).toHaveAccessibleName("Wait for the comparison to load, or refresh it");
+    await act(() => toggleReviewOrder());
+    expect(mocks.notify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Wait for the comparison to load, or refresh it" }),
+    );
+    expect(mocks.review).not.toHaveBeenCalled();
+  });
+
+  it("says why when the action is run on another kind of comparison", async () => {
+    useVcs.setState({ kinds: { "/workspace/client": "subversion" } });
+    render(<CompareToolWindow />);
+    await screen.findByText("new.ts");
+    await act(() => toggleReviewOrder());
+    expect(mocks.notify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "The agent can order the files of a whole Git repository only" }),
+    );
+    expect(mocks.review).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { registerAction } from "@/platform/actions";
+import { _resetI18nForTests, LOCALES, setLocale } from "@/platform/i18n";
 import { resolveMenuItems } from "@/ui/Menu";
 import { menuItems, onLoneAlt, visibleMenuCount } from "./MainMenu";
 
@@ -15,6 +16,23 @@ it("reserves the overflow button only when needed and keeps at least one title",
 describe("lone Alt opens the main menu", () => {
   const key = (type: string, k: string, init: KeyboardEventInit = {}) =>
     window.dispatchEvent(new KeyboardEvent(type, { key: k, bubbles: true, cancelable: true, ...init }));
+  it.each(["pointerup", "pointercancel", "blur"])("ignores Alt pressed during a drag but rearms after %s", (end) => {
+    let opened = 0;
+    const off = onLoneAlt(window, () => void opened++);
+    const pointer = (type: string, pointerId: number) => window.dispatchEvent(new PointerEvent(type, { pointerId }));
+    pointer("pointerdown", 1);
+    pointer("pointerdown", 2);
+    pointer("pointerup", 2);
+    key("keydown", "Alt", { altKey: true });
+    key("keyup", "Alt");
+    const duringDrag = opened;
+    if (end === "blur") window.dispatchEvent(new Event(end));
+    else pointer(end, 1);
+    key("keydown", "Alt", { altKey: true });
+    key("keyup", "Alt");
+    off();
+    expect([duringDrag, opened]).toEqual([0, 1]);
+  });
   it.each<[string, () => void, number]>([
     ["Alt alone", () => (key("keydown", "Alt", { altKey: true }), key("keyup", "Alt")), 1],
     [
@@ -96,6 +114,29 @@ describe("main menu model", () => {
       label: "openidea  —  ~/openidea",
     });
     expect(sub[1]).toMatchObject({ label: "No Recent Projects", disabled: true });
+  });
+
+  // Fork: the app is shown as IBLOpenIdea, a project of the user's keeps its name.
+  it.each(Object.keys(LOCALES))("keeps the name of a recent project called OpenIDEA in %s", async (locale) => {
+    const recent = ["OpenIDEA", "OpenIDEA [main]", "OpenIDEA  —  ~/OpenIDEA"];
+    const off = registerAction({ id: "file.openRecentProject", title: "Open Recent Project", run: () => {} });
+    try {
+      await setLocale(locale);
+      const items = menuItems(
+        recent.map((label, i) => ({
+          kind: "action",
+          id: "file.openRecentProject",
+          label,
+          hint: null,
+          arg: `/p/${i}`,
+          checked: null,
+        })),
+      );
+      expect(resolveMenuItems(items).map((item) => item.label)).toEqual(recent);
+    } finally {
+      off();
+      _resetI18nForTests();
+    }
   });
 
   it("renders Open Recent host placeholders as non-selectable headers", () => {

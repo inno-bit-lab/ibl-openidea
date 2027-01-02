@@ -33,7 +33,7 @@ def main():
             import debugpy
         except ImportError:
             sys.exit(
-                "debugpy is not installed for %s. Install OpenIDEA's copy (Settings > Tools) "
+                "debugpy is not installed for %s. Install IBLOpenIdea's copy (Settings > Tools) "
                 "or install debugpy for this interpreter." % sys.executable
             )
     try:

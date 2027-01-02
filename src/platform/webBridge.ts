@@ -110,7 +110,18 @@ export function resolveWebSocketUrl(pageHref: string): string {
 /** Replaces Tauri `Channel` objects in command arguments with `{ $channel: id }` markers for the server. */
 export function encodeWebArgs(value: unknown, channels?: number[]): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map((item) => encodeWebArgs(item, channels));
+  if (Array.isArray(value)) {
+    let copy: unknown[] | null = null;
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      const next = encodeWebArgs(item, channels);
+      if (next !== item) {
+        if (!copy) copy = value.slice();
+        copy[i] = next;
+      }
+    }
+    return copy ?? value;
+  }
   const record = value as Record<string, unknown>;
   if (typeof record[SERIALIZE_TO_IPC_FN] === "function") {
     const serialized = (record[SERIALIZE_TO_IPC_FN] as () => unknown)();
@@ -124,11 +135,26 @@ export function encodeWebArgs(value: unknown, channels?: number[]): unknown {
     }
     return serialized;
   }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(record)) {
-    if (v !== undefined) out[k] = encodeWebArgs(v, channels);
+  let out: Record<string, unknown> | null = null;
+  for (const k in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, k)) continue;
+    const v = record[k];
+    const next = v === undefined ? undefined : encodeWebArgs(v, channels);
+    if (v === undefined || next !== v) {
+      if (!out) {
+        out = {};
+        for (const prev in record) {
+          if (prev === k) break;
+          if (Object.prototype.hasOwnProperty.call(record, prev) && record[prev] !== undefined)
+            out[prev] = record[prev];
+        }
+      }
+      if (v !== undefined) out[k] = next;
+    } else if (out) {
+      out[k] = v;
+    }
   }
-  return out;
+  return out ?? record;
 }
 
 /** Detects whether the current page should boot the web server bridge. */
@@ -406,7 +432,7 @@ export async function initWebRuntime(): Promise<boolean> {
             if (!settled) {
               settled = true;
               socket.close();
-              rejectInitial(new Error(`Timed out connecting to OpenIDEA server at ${wsUrl}`));
+              rejectInitial(new Error(`Timed out connecting to IBLOpenIdea server at ${wsUrl}`));
             }
           }, 15_000)
         : null;
@@ -502,12 +528,12 @@ export async function initWebRuntime(): Promise<boolean> {
           }
           return;
         }
-        rejectAllPending("Connection to OpenIDEA server closed");
+        rejectAllPending("Connection to IBLOpenIdea server closed");
         endAllActiveChannels();
         if (!settled) {
           settled = true;
           if (initialTimer !== null) window.clearTimeout(initialTimer);
-          rejectInitial(new Error(`Could not connect to OpenIDEA server at ${wsUrl}`));
+          rejectInitial(new Error(`Could not connect to IBLOpenIdea server at ${wsUrl}`));
           return;
         }
         useWebConnection.setState({ status: "reconnecting" });

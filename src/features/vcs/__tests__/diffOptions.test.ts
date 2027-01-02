@@ -51,13 +51,18 @@ describe("diff options", () => {
       syncScroll: false,
       alignChanges: false,
       softWrap: true,
+      showWhitespaces: false,
+      showLineNumbers: true,
+      showIndentGuides: false,
+      breadcrumbs: "hidden",
       imageMode: "sideBySide",
     });
     expect(parseDiffOptions({ ignore: "bogus", highlight: 3, collapse: "x", softWrap: "yes" })).toEqual(
       DEFAULT_DIFF_OPTIONS,
     );
-    // Options saved before soft wraps existed follow the editor's setting.
-    expect(parseDiffOptions({ mode: "unified" }).softWrap).toBeNull();
+    // Unset and legacy null values use the comparison default.
+    expect(parseDiffOptions({ mode: "unified" }).softWrap).toBe(false);
+    expect(parseDiffOptions({ softWrap: null }).softWrap).toBe(false);
   });
 
   it.each(["sideBySide", "swipe", "onion", "difference"] as const)(
@@ -83,9 +88,23 @@ describe("diff options", () => {
     expect(parseDiffOptions({ imageHighlight: true, imageMode: "swipe" }).imageMode).toBe("swipe");
   });
 
-  it.each([true, false, null])("round-trips the soft-wrap override %s", (softWrap) => {
+  it.each([true, false])("round-trips the soft-wrap setting %s", (softWrap) => {
     const options = { ...DEFAULT_DIFF_OPTIONS, softWrap };
     expect(parseDiffOptions(JSON.parse(JSON.stringify(options)))).toEqual(options);
+  });
+
+  it("highlights character differences inside a changed word, including UTF-16 offsets", () => {
+    const a = doc("a😀cat");
+    const b = doc("a😀car");
+    const [words] = ideaChunks(a, b, "none", "words");
+    const [characters] = ideaChunks(a, b, "none", "characters");
+    expect(words!.changes.map((change) => [change.fromA, change.toA, change.fromB, change.toB])).toEqual([
+      [3, 6, 3, 6],
+    ]);
+    expect(characters!.changes.map((change) => [change.fromA, change.toA, change.fromB, change.toB])).toEqual([
+      [5, 6, 5, 6],
+    ]);
+    expect(ideaChunks(doc("foo(x);\nbar(x);"), doc("foo(y);\nbar(y);"), "none", "split")).toHaveLength(2);
   });
 
   it("ignore whitespace policies", () => {
@@ -604,11 +623,14 @@ describe("compare entry points", () => {
     expect(sideFile(data.left, data.path)).toBe("/p/a.ts");
     expect(sideFile(data.right, data.path)).toBe("/p/b.ts");
     expect(diffTitle(data)).toBe("a.ts ↔ b.ts");
+    const swapped = { ...data, left: data.right, right: data.left };
+    expect(diffTitle(swapped)).toBe("b.ts ↔ a.ts");
+    expect(diffTitle({ ...swapped, title: "Custom" })).toBe("Custom");
   });
 
   it("Compare with Clipboard: the file, or the selection", () => {
     const whole = clipboardDiffData("/p/a.ts", "clip", null);
-    expect(whole.left).toEqual({ type: "text", text: "clip", label: "From Clipboard" });
+    expect(whole.left).toEqual({ type: "text", text: "clip", label: "From Clipboard", editable: true });
     expect(sideFile(whole.right, whole.path)).toBe("/p/a.ts");
     expect(whole.right).toMatchObject({ label: "a.ts", labelDetail: "/p" });
     const sel = clipboardDiffData("/p/a.ts", "clip", "sel");

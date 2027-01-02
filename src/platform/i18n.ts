@@ -14,6 +14,8 @@
  * source-text catalog (`locales/text/<locale>.json`, English → translation);
  * the UI primitives (labels, buttons, menus, dialogs, tooltips) apply it to the
  * strings they are given, and unknown text stays in English.
+ * Fork: English has such a catalog too, of the few texts that name the app
+ * (`locales/brand/en.json`, written by `scripts/brand-texts.ts`).
  *
  * Message syntax (ICU-lite):
  *   - `{name}` parameter (numbers are locale-formatted);
@@ -24,7 +26,7 @@
  *   - `{n, number}`.
  *   Branches nest. Unknown parameters are left as written.
  */
-import { createContext, useCallback, useContext, useMemo } from "react";
+import { createContext, useContext } from "react";
 import { create } from "zustand";
 import en from "./locales/en.json";
 
@@ -56,11 +58,14 @@ export const SUPPORTED_LOCALES = Object.keys(LOCALES) as Locale[];
 
 const loaders = import.meta.glob<Catalog>(["./locales/*.json", "!./locales/en.json"], { import: "default" });
 const textLoaders = import.meta.glob<Catalog>("./locales/text/*.json", { import: "default" });
+/** Fork: the texts English shows instead of its source texts, which name upstream's app. */
+const brandLoaders = import.meta.glob<Catalog>("./locales/brand/en.json", { import: "default" });
 
 /** Bundled + loaded catalogs and feature-registered messages, per locale. */
 const catalogs = new Map<string, Catalog>([[DEFAULT_LOCALE, en as Catalog]]);
 const extra = new Map<string, Catalog>();
-const textCatalogs = new Map<string, Catalog>([[DEFAULT_LOCALE, {}]]);
+const textCatalogs = new Map<string, Catalog>();
+const NO_TEXTS: Catalog = {};
 
 interface I18nState {
   locale: string;
@@ -70,7 +75,11 @@ interface I18nState {
   texts: Catalog;
 }
 
-export const useI18n = create<I18nState>(() => ({ locale: DEFAULT_LOCALE, messages: en as Catalog, texts: {} }));
+export const useI18n = create<I18nState>(() => ({
+  locale: DEFAULT_LOCALE,
+  messages: en as Catalog,
+  texts: NO_TEXTS,
+}));
 
 /** Maps settings values / BCP 47 tags to a supported locale (`zh-CN` → `zh`, `zh-Hant-HK` → `zh-TW`, `ko-KR` → `ko`, `system` → browser). */
 export function resolveLocale(input: string | null | undefined): Locale {
@@ -106,10 +115,23 @@ async function loadCatalog(locale: string): Promise<Catalog> {
 async function loadTexts(locale: string): Promise<Catalog> {
   const cached = textCatalogs.get(locale);
   if (cached) return cached;
-  const load = textLoaders[`./locales/text/${locale}.json`];
-  const catalog = load ? await load() : {};
+  const load =
+    locale === DEFAULT_LOCALE ? brandLoaders["./locales/brand/en.json"] : textLoaders[`./locales/text/${locale}.json`];
+  const [texts, english] = await Promise.all([load ? load() : {}, locale === DEFAULT_LOCALE ? {} : englishTexts()]);
+  // Text the locale lacks shows in English, under the app's name too.
+  const complete = Object.keys(english).every((text) => Object.hasOwn(texts, text));
+  const catalog = complete ? texts : { ...english, ...texts };
   textCatalogs.set(locale, catalog);
   return catalog;
+}
+
+async function englishTexts(): Promise<Catalog> {
+  try {
+    return await loadTexts(DEFAULT_LOCALE);
+  } catch (e) {
+    console.warn("cannot load the English texts that name the app", e);
+    return NO_TEXTS;
+  }
 }
 
 /** English source texts, loaded with any other locale (see `translateText`). */
@@ -143,7 +165,7 @@ export async function setLocale(input: string | null | undefined): Promise<Local
   }
   await sourcesLoaded;
   if (token === switchToken) {
-    useI18n.setState({ locale, messages: merged(locale), texts: textCatalogs.get(locale) ?? {} });
+    useI18n.setState({ locale, messages: merged(locale), texts: textCatalogs.get(locale) ?? NO_TEXTS });
     if (typeof document !== "undefined") document.documentElement.lang = LOCALES[locale].tag;
   }
   return locale;
@@ -177,17 +199,30 @@ export function t(key: string, params?: MessageParams): string {
   return translateWith(s, key, params);
 }
 
+/** English messages for diagnostics shared outside the UI. */
+export function tEnglish(key: string, params?: MessageParams): string {
+  return translateWith({ locale: DEFAULT_LOCALE, messages: fallback() }, key, params);
+}
+
 function translateWith(s: Pick<I18nState, "locale" | "messages">, key: string, params?: MessageParams): string {
   const message = lookup(key, s);
   if (message === undefined) return key;
   return formatMessage(message, params, s.locale);
 }
 
+let boundTCache: { locale: I18nState["locale"]; messages: I18nState["messages"]; fn: Translate } | null = null;
+
+function selectBoundT(s: I18nState): Translate {
+  if (boundTCache && boundTCache.locale === s.locale && boundTCache.messages === s.messages) return boundTCache.fn;
+  const state = { locale: s.locale, messages: s.messages };
+  const fn: Translate = (key, params) => translateWith(state, key, params);
+  boundTCache = { locale: s.locale, messages: s.messages, fn };
+  return fn;
+}
+
 /** `t` bound to the current locale; components re-render when it changes. */
 export function useT(): Translate {
-  const locale = useI18n((s) => s.locale);
-  const messages = useI18n((s) => s.messages);
-  return useCallback((key, params) => translateWith({ locale, messages }, key, params), [locale, messages]);
+  return useI18n(selectBoundT);
 }
 
 /**
@@ -204,21 +239,27 @@ export function tx(strings: TemplateStringsArray, ...values: unknown[]): string;
 export function tx(text: string): string;
 export function tx(text: string | undefined): string | undefined;
 export function tx(text: string | TemplateStringsArray | undefined, ...values: unknown[]): string | undefined {
-  return translateSource(useI18n.getState().texts, text, values);
+  return translateSource(useI18n.getState(), text, values);
+}
+
+let boundTxCache: { locale: I18nState["locale"]; texts: I18nState["texts"]; fn: typeof tx } | null = null;
+
+function selectBoundTx(s: I18nState): typeof tx {
+  if (boundTxCache && boundTxCache.locale === s.locale && boundTxCache.texts === s.texts) return boundTxCache.fn;
+  const state = { locale: s.locale, texts: s.texts };
+  function bound(strings: TemplateStringsArray, ...values: unknown[]): string;
+  function bound(text: string): string;
+  function bound(text: string | undefined): string | undefined;
+  function bound(text: string | TemplateStringsArray | undefined, ...values: unknown[]) {
+    return translateSource(state, text, values);
+  }
+  boundTxCache = { locale: s.locale, texts: s.texts, fn: bound };
+  return bound;
 }
 
 /** `tx` bound to the current locale; components re-render when it changes. */
 export function useTx(): typeof tx {
-  const texts = useI18n((s) => s.texts);
-  return useMemo(() => {
-    function bound(strings: TemplateStringsArray, ...values: unknown[]): string;
-    function bound(text: string): string;
-    function bound(text: string | undefined): string | undefined;
-    function bound(text: string | TemplateStringsArray | undefined, ...values: unknown[]) {
-      return translateSource(texts, text, values);
-    }
-    return bound;
-  }, [texts]);
+  return useI18n(selectBoundTx);
 }
 
 /**
@@ -254,12 +295,18 @@ class TxPart {
 /** Marks a `tx` tag value as UI text to translate; other values are inserted as written. */
 export const txPart = (text: string): unknown => new TxPart(text);
 
-function translateSource(texts: Catalog, text: string | TemplateStringsArray | undefined, values: unknown[]) {
+/** A source-text catalog and the locale it is in, whose rules format its plurals and numbers. */
+type Texts = Pick<I18nState, "locale" | "texts">;
+
+/** The entry for `text`. Fork: of the catalog itself, so that a folder called `constructor` keeps its name. */
+const entry = (texts: Catalog, text: string) => (Object.hasOwn(texts, text) ? texts[text] : undefined);
+
+function translateSource(s: Texts, text: string | TemplateStringsArray | undefined, values: unknown[]) {
   // A tag without `${}` spells out its whole text, which is looked up as written.
   if (text !== undefined && typeof text !== "string" && !values.length) text = text[0]!;
   if (text === undefined || typeof text === "string")
-    return text && (texts[text] ?? (keptInEnglish(text) ? text : (rebuild(texts, text) ?? text)));
-  return buildText(texts, { strings: text, values });
+    return text && (entry(s.texts, text) ?? (keptInEnglish(text) ? text : (rebuild(s, text) ?? text)));
+  return buildText(s, { strings: text, values });
 }
 
 /** Text built by a `tx` tag: the template's literal parts and the interpolated values. */
@@ -295,30 +342,30 @@ function shapesOf(texts: Catalog): Map<string, Shape> {
 const interleave = (strings: readonly string[], parts: readonly string[]) =>
   strings.reduce((out, s, i) => out + parts[i - 1] + s);
 
-function formatBuilt(texts: Catalog, { strings, values }: Built): string {
+function formatBuilt(s: Texts, { strings, values }: Built): string {
   const parts = values.map((v) => {
-    if (v instanceof TxPart) return texts[v.text] ?? rebuild(texts, v.text) ?? v.text;
-    return typeof v === "string" ? (rebuild(texts, v) ?? v) : String(v);
+    if (v instanceof TxPart) return entry(s.texts, v.text) ?? rebuild(s, v.text) ?? v.text;
+    return typeof v === "string" ? (rebuild(s, v) ?? v) : String(v);
   });
-  const shape = shapesOf(texts).get(strings.join("{}"));
+  const shape = shapesOf(s.texts).get(strings.join("{}"));
   if (!shape) return interleave(strings, parts);
   const params: MessageParams = {};
   shape.names.forEach((name, i) => (params[name] = parts[i]));
-  return formatMessage(shape.translation, params);
+  return formatMessage(shape.translation, params, s.locale);
 }
 
-function buildText(texts: Catalog, b: Built): string {
+function buildText(s: Texts, b: Built): string {
   const english = interleave(b.strings, b.values.map(String));
   remember(english, b);
-  const text = formatBuilt(texts, b);
+  const text = formatBuilt(s, b);
   if (text !== english) remember(text, b);
   return text;
 }
 
-/** Text that a `tx` tag built, in the locale of `texts`; `undefined` for any other text. */
-function rebuild(texts: Catalog, text: string): string | undefined {
+/** Text that a `tx` tag built, in the locale of `s`; `undefined` for any other text. */
+function rebuild(s: Texts, text: string): string | undefined {
   const b = built.get(text);
-  return b && formatBuilt(texts, b);
+  return b && formatBuilt(s, b);
 }
 
 type Template = { pattern: RegExp; names: string[]; translation: string; literal: number };
@@ -360,18 +407,18 @@ function templatesOf(texts: Catalog): Template[] {
   return templates;
 }
 
-function translateText(texts: Catalog, text: string): string {
-  const exact = texts[text];
+function translateText(s: Texts, text: string): string {
+  const exact = entry(s.texts, text);
   if (exact !== undefined) return exact;
   if (keptInEnglish(text)) return text;
-  const rebuilt = rebuild(texts, text);
+  const rebuilt = rebuild(s, text);
   if (rebuilt !== undefined) return rebuilt;
-  for (const { pattern, names, translation } of templatesOf(texts)) {
+  for (const { pattern, names, translation } of templatesOf(s.texts)) {
     const m = pattern.exec(text);
     if (!m) continue;
     const params: MessageParams = {};
-    names.forEach((name, i) => (params[name] = texts[m[i + 1]!] ?? m[i + 1]));
-    return formatMessage(translation, params);
+    names.forEach((name, i) => (params[name] = entry(s.texts, m[i + 1]!) ?? m[i + 1]));
+    return formatMessage(translation, params, s.locale);
   }
   return text;
 }
@@ -381,13 +428,27 @@ function translateText(texts: Catalog, text: string): string {
  * templates such as `"{name} failed"`, translating the substituted parts as text.
  */
 export function txTemplate(text: string): string {
-  return translateText(useI18n.getState().texts, text);
+  return translateText(useI18n.getState(), text);
+}
+
+let boundTxTemplateCache: {
+  locale: I18nState["locale"];
+  texts: I18nState["texts"];
+  fn: (text: string) => string;
+} | null = null;
+
+function selectBoundTxTemplate(s: I18nState): (text: string) => string {
+  if (boundTxTemplateCache && boundTxTemplateCache.locale === s.locale && boundTxTemplateCache.texts === s.texts)
+    return boundTxTemplateCache.fn;
+  const state = { locale: s.locale, texts: s.texts };
+  const fn = (text: string) => translateText(state, text);
+  boundTxTemplateCache = { locale: s.locale, texts: s.texts, fn };
+  return fn;
 }
 
 /** `txTemplate` bound to the current locale; components re-render when it changes. */
 export function useTxTemplate(): (text: string) => string {
-  const texts = useI18n((s) => s.texts);
-  return useCallback((text: string) => translateText(texts, text), [texts]);
+  return useI18n(selectBoundTxTemplate);
 }
 
 /** All keys with `prefix`, across the active catalog and the English fallback. */
@@ -538,5 +599,5 @@ export function _resetI18nForTests() {
   extra.clear();
   fallbackCache = null;
   switchToken++;
-  useI18n.setState({ locale: DEFAULT_LOCALE, messages: en as Catalog, texts: {} });
+  useI18n.setState({ locale: DEFAULT_LOCALE, messages: en as Catalog, texts: NO_TEXTS });
 }

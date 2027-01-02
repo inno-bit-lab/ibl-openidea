@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { PageContext } from "../components/context";
-import { MavenPage } from "../languages/LanguagePages";
+import { GradlePage, MavenPage } from "../languages/LanguagePages";
 import { useSdks } from "../languages/api";
 import { DEFAULT_SETTINGS } from "../model/schema";
 import { stagedValue, useSettingsDialog } from "../model/staging";
@@ -45,4 +45,28 @@ it("chooses an installed Maven runner JRE in project scope and returns to Projec
   fireEvent.click(screen.getByRole("button", { name: "JRE" }));
   fireEvent.click(screen.getByRole("option", { name: "Use Project JDK" }));
   expect(stagedValue(useSettingsDialog.getState(), "project", "languages.java.maven.runnerJre")).toBe("");
+});
+
+it("stages the Maven VM options the runner passes as MAVEN_OPTS", () => {
+  render(
+    <PageContext.Provider value={MAVEN_CONTEXT}>
+      <MavenPage />
+    </PageContext.Provider>,
+  );
+  fireEvent.change(screen.getByRole("textbox", { name: "VM Options" }), { target: { value: "-Xmx2g" } });
+  expect(stagedValue(useSettingsDialog.getState(), "project", "languages.java.maven.vmOptions")).toBe("-Xmx2g");
+});
+
+// Fork: a name on its own is in no catalog, so the source has the fork's.
+it("names the app among what can build and test a project", () => {
+  render(
+    <PageContext.Provider value={MAVEN_CONTEXT}>
+      <GradlePage />
+      <MavenPage />
+    </PageContext.Provider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Build and run using" }));
+  expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["Gradle", "IBLOpenIdea"]);
+  fireEvent.click(screen.getByRole("option", { name: "Gradle" }));
+  expect(screen.getByRole("button", { name: "Run tests using" })).toHaveTextContent(/^IBLOpenIdea$/);
 });

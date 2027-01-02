@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildDotnet,
   cancelDotnet,
+  changePackage,
   discoveredTests,
   discoverTests,
   packageList,
@@ -24,6 +25,7 @@ interface DotnetCommandArg {
 }
 const dotnetCommands: DotnetCommandArg[] = [];
 let buildFails = false;
+let whileBuilding = () => {};
 registerActions([
   {
     id: "build.dotnetCommand",
@@ -31,6 +33,7 @@ registerActions([
     run: async ({ arg }) => {
       const a = arg as DotnetCommandArg;
       dotnetCommands.push(a);
+      whileBuilding();
       await a.onDone(!buildFails);
     },
   },
@@ -42,6 +45,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   dotnetCommands.length = 0;
   buildFails = false;
+  whileBuilding = () => {};
 });
 
 it("recovers a project that failed the initial workspace scan", async () => {
@@ -366,6 +370,14 @@ describe("Build, Clean and Restore run in the Build window (#7853)", () => {
     expect(useDotnet.getState().output).toBe("");
   });
 
+  it("evaluates the project with what the build started with, whatever is chosen meanwhile", async () => {
+    const evaluate = vi.spyOn(platform, "evaluateProject").mockResolvedValue(project);
+    whileBuilding = () => useDotnet.setState({ configuration: "Debug", framework: "" });
+    await buildDotnet("build", path);
+    expect(ran()[0]).toMatchObject({ options: ["--configuration", "Release", "--framework", "net9.0"] });
+    expect(evaluate).toHaveBeenCalledExactlyOnceWith(path, "Release", "net9.0", expect.any(AbortSignal));
+  });
+
   it("audits after a restore that succeeded, and neither evaluates nor audits after a failure", async () => {
     const evaluate = vi.spyOn(platform, "evaluateProject").mockResolvedValue(project);
     const audit = vi.fn(async () => {});
@@ -380,5 +392,90 @@ describe("Build, Clean and Restore run in the Build window (#7853)", () => {
     await buildDotnet("restore", path, audit);
     expect(evaluate).toHaveBeenCalledWith(path, "Release", "net9.0", expect.any(AbortSignal));
     expect(audit).toHaveBeenCalledWith(path);
+  });
+});
+
+describe("a build that ends during a package change", () => {
+  const path = "/repo/App/App.csproj";
+  const project: platform.DotnetProject = {
+    path,
+    name: "App",
+    frameworks: ["net9.0"],
+    configurations: ["Debug"],
+    references: [],
+    packages: [],
+    test: false,
+    runner: "vstest",
+    adapter: "mstest",
+    trx: false,
+  };
+  const previousProject = useProject.getState().project;
+  const open = (root: string) => useProject.setState({ project: { root } as NonNullable<typeof previousProject> });
+
+  beforeEach(() => {
+    open("/repo");
+    useDotnet.setState({ model: { projects: [project], solutions: [], errors: [] }, selected: path });
+  });
+
+  afterEach(() => useProject.setState({ project: previousProject }));
+
+  /** Installs a package that stays running until `finishAdd`, and lets a build end meanwhile. */
+  async function buildEndsWhileInstalling(operation: "build" | "restore", audit?: () => Promise<unknown>) {
+    const evaluate = vi.spyOn(platform, "evaluateProject").mockResolvedValue(project);
+    let finishAdd!: () => void;
+    let signal!: AbortSignal;
+    vi.spyOn(platform, "dotnet").mockImplementation((args, _cwd, abort) => {
+      if (args[0] !== "add") {
+        const list = { projects: [{ frameworks: [{ topLevelPackages: [{ id: "Demo", resolvedVersion: "1.0.0" }] }] }] };
+        return Promise.resolve(JSON.stringify(list));
+      }
+      signal = abort!;
+      return new Promise((resolve, reject) => {
+        finishAdd = () => resolve("");
+        signal.addEventListener("abort", () => reject(signal.reason));
+      });
+    });
+    const install = changePackage("Demo", "1.0.0");
+    const build = buildDotnet(operation, path, audit);
+    await vi.waitFor(() => expect(ran()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { evaluate, signal, finishAdd, done: Promise.all([install, build]) };
+  }
+
+  it("A finished build leaves a running package change alone", async () => {
+    const { evaluate, signal, finishAdd, done } = await buildEndsWhileInstalling("build");
+    expect(signal.aborted).toBe(false);
+    expect(evaluate).not.toHaveBeenCalled();
+
+    finishAdd();
+    await done;
+    expect(useDotnet.getState().packages.map((p) => p.id)).toEqual(["Demo"]);
+    expect(useDotnet.getState().busy).toBe(false);
+    expect(evaluate).toHaveBeenCalledTimes(2);
+  });
+
+  it("Skips the evaluation when another project opened meanwhile", async () => {
+    const audit = vi.fn(async () => {});
+    const { evaluate, finishAdd, done } = await buildEndsWhileInstalling("restore", audit);
+
+    open("/other");
+    resetDotnet();
+    finishAdd();
+    await done;
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+  });
+
+  it("Evaluates after each of two builds that ended during the change", async () => {
+    const audit = vi.fn(async () => {});
+    const { evaluate, finishAdd, done } = await buildEndsWhileInstalling("restore", audit);
+    const second = buildDotnet("restore", path, audit);
+    await vi.waitFor(() => expect(ran()).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    finishAdd();
+    await Promise.all([done, second]);
+    expect(evaluate).toHaveBeenCalledTimes(3);
+    expect(audit).toHaveBeenCalledTimes(2);
   });
 });

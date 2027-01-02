@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { AgentConfigChoice, Commit, FileStatus } from "@/bindings";
+import type { AgentConfigChoice, AiProtocol, Commit, FileStatus } from "@/bindings";
 import { EditorView } from "@codemirror/view";
 
 type Ok<T> = Promise<{ status: "ok"; data: T }>;
@@ -9,6 +9,8 @@ const vcsIgnoredFiles = vi.fn<() => Ok<FileStatus[]>>();
 const vcsDiffText = vi.fn<(path: string, staged: boolean) => Ok<string>>();
 const vcsLog = vi.fn<(repo: string | null) => Ok<Commit[]>>();
 const agentComplete = vi.fn<(provider: string, prompt: string, config: AgentConfigChoice[]) => Ok<string>>();
+const agentCompletePrompt =
+  vi.fn<(service: string, model: string, protocol: AiProtocol, prompt: string) => Ok<string>>();
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/platform/ipc")>();
@@ -21,6 +23,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       vcsLog: (repo: string | null) => vcsLog(repo),
       agentComplete: (provider: string, prompt: string, config: AgentConfigChoice[]) =>
         agentComplete(provider, prompt, config),
+      agentCompletePrompt: (...args: Parameters<typeof agentCompletePrompt>) => agentCompletePrompt(...args),
     },
   };
 });
@@ -250,7 +253,7 @@ describe("Commit tool window View Options", () => {
 });
 
 describe("Suggest Commit Message", () => {
-  const suggestSettings = (suggestAgent: string) =>
+  const suggestSettings = (suggestAgent: string, more = {}) =>
     useProject.setState({
       settings: {
         vcs: {
@@ -259,6 +262,7 @@ describe("Suggest Commit Message", () => {
             suggestModel: "small-model",
             suggestThinking: "low",
             suggestRules: "Use conventional commits.",
+            ...more,
           },
         },
       },
@@ -277,6 +281,8 @@ describe("Suggest Commit Message", () => {
       status: "ok",
       data: `\`\`\`json\n${suggestion("feat: add the service")}\n\`\`\``,
     });
+    agentCompletePrompt.mockReset();
+    agentCompletePrompt.mockResolvedValue({ status: "ok", data: suggestion("feat: from the model") });
   });
 
   afterEach(() => {
@@ -314,6 +320,65 @@ describe("Suggest Commit Message", () => {
     expectSuggestRequest();
   });
 
+  it("still asks the agent with the settings v0.5.0 saved", async () => {
+    // v0.5.0 also showed upstream's own agent rows: what was chosen there never concerned Suggest.
+    suggestSettings("codex", {
+      agent: "claude",
+      agentModel: "opus",
+      agentEffort: "high",
+      agentInstructions: "Ignored",
+    });
+    renderView();
+    fireEvent.click(screen.getByRole("button", { name: "Suggest Commit Message" }));
+    await waitFor(() => expect(useCommit.getState().message).toBe("feat: add the service"));
+    expectSuggestRequest();
+    expect(agentComplete.mock.calls[0]![1]).not.toContain("Ignored");
+    expect(agentCompletePrompt).not.toHaveBeenCalled();
+  });
+
+  const providerModel = { suggestModel: "chatCompletions:qwen3:8b", suggestThinking: "" };
+
+  it("asks the provider's model chosen in the settings, without an agent", async () => {
+    suggestSettings("service:s1", providerModel);
+    renderView();
+    fireEvent.click(screen.getByRole("button", { name: "Suggest Commit Message" }));
+    await waitFor(() => expect(useCommit.getState().message).toBe("feat: from the model"));
+    expect(agentCompletePrompt).toHaveBeenCalledExactlyOnceWith(
+      "s1",
+      "qwen3:8b",
+      "chatCompletions",
+      expect.stringContaining("Use conventional commits."),
+    );
+    const prompt = agentCompletePrompt.mock.calls[0]![3];
+    expect(prompt).toContain("modified: src/Main.java");
+    expect(prompt).not.toContain("notes.txt");
+    expect(agentComplete).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing to a provider in Restricted Mode", () => {
+    suggestSettings("service:s1", providerModel);
+    setTrust(false);
+    renderView();
+    const button = screen.getByRole("button", { name: "Trust the project to suggest commit messages." });
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    expect(vcsDiffText).not.toHaveBeenCalled();
+    expect(agentCompletePrompt).not.toHaveBeenCalled();
+  });
+
+  it("shows why a provider's model did not answer and keeps the draft", async () => {
+    suggestSettings("service:s1", providerModel);
+    agentCompletePrompt.mockRejectedValue(new Error("HTTP 401"));
+    useCommit.setState({ message: "keep this draft" });
+    renderView();
+    fireEvent.click(screen.getByRole("button", { name: "Suggest Commit Message" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The provider refused the request (HTTP 401). Check its API key in Settings › Agents › Providers.",
+    );
+    expect(useCommit.getState().message).toBe("keep this draft");
+    expect(agentComplete).not.toHaveBeenCalled();
+  });
+
   it("is offered only when the commit includes a Git repository, like Amend", async () => {
     suggestSettings("codex");
     // Subversion working copies only: the suggestion reads Git diffs and log, so it is hidden.
@@ -344,7 +409,7 @@ describe("Suggest Commit Message", () => {
       renderView();
       fireEvent.click(screen.getByRole("button", { name: "Suggest Commit Message" }));
       const alert = await screen.findByRole("alert");
-      expect(alert.textContent).toContain("Choose an agent to suggest commit messages in the Commit settings.");
+      expect(alert.textContent).toContain("Choose an agent in the Commit settings.");
       fireEvent.click(within(alert).getByRole("button", { name: "Open Settings" }));
       await waitFor(() => expect(openSettings).toHaveBeenCalledWith("vcs.commit"));
       expect(agentComplete).not.toHaveBeenCalled();

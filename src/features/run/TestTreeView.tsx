@@ -14,7 +14,8 @@ import {
   type MenuItem,
   type TreeHandle,
 } from "@/ui";
-import { useOccurrenceNavigator } from "@/workbench/contributions";
+import { shortcutLabel } from "@/platform/keymap";
+import { useOccurrenceNavigator, type RunExecutorContribution } from "@/workbench/contributions";
 import { openTarget, resolveTarget } from "./navigate";
 import {
   formatDuration,
@@ -26,6 +27,7 @@ import {
   type TestStatus,
 } from "./testing";
 import { nodeComparison } from "./testing/comparison";
+import { sharedPackagePath } from "./testing/go";
 import { TEST_TREE_FOCUS, testTree } from "./testTree";
 import { AUTO_TEST_DELAYS, autoTestDelay, setAutoTestDelay } from "./autoRerun";
 import { ExportTestResultsDialog } from "./ExportTestResultsDialog";
@@ -43,6 +45,7 @@ interface TestFilters {
   showDurations: boolean;
   selectFirstFailed: boolean;
   trackRunning: boolean;
+  navigateOnClick: boolean;
   sortAlphabetically: boolean;
   sortByDuration: boolean;
 }
@@ -57,6 +60,7 @@ export function loadTestFilters(): TestFilters {
       showDurations: v.showDurations !== false,
       selectFirstFailed: v.selectFirstFailed === true,
       trackRunning: v.trackRunning !== false,
+      navigateOnClick: v.navigateOnClick === true,
       sortAlphabetically: v.sortAlphabetically === true && v.sortByDuration !== true,
       sortByDuration: v.sortByDuration === true,
     };
@@ -67,6 +71,7 @@ export function loadTestFilters(): TestFilters {
       showDurations: true,
       selectFirstFailed: false,
       trackRunning: true,
+      navigateOnClick: false,
       sortAlphabetically: false,
       sortByDuration: false,
     };
@@ -180,7 +185,8 @@ function filterTree(nodes: readonly TestNode[], keep: (n: TestNode) => boolean):
       continue;
     }
     const children = filterTree(n.children, keep);
-    if (children.length > 0) out.push({ ...n, children });
+    // A suite whose set-up or tear-down failed shows even when all its tests are hidden.
+    if (children.length > 0 || n.own === "failed") out.push({ ...n, children });
   }
   return out;
 }
@@ -204,6 +210,8 @@ export interface TestTreeViewProps {
   module?: string | null;
   /** The Docker / Compose run target the run is in (`containerTarget`). */
   container?: string | null;
+  /** `go test` runs: the top-level rows are packages, named by their import path. */
+  goPackages?: boolean;
   selected: string | null;
   onSelect: (id: string | null) => void;
   running: boolean;
@@ -212,8 +220,13 @@ export interface TestTreeViewProps {
   /** Update Snapshot: reruns the selection's Jest / Vitest snapshot mismatches with `-u`. */
   onUpdateSnapshots?: (ids: string[]) => void;
   canUpdateSnapshots?: (ids: string[]) => boolean;
-  /** Run / Debug the selected tests (context menu); absent when the configuration can't be narrowed. */
-  onRunTests?: (ids: string[], debug: boolean) => void;
+  /**
+   * Run / Debug the selected tests (context menu), or run them with one of `executors`;
+   * absent when the configuration can't be narrowed.
+   */
+  onRunTests?: (ids: string[], debug: boolean, executor?: string) => void;
+  /** Executors beside Run and Debug that can run the configuration (Run with Coverage, Profile…). */
+  executors?: readonly Pick<RunExecutorContribution, "id" | "label" | "icon" | "action">[];
   canRunTests?: (ids: string[]) => boolean | Promise<boolean>;
   /** Jest / Vitest runs: the "Rerun Automatically" (watch mode) toggle. */
   /** `delayed`: the IDE reruns after saves, with a settable delay (not a runner's watch mode). */
@@ -226,6 +239,7 @@ export function TestTreeView({
   cwd,
   module,
   container,
+  goPackages = false,
   selected,
   onSelect,
   running,
@@ -234,6 +248,7 @@ export function TestTreeView({
   canUpdateSnapshots,
   onRunTests,
   canRunTests,
+  executors,
   rerunAutomatically,
 }: TestTreeViewProps) {
   const [filters, setFilters] = useState(loadTestFilters);
@@ -243,6 +258,7 @@ export function TestTreeView({
     showDurations,
     selectFirstFailed,
     trackRunning,
+    navigateOnClick,
     sortAlphabetically,
     sortByDuration,
   } = filters;
@@ -268,9 +284,20 @@ export function TestTreeView({
     [selected, selection],
   );
 
-  const jumpToSource = (n: TestNode) => {
+  const jumpToSource = (n: TestNode, focus = true) => {
     const target = n.location ?? firstLocated(n)?.location;
-    if (target) void openTarget(target, cwd, true, module, container);
+    if (target) void openTarget(target, cwd, focus, module, container);
+  };
+  // Set while the view selects a test itself (tracking, first failure, next / previous failed),
+  // which Navigate with Single Click leaves alone, as IDEA only follows the user's selection.
+  const selectingItself = useRef(false);
+  const selectItself = <R,>(select: () => R): R => {
+    selectingItself.current = true;
+    try {
+      return select();
+    } finally {
+      selectingItself.current = false;
+    }
   };
 
   // The agents feature's action: the failure becomes a draft the user reviews and sends.
@@ -315,6 +342,14 @@ export function TestTreeView({
             disabled: !enabled,
             run: () => onRunTests(ids, true),
           },
+          ...(executors ?? []).map((executor): MenuItem => ({
+            label: executor.label(name),
+            verbatim: true,
+            icon: executor.icon,
+            shortcut: shortcutLabel(executor.action),
+            disabled: !enabled,
+            run: () => onRunTests(ids, false, executor.id),
+          })),
           { kind: "separator" },
         );
       }
@@ -351,6 +386,13 @@ export function TestTreeView({
     return byDuration || sortAlphabetically ? sortTree(shown, byDuration) : shown;
   }, [results, version, showPassed, showIgnored, sortAlphabetically, byDuration]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Of all the packages, not the shown ones: the filters don't rename rows.
+  const sharedPath = useMemo(
+    () => (goPackages ? sharedPackagePath(results.roots.map((n) => n.name)) : ""),
+    [goPackages, results, version], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const isPackage = (n: TestNode) => goPackages && n.path.length === 1 && n.name.includes("/");
+
   // Expand failed suites by default (IDEA reveals failures); the user's toggles win afterwards.
   const effectiveExpanded = useMemo(() => {
     if (expanded) return expanded;
@@ -379,6 +421,8 @@ export function TestTreeView({
     testTree.toggleSelectFirstFailed = () => toggle("selectFirstFailed");
     testTree.trackRunning = trackRunning;
     testTree.toggleTrackRunning = () => toggle("trackRunning");
+    testTree.navigateOnClick = navigateOnClick;
+    testTree.toggleNavigateOnClick = () => toggle("navigateOnClick");
     return () => {
       testTree.expandAll = null;
       testTree.collapseAll = null;
@@ -389,6 +433,8 @@ export function TestTreeView({
       testTree.toggleSelectFirstFailed = null;
       testTree.trackRunning = null;
       testTree.toggleTrackRunning = null;
+      testTree.navigateOnClick = null;
+      testTree.toggleNavigateOnClick = null;
     };
   });
 
@@ -406,7 +452,7 @@ export function TestTreeView({
     }
   }
   useEffect(() => {
-    if (firstFailed) tree.current?.reveal(firstFailed.key);
+    if (firstFailed) selectItself(() => tree.current?.reveal(firstFailed.key));
   }, [firstFailed]);
 
   // Track Running Test: while the run is in progress, select each test as it starts, as IDEA does.
@@ -423,13 +469,13 @@ export function TestTreeView({
     }
   }
   useEffect(() => {
-    if (tracked) tree.current?.reveal(tracked.key);
+    if (tracked) selectItself(() => tree.current?.reveal(tracked.key));
   }, [tracked]);
   const hasSuites = roots.some((n) => n.children.length > 0);
 
   // Previous / Next Failed Test (⌘⌥↑ / ⌘⌥↓): like IDEA, stops at the first / last failure instead of wrapping.
   useOccurrenceNavigator("run", (dir, focus) => {
-    const step = tree.current?.selectOccurrence(dir);
+    const step = selectItself(() => tree.current?.selectOccurrence(dir));
     if (!step) return null;
     const n = step.node as TestNode;
     if (n.location) void openTarget(n.location, cwd, focus, module, container);
@@ -541,6 +587,7 @@ export function TestTreeView({
               disabled: !canExport,
               run: () => setExporting(true),
             },
+            { kind: "action", action: "run.importTestResults" },
             { kind: "separator" },
             ...(rerunAutomatically?.delayed
               ? [
@@ -561,6 +608,7 @@ export function TestTreeView({
                 { kind: "action", action: "run.toggleTestDurations" },
                 { kind: "action", action: "run.toggleTrackRunningTest" },
                 { kind: "action", action: "run.toggleSelectFirstFailedTest" },
+                { kind: "action", action: "run.toggleNavigateWithSingleClick" },
               ],
             },
           ]}
@@ -583,13 +631,16 @@ export function TestTreeView({
         expanded={effectiveExpanded}
         onExpandedChange={(next) => setExpanded(next)}
         selected={selectedKeys}
-        // A click only selects (shows the test's output); double-click / Enter / F4 jump to the source, as in IDEA.
-        onSelectionChange={(sel, lead) => {
+        // A click selects (shows the test's output); double-click / Enter / F4 jump to the source, as in IDEA.
+        onSelectionChange={(sel, lead, reason) => {
           setSelection(sel);
           onSelect(lead?.id ?? null);
+          // Navigate with Single Click: the selected test's source opens, the tree keeps focus.
+          if (navigateOnClick && lead && sel.has(lead.id) && !reason && !selectingItself.current)
+            jumpToSource(lead, false);
         }}
         activateExpandable
-        onActivate={jumpToSource}
+        onActivate={(n) => jumpToSource(n)}
         onContextMenu={contextMenu}
         renderNode={(n) => {
           const s = nodeStatus(n);
@@ -597,8 +648,11 @@ export function TestTreeView({
           return (
             <span className={styles.testRow}>
               <StatusIcon status={s} />
-              <span className={clsx(styles.testName, s === "skipped" && styles.skipped)} title={n.name}>
-                {n.name}
+              <span
+                className={clsx(styles.testName, isPackage(n) && styles.testPackage, s === "skipped" && styles.skipped)}
+                title={n.name}
+              >
+                {isPackage(n) ? n.name.slice(sharedPath.length) : n.name}
               </span>
               {d !== undefined && <span className={styles.testDuration}>{formatDuration(d)}</span>}
             </span>

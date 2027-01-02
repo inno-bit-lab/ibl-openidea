@@ -194,7 +194,7 @@ beforeEach(() => {
     providers: [claude],
     providersLoaded: true,
     presets: [],
-    disabledProviders: [],
+    hiddenProviders: [],
     draft: { provider: "claude", config: {}, isolation: "local", base: null },
     composers: new Map(),
   });
@@ -314,13 +314,15 @@ describe("New Task composer commands", () => {
     expect(starting.textContent).toBe("");
     expect(starting).toHaveAttribute("data-tooltip", "Starting…");
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
-    expect(agentCreate).toHaveBeenCalledTimes(1);
+    // The open documents are saved first.
+    await waitFor(() => expect(agentCreate).toHaveBeenCalled());
     await act(async () =>
       finish({
         status: "error",
         error: { kind: "invalid", message: "stop here" },
       }),
     );
+    expect(agentCreate).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
   });
 
@@ -909,10 +911,10 @@ describe("New Task composer OS file drop", () => {
       images: [{ mimeType: "image/png", data: "iVBORw0KGgo=", name: "shot.png", inlineNumber: 1 }],
       imageSequence: 1,
     });
-    expect(screen.getByTitle("/Users/me/Desktop/recording one.mov")).toHaveTextContent("recording one.mov");
-    fireEvent.click(
-      within(screen.getByTitle("/Users/me/Desktop/huge.png")).getByRole("button", { name: "Remove File" }),
-    );
+    // A chip's tooltip leads with the file's path; size and capability notes follow it.
+    const chip = (path: string) => screen.getByTitle((title) => title === path || title.startsWith(`${path} `));
+    expect(chip("/Users/me/Desktop/recording one.mov")).toHaveTextContent("recording one.mov");
+    fireEvent.click(within(chip("/Users/me/Desktop/huge.png")).getByRole("button", { name: "Remove File" }));
     expect(composerDraft(HOME).files.map((f) => f.rel)).toEqual(["recording one.mov"]);
   });
 });
@@ -1009,13 +1011,13 @@ describe("agent preferences and presets", () => {
     expect(screen.getByRole("button", { name: "Edit arguments for Claude Code" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "More agents…" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("checkbox", { name: "Enable Claude Code" }));
-    expect(useAgents.getState().disabledProviders).toEqual(["claude"]);
+    expect(useAgents.getState().hiddenProviders).toEqual(["claude"]);
   });
 
   it("cannot start a disabled agent retained in the draft", () => {
     vi.mocked(isTauri).mockReturnValue(false);
     agentCommands.mockResolvedValue({ status: "ok", data: [] });
-    useAgents.setState({ disabledProviders: ["claude"] });
+    useAgents.setState({ hiddenProviders: ["claude"] });
     render(<HomeEditor />);
     typeIn(screen.getByRole("textbox"), "Fix a bug");
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();

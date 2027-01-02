@@ -75,6 +75,28 @@ export interface StashedPrompt {
 }
 
 export const DRAFT_KEY = "openidea.agents.draft.v2";
+export const lastMemberKey = (location: string) => `${DRAFT_KEY}:member:${location}`;
+export const projectDraftKey = (location: string, member?: string | null) =>
+  `${DRAFT_KEY}:${JSON.stringify([location, member])}`;
+
+// Older versions stored the entire draft globally. Only the agent and model can
+// follow the user to another project: even a provider-specific mode may grant access.
+export function saveLastChoice(draft: Draft, modelId = "model") {
+  const model = draft.config[modelId];
+  save(DRAFT_KEY, { provider: draft.provider, modelId, config: model === undefined ? {} : { [modelId]: model } });
+}
+
+export function lastDraft(fallback: Partial<Draft> = {}): Draft {
+  const saved = load<Partial<Draft> & { modelId?: string }>(DRAFT_KEY, fallback);
+  const id = saved.modelId ?? "model";
+  const model = saved.config?.[id];
+  return savedDraft({
+    // Fork: a saved legacy agent id names its current id.
+    ...(saved.provider ? { provider: legacyAgentId(saved.provider) } : {}),
+    config: typeof model === "string" ? { [id]: model } : {},
+  });
+}
+
 const COMPOSER_DRAFTS_KEY = "openidea.agents.composers.v1";
 const STASHES_KEY = "openidea.agents.stashes.v1";
 const MAX_SAVED_DRAFTS = 50;
@@ -83,11 +105,40 @@ export const MAX_STASHES = 50;
 export const HISTORY_KEY = "openidea.agents.history.v1";
 export const HISTORY_SIZE = 50;
 export const SESSION_LOCATION_KEY = "openidea.agents.sessionLocation.v1";
+export const HIDDEN_PROVIDERS_KEY = "openidea.agents.hiddenProviders.v1";
+
+// Fork: agents disabled in Manage Agents, up to v0.5.0.
+const DISABLED_KEY = "openidea.agents.disabled.v1";
+
+export function loadHiddenProviders(): string[] {
+  const strings = (ids: unknown) => (Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []);
+  const ids = load<unknown>(HIDDEN_PROVIDERS_KEY, null);
+  if (ids !== null) return strings(ids);
+  // Fork: the older list is taken over once; from then on both pages write the one above.
+  const disabled = [...new Set(strings(load<unknown>(DISABLED_KEY, [])).map(legacyAgentId))];
+  if (disabled.length) save(HIDDEN_PROVIDERS_KEY, disabled);
+  return disabled;
+}
+
 export const PINNED_MODELS_KEY = "openidea.agents.pinnedModels.v1";
-// Fork: agent presets, agents disabled in the catalog, legacy per-agent launch arguments.
+// Fork: agent presets, legacy per-agent launch arguments.
 export const PRESETS_KEY = "openidea.agents.presets.v1";
-export const DISABLED_KEY = "openidea.agents.disabled.v1";
 export const ARGS_KEY = "openidea.agents.args.v1";
+
+// Phone projects can have identical paths and task ids on different machines.
+let workspace: string | null = null;
+
+export const draftWorkspace = () => workspace;
+
+export function setDraftWorkspace(key: string | null) {
+  flushComposerDrafts();
+  pendingComposerDrafts.clear();
+  workspace = key;
+}
+
+export function draftStorageKey(key: string) {
+  return workspace ? `${key}:${workspace}` : key;
+}
 
 export function load<T>(key: string, fallback: T): T {
   try {
@@ -98,24 +149,28 @@ export function load<T>(key: string, fallback: T): T {
   }
 }
 
-export function save(key: string, value: unknown) {
+export function save(key: string, value: unknown): boolean {
   try {
     globalThis.localStorage?.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
     /* storage unavailable */
+    return false;
   }
 }
 
 interface SavedComposerDraft {
+  removedEditor?: ComposerDraft["removedEditor"];
   targetProvider?: string;
   targetConfig?: AgentConfigChoice[];
+  swarm?: boolean;
   text: string;
   files: FileRef[];
 }
 
 /** Loads persisted text/file drafts from localStorage (images are omitted to respect storage quota). */
 export function loadSavedComposerDrafts(): Map<string, ComposerDraft> {
-  const saved = load<Record<string, SavedComposerDraft>>(COMPOSER_DRAFTS_KEY, {});
+  const saved = load<Record<string, SavedComposerDraft>>(draftStorageKey(COMPOSER_DRAFTS_KEY), {});
   const out = new Map<string, ComposerDraft>();
   if (!saved || typeof saved !== "object") return out;
   for (const [key, entry] of Object.entries(saved)) {
@@ -127,9 +182,11 @@ export function loadSavedComposerDrafts(): Map<string, ComposerDraft> {
       : [];
     const draft: ComposerDraft = {
       text: entry.text,
+      ...(typeof entry.removedEditor?.path === "string" && { removedEditor: entry.removedEditor }),
       files,
       images: [],
       ...(typeof entry.targetProvider === "string" && { targetProvider: entry.targetProvider }),
+      ...(entry.swarm === true && { swarm: true }),
       ...(Array.isArray(entry.targetConfig) && {
         targetConfig: entry.targetConfig.filter((c) => c && typeof c.id === "string" && typeof c.value === "string"),
       }),
@@ -141,10 +198,10 @@ export function loadSavedComposerDrafts(): Map<string, ComposerDraft> {
 }
 
 const COMPOSER_SAVE_DEBOUNCE_MS = 350;
-let pendingComposerDrafts: Map<string, ComposerDraft> | null = null;
+const pendingComposerDrafts = new Map<string, ComposerDraft | undefined>();
 let composerSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
-function writeComposerDrafts(composers: Map<string, ComposerDraft>) {
+function writeComposerDrafts(composers: Map<string, SavedComposerDraft>) {
   const entries: [string, SavedComposerDraft][] = [];
   for (const [key, draft] of composers) {
     if (
@@ -156,11 +213,18 @@ function writeComposerDrafts(composers: Map<string, ComposerDraft>) {
     }
     entries.push([
       key,
-      { text: draft.text, files: draft.files, targetProvider: draft.targetProvider, targetConfig: draft.targetConfig },
+      {
+        text: draft.text,
+        files: draft.files,
+        targetProvider: draft.targetProvider,
+        targetConfig: draft.targetConfig,
+        ...(draft.swarm && { swarm: true }),
+        removedEditor: draft.removedEditor,
+      },
     ]);
   }
   const trimmed = entries.slice(-MAX_SAVED_DRAFTS);
-  save(COMPOSER_DRAFTS_KEY, Object.fromEntries(trimmed));
+  return save(draftStorageKey(COMPOSER_DRAFTS_KEY), Object.fromEntries(trimmed));
 }
 
 /** Immediately writes any debounced composer draft changes to localStorage. */
@@ -169,30 +233,30 @@ export function flushComposerDrafts() {
     clearTimeout(composerSaveTimer);
     composerSaveTimer = null;
   }
-  if (!pendingComposerDrafts) return;
-  const toSave = pendingComposerDrafts;
-  pendingComposerDrafts = null;
-  writeComposerDrafts(toSave);
-}
-
-export function scheduleSaveComposerDrafts(composers: Map<string, ComposerDraft>) {
-  pendingComposerDrafts = composers;
-  if (composerSaveTimer !== null) clearTimeout(composerSaveTimer);
-  composerSaveTimer = setTimeout(() => {
-    composerSaveTimer = null;
-    const toSave = pendingComposerDrafts;
-    pendingComposerDrafts = null;
-    if (toSave) writeComposerDrafts(toSave);
-  }, COMPOSER_SAVE_DEBOUNCE_MS);
-}
-
-export function saveComposerDraftsImmediate(composers: Map<string, ComposerDraft>) {
-  if (composerSaveTimer !== null) {
-    clearTimeout(composerSaveTimer);
-    composerSaveTimer = null;
+  if (!pendingComposerDrafts.size) return;
+  // Another window may have saved or cleared other tasks while this one was open.
+  const composers = new Map<string, SavedComposerDraft>(loadSavedComposerDrafts());
+  for (const [key, draft] of pendingComposerDrafts) {
+    if (draft) composers.set(key, draft);
+    else composers.delete(key);
   }
-  pendingComposerDrafts = null;
-  writeComposerDrafts(composers);
+  // Storage can be full: what didn't save is tried again with the next draft.
+  if (writeComposerDrafts(composers)) pendingComposerDrafts.clear();
+}
+
+export function scheduleSaveComposerDraft(key: string, draft: ComposerDraft) {
+  pendingComposerDrafts.set(key, draft);
+  if (composerSaveTimer !== null) clearTimeout(composerSaveTimer);
+  composerSaveTimer = setTimeout(flushComposerDrafts, COMPOSER_SAVE_DEBOUNCE_MS);
+}
+
+export function saveComposerDraftsImmediate(composers: Map<string, ComposerDraft>, keys: string[]) {
+  for (const key of keys) pendingComposerDrafts.set(key, composers.get(key));
+  flushComposerDrafts();
+}
+
+export function cancelPendingComposerDrafts(keys: string[]) {
+  for (const key of keys) pendingComposerDrafts.delete(key);
 }
 
 if (typeof window !== "undefined") {
@@ -202,13 +266,13 @@ if (typeof window !== "undefined") {
 export function saveStashes(stashes: readonly StashedPrompt[]) {
   // Omit base64 images from localStorage to respect storage quota while keeping them in memory.
   save(
-    STASHES_KEY,
+    draftStorageKey(STASHES_KEY),
     stashes.map(({ images: _images, ...persisted }) => persisted),
   );
 }
 
 export function loadSavedStashes(): StashedPrompt[] {
-  const saved = load<StashedPrompt[]>(STASHES_KEY, []);
+  const saved = load<StashedPrompt[]>(draftStorageKey(STASHES_KEY), []);
   if (!Array.isArray(saved)) return [];
   return saved
     .filter(
@@ -274,12 +338,4 @@ export function loadSelection<T>(key: string, fallback: T, migrate: (saved: T) =
 /** Fork: a preset naming a legacy agent id names its current id. */
 export function canonicalPreset(preset: AgentPreset): AgentPreset {
   return { ...preset, provider: legacyAgentId(preset.provider) };
-}
-
-/** Fork: the saved New Task settings with legacy agent ids rewritten once; `savedDraft` rules apply. */
-export function loadDraft(): Draft {
-  return loadSelection<Partial<Draft>>(DRAFT_KEY, {}, (draft) => ({
-    ...draft,
-    provider: legacyAgentId(draft.provider ?? fallbackDraft.provider),
-  })) as Draft;
 }

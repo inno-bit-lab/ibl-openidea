@@ -61,6 +61,12 @@ Turn off **View Options › Show Unversioned Files Separately** to list untracke
   <Step title="Write the message">
     Type in the message box. The **Commit Message History** button (or `⌃M` / `Ctrl+M`) offers your last 20 messages.
     During a merge, cherry-pick or revert the message is pre-filled from Git; otherwise from `commit.template`.
+
+    **Suggest Commit Message** writes the message from the included changes. In **Settings › Version Control › Commit**,
+    choose a coding agent under **Suggest with**, or a model of a provider from **Settings › Agents › Providers**: the
+    changes are then sent straight to that model, without starting an agent. The button is disabled until you trust the
+    project.
+
   </Step>
   <Step title="Commit">
     Click **Commit**, or press `⌘Enter` / `Ctrl+Enter` in the message box. **Commit and Push…** (`⌥⌘Enter` /
@@ -91,7 +97,7 @@ Changelists group local changes without touching Git. The default list is called
 The gear button (**Commit Options**) next to **Commit** has:
 
 - **Author:** to commit as someone else (`Name <email>`), and **Sign-off commit**.
-- **Commit Checks**: **Reformat code**, **Optimize imports**, **Cleanup** (applies fix-all code actions), **Fix Ruff safe lint issues** (`ruff check --fix-only` on Python files before composing the commit, separate from formatting) and **Run Git hooks** (off adds `--no-verify`).
+- **Commit Checks**: **Reformat code**, **Optimize imports**, **Cleanup** (applies fix-all code actions), **Fix Ruff safe lint issues** (`ruff check --fix-only` on Python files before composing the commit, separate from formatting), **Run go fix** (applies the fixes `go fix` suggests to the Go files of the commit, before reformatting; see [Go](/en/languages/go#go-fix-before-a-commit)) and **Run Git hooks** (off adds `--no-verify`).
 - **Advanced Commit Checks**: **Analyze code** (errors and warnings from the language servers) and **Check TODO** (matches from **Settings › Editor › TODO** in changed lines).
 
 Create named TODO filters in **Settings › Editor › TODO**. Choose one from **Configure** beside **Check TODO** to check only its patterns. The Commit tool window and TODO tool window save their selections separately for each project. **Review TODOs** opens a tab in the TODO tool window with every finding and a preview of the checked content. Open a finding to jump to its source or diff. If a selected file cannot be checked, the result lists the file and the reason so you can address it before retrying.
@@ -116,6 +122,8 @@ With **Use non-modal commit interface** turned off (**Settings › Version Contr
 
 The editor gutter marks added, modified and deleted lines compared with HEAD. Click a marker to open a popup with **Previous Change**, **Next Change**, **Rollback**, **Show Diff** and **Copy Original Text**. **Rollback…** with the caret on changed lines rolls back just those lines.
 
+For modified lines, the popup highlights the old words and the editor highlights their replacements. The highlights follow **Previous Change** and **Next Change** and disappear when you close the popup or edit the file.
+
 ## Roll back, add and ignore
 
 - **Rollback…** opens **Rollback Changes**: pick the files, optionally **Delete local copies of added files**.
@@ -135,12 +143,24 @@ Diffs open in an editor tab.
 | Jump to source             | `F4` or `⌘↓`  | `F4`                       |
 | Diff settings              | `⇧⌘D`         | `Ctrl+Shift+D`             |
 
-The toolbar switches between **Side-by-side Viewer** and **Unified Viewer**, and sets whitespace handling (**Do not ignore**, **Trim whitespaces**, **Ignore whitespaces**, **Ignore whitespaces and empty lines**), highlighting (words, lines or none), **Collapse Unchanged Fragments**, **Synchronize Scrolling** and **Align Changes**. When the right side is your working file you can edit it, use **Revert Change**, or **Stage Change (git add hunk)**. Gutter arrows apply a change from one side to the other.
+The toolbar switches between **Side-by-side Viewer** and **Unified Viewer**, and has **Collapse Unchanged Fragments**. Its **Diff Options** menu sets **Synchronize Scrolling**, **Align Changes In Side-by-Side Diff**, which differences to ignore (trailing and leading, all whitespace, or empty lines too) and what to highlight (lines, words, split changes, characters or nothing). **Appearance** in that menu shows whitespaces, line numbers, indent guides and breadcrumbs, and turns on **Soft-Wrap**, which is off by default and independent of the editor. When the right side is your working file you can edit it; right-click a change for **Stage Change (git add hunk)**. Gutter arrows apply a change from one side to the other, which also reverts it.
 
 Other ways to compare:
 
 - **Compare with Branch or Revision…** and **Compare with Revision…** for the current file, or for folders (a list of changed files).
 - **Compare With…** (`⌘D` / `Ctrl+D` in the Project view), **Compare Files**, **Compare File with Editor** (the selected file against the active editor's, at its caret), **Compare Directories** (with copy left/right) and **View › Compare with Clipboard**.
+- **Order by Risk with Agent**, in the Compare tool window of one Git repository, asks the agent or model of **Settings › Version Control › Commit** which files to review first; the same button goes back to the tree. The button is disabled until you trust the project.
+
+### Compare Directories
+
+Select two folders (or two archives such as `.jar` / `.zip`, or a folder and an archive) and run **Compare Directories**, or run `openidea diff <folder1> <folder2>` from a terminal. The tab lists both sides with their size and date; the file selected in the table is compared below it.
+
+- **Compare by** binary content, text (charset and line separators ignored), size, or size and timestamp. The toolbar buttons show or hide files only on the left, different files, identical files and files only on the right; the line under the table counts each kind.
+- **Filter by name** takes text or patterns: `*.java`, `!build/*` to exclude, `&` and `|` to combine terms.
+- The `*` column holds each row's operation. Click it or press `Space` to cycle it. Select several rows (`Shift`/`⌘`/`Ctrl`-click) and right-click for **Set Copy to Right / Left**, **Set Delete**, **Set Do Nothing**, **Set Mirror to Right / Left** (make the other side identical) and **Set Default**; on a folder row they apply to the differences below it. `⌘Z` / `Ctrl+Z` in the table undoes the last change of the operations.
+- **Synchronize Selected** and **Synchronize All** (`⌘Enter` / `Ctrl+Enter`) run the operations; the table updates in place. **Synchronize All** covers the rows the filters show, and says how many hidden rows it leaves alone. **Warn When Delete** in the context menu decides whether deletions and overwrites are confirmed first.
+- `Enter` or `⌘D` / `Ctrl+D` opens the selected file's diff in a tab, `F4` jumps to its source, and **Swap Sides** exchanges the folders and keeps the planned operations. **Compare New Files with Each Other** diffs a file only on the left against one only on the right.
+- Archives are compared read-only, without extracting them.
 
 ## Branches
 
@@ -164,7 +184,7 @@ With several repositories, the popup shows branches common to all of them, plus 
 
 ## Sync with remotes
 
-- **Fetch** fetches all repositories. OpenIDEA also checks for incoming commits in the background, fetching every repository whose branch has an upstream one after another (after 20 seconds, then every 15 minutes by default); see **Explicitly check for incoming commits on remotes** and **Check for incoming commits every** in the Git settings.
+- **Fetch** fetches all repositories. OpenIDEA checks for incoming commits 20 seconds after opening a project, then every 15 minutes. By default it only looks up the remote branches and downloads nothing; the new commits appear in the log after you fetch. Set to **Auto** or **Always**, the check fetches in the background: once per repository, even when the project includes several linked worktrees, and without starting automatic Git maintenance. See **Explicitly check for incoming commits on remotes** and **Check for incoming commits every** in the Git settings.
 - **Update Project…** (`⌘T` / `Ctrl+T`) pulls all repositories, by merge or by rebase. Uncommitted changes are stashed and restored. The **Update Project** dialog only shows when **Show options before Update** is on.
 - **Pull…** pulls a chosen remote branch into the current branch, with `--rebase`, `--ff-only`, `--no-ff`, `--squash` and other options.
 - **Push…** (`⇧⌘K` / `Ctrl+Shift+K`) lists outgoing commits and their files. Edit the target branch, pick a remote, and choose **Force (with lease)**, **Set upstream** or push tags. Force push is not allowed to protected branches (`master; main` by default). If the push is rejected, OpenIDEA offers to merge or rebase and push again.
@@ -187,6 +207,7 @@ While the Git operation is paused, the dialog keeps both unresolved and resolved
 - Click the arrows in the gutter to accept a change, or the cross to ignore it. Hold the modifier key to resolve the whole conflict with one side.
 - The toolbar applies all non-conflicting changes (from the left, the right or both), **Resolve Simple Conflicts**, compares any two of the versions, and shows how many changes and conflicts remain.
 - Click **Apply** to save an edited text result and mark it resolved. **Accept Yours** and **Accept Theirs** take the entire chosen version, including binary files, file modes and deletions. The binary merge view offers these whole-file choices.
+- **Resolve Conflicts with Agent** asks the agent or model of **Settings › Version Control › Commit** to propose resolutions for the open conflicts and puts them in the result, where one Undo takes them back; nothing is saved until you click **Apply**. Stopping the wait, or leaving the tab, drops the answer. The button is disabled until you trust the project.
 
 Files with conflict markers show a banner with **Resolve conflicts…**, and the markers are reported as errors. **Accept Yours / Theirs / Both (Conflict at Caret)** resolve one conflict in the text editor.
 
@@ -238,7 +259,7 @@ From the log you can **Edit Commit Message…**, **Fixup…**, **Squash Into…*
 **Shelf** is managed by the IDE and stored as patches in `.openidea/shelf`:
 
 - **Shelve Changes…** lets you pick files and a name; the changes are then reverted.
-- **Unshelve…** applies a shelf (or one file of it) with a three-way merge, into a changelist you choose.
+- **Unshelve…** applies a shelf (or one file of it) with a three-way merge, into a changelist you choose or a new one you name. It starts on the changelist with the shelf's name, else the active one.
 - **Shelve Silently** (`⇧⌘H` / `Ctrl+Shift+H`, also on the Changes toolbar) shelves the selected changes, or the active changelist, without the dialog: one shelf per changelist, named after it. **Unshelve Silently** (`⌥⌘U` / `Ctrl+Alt+U` in the Shelf) applies the selected shelf or file into the changelist with the shelf's name, else the active one.
 - The **Shelf** tab shows shelves with diff, compare with local, patch export, rename and delete.
 
@@ -249,6 +270,7 @@ Turn on **Combine stashes and shelves in one tab** in the Git settings to show b
 ## Blame and history
 
 - **Annotate with Git Blame** shows author and date per line in the gutter (also from the gutter's context menu). Click an entry to open the commit in the log. **Show inline blame for the current line** in the Git settings shows the author at the end of the caret line; a click on it opens the commit unless **Open the commit when the inline blame is clicked** is off.
+- In a shallow clone, annotations can show the wrong commit and author. A notice above them offers **Fetch Full History**.
 - **Options › Colors** in the gutter's context menu tints the gutter by **Author**, by **Order** of changes (the default) or not at all (**Hide**) in every annotated editor.
 - **Options › Names** in the gutter's context menu shows authors as **Initials**, **Last Name** (the default), **First Name** or **Full Name** in every annotated editor.
 - **Annotate Revision** in an annotated line's menu opens the file as it was at that commit, annotated, next to the working copy. A file renamed since then is read under its name at that commit.
@@ -265,6 +287,7 @@ Annotate skips the commits listed in the file `blame.ignoreRevsFile` names — g
 Local history keeps snapshots of your files independent of Git, including deleted files and labelled states such as the one taken before a refactoring.
 
 - **Git › Current File › Local History** (or **Local History › Show History** in the Project view) opens the history of a file or folder. Select a revision and click **Revert** (or **Restore** for a deleted file).
+- **Local History › Show History for Selection** in the editor context menu lists the revisions in which the selected lines (the caret line without a selection) were different, following them as lines are added or removed above, and diffs the lines then with the lines now.
 - **Put Label…** marks the current state.
 - **Recent Changes** (`⌥⇧C` / `Alt+Shift+C`) lists recent edits across the project.
 
@@ -278,7 +301,7 @@ Retention is set in the **Local History** section of **Settings › Appearance &
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Commit**             | Non-modal commit interface, clearing the message after commit, message inspections (blank line after subject, subject and body length, right margin), default commit checks.                                                                      |
 | **Confirmation**       | What to do when files are created or deleted, **Show options before Update**, confirm before dropping commits, highlight modified folders in the Project view, history row limit.                                                                 |
-| **Directory Mappings** | Add and remove Git repository mappings and exclude auto-detected repositories from Git integration. Unreachable mapped repositories are marked unavailable while other repositories keep working.                                                 |
+| **Directory Mappings** | Add and remove Git repository mappings and exclude auto-detected repositories from Git integration. Unreachable mapped repositories, except worktrees removed with Git, are marked unavailable while other repositories keep working.             |
 | **Issue Navigation**   | Regex patterns that turn issue IDs in commit messages into links (presets for JIRA, YouTrack and GitHub).                                                                                                                                         |
 | **Log**                | Reference and time display, visible columns.                                                                                                                                                                                                      |
 | **Shelf**              | Remove applied files from the shelf.                                                                                                                                                                                                              |

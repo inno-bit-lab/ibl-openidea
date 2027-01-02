@@ -6,15 +6,18 @@ import { useRemoteProgress } from "@/platform/remote";
 import { ConnectDialog, ConnectHost } from "./ConnectDialog";
 import { closeConnectDialog, openConnectDialog, useConnectDialog } from "./model";
 
-const { list, distros, globalSettings, openRemote, executeAction, readDir, pickFolder } = vi.hoisted(() => ({
-  list: vi.fn(),
-  distros: vi.fn(),
-  globalSettings: vi.fn(),
-  openRemote: vi.fn(),
-  executeAction: vi.fn(),
-  readDir: vi.fn(),
-  pickFolder: vi.fn(),
-}));
+const { list, distros, globalSettings, openRemote, executeAction, readDir, pickFolder, wslResolve } = vi.hoisted(
+  () => ({
+    list: vi.fn(),
+    distros: vi.fn(),
+    globalSettings: vi.fn(),
+    openRemote: vi.fn(),
+    executeAction: vi.fn(),
+    readDir: vi.fn(),
+    pickFolder: vi.fn(),
+    wslResolve: vi.fn(),
+  }),
+);
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/platform/ipc")>();
@@ -24,6 +27,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       ...real.commands,
       remoteBootstrapList: list,
       wslDistros: distros,
+      wslResolve,
       settingsGetGlobal: globalSettings,
       fsReadDir: readDir,
     },
@@ -108,6 +112,125 @@ it("browses the selected SSH host, navigates folders and opens one without a cur
   expect(useProject.getState().project).toBeNull();
 });
 
+type Listing = { status: "ok"; data: RemoteEntry[] };
+/** Makes the next `remoteBootstrapList` call wait until its returned `finish` is called. */
+function pendingList() {
+  let finish!: (data: RemoteEntry[]) => void;
+  list.mockImplementationOnce(
+    () => new Promise<Listing>((resolve) => (finish = (data) => resolve({ status: "ok", data }))),
+  );
+  return (data: RemoteEntry[]) => act(async () => finish(data));
+}
+
+async function browseHome() {
+  render(<ConnectHost />);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Browse" })).toBeEnabled());
+  list.mockResolvedValueOnce({ status: "ok", data: [entry("/home/dev/api"), entry("/home/dev/web")] });
+  fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+  return screen.findByRole("list", { name: "Remote folders" });
+}
+
+it("shows the folder being listed instead of the old rows until its listing arrives", async () => {
+  const folders = await browseHome();
+  const finish = pendingList();
+  fireEvent.click(within(folders).getByRole("button", { name: "api" }));
+  expect(screen.getByText("Loading /home/dev/api…")).toBeInTheDocument();
+  expect(folders).toHaveAttribute("aria-busy", "true");
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/home/dev/api");
+  expect(within(folders).queryByRole("button", { name: "web" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Browse" })).toBeDisabled();
+  await finish([entry("/home/dev/api/src")]);
+  expect(screen.queryByText(/^Loading /)).toBeNull();
+  expect(folders).toHaveAttribute("aria-busy", "false");
+  expect(within(folders).getByRole("button", { name: "src" })).toBeInTheDocument();
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/home/dev/api");
+});
+
+it("cancels a listing back to the last one and ignores its late result", async () => {
+  const folders = await browseHome();
+  const finish = pendingList();
+  fireEvent.click(within(folders).getByRole("button", { name: "web" }));
+  fireEvent.click(within(screen.getByRole("list", { name: "Remote folders" })).getByRole("button", { name: "Cancel" }));
+  expect(useConnectDialog.getState().open).toBe(true);
+  expect(screen.queryByText(/^Loading /)).toBeNull();
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/home/dev");
+  expect(screen.getByRole("button", { name: "Browse" })).toBeEnabled();
+  expect(
+    within(screen.getByRole("list", { name: "Remote folders" }))
+      .getAllByRole("button")
+      .map((button) => button.textContent),
+  ).toEqual(["..", "api", "web"]);
+  await finish([entry("/home/dev/web/late")]);
+  expect(screen.queryByRole("button", { name: "late" })).toBeNull();
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/home/dev");
+
+  // A later listing wins even when the cancelled one finishes after it.
+  const slow = pendingList();
+  fireEvent.click(screen.getByRole("button", { name: "api" }));
+  fireEvent.click(within(screen.getByRole("list", { name: "Remote folders" })).getByRole("button", { name: "Cancel" }));
+  list.mockResolvedValueOnce({ status: "ok", data: [entry("/home/dev/web/site")] });
+  fireEvent.click(screen.getByRole("button", { name: "web" }));
+  await screen.findByRole("button", { name: "site" });
+  await slow([entry("/home/dev/api/stale")]);
+  expect(screen.queryByRole("button", { name: "stale" })).toBeNull();
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/home/dev/web");
+});
+
+it("keeps a path typed during a listing when the listing is cancelled or arrives", async () => {
+  const folders = await browseHome();
+  pendingList();
+  fireEvent.click(within(folders).getByRole("button", { name: "api" }));
+  fireEvent.change(screen.getByLabelText("Project directory:"), { target: { value: "/srv/app" } });
+  fireEvent.click(within(folders).getByRole("button", { name: "Cancel" }));
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/srv/app");
+
+  const finish = pendingList();
+  fireEvent.click(within(folders).getByRole("button", { name: "web" }));
+  fireEvent.change(screen.getByLabelText("Project directory:"), { target: { value: "/srv/site" } });
+  await finish([entry("/home/dev/web/public")]);
+  expect(within(folders).getByRole("button", { name: "public" })).toBeInTheDocument();
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/srv/site");
+});
+
+it("moves keyboard focus from a clicked folder to Cancel and back to the new rows", async () => {
+  const folders = await browseHome();
+  const finish = pendingList();
+  const api = within(folders).getByRole("button", { name: "api" });
+  api.focus();
+  expect(api).toHaveFocus();
+  fireEvent.click(api);
+  expect(within(folders).getByRole("button", { name: "Cancel" })).toHaveFocus();
+  await finish([entry("/home/dev/api/src")]);
+  expect(within(folders).getByRole("button", { name: ".." })).toHaveFocus();
+});
+
+it("drops a listing of the previous host when the SSH configuration changes", async () => {
+  render(<ConnectHost />);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Browse" })).toBeEnabled());
+  const finish = pendingList();
+  fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+  expect(list).toHaveBeenCalledWith("first", "~");
+  fireEvent.click(screen.getByRole("button", { name: "SSH configuration" }));
+  fireEvent.click(screen.getByRole("option", { name: /Selected host/ }));
+  expect(screen.queryByText(/^Loading /)).toBeNull();
+  expect(screen.getByRole("button", { name: "Browse" })).toBeEnabled();
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("~");
+  await finish([entry("/home/dev/first-only")]);
+  expect(screen.queryByRole("list", { name: "Remote folders" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "first-only" })).toBeNull();
+});
+
+it("removes the loading state and shows the error when a folder cannot be listed", async () => {
+  const folders = await browseHome();
+  list.mockRejectedValueOnce(new Error("Permission denied"));
+  fireEvent.click(within(folders).getByRole("button", { name: "api" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Permission denied");
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/home/dev");
+  expect(within(folders).getByRole("button", { name: "api" })).toBeInTheDocument();
+  expect(screen.queryByText(/^Loading /)).toBeNull();
+  expect(screen.getByRole("button", { name: "Browse" })).toBeEnabled();
+});
+
 it("shows a connection error and lets the welcome window retry Browse", async () => {
   list.mockRejectedValueOnce(new Error("Connection refused"));
   render(<ConnectHost />);
@@ -185,19 +308,69 @@ it("hands off the selected local dev container configuration from the Welcome wi
   expect(openRemote).not.toHaveBeenCalled();
 });
 
-it("opens a folder of the chosen WSL distribution, without browsing over SFTP", async () => {
+it("browses the chosen WSL distribution's share and fills its Linux project path", async () => {
   const installed = ["Ubuntu-24.04", "Debian"];
   distros.mockResolvedValue({ status: "ok", data: installed });
+  pickFolder.mockResolvedValue("\\\\wsl.localhost\\Ubuntu-24.04\\home\\dev\\app");
+  wslResolve.mockResolvedValue({ target: { kind: "wsl", distro: installed[0] }, path: "/home/dev/app" });
   openRemote.mockResolvedValue(true);
   render(<ConnectHost />);
   fireEvent.click(await screen.findByRole("button", { name: "Connect through" }));
   fireEvent.click(screen.getByRole("option", { name: "WSL" }));
-  expect(screen.queryByRole("button", { name: "Browse" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "WSL distribution" }));
-  fireEvent.click(screen.getByRole("option", { name: installed[1] }));
-  fireEvent.click(screen.getByRole("button", { name: "Open" }));
-  await waitFor(() => expect(openRemote).toHaveBeenCalledWith({ kind: "wsl", distro: installed[1] }, "~"));
+  fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+  await waitFor(() =>
+    expect(pickFolder).toHaveBeenCalledWith({ directory: true, defaultPath: "\\\\wsl.localhost\\Ubuntu-24.04" }),
+  );
+  expect(wslResolve).toHaveBeenCalledWith("\\\\wsl.localhost\\Ubuntu-24.04\\home\\dev\\app");
+  await waitFor(() => expect(screen.getByLabelText("Project directory:")).toHaveValue("/home/dev/app"));
+  expect(screen.getByRole("button", { name: "WSL distribution" })).toHaveTextContent(installed[0]!);
   expect(list).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  await waitFor(() => expect(openRemote).toHaveBeenCalledWith({ kind: "wsl", distro: installed[0] }, "/home/dev/app"));
+});
+
+it("selects the distribution of a WSL folder browsed in another distribution", async () => {
+  const installed = ["Ubuntu-24.04", "Debian"];
+  distros.mockResolvedValue({ status: "ok", data: installed });
+  pickFolder.mockResolvedValue("\\\\wsl.localhost\\Debian\\srv\\app");
+  wslResolve.mockResolvedValue({ target: { kind: "wsl", distro: "Debian" }, path: "/srv/app" });
+  render(<ConnectHost />);
+  fireEvent.click(await screen.findByRole("button", { name: "Connect through" }));
+  fireEvent.click(screen.getByRole("option", { name: "WSL" }));
+  fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+  await waitFor(() => expect(screen.getByLabelText("Project directory:")).toHaveValue("/srv/app"));
+  expect(screen.getByRole("button", { name: "WSL distribution" })).toHaveTextContent("Debian");
+});
+
+it("keeps the typed path and shows an error when the browsed folder is outside WSL", async () => {
+  distros.mockResolvedValue({ status: "ok", data: ["Ubuntu-24.04"] });
+  pickFolder.mockResolvedValue("C:\\work");
+  wslResolve.mockResolvedValue(null);
+  render(<ConnectHost />);
+  fireEvent.click(await screen.findByRole("button", { name: "Connect through" }));
+  fireEvent.click(screen.getByRole("option", { name: "WSL" }));
+  fireEvent.change(screen.getByLabelText("Project directory:"), { target: { value: "/srv/typed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose a folder inside a WSL distribution.");
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/srv/typed");
+  expect(screen.getByRole("button", { name: "WSL distribution" })).toHaveTextContent("Ubuntu-24.04");
+});
+
+it("keeps the typed path when the WSL folder picker is cancelled or cannot open the share", async () => {
+  distros.mockResolvedValue({ status: "ok", data: ["Ubuntu-24.04"] });
+  pickFolder.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("The network path was not found"));
+  render(<ConnectHost />);
+  fireEvent.click(await screen.findByRole("button", { name: "Connect through" }));
+  fireEvent.click(screen.getByRole("option", { name: "WSL" }));
+  fireEvent.change(screen.getByLabelText("Project directory:"), { target: { value: "/srv/typed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+  await waitFor(() => expect(pickFolder).toHaveBeenCalledTimes(1));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/srv/typed");
+  fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("The network path was not found");
+  expect(screen.getByLabelText("Project directory:")).toHaveValue("/srv/typed");
+  expect(wslResolve).not.toHaveBeenCalled();
 });
 
 it("in its own window, hands the connection to its project window and shows its failure", async () => {

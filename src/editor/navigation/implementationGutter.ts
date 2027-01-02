@@ -13,14 +13,15 @@
  * The cache outlives the editor view (switching tabs remounts it) until other
  * files change, a language server settles or its classpath changes: on some servers (jdtls) every
  * implementation search walks the whole workspace, so asking again is costly.
- * In library sources only java-analyzer answers automatic inheritor searches, for types
- * and for methods visible in the gutter. Explicit Go to Implementation still answers.
+ * In library sources automatic inheritor searches are answered for Java alone: java-analyzer
+ * has them indexed, and jdtls looks up the declarations visible in the gutter. Explicit Go to
+ * Implementation still answers everywhere.
  */
 import { RangeSet, StateEffect, StateField, type EditorState, type Extension, type Text } from "@codemirror/state";
 import { EditorView, GutterMarker, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import { iconAreaSource, mapLineStart } from "@/editor/core/cm/iconArea";
 import { gutterIconsOn, localAppearanceField } from "@/editor/core/cm/localAppearance";
-import { isLibrarySource, shownAgain, type EditorDocContext } from "@/editor/api";
+import { editorsFor, isLibrarySource, shownAgain, type EditorDocContext } from "@/editor/api";
 import { docOf, debounce, isUnavailable, lspRequest } from "@/editor/lsp/lsp";
 import { featureBackoff, onServerSettled } from "@/editor/lsp/availability";
 import { inForeground, onForeground } from "@/editor/lsp/foreground";
@@ -34,6 +35,7 @@ import {
   nextRequestId,
   onIdeEvent,
   type ClassInheritance,
+  type EventOf,
   type DocId,
   type GotoKind,
   type HierarchyItem,
@@ -63,10 +65,12 @@ import {
   type MarkerGroup,
 } from "./lineMarkers";
 import { overridersInType, superMethodTargets, type SuperDeps } from "./structureNav";
+import { isPythonPath } from "./pythonHierarchy";
 import {
   classLocation,
   declarationKey,
   forgetInheritanceGraph,
+  isPythonFile,
   invalidatePythonImports,
   updateInheritanceGraphForChanged,
   methodInOutline,
@@ -84,6 +88,7 @@ const MAX_CACHED_DOCS = 32;
 
 export interface DocMarkers {
   doc: Text;
+  library: boolean;
   cache: MarkerCache;
   outline: { items: OutlineItem[]; candidates: MarkerCandidate[] } | null;
   /** `changes` when the cache was started. */
@@ -100,6 +105,34 @@ let changes = 0;
 const live = new Set<MarkersPlugin>();
 let watching = false;
 
+/**
+ * Answers about files no editor has open (a supertype's outline and supertypes), kept across
+ * passes until a file changes on disk or a server settles: their text is the disk's. Asked
+ * again, each pass opened and closed every such file on the server, once per pause in typing.
+ */
+const closedFileAnswers = new Map<string, unknown>();
+let closedFileGeneration = 0;
+const MAX_CLOSED_FILE_ANSWERS = 256;
+
+function forgetClosedFileAnswers() {
+  closedFileAnswers.clear();
+  closedFileGeneration++;
+}
+
+function askClosedFile<T>(key: string, path: string, ask: () => Promise<T>): Promise<T> {
+  if (editorsFor(path).length) return ask();
+  if (closedFileAnswers.has(key)) return Promise.resolve(closedFileAnswers.get(key) as T);
+  const generation = closedFileGeneration;
+  return ask().then((answer) => {
+    if (generation === closedFileGeneration && !editorsFor(path).length) {
+      closedFileAnswers.set(key, answer);
+      if (closedFileAnswers.size > MAX_CLOSED_FILE_ANSWERS)
+        closedFileAnswers.delete(closedFileAnswers.keys().next().value!);
+    }
+    return answer;
+  });
+}
+
 /** Build output and tool folders: their changes add no implementations. */
 const OUTPUT_PATH =
   /(?:^|[\\/])(?:\.git|\.gradle|\.idea|\.openidea|node_modules|target|build|out|bin)(?:[\\/]|$)|\.class$/;
@@ -107,6 +140,17 @@ const OUTPUT_PATH =
 /** Whether changes to `paths` can invalidate cached markers. */
 export function affectsMarkers(paths: readonly string[]): boolean {
   return paths.some((p) => !OUTPUT_PATH.test(p));
+}
+
+/**
+ * The only file an `fsChanged` wrote, null with several of them or a removal. For an open
+ * document it is a save, which leaves its text as it was, or an outside change, which also
+ * reaches it as an edit. `created` counts: macOS reports the save of a recently created or
+ * atomically replaced file so.
+ */
+export function onlyWritten(e: Pick<EventOf<"fsChanged">, "created" | "modified" | "removed">): string | null {
+  const [path, ...others] = new Set([...e.created, ...e.modified]);
+  return path && !others.length && !e.removed.length ? path : null;
 }
 
 /**
@@ -121,16 +165,23 @@ export function watchChanges() {
   watching = true;
   onIdeEvent("fsChanged", (e) => {
     if (!affectsMarkers([...e.created, ...e.modified, ...e.removed])) return;
+    const written = onlyWritten(e);
+    // Python answers come from the graph, which has the edited classes only once they are saved.
+    const saved = written && !isPythonFile(written) ? docMarkers.get(written) : undefined;
+    const current = saved?.changes === changes;
     changes++;
+    if (saved && current) saved.changes = changes;
+    forgetClosedFileAnswers();
     // A save of open documents patches their entries instead of refetching the whole graph.
     updateInheritanceGraphForChanged([...e.created, ...e.modified, ...e.removed]);
     // A class added, moved or removed changes the targets and tooltips of the open
     // documents: re-render them instead of waiting for an edit or a settling server.
-    for (const plugin of live) plugin.refreshSoon();
+    for (const plugin of live) if (viewStale(plugin.view)) plugin.refreshSoon();
   });
   // Answers (outlines too) given while a server was starting or importing may be incomplete.
   const refreshCaches = () => {
     docMarkers.clear();
+    forgetClosedFileAnswers();
     forgetInheritanceGraph();
     for (const plugin of live) plugin.refreshSoon();
   };
@@ -152,8 +203,11 @@ export function watchChanges() {
 /** The cache for `doc` at `path`: kept while its text and other files are unchanged. */
 export function markersOf(path: string, doc: Text): DocMarkers {
   let entry = docMarkers.get(path);
-  if (!entry || entry.doc !== doc) entry = { doc, cache: emptyCache(), outline: null, changes };
-  else if (entry.changes !== changes) entry = { ...entry, cache: emptyCache(), changes };
+  // A library source keeps fewer candidates, until its module is linked to the project.
+  const library = isLibrarySource({ path, virtual: false });
+  if (!entry || entry.doc !== doc || entry.library !== library)
+    entry = { doc, library, cache: emptyCache(), outline: null, changes };
+  else if (entry.changes !== changes || entry.cache.incomplete) entry = { ...entry, cache: emptyCache(), changes };
   docMarkers.delete(path);
   docMarkers.set(path, entry);
   if (docMarkers.size > MAX_CACHED_DOCS) docMarkers.delete(docMarkers.keys().next().value!);
@@ -184,10 +238,15 @@ export async function outlinedMarkers(
       const library = isLibrarySource(ctx);
       const indexed = library && ctx.language === "java" && (await indexedLibrarySource(ctx.path));
       const indexedMethods = indexed && !stale() && (await usesJavaAnalyzer(ctx.doc));
+      const jdt = ctx.path.startsWith("jdt:");
       if (!stale()) {
         entry.outline = {
           items,
-          candidates: library ? libraryCandidates(candidates, indexed, indexedMethods) : candidates,
+          candidates: !library
+            ? candidates
+            : jdt
+              ? jdtLibraryCandidates(candidates)
+              : libraryCandidates(candidates, indexed, indexedMethods),
         };
       }
     }
@@ -197,7 +256,13 @@ export async function outlinedMarkers(
 
 function markersStale(path: string, doc: Text): boolean {
   const entry = docMarkers.get(path);
-  return !entry || entry.doc !== doc || entry.changes !== changes;
+  return !entry || entry.doc !== doc || entry.changes !== changes || !!entry.cache.incomplete;
+}
+
+/** Whether the answers kept for `view`'s document are out of date. */
+export function viewStale(view: EditorView): boolean {
+  const ctx = docOf(view);
+  return !ctx || markersStale(ctx.path, view.state.doc);
 }
 
 /** Records that other files may have changed (tests). */
@@ -246,6 +311,8 @@ export interface MarkerCache {
   unsupported: Set<MarkerGroup>;
   /** Go-to kinds (Rust's ↑ markers) the server cannot answer: each is remembered apart from the other. */
   unsupportedGotos: Set<GotoKind>;
+  /** A request was withdrawn or failed: a save or a focus runs the pass again. */
+  incomplete?: boolean;
 }
 
 export const emptyCache = (): MarkerCache => ({
@@ -314,6 +381,7 @@ export async function fillMarkers(
       } catch (e) {
         if (deps.wanted?.() === false) return;
         if (isCancelled(e)) throw e;
+        cache.incomplete ||= !isUnavailable(e);
         // With a fallback the candidates stay: the graph may still answer them.
         if (!fallback) {
           if (isUnavailable(e)) cache.unsupported.add("inheritors");
@@ -330,7 +398,7 @@ export async function fillMarkers(
   if (subtypes) {
     await Promise.all(
       down.map(async (c, i) => {
-        if (c.method || known.has(c) || (implementations[i]?.length ?? 0)) return;
+        if (c.method || c.viewportInheritors || known.has(c) || (implementations[i]?.length ?? 0)) return;
         try {
           const found = await subtypes(path, { line: c.line, col: c.col });
           implementations[i] = found.map((s) => ({ path: s.path, range: s.selectionRange }));
@@ -384,8 +452,9 @@ export async function fillMarkers(
   const supers = await Promise.all(
     up.map((c) =>
       superMethodTargets(path, c.owner!, c.symbol, deps.supers).catch((e) => {
-        if (isCancelled(e)) return null;
-        throw e;
+        if (!isCancelled(e)) throw e;
+        cache.incomplete ||= deps.wanted?.() !== false;
+        return null;
       }),
     ),
   );
@@ -425,6 +494,7 @@ export async function fillMarkers(
     } catch (e) {
       if (isCancelled(e)) throw e;
       if (isUnavailable(e)) cache.unsupported.add("supers");
+      else cache.incomplete = true;
       implicit.length = 0;
     }
   }
@@ -446,6 +516,7 @@ export async function fillMarkers(
       } catch (e) {
         if (isCancelled(e)) throw e;
         if (isUnavailable(e)) cache.unsupportedGotos.add(kind);
+        else cache.incomplete = true;
       }
     }
   }
@@ -731,8 +802,14 @@ export async function openMarkerTargets(
     anchor,
     merged ? tx`Choose Inheritance Target (${targets.length} found)` : first.chooserTitle,
     [...new Set(markers.map((m) => m.name))].join(", "),
-    { isCurrent },
+    { isCurrent, targetKind: merged ? "inheritance" : markerTargetKind(first) },
   );
+}
+
+function markerTargetKind(marker: LineMarker) {
+  if (marker.kind === "implemented") return "implementation";
+  if (marker.kind === "overridden") return marker.method ? "overridingMethod" : "subclass";
+  return marker.method ? "superMethod" : "implementedInterface";
 }
 
 /** A gutter marker's click: one target navigates, several open the chooser titled `title`. */
@@ -742,14 +819,16 @@ export async function openTargets(
   title: string,
   symbol: string,
   {
+    targetKind,
     items = locationItems,
     note,
     isCurrent,
   }: {
+    targetKind: string;
     items?: (targets: readonly DeclarationTarget[]) => Promise<ListPopupItem[]>;
     note?: string;
     isCurrent?: () => boolean;
-  } = {},
+  },
 ) {
   if (isCurrent && !isCurrent()) return;
   if (targets.length === 1) {
@@ -758,7 +837,7 @@ export async function openTargets(
   }
   const rows = await items(targets);
   if (isCurrent && !isCurrent()) return;
-  openPopup({ kind: "list", anchor, title, items: rows, pin: pinToFind(symbol, targets, note) });
+  openPopup({ kind: "list", anchor, title, targetKind, items: rows, pin: pinToFind(symbol, targets, note) });
 }
 
 // ---------------------------------------------------------------------------
@@ -894,7 +973,7 @@ class MarkersPlugin {
   private hierarchyRequests = new Set<RequestId>();
   private offSettings: () => void;
 
-  constructor(private view: EditorView) {
+  constructor(readonly view: EditorView) {
     live.add(this);
     watchChanges();
     view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
@@ -944,10 +1023,7 @@ class MarkersPlugin {
     else if (u.startState.field(localAppearanceField, false) !== u.state.field(localAppearanceField, false))
       this.refresh();
     // Other files may have changed meanwhile (a new implementation).
-    else if (u.focusChanged && u.view.hasFocus) {
-      const ctx = docOf(u.view);
-      if (ctx && markersStale(ctx.path, u.view.state.doc)) this.refresh();
-    }
+    else if (u.focusChanged && u.view.hasFocus && viewStale(u.view)) this.refresh();
   }
 
   private cancelRequest() {
@@ -1011,6 +1087,7 @@ class MarkersPlugin {
       }
     } catch (e) {
       if (stale()) return;
+      entry.cache.incomplete = true;
       if (isUnavailable(e)) gutterBackoff.mark(ctx.doc);
       else if (!isCancelled(e)) console.debug("[lineMarkers]", e);
     }
@@ -1047,6 +1124,14 @@ export function libraryCandidates(
     implicit: false,
     superGoto: undefined,
   }));
+}
+
+/**
+ * jdtls's library classes: it answers the visible declarations in one request, from the project
+ * and its dependencies without the JDK. Its type hierarchy requests search the JDK too.
+ */
+export function jdtLibraryCandidates(candidates: readonly MarkerCandidate[]): MarkerCandidate[] {
+  return libraryCandidates(candidates, true).map((c) => ({ ...c, viewportInheritors: c.inheritable }));
 }
 
 /** Whether `path` is a library file java-analyzer materialized: it finds inheritors in its index, unlike jdtls. */
@@ -1111,7 +1196,9 @@ export function markerDeps(
                   if (isUnavailable(e)) cache.unsupported.add("supers");
                   throw e;
                 })
-              : withDocument(path, (doc) => hierarchy(doc, pos, "incoming"));
+              : askClosedFile(`supertypes:${key}`, path, () =>
+                  withDocument(path, (doc) => hierarchy(doc, pos, "incoming")),
+                );
           supertypes.set(key, p);
         }
         return p;
@@ -1131,7 +1218,14 @@ export function markerDeps(
       outline: (path) => {
         let p = outlines.get(path);
         if (!p)
-          outlines.set(path, (p = withDocument(path, (doc) => lspRequest(() => commands.docOutline(doc), wanted))));
+          outlines.set(
+            path,
+            (p = askClosedFile(`outline:${path}`, path, () =>
+              ctx.language === "python" && isPythonPath(path) && !editorsFor(path).length
+                ? lspRequest(() => commands.docPythonOutlineAt(path), wanted)
+                : withDocument(path, (doc) => lspRequest(() => commands.docOutline(doc), wanted)),
+            )),
+          );
         return p;
       },
     },
@@ -1153,6 +1247,77 @@ function markerAt(view: EditorView, lineFrom: number, kind: string | undefined):
   return match;
 }
 
+/** Upper bound (UTF-16 code units) scanned up front to reserve an inheritance icon slot. */
+const MAX_RESERVE_SCAN = 100_000;
+const SCRIPT_BLOCK = /<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi;
+const SCRIPT_MARKUP_LANGUAGES = new Set(["vue", "svelte", "astro"]);
+const JS_TS_LANGUAGES = new Set(["typescript", "typescriptreact", "javascript", "javascriptreact"]);
+const OOP_LANGUAGES = new Set([
+  "java",
+  "kotlin",
+  "scala",
+  "groovy",
+  "csharp",
+  "dart",
+  "php",
+  "swift",
+  "cpp",
+  "objective-c",
+  "objective-cpp",
+  "ruby",
+]);
+
+const JS_TS_DECL =
+  /^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:declare[ \t]+)?(?:abstract[ \t]+)?(?:class|interface)[ \t]+[$_\p{L}]/mu;
+const OOP_DECL =
+  /^[ \t]*(?:(?:public|private|protected|internal|abstract|final|sealed|open|static|partial|export|readonly|data|value|case|override|extern|unsafe|new|virtual)[ \t]+)*(?:class|interface|trait|enum|struct|record|object|protocol)[ \t]+[$_\p{L}]/mu;
+const PYTHON_DECL = /^[ \t]*class[ \t]+[_\p{L}]/mu;
+const RUST_DECL = /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:unsafe[ \t]+)?(?:trait[ \t]+[_\p{L}]|impl\b[^\n]*\bfor\b)/mu;
+const GO_DECL = /^[ \t]*(?:type[ \t]+[_\p{L}][_\p{L}\p{N}]*[ \t]+(?:interface|struct)\b|func[ \t]*\()/mu;
+
+const reserveCache = new WeakMap<Text, Map<string, boolean>>();
+
+/**
+ * Cheap syntactic gate for whether `doc` in `language` contains a declaration that can receive
+ * an inheritance gutter icon (`↓` / `↑`), so `iconArea` reserves one icon slot on first paint
+ * instead of shifting code right when the language server (e.g. `vtsls`) finishes initializing (#10012).
+ */
+export function hasInheritableDeclaration(doc: Text, language: string): boolean {
+  let byLang = reserveCache.get(doc);
+  const cached = byLang?.get(language);
+  if (cached !== undefined) return cached;
+
+  let found = false;
+  const sample = () => doc.sliceString(0, Math.min(doc.length, MAX_RESERVE_SCAN));
+  if (SCRIPT_MARKUP_LANGUAGES.has(language)) {
+    const text = sample();
+    SCRIPT_BLOCK.lastIndex = 0;
+    for (let m = SCRIPT_BLOCK.exec(text); m; m = SCRIPT_BLOCK.exec(text)) {
+      if (JS_TS_DECL.test(m[1]!)) {
+        found = true;
+        break;
+      }
+    }
+  } else if (JS_TS_LANGUAGES.has(language)) {
+    found = JS_TS_DECL.test(sample());
+  } else if (OOP_LANGUAGES.has(language)) {
+    found = OOP_DECL.test(sample());
+  } else if (language === "python") {
+    found = PYTHON_DECL.test(sample());
+  } else if (language === "rust") {
+    found = RUST_DECL.test(sample());
+  } else if (language === "go") {
+    found = GO_DECL.test(sample());
+  }
+
+  if (!byLang) {
+    byLang = new Map();
+    reserveCache.set(doc, byLang);
+  }
+  byLang.set(language, found);
+  return found;
+}
+
 export function implementationGutter(ctx: EditorDocContext): Extension {
   if (ctx.doc < 0) return [];
   return [
@@ -1162,6 +1327,8 @@ export function implementationGutter(ctx: EditorDocContext): Extension {
     iconAreaSource.of({
       order: 50,
       markers: (view) => (gutterIconsOn(view.state) ? markerSet(view.state.field(markersField)) : RangeSet.empty),
+      reserve: (state) =>
+        enabledGroups(editorPrefs(), state).size > 0 && hasInheritableDeclaration(state.doc, ctx.language),
       mousedown: (view, block, e) => {
         if (e.button !== 0) return false;
         const target = e.target instanceof Element ? e.target.closest<HTMLElement>(`.${styles.marker}`) : null;

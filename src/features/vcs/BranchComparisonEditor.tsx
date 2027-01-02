@@ -3,7 +3,7 @@ import { executeAction } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
 import { Button, SplitGroup, SplitHandle, SplitPanel } from "@/ui";
 import type { EditorInput } from "@/workbench/contributions";
-import { comparisonPaneIds, type BranchComparisonData } from "./CompareBranches";
+import { comparisonPaneIds, type BranchComparisonData } from "./compareBranchesKind";
 import styles from "./CompareBranches.module.css";
 import { LogView } from "./GitLog";
 import { useDropdownMenu } from "./log/logHooks";

@@ -1,11 +1,22 @@
-import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AgentConfigOption, AgentProvider, CustomAgentInput, NewAgentTask, ProjectInfo } from "@/bindings";
+import { setLocale } from "@/platform/i18n";
 import { useProject } from "@/platform/project";
 import { HomeEditor } from "./HomeEditor";
 import { closeAutomationDialog, useAutomations } from "./automationsModel";
 import homeStyles from "./Home.module.css";
-import { HOME, disconnect, savedDraft, updateComposer, useAgents } from "./store";
+import {
+  HOME,
+  applyPreset,
+  disconnect,
+  savedDraft,
+  setCompareTargets,
+  updateComposer,
+  updateDraft,
+  useAgents,
+  type AgentPreset,
+} from "./store";
 
 const backend = vi.hoisted(() => ({
   providers: [] as AgentProvider[],
@@ -371,6 +382,269 @@ it("applies fitWidth on the New Task page only when fitWindowWidth is enabled", 
     expect(root).toHaveClass(homeStyles.fitWidth!);
   } finally {
     useProject.setState({ settings });
+  }
+});
+
+/** Chooses a preset of `provider`, which only plans unless told otherwise. */
+function choosePreset(provider: string, settings: Partial<AgentPreset> = { model: "big", mode: "plan" }) {
+  const none = { model: "", mode: "", effort: "" };
+  const preset = { id: "p", name: "Reviewer", provider, ...none, instructions: "Review only.", ...settings };
+  useAgents.setState({ providers: backend.providers, presets: [preset] });
+  applyPreset("p");
+}
+
+const modeOption = () => option("mode", "mode", ["plan", "ask", "full-access"], "ask");
+
+function openCompareModels() {
+  fireEvent.click(screen.getByRole("button", { name: "Add Context" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Compare Models…" }));
+}
+
+/** Closes Compare Models and starts the task: the mode it is sent with, and whether it is still the preset's. */
+async function startAfterCompare() {
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  const name = screen.getByRole("button", { name: "Agent" }).textContent;
+  fireEvent.click(screen.getByRole("button", { name: "Start" }));
+  await waitFor(() => expect(backend.create).toHaveBeenCalled());
+  const { provider, config, instructions } = backend.create.mock.calls[0]![0] as NewAgentTask;
+  return { provider, mode: config?.find((c) => c.id === "mode")?.value, name, instructions };
+}
+const PRESET = { name: "Reviewer", instructions: "Review only." };
+const NO_PRESET = { name: "", instructions: null };
+
+it.each([
+  ["nothing was changed", () => {}, "fake", "plan"],
+  [
+    "another model of the agent is left",
+    () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "small" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "big" }));
+    },
+    "fake",
+    "full-access",
+  ],
+  [
+    "another agent is left",
+    () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "Other" }));
+      fireEvent.click(screen.getAllByRole("button", { name: "Remove attempt" })[0]!);
+    },
+    "other",
+    undefined,
+  ],
+])("keeps a preset after Compare Models only with all it set: %s", async (_, change, provider, mode) => {
+  const fake = backend.providers[0]!;
+  backend.providers = [
+    { ...fake, config: [...fake.config, modeOption()] },
+    { ...fake, id: "other", name: "Other", config: [], thoughtLevels: {} },
+  ];
+  const { presets } = useAgents.getState();
+  choosePreset("fake");
+  try {
+    render(<HomeEditor />);
+    openCompareModels();
+    change();
+    const preset = mode === "plan" ? PRESET : NO_PRESET;
+    expect(await startAfterCompare()).toEqual({ provider, mode, ...preset });
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+it.each([
+  ["nothing was changed", false, () => {}, "ask"],
+  [
+    "the attempt left had a mode before the preset was chosen",
+    true,
+    () => fireEvent.click(screen.getAllByRole("button", { name: "Remove attempt" })[1]!),
+    "full-access",
+  ],
+  [
+    "a mode was picked for the attempt",
+    false,
+    () => {
+      const popup = screen.getByRole("dialog", { name: "Compare Models" });
+      fireEvent.click(within(popup).getByRole("button", { name: "Approval mode" }));
+      fireEvent.click(screen.getByRole("option", { name: "full-access" }));
+    },
+    "full-access",
+  ],
+])("never gives a preset without a mode one it does not start with: %s", async (_, comparing, change, mode) => {
+  const fake = backend.providers[0]!;
+  backend.providers = [{ ...fake, config: [...fake.config, modeOption()] }];
+  const { presets } = useAgents.getState();
+  const { settings } = useProject.getState();
+  useProject.setState({
+    settings: { ...settings, agents: { ...settings?.agents, newTaskApprovals: "ask" } } as never,
+  });
+  if (comparing)
+    setCompareTargets([
+      { id: "1", provider: "fake", config: { model: "big", mode: "full-access" } },
+      { id: "2", provider: "fake", config: { model: "small" } },
+    ]);
+  choosePreset("fake", { model: "", mode: "" });
+  try {
+    render(<HomeEditor />);
+    openCompareModels();
+    change();
+    const preset = mode === "ask" ? PRESET : NO_PRESET;
+    expect(await startAfterCompare()).toEqual({ provider: "fake", mode, ...preset });
+  } finally {
+    useAgents.setState({ presets });
+    useProject.setState({ settings });
+  }
+});
+
+it("shows a preset's name as written, beside its icon", async () => {
+  onTestFinished(async () => void (await setLocale("en")));
+  await setLocale("it");
+  const { presets } = useAgents.getState();
+  choosePreset("fake", { name: "Other" });
+  try {
+    render(<HomeEditor />);
+    const agent = screen.getByRole("button", { name: "Agente" });
+    expect(agent).toHaveTextContent("Other");
+    // The icon is a block: only a row of their own puts the two side by side.
+    expect(agent.querySelector(`.${homeStyles.agentValue}`)?.children).toHaveLength(2);
+    fireEvent.click(agent);
+    expect(screen.getByRole("option", { name: "Other" })).toBeInTheDocument();
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+/** Picks `value` in the list `label` of the only attempt of Compare Models. */
+function pickInAttempt(label: string, value: string) {
+  fireEvent.click(within(screen.getByTestId("compare-slot-0")).getByRole("button", { name: label }));
+  fireEvent.click(screen.getByRole("option", { name: value }));
+}
+
+it.each([
+  [
+    "its mode was changed",
+    () => pickInAttempt("Approval mode", "full-access"),
+    { model: "big", effort: "low", mode: "full-access", allow_all: "on" },
+  ],
+  [
+    "a permission was changed",
+    () => pickInAttempt("Allow All", "Allow All: off"),
+    { model: "big", effort: "low", mode: "plan", allow_all: "off" },
+  ],
+  [
+    "another model of the agent is left",
+    () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: "small" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "big" }));
+    },
+    { model: "small", effort: "low", mode: "full-access", allow_all: "on" },
+  ],
+  [
+    "its effort was changed too",
+    () => {
+      pickInAttempt("Approval mode", "ask");
+      pickInAttempt("Effort Level", "medium");
+    },
+    { model: "big", effort: "medium", mode: "ask", allow_all: "on" },
+  ],
+])("starts the one attempt left with what its row showed of the preset: %s", async (_, change, sent) => {
+  const fake = backend.providers[0]!;
+  const allowAll = { ...option("allow_all", "permissions", ["off", "on"], "off"), name: "Allow All" };
+  const effort = [option("effort", "thought_level", ["low", "medium", "high"], "medium")];
+  backend.providers = [
+    { ...fake, config: [...fake.config, modeOption(), allowAll], thoughtLevels: { big: effort, small: effort } },
+  ];
+  const { presets } = useAgents.getState();
+  choosePreset("fake", { model: "big", mode: "plan", effort: "low" });
+  try {
+    render(<HomeEditor />);
+    openCompareModels();
+    change();
+    const row = within(screen.getByTestId("compare-slot-0"));
+    const shown = (label: string) => row.getByRole("button", { name: label }).textContent;
+    expect([shown("Effort Level"), shown("Approval mode"), shown("Allow All")]).toEqual([
+      sent.effort,
+      sent.mode,
+      `Allow All: ${sent.allow_all}`,
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    const page = settingsButton().textContent;
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(backend.create).toHaveBeenCalled());
+    const { config, instructions } = backend.create.mock.calls[0]![0] as NewAgentTask;
+    expect(Object.fromEntries(config!.map((c) => [c.id, c.value]))).toEqual(sent);
+    expect(page).toContain(sent.effort);
+    expect(instructions).toBeNull();
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+it("starts another agent, left alone in Compare Models, with the effort its row showed", async () => {
+  const fake = backend.providers[0]!;
+  const effort = [option("effort", "thought_level", ["low", "medium"], "medium")];
+  const both = { ...fake, thoughtLevels: { big: effort } };
+  backend.providers = [both, { ...both, id: "other", name: "Other" }];
+  useAgents.setState({ providers: backend.providers });
+  updateDraft({ thoughtLevels: { big: { effort: "low" } } });
+  setCompareTargets([{ id: "1", provider: "other", config: { model: "big" } }]);
+  render(<HomeEditor />);
+  openCompareModels();
+  const row = within(screen.getByTestId("compare-slot-0"));
+  expect(row.getByRole("button", { name: "Effort Level" })).toHaveTextContent("low");
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start" }));
+  await waitFor(() => expect(backend.create).toHaveBeenCalled());
+  expect(backend.create.mock.calls[0]![0]).toMatchObject({
+    provider: "other",
+    config: [
+      { id: "model", value: "big" },
+      { id: "effort", value: "low" },
+    ],
+  });
+});
+
+it("drops the preset when another Hermes profile is chosen", async () => {
+  backend.hermesProfiles = [
+    { name: "default", label: "qb" },
+    { name: "Dom 2", label: "Dom 2" },
+  ];
+  const hermes = { ...backend.providers[0]!, id: "hermes", name: "Hermes Agent", args: ["acp"] };
+  backend.providers = [hermes, { ...hermes, id: "hermes-dom-2", name: "Hermes (Dom 2)" }];
+  const { presets } = useAgents.getState();
+  choosePreset("hermes");
+  try {
+    render(<HomeEditor />);
+    expect(screen.getByRole("button", { name: "Agent" })).toHaveTextContent("Reviewer");
+    fireEvent.click(await screen.findByRole("button", { name: "Hermes profile" }));
+    fireEvent.click(screen.getByRole("option", { name: "Dom 2" }));
+    await waitFor(() => expect(useAgents.getState().draft.provider).toBe("hermes-dom-2"));
+    expect(useAgents.getState().draft.presetId).toBeNull();
+    expect(screen.getByRole("button", { name: "Agent" })).not.toHaveTextContent("Reviewer");
+  } finally {
+    useAgents.setState({ presets });
+  }
+});
+
+it("says why nothing starts when every agent is disabled", async () => {
+  const reason = "Every agent is disabled. Enable one in Manage Agents.";
+  const { hiddenProviders, providersLoaded } = useAgents.getState();
+  useAgents.setState({ hiddenProviders: ["fake"], providersLoaded: true, draft: savedDraft({ provider: "" }) });
+  try {
+    render(<HomeEditor />);
+    await screen.findByText(reason);
+    expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
+    // Trust comes first: until then no agent starts anyway.
+    act(() => useProject.setState({ project: { root: "/s", name: "s", trusted: false } as ProjectInfo }));
+    screen.getByText("Trust the project to start agents.");
+    expect(screen.queryByText(reason)).toBeNull();
+    act(() => useProject.setState({ project: null }));
+    screen.getByText(reason);
+    act(() => useAgents.setState({ hiddenProviders: [], draft: savedDraft({ provider: "fake" }) }));
+    expect(screen.queryByText(reason)).toBeNull();
+    expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
+  } finally {
+    useAgents.setState({ hiddenProviders, providersLoaded });
+    useProject.setState({ project: null });
   }
 });
 

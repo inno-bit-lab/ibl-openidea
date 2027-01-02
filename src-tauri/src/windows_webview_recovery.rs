@@ -98,6 +98,7 @@ fn listen(core: &ICoreWebView2, app: AppHandle, label: String) -> windows::core:
             ?exit_code,
             ?reason,
             ?description,
+            recent_ipc = %crate::ipc_trace::recent(),
             "WebView2 browser process exited unexpectedly"
         );
         // Not through the main thread: it may be stuck in a call to the dead browser, and the
@@ -124,11 +125,11 @@ fn ask_restart() -> bool {
     };
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let text = wide(
-        "The Windows web engine stopped unexpectedly, so OpenIDEA's windows can no longer respond.\n\n\
-         Choose OK to restart OpenIDEA and recover the interface. This restarts all OpenIDEA windows; \
+        "The Windows web engine stopped unexpectedly, so IBLOpenIdea's windows can no longer respond.\n\n\
+         Choose OK to restart IBLOpenIdea and recover the interface. This restarts all IBLOpenIdea windows; \
          unsaved edits may be lost.",
     );
-    let title = wide("OpenIDEA");
+    let title = wide("IBLOpenIdea");
     // SAFETY: both strings are NUL-terminated and outlive the call; no owner window.
     let answer = unsafe {
         MessageBoxW(

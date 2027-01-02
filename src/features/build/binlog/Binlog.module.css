@@ -1,0 +1,288 @@
+.view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  background: var(--bg-editor, var(--bg-app));
+}
+.toolbar {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+}
+/* On the toolbar's edge: a log read again moves nothing. */
+.toolbar > .reading {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+}
+.status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex: none;
+  color: var(--fg-strong);
+}
+/* The field takes the room left; below its least width what follows goes to a second line. */
+.search {
+  flex: 1 0 80px;
+  max-width: 360px;
+  margin-inline-start: auto;
+}
+.skipped {
+  min-width: 0;
+  white-space: nowrap;
+}
+.skipped > :last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* A path has no spaces to wrap at. */
+.unreadable {
+  overflow-wrap: anywhere;
+}
+.unreadable p {
+  margin: 0;
+}
+.unreadable p + p {
+  margin-top: var(--space-1);
+}
+
+.notices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-0-5) var(--space-4);
+  flex: none;
+  margin: 0;
+  padding: 4px 12px;
+  font-size: var(--fs-small);
+  list-style: none;
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--border);
+}
+.notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+
+.split {
+  flex: 1;
+  min-height: 0;
+}
+.pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.pane > :not(.notices) {
+  flex: 1;
+  min-height: 0;
+}
+.treeHost {
+  display: flex;
+  flex-direction: column;
+}
+/* Behind the results, at its size: a tree shown from nothing resizes itself once more, while it is measured. */
+.treeHost[aria-hidden="true"] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+}
+.treeHost > * {
+  flex: 1;
+  min-height: 0;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+}
+.name,
+.context,
+.location {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The name stays readable; what follows it gives way first. */
+.context {
+  flex: 0 1000 auto;
+  color: var(--fg-subtle);
+}
+.location {
+  max-width: 45%;
+  margin-inline-start: auto;
+  color: var(--fg-subtle);
+}
+.muted {
+  flex: none;
+  color: var(--fg-subtle);
+}
+.low {
+  color: var(--fg-muted);
+}
+.code {
+  flex: none;
+  color: var(--fg-muted);
+}
+.duration {
+  flex: none;
+  margin-inline-start: auto;
+  font-size: var(--fs-small);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-subtle);
+}
+.track,
+.chartTrack {
+  position: relative;
+  flex: none;
+  width: 72px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--fg-subtle) 22%, transparent);
+}
+.bar {
+  position: absolute;
+  inset-block: 0;
+  min-width: 2px;
+  background: var(--accent);
+}
+.barFailed {
+  background: var(--danger);
+}
+
+.sev-error,
+.failed,
+.status-failed > svg {
+  color: var(--danger);
+}
+.sev-warning,
+.status-cancelled > svg,
+.status-unfinished > svg {
+  color: var(--warning);
+}
+.sev-high,
+.sev-normal,
+.sev-low {
+  color: var(--fg-muted);
+}
+.ok,
+.status-succeeded > svg {
+  color: var(--success);
+}
+
+.detail {
+  container: binlog-details / inline-size;
+  overflow: auto;
+  padding: 8px 12px;
+  outline: none;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.props {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(72px, 1fr);
+  gap: var(--space-1) var(--space-3);
+  margin: 0 0 8px;
+}
+.propName {
+  color: var(--fg-muted);
+}
+.propValue {
+  margin: 0;
+}
+.heading {
+  margin: 12px 0 6px;
+  font-size: var(--fs-ui);
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.command {
+  margin: 0 0 8px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-small);
+  white-space: pre-wrap;
+}
+.messages,
+.chart {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.message {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1-5);
+}
+.message > svg {
+  flex: none;
+  margin-top: 1px;
+}
+.messageBody {
+  min-width: 0;
+}
+.messageText {
+  white-space: pre-wrap;
+}
+.file {
+  color: var(--fg-muted);
+}
+.link {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  text-align: start;
+  color: var(--link);
+  cursor: pointer;
+}
+.link:hover {
+  color: var(--link-hover);
+  text-decoration: underline;
+}
+.chartRow {
+  display: grid;
+  grid-template-columns: minmax(72px, 1fr) minmax(0, 96px) 72px;
+  align-items: center;
+  gap: var(--space-2);
+  white-space: nowrap;
+}
+.chartTrack {
+  width: auto;
+}
+.chartRow > .duration {
+  text-align: end;
+}
+/* Too narrow for two columns: a name goes above its value. */
+@container binlog-details (width < 240px) {
+  .props {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0;
+  }
+  .propName:not(:first-child) {
+    margin-top: var(--space-1-5);
+  }
+  .chartRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0;
+  }
+  .chartRow > .name {
+    grid-column: 1 / -1;
+  }
+}

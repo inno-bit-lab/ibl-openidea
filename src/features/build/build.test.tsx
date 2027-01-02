@@ -4,6 +4,7 @@ import { executeAction, getAction, isActionEnabled, registerActions } from "@/pl
 import { clearContext, getContext, setContext } from "@/platform/context";
 import { bindingsFor, installKeyboardDispatcher } from "@/platform/keymap";
 import { IpcError, type BuildEvent, type BuildMessage, type BuildResult } from "@/platform/ipc";
+import { setLocale, txTemplate } from "@/platform/i18n";
 import { useProject } from "@/platform/project";
 import {
   menuGroupItems,
@@ -19,20 +20,25 @@ import {
 } from "@/workbench/contributions";
 import { useTasks } from "@/workbench/tasks";
 import { BuildTitleItem } from "./BuildTitleItem";
-import { BuildView } from "./BuildView";
+import { BuildHeaderActions, BuildView, useBuildFilters } from "./BuildView";
 import { activate } from "./index";
+import * as buildModel from "./model";
 import {
   appendOutput,
+  fileChildren,
   findNode,
   finishSummary,
   firstError,
   formatDuration,
+  linesFromOutputText,
   messageFiles,
   rootChildren,
   rootNode,
   MAX_CONSOLE_LINES,
 } from "./model";
 import {
+  applyBuildEvent,
+  applyBuildEvents,
   BUILD_TASK_ID,
   followLaunchBuild,
   rerunBuild,
@@ -42,6 +48,7 @@ import {
   stopBuild,
   useBuildRun,
   type BuildBackend,
+  type BuildState,
 } from "./store";
 
 const err = (path: string | null, line: number, text = "cannot find symbol"): BuildMessage => ({
@@ -68,6 +75,42 @@ describe("build model", () => {
     expect(firstError([warn("/p/B.java", 3)])).toBeUndefined();
   });
 
+  it("leaves warnings and warning-only files out without Show Warnings, keeping the keys", () => {
+    const info: BuildMessage = { ...err(null, 0, "using JDK 21"), severity: "info" };
+    const messages = [
+      warn("/p/B.java", 3),
+      { ...err(null, 0, "deprecated API"), severity: "warning" as const },
+      info,
+      err("/p/A.java", 9),
+      warn("/p/A.java", 2),
+    ];
+    const all = rootChildren(messages);
+    const errorsOnly = rootChildren(messages, false);
+    expect(all.map((c) => (c.kind === "file" ? c.path : c.kind === "message" && c.message.severity))).toEqual([
+      "/p/A.java",
+      "/p/B.java",
+      "warning",
+      "info",
+    ]);
+    expect(errorsOnly.map((c) => (c.kind === "file" ? c.path : c.kind === "message" && c.message.severity))).toEqual([
+      "/p/A.java",
+      "info",
+    ]);
+    expect(errorsOnly.at(-1)!.key).toBe(all.at(-1)!.key);
+    const a = errorsOnly[0]!;
+    if (a.kind !== "file") throw new Error("expected a file node");
+    const shown = fileChildren(a, false);
+    expect(shown.map((n) => n.kind === "message" && n.message.severity)).toEqual(["error"]);
+    // The error keeps the key it has with warnings shown (and that the store selects on failure).
+    expect(shown[0]!.key).toBe(firstError(messages)!.key);
+    expect(fileChildren(a).map((n) => n.key)).toContain(shown[0]!.key);
+    const warningKey = fileChildren(a)[0]!.key;
+    expect(findNode(messages, warningKey)).toBeDefined();
+    expect(findNode(messages, warningKey, false)).toBeUndefined();
+    expect(findNode(messages, all[1]!.key, false)).toBeUndefined();
+    expect(rootChildren([warn("/p/B.java", 3)], false)).toEqual([]);
+  });
+
   it("formats IDEA's finish summaries", () => {
     expect(formatDuration(450)).toBe("450 ms");
     expect(formatDuration(3000)).toBe("3 s");
@@ -86,6 +129,21 @@ describe("build model", () => {
     expect(finishSummary({ success: false, errors: 0, warnings: 0, durationMs: 1 })).toBe("Build failed");
   });
 
+  it("translates the whole summary, also once it is a notification's title", async () => {
+    await setLocale("it");
+    try {
+      const title = (result: Parameters<typeof finishSummary>[0]) => txTemplate(finishSummary(result));
+      const done = { success: true, errors: 0, durationMs: 3000 };
+      expect(title({ ...done, warnings: 0 })).toBe("Compilazione riuscita in 3 s");
+      expect(title({ ...done, warnings: 1 })).toBe("Compilazione riuscita con 1 avviso in 3 s");
+      expect(title({ success: false, errors: 2, warnings: 1, durationMs: 1 })).toBe(
+        "Compilazione non riuscita: 2 errori, 1 avviso",
+      );
+    } finally {
+      await setLocale("en");
+    }
+  });
+
   it("splits console output into capped lines", () => {
     expect(appendOutput([], "a\nb\r\n", "out")).toEqual([
       { text: "a", kind: "out" },
@@ -93,6 +151,110 @@ describe("build model", () => {
     ]);
     const many = appendOutput([], "x\n".repeat(MAX_CONSOLE_LINES + 5), "out");
     expect(many).toHaveLength(MAX_CONSOLE_LINES);
+  });
+});
+
+function applyBuildEventsPerEvent(s: BuildState, events: readonly BuildEvent[]): BuildState {
+  let state = s;
+  for (const e of events) state = { ...state, ...applyBuildEvent(state, e) };
+  return state;
+}
+
+describe("build store batch flush", () => {
+  it("matches per-event state and appends console output once per batch", () => {
+    const initial: BuildState = {
+      request: 1,
+      kind: "build",
+      file: null,
+      cmake: null,
+      formatVerify: null,
+      publishOptions: null,
+      dotnetCommand: null,
+      rerunAction: null,
+      title: "old",
+      system: "gradle",
+      status: "running",
+      message: null,
+      durationMs: null,
+      messages: [{ severity: "info", text: "prior", path: null, range: null, code: null }],
+      lines: linesFromOutputText("seed\n".repeat(19_990), "out"),
+      dropped: 0,
+      files: [],
+      selected: null,
+      stepCwd: "/old",
+    };
+    const warnMsg = warn("/p/App.java", 2);
+    const events: BuildEvent[] = [
+      { kind: "started", system: "maven", title: "first build" },
+      { kind: "step", command: "mvn -pl core compile", cwd: "/p/core" },
+      { kind: "output", text: "line-a\nline-b\n", stderr: false },
+      { kind: "message", message: warnMsg },
+      { kind: "output", text: "stderr line\n", stderr: true },
+      { kind: "progress", message: "halfway", fraction: null },
+      { kind: "started", system: "maven", title: "restarted" },
+      { kind: "step", command: "mvn -pl app compile", cwd: "/p/app" },
+      { kind: "output", text: "after restart\n", stderr: false },
+      { kind: "output", text: "line1\nline2\nline3\n", stderr: false },
+      { kind: "message", message: err("/p/App.java", 9) },
+      { kind: "step", command: "mvn test", cwd: "/p" },
+      { kind: "output", text: "tail\n", stderr: false },
+    ];
+    const expected = applyBuildEventsPerEvent(initial, events);
+
+    const appendSpy = vi.spyOn(buildModel, "appendConsoleLines");
+    const batched = applyBuildEvents(initial, events);
+    expect(appendSpy).toHaveBeenCalledTimes(1);
+    appendSpy.mockRestore();
+
+    expect(batched.lines).toEqual(expected.lines);
+    expect(batched.dropped).toBe(expected.dropped);
+    expect(batched.messages).toEqual(expected.messages);
+    expect(batched.stepCwd).toBe(expected.stepCwd);
+    expect(batched.title).toBe(expected.title);
+    expect(batched.system).toBe(expected.system);
+    expect(batched.message).toBe(expected.message);
+    expect(batched.dropped).toBeGreaterThan(0);
+  });
+
+  it("applies the finished-build output filter like executeBuild flush", () => {
+    const initial: BuildState = {
+      request: 1,
+      kind: "build",
+      file: null,
+      cmake: null,
+      formatVerify: null,
+      publishOptions: null,
+      dotnetCommand: null,
+      rerunAction: null,
+      title: "done",
+      system: "maven",
+      status: "success",
+      message: null,
+      durationMs: 1000,
+      messages: [],
+      lines: linesFromOutputText("keep\n".repeat(MAX_CONSOLE_LINES - 5), "out"),
+      dropped: 0,
+      files: [],
+      selected: null,
+      stepCwd: null,
+    };
+    const events: BuildEvent[] = [
+      { kind: "progress", message: "late progress", fraction: null },
+      { kind: "output", text: "late-out\n", stderr: false },
+      { kind: "step", command: "late-step", cwd: "/late" },
+      { kind: "message", message: warn("/p/Late.java", 1) },
+    ];
+    const accept = (e: BuildEvent) => e.kind === "output" || e.kind === "step";
+    const expected = applyBuildEventsPerEvent(initial, events.filter(accept));
+    const batched = applyBuildEvents(initial, events, accept);
+    expect(batched).toMatchObject({
+      lines: expected.lines,
+      dropped: expected.dropped,
+      stepCwd: expected.stepCwd,
+      title: initial.title,
+      messages: initial.messages,
+      message: initial.message,
+    });
   });
 });
 
@@ -201,6 +363,7 @@ const result = (messages: BuildMessage[], success: boolean): BuildResult => ({
   warnings: messages.filter((m) => m.severity === "warning").length,
   durationMs: 3000,
   messages,
+  outputDirs: [],
 });
 
 describe("build feature", () => {
@@ -233,6 +396,7 @@ describe("build feature", () => {
 
   afterEach(() => {
     dispose();
+    useBuildFilters.setState({ showWarnings: true });
     setBuildBackend(null);
     useProject.setState({ project: null, settings: null });
     setContext("projectOpen", false);
@@ -336,6 +500,30 @@ describe("build feature", () => {
       fake.resolve(result([], true));
     });
     expect(notes.at(-1)).toMatchObject({ level: "info" });
+  });
+
+  it("reruns a dotnet command through the action it names, known from the start", async () => {
+    const asked: unknown[] = [];
+    const dispose = registerActions([
+      { id: "test.again", title: "Again", category: "Build", run: ({ arg }) => void asked.push(arg) },
+    ]);
+    const rerun = { id: "test.again", arg: { file: "/p/App/App.csproj", configuration: "Release" } };
+    const seen: unknown[] = [];
+    const off = useBuildRun.subscribe((s) => seen.push(s.rerunAction));
+    void executeAction("build.dotnetCommand", { file: "/p/App/App.csproj", command: "build", rerun });
+    await act(async () => {});
+    off();
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((r) => r === rerun)).toBe(true);
+    await act(async () => {
+      fake.resolve(result([], true));
+    });
+    const calls = fake.calls.length;
+    void rerunBuild();
+    await act(async () => {});
+    expect(asked).toEqual([rerun.arg]);
+    expect(fake.calls).toHaveLength(calls);
+    dispose();
   });
 
   it("runs dotnet ef in the Build window, cancels it, and reruns through its action (#8814)", async () => {
@@ -844,6 +1032,92 @@ describe("build feature", () => {
     expect(openFile).toHaveBeenCalledWith("/p/src/B.java", expect.objectContaining({ focus: true }));
   });
 
+  it("says in the user's language how the build and its files fared", async () => {
+    await setLocale("it");
+    try {
+      const messages = [err("/p/src/A.java", 11), warn("/p/src/A.java", 3), warn("/p/src/A.java", 5)];
+      useBuildRun.setState({ title: "demo", status: "running", message: null, messages: [] });
+      render(<BuildView />);
+      const shown = (name: string) => screen.getByText(name).closest("[role=treeitem]");
+      const end = (patch: Partial<BuildState>) => act(async () => useBuildRun.setState(patch));
+      expect(shown("demo")).toHaveTextContent("demoin corso…");
+      await end({ status: "cancelled" });
+      expect(shown("demo")).toHaveTextContent("demoannullato");
+      await end({ status: "failed" });
+      expect(shown("demo")).toHaveTextContent("demonon riuscito");
+      await end({
+        messages: [...messages, warn("/p/src/B.java", 2), err("/p/src/C.java", 1), err("/p/src/C.java", 2)],
+      });
+      expect(shown("A.java")).toHaveTextContent("src1 errore, 2 avvisi");
+      expect(shown("B.java")).toHaveTextContent("src1 avviso");
+      expect(shown("C.java")).toHaveTextContent("src2 errori");
+    } finally {
+      await setLocale("en");
+    }
+  });
+
+  it("hides warnings from the tree with Show Warnings off and remembers it", async () => {
+    const messages = [err("/p/src/A.java", 11, "first problem"), warn("/p/src/A.java", 3), warn("/p/src/B.java", 2)];
+    const run = startBuild("build");
+    await act(async () => {});
+    await act(async () => {
+      fake.resolve(result(messages, false));
+      await run;
+    });
+    render(
+      <>
+        <BuildHeaderActions />
+        <BuildView />
+      </>,
+    );
+    const toggle = screen.getByRole("button", { name: "Show Warnings" });
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    fireEvent.mouseDown(screen.getAllByText("deprecated").at(-1)!);
+    expect(screen.getByRole("document", { name: "Build message" })).toHaveTextContent("deprecated");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByText("deprecated")).not.toBeInTheDocument();
+    expect(screen.queryByText("B.java")).not.toBeInTheDocument();
+    expect(screen.getByText("first problem")).toBeInTheDocument();
+    // The hidden warning no longer shows its text; the build's console does.
+    expect(screen.queryByRole("document", { name: "Build message" })).not.toBeInTheDocument();
+    expect(screen.getByRole("log", { name: "Build output" })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("tree"), { key: "F4" });
+    expect(openFile).not.toHaveBeenCalledWith("/p/src/B.java", expect.anything());
+    expect(JSON.parse(localStorage.getItem("openidea.build.treeFilters")!)).toEqual({ showWarnings: false });
+    // F4 on a file opens its first shown message, not the hidden warning above it.
+    fireEvent.mouseDown(screen.getByText("A.java"));
+    fireEvent.keyDown(screen.getByRole("tree"), { key: "F4" });
+    expect(openFile).toHaveBeenLastCalledWith(
+      "/p/src/A.java",
+      expect.objectContaining({ selection: { line: 11, col: 4 } }),
+    );
+
+    fireEvent.click(toggle);
+    expect(screen.getByText("B.java")).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem("openidea.build.treeFilters")!)).toEqual({ showWarnings: true });
+  });
+
+  it("links a Go SDK mismatch to the Go settings page", async () => {
+    const message = "go.mod requires Go 1.25.1, but the selected SDK is Go 1.24.0";
+    const run = startBuild("build");
+    await act(async () => {});
+    await act(async () => {
+      fake.reject(new IpcError({ kind: "invalidInput", message, data: { type: "tool", tool: "go", missing: false } }));
+      await run;
+    });
+    const settings = vi.fn();
+    const off = registerActions([{ id: "file.settings", title: "Settings", run: ({ arg }) => void settings(arg) }]);
+    try {
+      expect(notes.at(-1)).toMatchObject({ body: message, actions: [{ label: "Go Settings…" }] });
+      notes.at(-1)?.actions?.[0]?.run();
+      expect(settings).toHaveBeenCalledExactlyOnceWith("languages.go");
+    } finally {
+      off();
+    }
+  });
+
   it("builds the module of the given file and can be stopped", async () => {
     const run = startBuild("build", "/p/core/src/A.java");
     await act(async () => {});
@@ -986,7 +1260,7 @@ describe("build feature", () => {
       fake.resolve(result([], true));
       await single;
       expect(events).toEqual([
-        { kind: "compileFile", file: "/p/core/src/A.java", system: "maven", userInitiated: true },
+        { kind: "compileFile", file: "/p/core/src/A.java", system: "maven", userInitiated: true, outputDirs: [] },
       ]);
 
       const failed = startCompileFile("/p/core/src/Broken.java", true);

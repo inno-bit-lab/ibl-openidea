@@ -7,8 +7,8 @@ import { useTx } from "@/platform/i18n";
 import { useProject } from "@/platform/project";
 import { isTauri } from "@/platform/ipc";
 import { Button, Checkbox, Dialog, Icon, IconButton, Input, Select, T, type SelectOption } from "@/ui";
-import { providerIcon } from "./model";
 import {
+  agentIcon,
   closeCatalogOverlay,
   consumeCatalogPresetsRequest,
   useCatalogOverlay,
@@ -169,7 +169,7 @@ export function ManagePresetsDialog({ open, onClose }: { open: boolean; onClose:
   const agentOptions: SelectOption[] = providers.map((p) => ({
     value: p.id,
     label: p.name,
-    icon: providerIcon(p.id),
+    icon: agentIcon(p.id, providers),
   }));
 
   const modelOptions: SelectOption[] = [
@@ -258,7 +258,7 @@ export function ManagePresetsDialog({ open, onClose }: { open: boolean; onClose:
                 className={clsx(styles.presetItem, item.id === selectedId && styles.presetItemActive)}
                 onClick={() => setSelectedId(item.id)}
               >
-                <Icon name={providerIcon(item.provider)} size={16} />
+                <Icon name={agentIcon(item.provider, providers)} size={16} />
                 <span className={styles.presetItemName}>{item.name || tx("Untitled")}</span>
               </button>
             ))}
@@ -378,7 +378,7 @@ export function AgentsCatalogOverlay() {
 export function AgentsCatalogEditor(_props: { input?: { data?: unknown } }) {
   const tx = useTx();
   const providers = useAgents((s) => s.providers);
-  const disabledProviders = useAgents((s) => s.disabledProviders);
+  const hiddenProviders = useAgents((s) => s.hiddenProviders);
   const presetsRequested = useCatalogOverlay((s) => s.presetsRequested);
   const [search, setSearch] = useState("");
   const [presetsOpen, setPresetsOpen] = useState(false);
@@ -424,7 +424,7 @@ export function AgentsCatalogEditor(_props: { input?: { data?: unknown } }) {
         {filtered.map((provider) => (
           <section key={provider.id} className={styles.provider} aria-label={provider.name}>
             <div className={styles.providerMain}>
-              <Icon name={providerIcon(provider.id)} size={18} />
+              <Icon name={agentIcon(provider.id, providers)} size={18} />
               <span className={styles.providerName}>{provider.name}</span>
               {!provider.installed && (
                 <span className={styles.unavailable}>
@@ -437,7 +437,7 @@ export function AgentsCatalogEditor(_props: { input?: { data?: unknown } }) {
             </div>
             <div className={styles.providerActions}>
               <Checkbox
-                checked={!disabledProviders.includes(provider.id)}
+                checked={!hiddenProviders.includes(provider.id)}
                 aria-label={tx`Enable ${provider.name}`}
                 onChange={(enabled) => toggleProviderEnabled(provider.id, enabled)}
               />

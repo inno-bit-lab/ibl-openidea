@@ -9,14 +9,14 @@ import type {
   AgentLimit,
   AgentModelCatalog,
   AgentProvider,
+  AgentRecordedChange,
   AgentTask,
   ExternalSession,
 } from "@/bindings";
 import type { ComposerDraft } from "./composerModel";
 import { EMPTY_ORGANIZE, type TaskOrganize } from "./organize";
-import { legacyAgentId } from "@/platform/agentIds";
+import type { SessionScope } from "./sessionListOptions";
 import {
-  DISABLED_KEY,
   HISTORY_KEY,
   HOME,
   PINNED_MODELS_KEY,
@@ -24,11 +24,11 @@ import {
   SESSION_LOCATION_KEY,
   canonicalPreset,
   load,
-  loadDraft,
+  loadHiddenProviders,
   loadSavedComposerDrafts,
   loadSavedStashes,
   loadSelection,
-  savedDraft,
+  lastDraft,
   type AgentPreset,
   type Draft,
   type QueuedEditState,
@@ -42,6 +42,11 @@ export { HOME };
 /** Where sessions open now: on a phone always its Agents page, never an editor tab. */
 export function sessionLocation(): SessionLocation {
   return useFormFactor.getState().formFactor === "phone" ? "toolWindow" : useAgents.getState().sessionLocation;
+}
+
+/** Native account reports span sessions. A CLI may switch accounts with its model. */
+export function limitKey(provider: string, task?: string | null, model?: string | null) {
+  return task ? provider + "\0" + JSON.stringify([task, model ?? null]) : provider;
 }
 
 export interface AgentsState {
@@ -66,25 +71,28 @@ export interface AgentsState {
   pendingPrompts: Map<string, Extract<AgentEntry, { type: "user" }>>;
   entryLoads: Map<string, { error: string | null }>;
   changes: Map<string, AgentChange[]>;
+  /** Files recorded as edited by the task from its own history, independent of Git status. */
+  recordedChanges: Map<string, AgentRecordedChange[]>;
   /** The task's uncommitted changes and commits, when the Changes pane groups by commit. */
   groupedChanges: Map<string, AgentChanges>;
   /** What the task's last turn changed, when the Changes pane shows that. */
   turnChanges: Map<string, AgentChange[]>;
   /** Scroll position and follow-output preference by conversation, shared by both hosts. */
-  scrollPositions: Map<string, { top: number; stick: boolean }>;
+  scrollPositions: Map<string, { top: number; stick: boolean; from?: number }>;
   providers: AgentProvider[];
   /** Fork: whether an authoritative provider list has arrived for the current project/profile. */
   providersLoaded: boolean;
   /** Fork: agent presets. */
   presets: AgentPreset[];
-  /** Fork: agents disabled in the catalog. */
-  disabledProviders: string[];
+  /** Agents left out of the pickers: hidden in Settings › Agents or disabled in Manage Agents (fork). */
+  hiddenProviders: string[];
   modelCatalogs: Map<string, AgentModelCatalog>;
   modelRequests: Set<string>;
   /** Last New Task discovery target, so another model never inherits its error/cooldown. */
   modelRequestTargets: Map<string, string | null>;
   /** The usage limits each agent last reported for its account, by provider. */
   limits: Map<string, AgentLimit[]>;
+  limitInfo: Map<string, { plan?: string | null; updated: number }>;
   draft: Draft;
   composers: Map<string, ComposerDraft>;
   /** Active non-destructive edits of queued messages, preserving any in-progress draft. */
@@ -101,6 +109,8 @@ export interface AgentsState {
   organizeRoot: string | null;
   /** Sessions on this machine that no task holds yet (#312). */
   external: ExternalSession[];
+  /** Which scope `external` was listed for; the dialog reloads when another one is chosen. */
+  externalScope: SessionScope;
   /** Why the external sessions could not be listed. */
   externalError: string | null;
   /** The Import Sessions dialog is open. */
@@ -114,6 +124,8 @@ export interface AgentsState {
   sessionLocation: SessionLocation;
   lastTask: string | null;
   homeOpen: boolean;
+  /** The group the New Task page starts its task in, set by that group's New Task. */
+  homeGroup: { id: string } | null;
   pinnedModels: string[];
 }
 
@@ -129,18 +141,19 @@ export const useAgents = create<AgentsState>(() => ({
   pendingPrompts: new Map(),
   entryLoads: new Map(),
   changes: new Map(),
+  recordedChanges: new Map(),
   groupedChanges: new Map(),
   turnChanges: new Map(),
   providers: [],
   providersLoaded: false,
   presets: loadSelection<AgentPreset[]>(PRESETS_KEY, [], (presets) => presets.map(canonicalPreset)),
-  disabledProviders: loadSelection<string[]>(DISABLED_KEY, [], (ids) => [...new Set(ids.map(legacyAgentId))]),
+  hiddenProviders: loadHiddenProviders(),
   limits: new Map(),
+  limitInfo: new Map(),
   modelCatalogs: new Map(),
   modelRequests: new Set(),
   modelRequestTargets: new Map(),
-  // Fork: legacy agent ids in the saved draft are rewritten once (`loadDraft`).
-  draft: savedDraft(loadDraft()),
+  draft: lastDraft(),
   composers: loadSavedComposerDrafts(),
   queuedEdits: new Map(),
   stashes: loadSavedStashes(),
@@ -149,6 +162,7 @@ export const useAgents = create<AgentsState>(() => ({
   organize: EMPTY_ORGANIZE,
   organizeRoot: null,
   external: [],
+  externalScope: "project",
   externalError: null,
   importOpen: false,
   importing: new Set(),
@@ -157,6 +171,7 @@ export const useAgents = create<AgentsState>(() => ({
   sessionLocation: load<unknown>(SESSION_LOCATION_KEY, null) === "toolWindow" ? "toolWindow" : "editor",
   lastTask: null,
   homeOpen: false,
+  homeGroup: null,
   pinnedModels: load<string[]>(PINNED_MODELS_KEY, []),
   scrollPositions: new Map(),
 }));

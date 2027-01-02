@@ -21,9 +21,19 @@ import clsx from "clsx";
 import { getAction, isActionEnabled } from "@/platform/actions";
 import type { VirtualElement } from "@floating-ui/react-dom";
 import { history, historyKeymap, insertNewline, isolateHistory, standardKeymap } from "@codemirror/commands";
-import { Annotation, Compartment, EditorState, Prec, Transaction } from "@codemirror/state";
+import {
+  Annotation,
+  Compartment,
+  EditorSelection,
+  EditorState,
+  Prec,
+  Transaction,
+  type SelectionRange,
+  type Text,
+} from "@codemirror/state";
 import { EditorView, drawSelection, keymap, placeholder as placeholderText, type ViewUpdate } from "@codemirror/view";
 import type {
+  AgentCapabilities,
   AgentCommand,
   AgentCommandChoice,
   AgentConfigOption,
@@ -35,16 +45,22 @@ import type {
   SymbolMatch,
   WhileRunning,
 } from "@/bindings";
+import { useComposerEditorPath, useEditorChip } from "./composerContext";
+import { useDocMeta } from "@/editor/core/model/document";
 import { openEditorPaths } from "@/editor/api";
 import { imeSyllableSpaces } from "@/editor/core/cm/imeCommit";
+import { copiedText, recordClipboard } from "@/editor/core/clipboardHistory";
+import { openToolPasteHistory, registerToolPasteHistory } from "@/editor/core/view/PasteHistoryDialog";
+import { commandsRunElsewhere } from "@/platform/choosePath";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { isDraggingOut } from "@/platform/dragOut";
+import { readDesktopFile } from "@/platform/desktopFiles";
 import { nativeDropPoint } from "@/platform/nativeDrop";
-import { invokeLocal } from "@/platform/tauriCore";
+import { hasMachineRoute, invokeLocal } from "@/platform/tauriCore";
 import { useTx } from "@/platform/i18n";
 import { basename, useProject } from "@/platform/project";
 import { isRemoteWindow } from "@/platform/remote";
-import { isMacHost, registerKeyClaim } from "@/platform/keymap";
+import { isMacHost, registerKeyClaim, shortcutLabel } from "@/platform/keymap";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { copySourceOf } from "@/platform/clipboardSource";
 import { isWebMode } from "@/platform/webBridge";
@@ -78,11 +94,23 @@ import {
 import {
   IMAGE_EXTENSIONS,
   MAX_IMAGE_BYTES,
+  MAX_UPLOAD_ATTACHMENT_BYTES,
   applyCompletion,
   atEdgeLine,
+  attachmentCapabilityNotice,
   commandArgSuggestions,
   commandChoices,
+  fenceAutoCreateAfterInsert,
+  fenceAutoCreateAt,
+  fenceAutoCreateAtLine,
+  fenceBlockDeleteAt,
+  fenceExitAfterAt,
+  fenceExitBeforeAt,
+  fenceForwardDeleteAt,
+  formatAttachmentSize,
+  hasLineReference,
   indentLineChange,
+  insideFencedBlock,
   isPathQuery,
   listContinuationAt,
   shellHistoryMatches,
@@ -102,16 +130,19 @@ import {
   nextValue,
   recall,
   toPrompt,
+  type AttachmentNotice,
   type Completion,
   type FileRef,
 } from "./composerModel";
 import {
   composerImageExtensions,
   composerImages,
+  lineDirectionExtensions,
   referenceExtensions,
   setCommands,
   setComposerImages,
   setReferences,
+  touchSuggestion,
 } from "./composerEditor";
 import {
   composerImageFiles,
@@ -120,17 +151,22 @@ import {
   LARGE_IMAGE_BASE64_LENGTH,
   withImageNumber,
 } from "./composerImages";
+import { normalizeImage, normalizeImageFile } from "./imageNormalize";
 import { referenceHover } from "./ReferenceChip";
 import {
   composerDraft,
   deleteStashedPrompt,
+  readEntries,
   restoreStashedPrompt,
   stashComposerDraft,
   updateComposer,
   useAgents,
+  type ReferenceTarget,
   type StashedPrompt,
 } from "./store";
+import { firstEntry } from "./historyPage";
 import { age, branchLabel } from "./model";
+import { withoutBrokenTail } from "./reveal";
 import { ImagePreview } from "./ImagePreview";
 import { imageSrc } from "./imageActions";
 import { useAgentSettings } from "@/platform/agentSettings";
@@ -143,7 +179,8 @@ import {
   type OptimizationTarget,
 } from "./optimizePrompt";
 import styles from "./Composer.module.css";
-import { isImeKey } from "@/platform/ime";
+import { useFormFactor } from "@/platform/formFactor";
+import { isImeKey, proseEditorAttributes } from "@/platform/ime";
 import { ipcPath } from "@/platform/paths";
 
 const MAX_ITEMS = 12;
@@ -232,7 +269,7 @@ function summarizeSessionReference(task: AgentTask, entries: readonly AgentEntry
   lines.push(branch ? `Session: ${task.title} (${branch})` : `Session: ${task.title}`);
   const excerpt = (raw: string, max = 320) => {
     const clean = raw.replace(/\s+/g, " ").trim();
-    return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+    return clean.length > max ? `${withoutBrokenTail(clean.slice(0, max - 1))}…` : clean;
   };
   const lastUser = entries.findLast((e): e is Extract<AgentEntry, { type: "user" }> => e.type === "user" && !!e.text);
   const lastAgent = entries.findLast(
@@ -293,7 +330,11 @@ export interface ComposerProps {
   toolbar?: ReactNode;
   /** Right of the bottom row: send / stop buttons. */
   actions?: ReactNode;
+  /** Below the toolbar and actions, inside the composer frame. */
+  footer?: ReactNode;
   addContextRef?: RefObject<HTMLButtonElement | null>;
+  /** Capabilities of the active agent/session for attachment hints. */
+  capabilities?: AgentCapabilities | null;
   /** Extra items for the Add Context menu, after the file and image items. */
   addMenu?: MenuItem[];
   className?: string;
@@ -330,6 +371,46 @@ export function sendKeyAction(
 
 const DICTATION = "edit.startDictation";
 
+function FileChip({
+  path,
+  name,
+  title,
+  notice,
+  removeLabel,
+  disabled,
+  onRemove,
+}: {
+  path: string;
+  name: string;
+  title: string;
+  notice?: AttachmentNotice | null;
+  removeLabel: string;
+  disabled?: boolean;
+  onRemove: () => void;
+}) {
+  const warn = notice?.level === "warning";
+  return (
+    <span className={clsx(styles.attachment, warn && styles.attachmentWarning)} title={title}>
+      <Icon name={fileIconName(name, path)} size={14} />
+      <span className={styles.attachmentName}>{name}</span>
+      {warn && <Icon name="warning" size={12} className={styles.attachmentWarnIcon} />}
+      <IconButton
+        className={styles.removeChip}
+        title={removeLabel}
+        aria-label={removeLabel}
+        disabled={disabled}
+        onClick={onRemove}
+        icon="close"
+        size="small"
+      />
+    </span>
+  );
+}
+
+/** True when this client has no direct filesystem access to the project host (web, remote, or phone). */
+const usesUploadAttachments = () =>
+  !isTauri() || isWebMode() || isRemoteWindow() || hasMachineRoute() || commandsRunElsewhere();
+
 export function Composer(props: ComposerProps) {
   const { id, root, projectRoot } = props;
   const tx = useTx();
@@ -338,8 +419,32 @@ export function Composer(props: ComposerProps) {
     (abs: string) => referenceOf({ root, projectRoot, members }, abs),
     [root, projectRoot, members],
   );
+  const settings = useAgentSettings();
   const draft = useAgents((s) => s.composers.get(id));
   const text = draft?.text ?? "";
+  const editorPath = useComposerEditorPath();
+  const removed = draft?.removedEditor;
+  const automation = useAgents((s) => s.tasks.get(id)?.automation);
+  const taskCapabilities = useAgents((s) => s.tasks.get(id)?.capabilities);
+  const capabilities = props.capabilities !== undefined ? props.capabilities : (taskCapabilities ?? null);
+  const currentFile =
+    settings.attachOpenFile && editorPath && !id.startsWith("edit:") && !automation ? refOf(editorPath) : null;
+  const chip =
+    currentFile &&
+    !removed?.untilSend &&
+    removed?.path !== editorPath &&
+    !(draft && hasLineReference(draft, currentFile)) &&
+    !text.startsWith("!") &&
+    !/^\s*\/[a-zA-Z][\w:.-]*(?:\s|$)/.test(text)
+      ? currentFile.rel
+      : null;
+  const dirty = useDocMeta((s) => !!editorPath && !!s[editorPath]?.dirty);
+  useEditorChip(id, chip ? editorPath : null, dirty);
+  useEffect(() => {
+    if (removed && !removed.untilSend && currentFile?.rel && editorPath !== removed.path) {
+      updateComposer(id, { removedEditor: undefined });
+    }
+  }, [id, removed, currentFile?.rel, editorPath]);
   const draftImages = draft?.images ?? NO_IMAGES;
   const unplacedImages = useMemo(() => draftImages.filter((image) => image.inlineNumber == null), [draftImages]);
   const draftFiles = draft?.files;
@@ -348,12 +453,17 @@ export function Composer(props: ComposerProps) {
   const [previewAnchor, setPreviewAnchor] = useState<HTMLElement | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const pendingPastes = useRef(new Map<Text, SelectionRange>());
   const pendingImages = useRef(new Map<symbol, number>());
   const boxRef = useRef<HTMLDivElement>(null);
-  const imageInput = useRef<HTMLInputElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const placeholderSlot = useRef(new Compartment());
   const readOnlySlot = useRef(new Compartment());
+  const contentAttrsSlot = useRef(new Compartment());
+  const touch = useFormFactor((s) => s.touch);
   const pasteRawUntilRef = useRef(0);
+  /** The third backtick landed while an input method kept a composition open: transform at compositionend. */
+  const pendingFence = useRef(false);
   const [expanded, setExpanded] = useState(false);
   const [suggestionCycle, setSuggestionCycle] = useState<{ key: string; index: number }>({ key: "", index: 0 });
   const suggestions = props.suggestions?.filter((s) => s.trim().length > 0) ?? [];
@@ -370,7 +480,6 @@ export function Composer(props: ComposerProps) {
     index: -1,
     stash: "",
   });
-  const settings = useAgentSettings();
   const sendWith = props.sendWithOverride ?? settings.sendWith;
   const whileRunning = settings.whileRunning;
   const tasks = useAgents((s) => s.tasks);
@@ -389,13 +498,40 @@ export function Composer(props: ComposerProps) {
     });
     view.focus();
   }, []);
+  /** Applies the deferred code-block transform after the current update tick. */
+  const tryFenceTransformRef = useRef<() => void>(() => {});
+  const tryFenceTransform = () => {
+    const view = viewRef.current;
+    if (!pendingFence.current || !view || view.state.readOnly) return;
+    pendingFence.current = false;
+    const change = fenceAutoCreateAtLine(view.state.doc.toString(), view.state.selection.main.head);
+    if (change) replace(change.from, change.to, change.insert, change.caret);
+  };
+
   const setText = (value: string, caret = value.length) => {
     const view = viewRef.current;
     if (view) replace(0, view.state.doc.length, value, caret);
   };
 
+  /** Fills in the suggestion. Leaves the focus alone, so a tap doesn't raise the on-screen keyboard. */
+  const acceptSuggestion = () => {
+    const view = viewRef.current;
+    if (!view || !activeSuggestion || view.state.readOnly) return;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: activeSuggestion },
+      selection: { anchor: activeSuggestion.length },
+      userEvent: "input.complete",
+    });
+  };
+  const cycleSuggestion = (delta: 1 | -1) =>
+    setSuggestionCycle({
+      key: suggestionsKey,
+      index: (suggestionIndex + delta + suggestions.length) % suggestions.length,
+    });
+
   // Late-bound handlers: the editor is created once per draft, the props change every render.
   const onKeyDownRef = useRef<(e: KeyboardEvent, view: EditorView) => boolean>(() => false);
+  const pasteHistoryRef = useRef<(view: EditorView) => void>(() => {});
   const onPasteRef = useRef<(e: ClipboardEvent, view: EditorView) => boolean>(() => false);
   const onContextMenuRef = useRef<(e: MouseEvent, view: EditorView) => boolean>(() => false);
   const onUpdateRef = useRef<(u: ViewUpdate) => void>(() => {});
@@ -404,6 +540,7 @@ export function Composer(props: ComposerProps) {
     const host = hostRef.current;
     if (!host) return;
     const pending = pendingImages.current;
+    const pastes = pendingPastes.current;
     const view = new EditorView({
       parent: host,
       state: EditorState.create({
@@ -415,20 +552,38 @@ export function Composer(props: ComposerProps) {
           EditorView.lineWrapping,
           placeholderSlot.current.of([]),
           readOnlySlot.current.of([]),
-          EditorView.contentAttributes.of({
-            "aria-multiline": "true",
-            spellcheck: "false",
-            autocorrect: "off",
-            autocapitalize: "off",
-          }),
+          contentAttrsSlot.current.of([]),
           Prec.highest(
             EditorView.domEventHandlers({
               keydown: (e, v) => onKeyDownRef.current(e, v),
               paste: (e, v) => onPasteRef.current(e, v),
+              copy: (_, v) => {
+                if (v.hasFocus)
+                  recordClipboard(
+                    copiedText(v.state),
+                    v.state.selection.ranges.every((r) => r.empty),
+                  );
+                return false;
+              },
+              cut: (_, v) => {
+                if (v.hasFocus)
+                  recordClipboard(
+                    copiedText(v.state),
+                    v.state.selection.ranges.every((r) => r.empty),
+                  );
+                return false;
+              },
               contextmenu: (e, v) => onContextMenuRef.current(e, v),
+              // An input method that keeps a composition open reconciles any dispatch made
+              // while it is open back to the DOM: transform the block once it ends.
+              compositionend: () => {
+                if (pendingFence.current) setTimeout(() => tryFenceTransformRef.current(), 0);
+                return false;
+              },
             }),
           ),
           referenceExtensions(),
+          lineDirectionExtensions(),
           composerImageExtensions(),
           keymap.of([
             { key: "Enter", run: insertNewline, shift: insertNewline },
@@ -448,9 +603,16 @@ export function Composer(props: ComposerProps) {
     recalled.current = { index: -1, stash: "" };
     setExpanded(false);
     const disposeHover = referenceHover(host);
+    const disposePasteHistory = registerToolPasteHistory(
+      view.dom,
+      () => pasteHistoryRef.current(view),
+      () => view.dom.isConnected && !view.state.readOnly,
+    );
     return () => {
       disposeHover();
+      disposePasteHistory();
       pending.clear();
+      pastes.clear();
       viewRef.current = null;
       view.destroy();
     };
@@ -458,6 +620,22 @@ export function Composer(props: ComposerProps) {
 
   useLayoutEffect(() => {
     let content: string | HTMLElement = tx(props.placeholder);
+    if (activeSuggestion && touch) {
+      viewRef.current?.dispatch({
+        effects: placeholderSlot.current.reconfigure(
+          touchSuggestion({
+            text: activeSuggestion,
+            useLabel: tx("Use"),
+            useHint: tx("Use suggestion"),
+            onUse: acceptSuggestion,
+            count: suggestions.length > 1 ? `${suggestionIndex + 1}/${suggestions.length}` : null,
+            nextHint: tx("Next suggestion"),
+            onNext: () => cycleSuggestion(1),
+          }),
+        ),
+      });
+      return;
+    }
     if (activeSuggestion) {
       const wrap = document.createElement("span");
       wrap.className = styles.ghostWrap ?? "";
@@ -478,13 +656,27 @@ export function Composer(props: ComposerProps) {
     viewRef.current?.dispatch({
       effects: placeholderSlot.current.reconfigure(placeholderText(content)),
     });
-  }, [props.placeholder, activeSuggestion, suggestions.length, suggestionIndex, tx, id]);
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- the callbacks only read what is listed
+  }, [props.placeholder, activeSuggestion, suggestionsKey, suggestionIndex, touch, tx, id]);
 
   useLayoutEffect(() => {
     viewRef.current?.dispatch({
       effects: readOnlySlot.current.reconfigure(EditorState.readOnly.of(!!props.readOnly)),
     });
   }, [props.readOnly, id]);
+
+  useLayoutEffect(() => {
+    viewRef.current?.dispatch({
+      effects: contentAttrsSlot.current.reconfigure(
+        EditorView.contentAttributes.of({
+          "aria-multiline": "true",
+          ...proseEditorAttributes(touch, {
+            enterKeyHint: sendWith === "enter" ? "send" : "enter",
+          }),
+        }),
+      ),
+    });
+  }, [touch, sendWith, id]);
 
   useLayoutEffect(() => {
     viewRef.current?.contentDOM.setAttribute("aria-label", tx("Message"));
@@ -517,6 +709,33 @@ export function Composer(props: ComposerProps) {
   const onUpdate = (u: ViewUpdate) => {
     if (u.docChanged) {
       for (const [read, at] of pendingImages.current) pendingImages.current.set(read, u.changes.mapPos(at, -1));
+      const pastes = pendingPastes.current;
+      for (const [doc, range] of pastes) {
+        u.changes.iterChangedRanges((from, to) => {
+          if (from < range.to && to > range.from) pastes.delete(doc);
+        });
+        if (pastes.has(doc)) pastes.set(doc, range.map(u.changes));
+      }
+      // The third backtick auto-creates a code block once it is in the document, also when an
+      // input method committed it: a keydown trigger would race the open composition.
+      const change =
+        !u.transactions.some((t) => t.annotation(fromStore)) &&
+        fenceAutoCreateAfterInsert(
+          u.startState.doc.toString(),
+          u.startState.selection.main.head,
+          u.state.doc.toString(),
+          u.state.selection.main.head,
+        );
+      if (change) {
+        // Dead-key input sources on macOS WebKit keep `composing` true on the 3rd backtick
+        // commit; run the transform on the next tick so it fires immediately instead of
+        // waiting for a 4th key to end composition.
+        if (u.view.composing || u.view.compositionStarted) {
+          pendingFence.current = true;
+          setTimeout(() => tryFenceTransformRef.current(), 0);
+        } else replace(change.from, change.to, change.insert, change.caret);
+        return;
+      }
       if (!u.transactions.some((t) => t.annotation(fromStore))) {
         updateComposer(id, { text: u.state.doc.toString(), images: u.state.field(composerImages).images });
       }
@@ -901,11 +1120,9 @@ export function Composer(props: ComposerProps) {
       const expectedToken = view.state.doc.sliceString(at.from, at.to);
       const cached = useAgents.getState().entries.get(item.task.id);
       const loadEntries =
-        cached !== undefined
+        cached !== undefined && !firstEntry(cached)
           ? Promise.resolve(cached)
-          : typeof commands.agentEntries === "function"
-            ? call(commands.agentEntries(item.task.id, null)).catch(() => [])
-            : Promise.resolve([]);
+          : readEntries(item.task.id, null).catch(() => []);
       void loadEntries.then((entries) => {
         if (!view.dom.isConnected || view.state.readOnly) return;
         const doc = view.state.doc;
@@ -1041,7 +1258,7 @@ export function Composer(props: ComposerProps) {
   /**
    * Adds paths as `@` references (a file or a folder), each once. A path outside the workspace's
    * projects is attached when `attachOutside` (local clipboard or drop), else skipped with a
-   * notice.
+   * notice; so is a folder dragged from the Project view, which can't be attached.
    */
   const addPaths = useCallback(
     (paths: readonly string[], attachOutside = false) => {
@@ -1054,7 +1271,7 @@ export function Composer(props: ComposerProps) {
         if (!/^(\/|[A-Za-z]:[\\/])/.test(raw)) continue;
         const ref = refOf(raw);
         if (ref === null) {
-          if (!attachOutside || isRemoteWindow()) {
+          if (!attachOutside || /[\\/]$/.test(raw) || isRemoteWindow() || hasMachineRoute() || commandsRunElsewhere()) {
             skipped++;
             continue;
           }
@@ -1116,13 +1333,85 @@ export function Composer(props: ComposerProps) {
     };
   }, [id]);
 
+  const notifyFileTooLarge = useCallback(
+    (name: string) =>
+      notifications().notify({ level: "warning", title: "File too large", body: tx`${name} is over 25 MB.` }),
+    [tx],
+  );
+
+  /** Uploads files to the project host, which attaches its read-only copies. */
+  const stageFiles = useCallback(
+    (picked: readonly File[]) => {
+      const taskId = useAgents.getState().tasks.has(id) ? id : null;
+      for (const file of picked) {
+        const name = file.name || "attachment";
+        if (file.size > MAX_UPLOAD_ATTACHMENT_BYTES) {
+          notifyFileTooLarge(name);
+          continue;
+        }
+        const reader = new FileReader();
+        reader.onerror = () => notifications().notify({ level: "error", title: tx("Cannot attach file"), body: name });
+        reader.onloadend = () => {
+          const raw = typeof reader.result === "string" ? reader.result : "";
+          const comma = raw.indexOf(",");
+          const dataBase64 = comma >= 0 ? raw.slice(comma + 1) : "";
+          if (!dataBase64) return;
+          void call(commands.agentStageAttachment(taskId, name, dataBase64)).then(
+            (staged) => {
+              const current = composerDraft(id);
+              if (current.files.some((f) => f.path === staged.path)) return;
+              updateComposer(id, {
+                files: [
+                  ...current.files,
+                  {
+                    path: staged.path,
+                    rel: staged.name,
+                    attached: true,
+                    size: staged.size,
+                    mimeType: staged.mimeType ?? undefined,
+                    staged: true,
+                  },
+                ],
+              });
+            },
+            (error: unknown) =>
+              notifications().notify({ level: "error", title: tx("Cannot attach file"), body: String(error) }),
+          );
+        };
+        reader.readAsDataURL(file);
+      }
+    },
+    [id, notifyFileTooLarge, tx],
+  );
+
+  /**
+   * Attaches files of this computer (clipboard, drop or dialog). The host of a remote window
+   * cannot read their paths, so their contents are uploaded to it.
+   */
+  const attachLocalPaths = useCallback(
+    async (paths: readonly string[]) => {
+      if (!isRemoteWindow()) return addPaths(paths, true);
+      for (const path of paths) {
+        const name = basename(path);
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- one file of up to 25 MB in memory at a time
+          const file = await readDesktopFile(path, MAX_UPLOAD_ATTACHMENT_BYTES);
+          if (file) stageFiles([file]);
+          else notifyFileTooLarge(name);
+        } catch {
+          notifications().notify({ level: "error", title: tx("Cannot attach file"), body: name });
+        }
+      }
+    },
+    [addPaths, notifyFileTooLarge, stageFiles, tx],
+  );
+
   const addLocalFiles = useCallback(
     async (rawPaths: readonly string[], insert = rememberImageCaret()) => {
       const paths = rawPaths.map(ipcPath);
       if (!paths.some((path) => IMAGE_EXTENSIONS.test(path))) {
         insert([]);
-        addPaths(paths, true);
-        return;
+        return attachLocalPaths(paths);
       }
       const view = viewRef.current;
       const entries = await Promise.all(
@@ -1130,51 +1419,116 @@ export function Composer(props: ComposerProps) {
           const url = IMAGE_EXTENSIONS.test(path)
             ? await invokeLocal<string>("fs_read_image", { path }).catch(() => null)
             : null;
-          const image = url ? imageFromDataUrl(url, basename(path)) : null;
-          return [path, image && (image.data.length * 3) / 4 <= MAX_IMAGE_BYTES ? image : null] as const;
+          const raw = url ? imageFromDataUrl(url, basename(path)) : null;
+          const image = raw ? await normalizeImage(raw) : null;
+          return [path, image] as const;
         }),
       );
       if (!view || viewRef.current !== view || view.state.readOnly) return insert([]);
       insert(entries.flatMap(([, image]) => (image ? [image] : [])));
-      addPaths(
-        entries.flatMap(([path, image]) => (image ? [] : [path])),
-        true,
-      );
+      await attachLocalPaths(entries.flatMap(([path, image]) => (image ? [] : [path])));
     },
-    [addPaths, rememberImageCaret],
+    [attachLocalPaths, rememberImageCaret],
   );
 
-  const fitsLimit = (name: string, size: number) => {
-    if (size <= MAX_IMAGE_BYTES) return true;
+  const attachFiles = useCallback(() => {
+    if (!usesUploadAttachments()) {
+      const insert = rememberImageCaret();
+      void import("@/platform/dialog")
+        .then(({ open }) => open({ multiple: true, title: tx("Attach File"), defaultPath: root || undefined }))
+        .then((picked) => {
+          const paths = typeof picked === "string" ? [picked] : (picked ?? []);
+          return paths.length ? addLocalFiles(paths, insert) : insert([]);
+        })
+        .catch(() => insert([]));
+      return;
+    }
+    fileInput.current?.click();
+  }, [addLocalFiles, rememberImageCaret, root, tx]);
+
+  const notifyImageTooLarge = (name: string) => {
     notifications().notify({
       level: "warning",
       title: "Image too large",
       body: tx`${name} is over 5 MB.`,
     });
-    return false;
   };
 
   const readImageFiles = (picked: Iterable<File>, insert = rememberImageCaret()) => {
-    const files = [...picked].filter((file) => file.type.startsWith("image/") && fitsLimit(file.name, file.size));
+    const files = [...picked].filter((file) => file.type.startsWith("image/") || IMAGE_EXTENSIONS.test(file.name));
     if (!files.length) return insert([]);
     return Promise.all(
-      files.map(
-        (file) =>
-          new Promise<AgentImage | null>((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              const image =
-                typeof reader.result === "string" ? imageFromDataUrl(reader.result, file.name || "image") : null;
-              if (image && image.data.length >= LARGE_IMAGE_BASE64_LENGTH) composerImageFiles.set(image, file);
-              resolve(image);
-            };
-            reader.readAsDataURL(file);
-          }),
-      ),
+      files.map(async (file) => {
+        const image = await normalizeImageFile(file);
+        if (!image) {
+          if (file.size > MAX_IMAGE_BYTES) notifyImageTooLarge(file.name || "image");
+          return null;
+        }
+        if (image.data.length >= LARGE_IMAGE_BASE64_LENGTH) composerImageFiles.set(image, file);
+        return image;
+      }),
     ).then(
       (images) => insert(images.filter((image) => image !== null)),
       () => insert([]),
     );
+  };
+
+  const uploadFiles = (picked: Iterable<File>) => {
+    const all = [...picked];
+    if (!all.length) return;
+    const images = all.filter((file) => file.type.startsWith("image/") || IMAGE_EXTENSIONS.test(file.name));
+    const others = all.filter((file) => !file.type.startsWith("image/") && !IMAGE_EXTENSIONS.test(file.name));
+    if (images.length) void readImageFiles(images);
+    stageFiles(others);
+  };
+
+  /** Paste immediately. Only an untouched range can turn into references when the lookup finishes. */
+  const pasteWithReferences = async (
+    view: EditorView,
+    from: number,
+    to: number,
+    text: string,
+    mode: "replace" | "append",
+    resolve: () => Promise<(FileRef & ReferenceTarget)[]>,
+  ) => {
+    if (viewRef.current !== view || view.state.readOnly) return;
+    const insert = view.state.toText(text);
+    view.dispatch({
+      changes: { from, to, insert },
+      selection: { anchor: from + insert.length },
+      annotations: isolateHistory.of("full"),
+      userEvent: "input.paste",
+      scrollIntoView: true,
+    });
+    const doc = view.state.doc;
+    const end = from + insert.length;
+    const pending = pendingPastes.current;
+    // References after a block only need its end to stay.
+    pending.set(doc, EditorSelection.range(mode === "append" ? end - 1 : from, end));
+    const refs = await resolve().catch(() => []);
+    const range = pending.get(doc);
+    pending.delete(doc);
+    if (!range || !refs.length || viewRef.current !== view || view.state.readOnly) return;
+
+    const files = new Map(composerDraft(id).files.map((file) => [file.path, file]));
+    for (const { path, rel } of refs) if (!files.has(path)) files.set(path, { path, rel });
+    updateComposer(id, { files: [...files.values()] });
+
+    const start = mode === "append" ? range.to : range.from;
+    const before = view.state.sliceDoc(Math.max(0, start - 1), start);
+    const after = view.state.sliceDoc(range.to, range.to + 1);
+    const { empty, head } = view.state.selection.main;
+    const moveCaret = empty && head > range.from && head <= range.to;
+    const glue = before && !/\s/.test(before) ? " " : "";
+    const space = !moveCaret && /\s/.test(after) ? "" : " ";
+    const mentions = glue + refs.map((r) => mentionOf(r.rel, r.lines)).join(" ") + space;
+    view.dispatch({
+      changes: { from: start, to: range.to, insert: mentions },
+      ...(moveCaret && { selection: { anchor: start + mentions.length } }),
+      // One undo removes the paste with its references. Time 0 joins them past the isolation above.
+      annotations:
+        view.state.doc === doc ? [Transaction.time.of(0), isolateHistory.of("after")] : isolateHistory.of("full"),
+    });
   };
 
   /**
@@ -1187,23 +1541,14 @@ export function Composer(props: ComposerProps) {
     // A mention ends at whitespace: a path with a space stays text.
     if (!found || found.some(({ ref }) => !ref || ref.rel === "." || /\s/.test(ref.rel))) return false;
     const { from, to } = view.state.selection.main;
-    void Promise.all(
-      found.map(async ({ lines, ref }) => {
-        const { path, rel } = ref!;
-        const kind = await call(commands.fsEntryKind(path));
-        const dir = kind === "dir";
-        return { path, rel: dir ? `${rel}/` : rel, lines: dir ? undefined : lines };
-      }),
-    ).then(
-      (refs) => {
-        const known = new Set(composerDraft(id).files.map((f) => f.path));
-        const added = refs.filter((r) => !known.has(r.path)).map(({ path, rel }) => ({ path, rel }) satisfies FileRef);
-        updateComposer(id, { files: [...composerDraft(id).files, ...added] });
-        const before = view.state.sliceDoc(Math.max(0, from - 1), from);
-        const glue = before && !/\s/.test(before) ? " " : "";
-        replace(from, to, `${glue}${refs.map((r) => mentionOf(r.rel, r.lines)).join(" ")} `);
-      },
-      () => replace(from, to, pasted),
+    void pasteWithReferences(view, from, to, pasted, "replace", () =>
+      Promise.all(
+        found.map(async ({ lines, ref }) => {
+          const { path, rel } = ref!;
+          const dir = (await call(commands.fsEntryKind(path))) === "dir";
+          return { path, rel: dir ? `${rel}/` : rel, lines: dir ? undefined : lines };
+        }),
+      ),
     );
     return true;
   };
@@ -1224,7 +1569,7 @@ export function Composer(props: ComposerProps) {
     }
     const link = blobLink(url);
     if (!link) return false;
-    void (async () => {
+    void pasteWithReferences(view, from, to, url, "replace", async () => {
       const remotes = await call(commands.vcsRemotes(root)).catch(() => []);
       if (
         !isRemoteOf(
@@ -1232,7 +1577,7 @@ export function Composer(props: ComposerProps) {
           link,
         )
       )
-        return null;
+        return [];
       // The ref may hold `/`: each split is tried, the shortest ref first.
       const found = await Promise.all(
         blobPathCandidates(link).map(async (rel) => {
@@ -1243,45 +1588,24 @@ export function Composer(props: ComposerProps) {
           return kind === "file" ? { ...ref, lines: link.lines } : null;
         }),
       );
-      return found.find((f) => f !== null) ?? null;
-    })().then(
-      (found) => {
-        if (!found) {
-          replace(from, to, url);
-          return;
-        }
-        const known = new Set(composerDraft(id).files.map((f) => f.path));
-        if (!known.has(found.path))
-          updateComposer(id, { files: [...composerDraft(id).files, { path: found.path, rel: found.rel }] });
-        const before = view.state.sliceDoc(Math.max(0, from - 1), from);
-        const glue = before && !/\s/.test(before) ? " " : "";
-        replace(from, to, `${glue}${mentionOf(found.rel, found.lines)} `);
-      },
-      () => replace(from, to, url),
-    );
+      const ref = found.find((f) => f !== null);
+      return ref ? [ref] : [];
+    });
     return true;
   };
 
-  /** The project files `text` names at a line, as `@rel:line` (existing files only). */
-  const projectPlaces = async (text: string): Promise<string[]> => {
+  /** The existing project files and line numbers mentioned in `text`. */
+  const projectPlaces = async (text: string) => {
     const found = await Promise.all(
       placesInText(text).map(async ({ path, line }) => {
         const absolute = /^(\/|[A-Za-z]:[\\/])/.test(path);
         const ref = refOf(absolute ? path : resolveTyped(root, path.replace(/^\.\//, "")));
         if (!ref || ref.rel === "." || /\s/.test(ref.rel)) return null;
         const kind = await call(commands.fsEntryKind(ref.path)).catch(() => null);
-        return kind === "file" ? { ...ref, line } : null;
+        return kind === "file" ? { ...ref, lines: { from: line, to: line } } : null;
       }),
     );
-    const refs = found.filter((r) => r !== null);
-    if (refs.length) {
-      const known = new Set(composerDraft(id).files.map((f) => f.rel));
-      const added = [...new Map(refs.map(({ path, rel }) => [rel, { path, rel }])).values()].filter(
-        (ref) => !known.has(ref.rel),
-      ) satisfies FileRef[];
-      updateComposer(id, { files: [...composerDraft(id).files, ...added] });
-    }
-    return refs.map((r) => mentionOf(r.rel, { from: r.line, to: r.line }));
+    return found.filter((r) => r !== null);
   };
 
   /**
@@ -1294,15 +1618,7 @@ export function Composer(props: ComposerProps) {
     const from = lineStart + view.state.sliceDoc(lineStart, start).replace(/[ \t]+$/, "").length;
     const before = view.state.sliceDoc(Math.max(0, from - 1), from);
     const insert = `${before && before !== "\n" ? "\n" : ""}${fenced(text, info)}\n`;
-    replace(from, to, insert);
-    const end = from + insert.length;
-    const doc = view.state.doc;
-    void projectPlaces(text).then((mentions) => {
-      if (!mentions.length) return;
-      // Right after the block, unless the text changed meanwhile: then at the end.
-      const at = view.state.doc === doc ? end : view.state.doc.length;
-      replace(at, at, `${mentions.join(" ")} `);
-    });
+    void pasteWithReferences(view, from, to, insert, "append", () => projectPlaces(text));
   };
 
   /** A stack trace, or text too long to read in the box, goes in as a block. */
@@ -1317,18 +1633,18 @@ export function Composer(props: ComposerProps) {
   /**
    * Text copied in the IDE: an editor's lines become a reference to them (a ``` block when the
    * file is outside the project), a terminal's output a terminal block. A single line from an
-   * editor is pasted as text.
+   * editor or terminal is pasted as text.
    */
   const pasteCopied = (pasted: string, view: EditorView): boolean => {
     const source = copySourceOf(pasted);
     if (!source) return false;
+    if (!pasted.replace(/\s+$/, "").includes("\n")) return false;
     const { from, to } = view.state.selection.main;
     const block = (info: string) => insertBlock(view, from, to, info, pasted);
     if (source.kind === "terminal") {
       block(`terminal ${source.title}`.trim());
       return true;
     }
-    if (!pasted.replace(/\s+$/, "").includes("\n")) return false;
     const ref = refOf(source.path);
     if (!ref || ref.rel === ".") {
       const ext = /\.([\w+-]+)$/.exec(source.path)?.[1] ?? "";
@@ -1346,9 +1662,28 @@ export function Composer(props: ComposerProps) {
     pasteCopied(plain, view) || pasteLink(plain, view) || pastePath(plain, view) || pasteLong(plain, view);
 
   const insertPastedText = (plain: string, view: EditorView) => {
-    if (!pasteSmartText(plain, view))
-      view.dispatch(view.state.replaceSelection(plain), { userEvent: "input.paste", scrollIntoView: true });
+    const smart =
+      !insideFencedBlock(view.state.doc.toString(), view.state.selection.main.head) && pasteSmartText(plain, view);
+    if (!smart) view.dispatch(view.state.replaceSelection(plain), { userEvent: "input.paste", scrollIntoView: true });
     view.focus();
+  };
+
+  const pasteFromHistory = (view: EditorView) => {
+    openToolPasteHistory(
+      {
+        element: view.contentDOM,
+        view,
+        canPaste: () => viewRef.current === view && view.dom.isConnected && !view.state.readOnly,
+        focus: () => view.focus(),
+      },
+      (text, mode) => {
+        if (mode === "normal") insertPastedText(text, view);
+        else {
+          view.dispatch(view.state.replaceSelection(text), { userEvent: "input.paste", scrollIntoView: true });
+          view.focus();
+        }
+      },
+    );
   };
 
   // The webview hides absolute paths. Read the native file list before using its text or image flavor.
@@ -1364,8 +1699,10 @@ export function Composer(props: ComposerProps) {
       if (plain) return insertPastedText(plain, view);
 
       const url = await call(commands.clipboardImage());
-      const image = url ? imageFromDataUrl(url, "image") : null;
-      insert(image && fitsLimit("image", (image.data.length * 3) / 4) ? [image] : []);
+      const raw = url ? imageFromDataUrl(url, "image") : null;
+      const image = raw ? await normalizeImage(raw) : null;
+      if (raw && !image && (raw.data.length * 3) / 4 > MAX_IMAGE_BYTES) notifyImageTooLarge("image");
+      insert(image ? [image] : []);
     } finally {
       insert([]);
     }
@@ -1396,7 +1733,9 @@ export function Composer(props: ComposerProps) {
       );
       return true;
     }
-    if (!rawPaste && plain && pasteSmartText(plain, view)) {
+    // Inside an open fence a paste goes in raw: no smart conversion, no nested fence.
+    const smartAllowed = !insideFencedBlock(view.state.doc.toString(), view.state.selection.main.head);
+    if (!rawPaste && plain && smartAllowed && pasteSmartText(plain, view)) {
       e.preventDefault();
       return true;
     }
@@ -1458,6 +1797,11 @@ export function Composer(props: ComposerProps) {
                 })(),
             },
             {
+              label: "Paste from History…",
+              shortcut: shortcutLabel("tool.pasteFromHistory"),
+              run: () => pasteFromHistory(view),
+            },
+            {
               label: "Paste as Plain Text",
               icon: "paste",
               run: () =>
@@ -1500,7 +1844,7 @@ export function Composer(props: ComposerProps) {
   // Files dropped from the OS onto the box: images are inlined when they can be, other files
   // referenced, or attached by path when outside the project.
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!isTauri() || hasMachineRoute() || commandsRunElsewhere()) return;
     let unlisten: (() => void) | undefined;
     let disposed = false;
     const inBox = (position: { x: number; y: number }) => {
@@ -1534,7 +1878,7 @@ export function Composer(props: ComposerProps) {
   }, [addLocalFiles]);
 
   // Files and folders dragged from the Project view, changed files dragged from the Commit tool
-  // window, and file tabs dragged from the editor: the same `@` references.
+  // window, and file tabs dragged from the editor: the same `@` references; a library's file is attached.
   useEffect(() => {
     const el = boxRef.current;
     if (!el) return;
@@ -1547,8 +1891,8 @@ export function Composer(props: ComposerProps) {
         setFileOver(false);
         if (data.type === EDITOR_TAB_MIME) {
           const path = tabFilePath(data.payload);
-          if (path) addPaths([path]);
-        } else addPaths(data.payload.split("\n").filter(Boolean));
+          if (path) addPaths([path], true);
+        } else addPaths(data.payload.split("\n").filter(Boolean), true);
       },
     });
   }, [addPaths]);
@@ -1576,13 +1920,70 @@ export function Composer(props: ComposerProps) {
     [],
   );
 
+  const removeEditor = () => {
+    if (!editorPath || props.readOnly) return;
+    updateComposer(id, { removedEditor: { path: editorPath, untilSend: true } });
+    viewRef.current?.focus();
+  };
+
   const onKeyDown = (e: KeyboardEvent, view: EditorView): boolean => {
+    // The fence triggers run before the IME guard: an input method can keep a composition
+    // open across these keys (a dead key has not committed the character yet), and the
+    // patterns they check are too narrow to collide with a real composition.
+    if (
+      !view.state.readOnly &&
+      view.state.selection.main.empty &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (e.key === "`" ||
+        e.key === "Backspace" ||
+        e.key === "Delete" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowUp" ||
+        e.key === "ArrowRight" ||
+        e.key === "ArrowDown")
+    ) {
+      const docText = view.state.doc.toString();
+      const head = view.state.selection.main.head;
+      const change =
+        e.key === "`"
+          ? fenceAutoCreateAt(docText, head)
+          : e.key === "Backspace"
+            ? fenceBlockDeleteAt(docText, head)
+            : e.key === "Delete"
+              ? fenceForwardDeleteAt(docText, head)
+              : e.key === "ArrowLeft" || e.key === "ArrowUp"
+                ? fenceExitBeforeAt(docText, head, e.key === "ArrowUp")
+                : fenceExitAfterAt(docText, head, e.key === "ArrowDown");
+      if (change) {
+        e.preventDefault();
+        if (change.insert === "" && change.from === change.to) {
+          view.dispatch({ selection: { anchor: change.caret }, scrollIntoView: true });
+          view.focus();
+        } else replace(change.from, change.to, change.insert, change.caret);
+        return true;
+      }
+    }
     // The input method's (the editor leaves them alone too).
     if (view.composing || isImeKey(e)) return false;
     const handled = () => {
       e.preventDefault();
       return true;
     };
+    if (
+      chip &&
+      e.key === "Backspace" &&
+      !view.state.readOnly &&
+      !view.state.doc.length &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey
+    ) {
+      removeEditor();
+      return handled();
+    }
     if (open) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         const next = listNavigate(e.key, {
@@ -1664,7 +2065,7 @@ export function Composer(props: ComposerProps) {
       !e.ctrlKey &&
       !e.altKey
     ) {
-      setText(activeSuggestion, activeSuggestion.length);
+      acceptSuggestion();
       return handled();
     }
     const isNextSuggestion = e.key === "]" || e.code === "BracketRight";
@@ -1678,9 +2079,7 @@ export function Composer(props: ComposerProps) {
       !e.ctrlKey &&
       (isNextSuggestion || isPrevSuggestion)
     ) {
-      const delta = isNextSuggestion ? 1 : -1;
-      const nextIndex = (suggestionIndex + delta + suggestions.length) % suggestions.length;
-      setSuggestionCycle({ key: suggestionsKey, index: nextIndex });
+      cycleSuggestion(isNextSuggestion ? 1 : -1);
       return handled();
     }
     // Inside a fenced code block or list item, Tab / Shift+Tab indents instead of cycling mode.
@@ -1735,8 +2134,10 @@ export function Composer(props: ComposerProps) {
   useLayoutEffect(() => {
     onUpdateRef.current = onUpdate;
     onPasteRef.current = onPaste;
+    pasteHistoryRef.current = pasteFromHistory;
     onContextMenuRef.current = onContextMenu;
     onKeyDownRef.current = onKeyDown;
+    tryFenceTransformRef.current = tryFenceTransform;
   });
 
   const [addOpen, setAddOpen] = useState(false);
@@ -1760,17 +2161,7 @@ export function Composer(props: ComposerProps) {
       : null;
   const ownAddAnchor = useRef<HTMLButtonElement>(null);
   const addAnchor = props.addContextRef ?? ownAddAnchor;
-  const insertMention = () => {
-    const view = viewRef.current;
-    if (!view) return;
-    // At the caret while typing, else after the text.
-    const end = view.state.doc.length;
-    const { from, to } = view.hasFocus ? view.state.selection.main : { from: end, to: end };
-    const before = view.state.sliceDoc(Math.max(0, from - 1), from);
-    replace(from, to, before && !/\s/.test(before) ? " @" : "@");
-    view.focus();
-  };
-  const showContext = unplacedImages.length > 0 || attached.length > 0;
+  const showContext = chip || unplacedImages.length > 0 || attached.length > 0;
   const showExpand = expanded || text.includes("\n") || text.length >= 120;
 
   return (
@@ -1789,16 +2180,23 @@ export function Composer(props: ComposerProps) {
       data-escape-owner={props.onEscape ? "" : undefined}
       {...OWNS_FILE_DROP}
       onDragOverCapture={(e) => {
-        if (Array.from(e.dataTransfer.items).some((item) => item.kind === "file" && item.type.startsWith("image/"))) {
+        const acceptAll = usesUploadAttachments();
+        if (
+          Array.from(e.dataTransfer.items).some(
+            (item) => item.kind === "file" && (acceptAll || item.type.startsWith("image/")),
+          )
+        ) {
           e.preventDefault();
         }
       }}
       onDropCapture={(e) => {
-        const files = [...e.dataTransfer.files].filter((file) => file.type.startsWith("image/"));
+        const acceptAll = usesUploadAttachments();
+        const files = [...e.dataTransfer.files].filter((file) => acceptAll || file.type.startsWith("image/"));
         if (!files.length) return;
         e.preventDefault();
         e.stopPropagation();
-        readImageFiles(files);
+        if (acceptAll) uploadFiles(files);
+        else void readImageFiles(files);
       }}
       onMouseDown={(e) => {
         // The padding around the text focuses it too.
@@ -2009,24 +2407,38 @@ export function Composer(props: ComposerProps) {
       )}
       {showContext && (
         <div className={styles.context} onMouseDown={(e) => e.stopPropagation()}>
-          {attached.map((file) => (
-            <span key={file.path} className={styles.attachment} title={file.path}>
-              <Icon name={fileIconName(file.rel, file.path)} size={14} />
-              <span className={styles.attachmentName}>{file.rel}</span>
-              <IconButton
-                type="button"
-                className={styles.removeChip}
-                aria-label={tx("Remove File")}
-                onClick={() =>
+          {chip && editorPath && (
+            <FileChip
+              path={editorPath}
+              title={chip}
+              name={basename(editorPath)}
+              removeLabel={tx("Remove Open File")}
+              disabled={props.readOnly}
+              onRemove={removeEditor}
+            />
+          )}
+          {attached.map((file) => {
+            const notice = attachmentCapabilityNotice(file, capabilities);
+            const parts = [file.path];
+            if (file.size !== undefined) parts.push(formatAttachmentSize(file.size));
+            if (file.staged) parts.push(tx("Staged read-only copy"));
+            if (notice) parts.push(tx(notice.message));
+            return (
+              <FileChip
+                key={file.path}
+                path={file.path}
+                title={parts.join("\n")}
+                name={file.rel}
+                notice={notice}
+                removeLabel={tx("Remove File")}
+                onRemove={() =>
                   updateComposer(id, {
                     files: composerDraft(id).files.filter((f) => f.path !== file.path),
                   })
                 }
-                icon="close"
-                size="small"
               />
-            </span>
-          ))}
+            );
+          })}
           {unplacedImages.map((img, i) => (
             <span
               // oxlint-disable-next-line react/no-array-index-key -- identical images can repeat; position is the identity
@@ -2108,8 +2520,7 @@ export function Composer(props: ComposerProps) {
             onClose={() => setAddOpen(false)}
             aria-label="Add Context"
             items={[
-              { id: "reference", label: "Reference a File (@)", icon: "paperclip", run: insertMention },
-              { id: "image", label: "Attach Image…", icon: "image", run: () => imageInput.current?.click() },
+              { id: "file", label: "Attach File…", icon: "paperclip", run: attachFiles },
               ...(!props.hideStash
                 ? [
                     {
@@ -2155,13 +2566,12 @@ export function Composer(props: ComposerProps) {
             </>
           )}
           <input
-            ref={imageInput}
+            ref={fileInput}
             type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp"
             multiple
             hidden
             onChange={(e) => {
-              readImageFiles(e.target.files ?? []);
+              uploadFiles(e.target.files ?? []);
               e.target.value = "";
             }}
           />
@@ -2172,7 +2582,7 @@ export function Composer(props: ComposerProps) {
         </div>
         <div className={styles.actions}>
           <span className={styles.spacer} />
-          {(target || optimizing) && (
+          {settings.optimizePromptButton && (target || optimizing) && (
             <IconButton
               icon={optimizing ? "stop" : canUndoOptimize ? "undo" : "optimize-prompt"}
               title={
@@ -2201,6 +2611,7 @@ export function Composer(props: ComposerProps) {
           {props.actions}
         </div>
       </div>
+      {props.footer}
     </div>
   );
 }

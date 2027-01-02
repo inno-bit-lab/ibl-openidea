@@ -89,7 +89,27 @@ The **Project** tool window lists the .NET solutions and projects it finds, with
 
 Right-click a solution (`.sln`, `.slnx`) or a project (`.csproj`, `.fsproj`, `.vbproj`) to **Build .NET Project**, **Restore .NET Project** or **Clean .NET Project**. The same actions are in **Find Action…** (`⌘⇧A` / `Ctrl+Shift+A`) and act on the file selected in the Project view, else the project of the active editor's file, else the first solution. They run in the **Build** tool window, with progress in the status bar, errors in the tree and a notification when they finish; **Stop Build** stops them. **Reload .NET Workspace** scans the folder again, and **Cancel .NET Operation** stops a running workspace scan or NuGet operation.
 
+**Add New Project…** in the context menu of a solution or a solution folder creates a project from an installed `dotnet new` template and adds it there. The form is the one of **File › New Project › .NET** without the solution options; **Location** starts at the solution's folder. **Add Existing Project…** on a solution adds project files you already have. In a solution with central package management (`Directory.Packages.props`), move the package versions a template writes into the new project to that file, or its restore fails with NU1008.
+
+**New Solution Folder…** on a solution or a solution folder adds an empty solution folder there. **Rename…** and **Remove** on a solution folder change only the solution file, never files on disk. Removing a folder moves its content up a level; a top-level folder's solution items leave the solution, because only folders can hold them.
+
 Project evaluation uses MSBuild, so the target frameworks, output paths and packages come from what MSBuild computes, including imported properties. Builds use the `Debug` configuration.
+
+### Build with Binary Log
+
+**Build with Binary Log**, in the same context menu and in Find Action, builds a solution or project with MSBuild's `-bl` option and opens the log when the build ends, also when it fails. It needs a trusted project. With a log written in this session in front, the action in Find Action repeats the build that wrote it.
+
+The viewer opens any `.binlog` file, also one from another machine. It shows the projects, targets and tasks of the build with their durations, and the errors, warnings and messages each one logged. **Summary** lists the totals and the slowest targets. Search finds projects, targets, tasks and messages, and **Show skipped targets** adds the targets MSBuild skipped. Double-click a message to open its file at the line.
+
+- The log has to come from MSBuild 17.10 (.NET SDK 8.0.300) or later. A log in a format newer than the viewer knows is refused.
+- A log isn't opened if it is larger than 512 MiB once decompressed, or if it takes more than 30 seconds to read.
+- Some messages and items of a very large log are left out. A line above the tree says so.
+- OpenIDEA keeps the last ten logs of each project in its cache folder, where only your account can read them.
+
+<Warning>
+  A binary log holds the command lines and properties of the build, and can hold environment variables. Check it for
+  passwords and tokens before you share it.
+</Warning>
 
 ## Assemblies
 
@@ -105,7 +125,7 @@ Opening a `.dll` or `.exe` that is a .NET assembly (from the Project view or **F
 
 ## NuGet packages
 
-The **NuGet Packages** tool window (bottom) manages the packages of one .NET project, chosen in its **.NET project** list. It stays under the tool window stripe's "…" menu until you first open it; **Refresh NuGet Packages** in **Find Action…** opens it and loads the packages.
+The **NuGet Packages** tool window (bottom) manages the packages of one .NET project, chosen in its **.NET project** list. It stays under the tool window stripe's "…" menu until you first open it; **Refresh NuGet Packages** in **Find Action…** opens it and loads the packages. **Manage NuGet Packages** in the Project view context menu of a project or its **Dependencies** node opens it on that project and loads its packages.
 
 - The installed packages are listed, with transitive ones marked **Transitive**.
 - **Search** looks in your package sources (`dotnet package search`). **Install / Update** adds the chosen **Version** (`dotnet add package`), and **Versions** lists the versions of one package.
@@ -114,10 +134,10 @@ The **NuGet Packages** tool window (bottom) manages the packages of one .NET pro
 
 ## Run
 
-OpenIDEA creates run configurations for every C#, F# and Visual Basic project (`.csproj`, `.fsproj`, `.vbproj`) it finds (also through `.sln` / `.slnx`) whose output type is `Exe` or `WinExe`, or that uses `Microsoft.NET.Sdk.Web`:
+OpenIDEA creates run configurations for C#, F# and Visual Basic projects (`.csproj`, `.fsproj`, `.vbproj`) it finds, including through `.sln` / `.slnx`:
 
-- **&lt;Project&gt; (.NET Project)**: `dotnet run --project <path> --no-launch-profile`.
-- **&lt;Project&gt;: &lt;profile&gt;**: one per profile in `Properties/launchSettings.json` (`My Project/launchSettings.json` for Visual Basic, as `dotnet run` reads it), run with `--launch-profile`. The profile's environment variables, working directory, command-line arguments and `applicationUrl` (as `ASPNETCORE_URLS`) are applied.
+- **&lt;Project&gt; (.NET Project)**: `dotnet run --project <path> --no-launch-profile` for projects that produce an executable.
+- **&lt;Project&gt;: &lt;profile&gt;**: one per supported profile in `Properties/launchSettings.json` (`My Project/launchSettings.json` for Visual Basic). The profile's environment variables, working directory, command-line arguments and `applicationUrl` (as `ASPNETCORE_URLS`) are applied. `Executable` profiles start the configured `executablePath` directly, even for a library project, and can debug a managed application without `dotnet watch`. Relative working directories are based on the project directory; relative executable paths are based on the working directory. Executable profiles expand `$(MSBuildProjectDirectory)`, `$(MSBuildProjectFullPath)`, and `$(ProjectDir)`.
 
 The **.NET Project** configuration type has fields for the project, **Target framework**, **Launch profile** and **Program arguments**. The project is built before it runs.
 
@@ -165,12 +185,12 @@ The startup project, DbContext and target framework are asked for only when ther
 
 Projects that reference `Microsoft.NET.Test.Sdk`, MSTest, NUnit or xUnit, or set `IsTestProject`, are test projects. Each gets a `dotnet test (<Project>)` configuration.
 
-- In the editor, test methods marked `[Fact]`, `[Theory]`, `[Test]`, `[TestCase]`, `[TestCaseSource]`, `[TestMethod]` or `[DataTestMethod]` get gutter run icons.
+- In the editor, test methods marked `[Fact]`, `[Theory]`, `[Test]`, `[TestCase]`, `[TestCaseSource]`, `[TestMethod]` or `[DataTestMethod]` get gutter run icons. So do methods whose attribute name ends in `Fact` or `Theory`, such as `[SkippableFact]`, `[WpfTheory]` or your own `[DockerFact]`.
 - **Discover .NET Tests** lists the tests (`dotnet test --list-tests`), and **Run .NET Tests** runs them. Both are in **Find Action…** and use the same project as the build actions above.
 
 Results appear in the test tree of the Run tool window. The IDE asks VSTest for a TRX report and reads it. Projects on Microsoft.Testing.Platform need the `Microsoft.Testing.Extensions.TrxReport` package for that; **Install TRX reporting** adds it in the version matching the project's testing platform.
 
-See [Testing](/en/guide/testing) for the test tree and rerunning failed tests.
+See [Testing](/en/guide/testing) for the test tree and rerunning failed tests, and [Rerun Affected Tests on Save](/en/guide/testing#rerun-affected-tests-on-save) to run the tests that a change reaches.
 
 ### Coverage
 

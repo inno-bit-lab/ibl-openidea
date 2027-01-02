@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test";
 import { expect, openFromTree, test } from "./fixtures";
 
 const LIVE_SAMPLE = [
@@ -41,7 +42,7 @@ const LIVE_SAMPLE = [
 const EVIDENCE = process.env.EVIDENCE;
 const LINE_END_KEY = process.platform === "darwin" ? "Meta+ArrowRight" : "End";
 
-test("supports strictly Markdown-compatible TipTap WYSIWYG in-place editing", async ({ workbench: page }) => {
+async function openSample(page: Page, sample: string) {
   await openFromTree(page, "README.md");
 
   await page.evaluate(async (doc) => {
@@ -58,7 +59,11 @@ test("supports strictly Markdown-compatible TipTap WYSIWYG in-place editing", as
         selection: { anchor: 0 },
       });
     }
-  }, LIVE_SAMPLE);
+  }, sample);
+}
+
+test("supports strictly Markdown-compatible TipTap WYSIWYG in-place editing", async ({ workbench: page }) => {
+  await openSample(page, LIVE_SAMPLE);
 
   if (EVIDENCE) {
     await page.getByRole("button", { name: "Editor Only", exact: true }).click();
@@ -130,6 +135,26 @@ test("supports strictly Markdown-compatible TipTap WYSIWYG in-place editing", as
   await expect(rich.locator('[data-md-math="display"] .katex')).toBeVisible();
   await expect(rich.locator("[data-md-mermaid-preview] svg")).toBeVisible();
 
+  for (const [mode, label] of [
+    ["inline", "Inline math TeX"],
+    ["display", "Display math TeX"],
+  ] as const) {
+    await rich.locator(`button:has([data-md-math="${mode}"])`).click();
+    const source = rich.getByLabel(label, { exact: true });
+    await expect(source).toBeFocused();
+    const textColor = await source.evaluate((field) => getComputedStyle(field).color);
+    await expect(source).toHaveCSS("caret-color", textColor);
+    const range = await source.evaluate((field: HTMLInputElement | HTMLTextAreaElement) => ({
+      start: field.selectionStart,
+      end: field.selectionEnd,
+      length: field.value.length,
+    }));
+    expect(range).toEqual({ start: range.length, end: range.length, length: range.length });
+    await source.press("Escape");
+    await expect(source).toHaveCount(0);
+    await expect(rich.locator(`button:has([data-md-math="${mode}"])`)).toBeFocused();
+  }
+
   if (EVIDENCE) {
     await rich.locator("[data-md-mermaid-preview]").scrollIntoViewIfNeeded();
     await page.screenshot({ path: `${EVIDENCE}/03-tiptap-math-mermaid-light.png`, animations: "disabled" });
@@ -171,4 +196,437 @@ test("supports strictly Markdown-compatible TipTap WYSIWYG in-place editing", as
   expect(rawSource).toContain("- [x] Verify in-place table editing");
   expect(rawSource).toContain("| Tables | In-place cells edited | GFM alignment |");
   expect(rawSource).toContain("| :--- | ---: | ---: |");
+});
+
+test("resizes an image by its corner and retains the width across Markdown modes", async ({
+  workbench: page,
+  browserName,
+}) => {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><rect width="400" height="200" fill="steelblue"/></svg>';
+  await openSample(page, `![Diagram](data:image/svg+xml;base64,${btoa(svg)})\n`);
+  const live = page.getByRole("button", { name: "Live Preview", exact: true });
+  await live.click();
+  const image = page.getByRole("img", { name: "Diagram" });
+  await expect(image).toHaveCSS("width", "400px");
+  await image.hover();
+  const handle = page.getByRole("slider", { name: "Image width (px)" });
+  await expect(handle).toHaveCSS("opacity", "1");
+  const box = (await handle.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x - 100, y - 50, { steps: 5 });
+  await expect(image).toHaveCSS("width", "300px");
+  await page.mouse.up();
+  await page.keyboard.press("Meta+z");
+  await expect(image).toHaveCSS("width", "400px");
+  await page.keyboard.press("Meta+Shift+z");
+  await expect(image).toHaveCSS("width", "300px");
+
+  await page.getByRole("button", { name: "Preview Only", exact: true }).click();
+  await expect(handle).toHaveCount(0);
+  await expect(image).toHaveCSS("width", "300px");
+  await expect(image).toHaveCSS("height", "150px");
+  await live.click();
+  await expect(image).toHaveCSS("width", "300px");
+  const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+  await page.getByRole("textbox", { name: "Rich Markdown editor" }).press(tab);
+  await expect(handle).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(image).toHaveCSS("width", "299px");
+  await handle.dblclick();
+  await expect(image).toHaveCSS("width", "400px");
+});
+
+test("matches Preview Only typography and block styling in Live Preview", async ({ workbench: page }) => {
+  const sample = [
+    "# `storage_bench` Workload & `Create Session`",
+    "",
+    "- **Author:** Alex Rivera (`alex@example.com`)",
+    "- **Code:** [`lib/blobfile`](https://example.com/blobfile) (commit `4f81dfeb`)",
+    "",
+    "> Blockquote comparing typography and spacing.",
+    "",
+    "| Metric | Value |",
+    "| :--- | ---: |",
+    "| **Latency** | `12.4 ms` |",
+    "",
+    "```ts",
+    "export const x = 1;",
+    "```",
+    "",
+  ].join("\n");
+
+  await openSample(page, sample);
+
+  const measure = async (rootSelector: string) =>
+    page.locator(rootSelector).evaluate((root) => {
+      const styleOf = (sel: string) => getComputedStyle(root.querySelector(sel)!);
+      const h1 = styleOf("h1");
+      const h1Code = styleOf("h1 code");
+      const strong = styleOf("li strong");
+      const code = styleOf("li code");
+      const link = styleOf("li a");
+      const list = styleOf("ul");
+      const items = [...root.querySelectorAll("ul > li")];
+      const itemPitch = Math.round(items[1]!.getBoundingClientRect().top - items[0]!.getBoundingClientRect().top);
+      const quote = styleOf("blockquote");
+      const th = styleOf("th");
+      const preCode = styleOf("pre code");
+      return {
+        h1: {
+          fontFamily: h1.fontFamily,
+          fontSize: h1.fontSize,
+          fontWeight: h1.fontWeight,
+          lineHeight: h1.lineHeight,
+          paddingBottom: h1.paddingBottom,
+        },
+        h1Code: { fontFamily: h1Code.fontFamily, fontSize: h1Code.fontSize, fontWeight: h1Code.fontWeight },
+        strong: { fontWeight: strong.fontWeight },
+        code: { fontFamily: code.fontFamily, fontSize: code.fontSize },
+        link: { textDecorationLine: link.textDecorationLine },
+        list: { paddingInlineStart: list.paddingInlineStart, itemPitch },
+        quote: { opacity: quote.opacity, paddingTop: quote.paddingTop, paddingBottom: quote.paddingBottom },
+        th: { fontSize: th.fontSize, fontWeight: th.fontWeight, paddingTop: th.paddingTop },
+        preCode: { fontSize: preCode.fontSize, lineHeight: preCode.lineHeight },
+      };
+    });
+
+  await page.getByRole("button", { name: "Preview Only", exact: true }).click();
+  await expect(page.getByRole("document", { name: "Markdown preview" }).locator("h1")).toBeVisible();
+  const previewMetrics = await measure('[role="document"][aria-label="Markdown preview"]');
+
+  await page.getByRole("button", { name: "Live Preview", exact: true }).click();
+  await expect(page.locator("[data-markdown-rich-editor] h1")).toBeVisible();
+  const liveMetrics = await measure('[data-markdown-rich-editor] [role="textbox"][aria-label="Rich Markdown editor"]');
+
+  expect(liveMetrics).toEqual(previewMetrics);
+  expect(liveMetrics.h1.fontWeight).toBe("700");
+  expect(liveMetrics.strong.fontWeight).toBe("700");
+  expect(liveMetrics.link.textDecorationLine).toBe("none");
+});
+
+test("retains the reading position when switching between Preview Only and Live Preview", async ({
+  workbench: page,
+}) => {
+  const sample = [
+    "# Long Markdown Document",
+    "",
+    ...Array.from({ length: 10 }, (_, i) => [
+      `## Intro Section ${i + 1}`,
+      "",
+      `Introductory paragraph ${i + 1} with enough content to push later sections well below the initial viewport.`,
+      "",
+      "```ts",
+      `export const intro_${i + 1} = ${i + 1};`,
+      "```",
+      "",
+    ]).flat(),
+    "## Target Section",
+    "",
+    "This heading should remain at the same position when switching from Preview Only to Live Preview.",
+    "",
+    ...Array.from({ length: 14 }, (_, i) => [
+      `Middle paragraph ${i + 1} separating the two anchor sections across multiple screens of rendered Markdown.`,
+      "",
+    ]).flat(),
+    "## Later Section",
+    "",
+    "This heading should remain at the same position when switching from Live Preview back to Preview Only.",
+    "",
+    ...Array.from({ length: 20 }, (_, i) => [
+      `Trailing paragraph ${i + 1} providing scroll room beneath the final anchor heading.`,
+      "",
+    ]).flat(),
+  ].join("\n");
+
+  await openSample(page, sample);
+
+  const previewBtn = page.getByRole("button", { name: "Preview Only", exact: true });
+  const liveBtn = page.getByRole("button", { name: "Live Preview", exact: true });
+
+  await previewBtn.click();
+  const preview = page.getByRole("document", { name: "Markdown preview" });
+  await expect(preview.getByRole("heading", { name: "Target Section" })).toBeVisible();
+  await expect(preview).toHaveAttribute("aria-busy", "false");
+
+  const previewScrollTop = await preview.evaluate((el) => {
+    const heading = [...el.querySelectorAll("h2")].find((h) => h.textContent === "Target Section")!;
+    el.scrollTop += heading.getBoundingClientRect().top - el.getBoundingClientRect().top - 20;
+    return el.scrollTop;
+  });
+  const previewTargetTop = await preview.evaluate((el) => {
+    const heading = [...el.querySelectorAll("h2")].find((h) => h.textContent === "Target Section")!;
+    return heading.getBoundingClientRect().top - el.getBoundingClientRect().top;
+  });
+  expect(Math.abs(previewTargetTop - 20)).toBeLessThan(2);
+
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const liveModule = "/src/features/viewers/markdown/live.ts";
+        const { useLiveMarkdown } = await import(/* @vite-ignore */ liveModule);
+        return useLiveMarkdown.getState()["/dev/acme-api/README.md"]?.previewAnchor?.line;
+      }),
+    )
+    .toBeGreaterThan(0);
+
+  // Preview Only -> Live Preview retains `## Target Section` at ~20px from top despite 10 taller code blocks above it.
+  await liveBtn.click();
+  const rich = page.locator("[data-markdown-rich-editor]");
+  const richScroller = rich.locator('[class*="scroll"]').first();
+  await expect(rich.getByRole("heading", { name: "Target Section" })).toBeVisible();
+  await expect
+    .poll(() =>
+      richScroller.evaluate((el) => {
+        const heading = [...el.querySelectorAll("h2")].find((h) => h.textContent === "Target Section")!;
+        return Math.abs(heading.getBoundingClientRect().top - el.getBoundingClientRect().top - 20);
+      }),
+    )
+    .toBeLessThan(4);
+  const richScrollTop = await richScroller.evaluate((el) => el.scrollTop);
+  expect(Math.abs(richScrollTop - previewScrollTop)).toBeGreaterThan(50);
+
+  // Scroll in Live Preview down to `## Later Section` (~20px from top) after real pointer interaction.
+  const laterLine = sample.split("\n").indexOf("## Later Section");
+  const box = (await richScroller.boundingBox())!;
+  await page.mouse.click(box.x + 10, box.y + 10);
+  await richScroller.evaluate((el) => {
+    const heading = [...el.querySelectorAll("h2")].find((h) => h.textContent === "Later Section")!;
+    el.scrollTop += heading.getBoundingClientRect().top - el.getBoundingClientRect().top - 20;
+  });
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        const liveModule = "/src/features/viewers/markdown/live.ts";
+        const { useLiveMarkdown } = await import(/* @vite-ignore */ liveModule);
+        return useLiveMarkdown.getState()["/dev/acme-api/README.md"]?.previewAnchor?.line ?? -1;
+      }),
+    )
+    .toBeGreaterThanOrEqual(laterLine - 2);
+  await expect
+    .poll(() =>
+      richScroller.evaluate((el) => {
+        const heading = [...el.querySelectorAll("h2")].find((h) => h.textContent === "Later Section")!;
+        return Math.abs(heading.getBoundingClientRect().top - el.getBoundingClientRect().top - 20);
+      }),
+    )
+    .toBeLessThan(2);
+
+  // Live Preview -> Preview Only retains `## Later Section` at ~20px from top.
+  await previewBtn.click();
+  await expect(preview.getByRole("heading", { name: "Later Section" })).toBeVisible();
+  await expect
+    .poll(() =>
+      preview.evaluate((el) => {
+        const heading = [...el.querySelectorAll("h2")].find((h) => h.textContent === "Later Section")!;
+        return Math.abs(heading.getBoundingClientRect().top - el.getBoundingClientRect().top - 20);
+      }),
+    )
+    .toBeLessThan(4);
+});
+
+test("keeps short code tokens intact and wraps long paths cleanly in Preview Only and Live Preview tables", async ({
+  workbench: page,
+}) => {
+  const sample = [
+    "| Column | Type | Used For |",
+    "| --- | --- | --- |",
+    "| `time`, `ArrivalHour` | `datetime` | Event timestamp & hourly `y=.../h=...` archive folder partition |",
+    "| `Tenant`, `Namespace`, `Workspace` | `string` | Archive partition keys (**lowercase** in `EventLog`; uppercase in `MetricSummary`) |",
+    "| `operationName`, `statusCode`, `statusText` | `string` | `FetchItem` / `ListItems` / `GetItemMetadata`; `206` (range) vs `200` (full-body) |",
+    "| `--dry-run`, `--strict` | `boolean` | Preview actions without modifying remote state |",
+    "",
+    "| Method | Source Path | Status | Notes |",
+    "| :--- | --- | :---: | ---: |",
+    "| `GET` | `packages/checkout-api/src/handlers/inventory/ReservationController.ts` | `200` | Long path wraps instead of overflowing |",
+    "| `POST` | https://example.com/docs/guides/markdown/tables/column-width-layout | `201` | Long URLs wrap cleanly |",
+    "",
+  ].join("\n");
+
+  await page.setViewportSize({ width: 920, height: 760 });
+  await openSample(page, sample);
+
+  const inspectTables = async (rootSelector: string) =>
+    page.locator(rootSelector).evaluate((root) => {
+      const [schema, paths] = [...root.querySelectorAll("table")];
+      const lineCount = (el: Element) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const tops = new Set([...range.getClientRects()].filter((r) => r.width > 0).map((r) => Math.round(r.top)));
+        return tops.size;
+      };
+      const shortCodeLines = [...schema!.querySelectorAll("td code")].map((code) => ({
+        text: code.textContent,
+        lines: lineCount(code),
+      }));
+      const alignOf = (th: Element) => getComputedStyle(th).textAlign.replace(/^-webkit-/, "");
+      const schemaHeaders = [...schema!.querySelectorAll("th")].map(alignOf);
+      const pathHeaders = [...paths!.querySelectorAll("th")].map(alignOf);
+      const cellVerticalAlign = [...schema!.querySelectorAll("td")].map((td) => getComputedStyle(td).verticalAlign);
+      const longPathLines = lineCount(paths!.querySelectorAll("td code")[1]!);
+      return {
+        schemaOverflow: schema!.scrollWidth - schema!.clientWidth,
+        pathsOverflow: paths!.scrollWidth - paths!.clientWidth,
+        shortCodeLines,
+        schemaHeaders,
+        pathHeaders,
+        cellVerticalAlign,
+        longPathLines,
+      };
+    });
+
+  for (const [buttonName, rootSelector] of [
+    ["Preview Only", '[role="document"][aria-label="Markdown preview"]'],
+    ["Live Preview", '[data-markdown-rich-editor] [role="textbox"][aria-label="Rich Markdown editor"]'],
+  ] as const) {
+    const modeButton = page.getByRole("button", { name: buttonName, exact: true });
+    await modeButton.click();
+    await expect(modeButton).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator(".cm-content")).toBeHidden();
+    await expect(page.locator(rootSelector).locator("table")).toHaveCount(2);
+
+    await expect.poll(async () => (await inspectTables(rootSelector)).schemaOverflow).toBeLessThanOrEqual(1);
+    const result = await inspectTables(rootSelector);
+    expect(result.schemaOverflow).toBeLessThanOrEqual(1);
+    expect(result.pathsOverflow).toBeLessThanOrEqual(1);
+    for (const token of result.shortCodeLines) {
+      expect(token.lines, `${buttonName}: \`${token.text}\` should stay on one line`).toBe(1);
+    }
+    expect(result.schemaHeaders).toEqual(["center", "center", "center"]);
+    expect(result.pathHeaders).toEqual(["left", "center", "center", "right"]);
+    expect(result.cellVerticalAlign.every((v) => v === "top")).toBe(true);
+    expect(result.longPathLines).toBeGreaterThanOrEqual(2);
+  }
+});
+
+test("switches Markdown layout from an inactive split while a non-text tab is active (WebKit non-focusing click)", async ({
+  workbench: page,
+}) => {
+  await openSample(page, "# Split Markdown\n\nBody paragraph.\n");
+
+  const previewBtn = page.getByRole("button", { name: "Preview Only", exact: true });
+  await previewBtn.click();
+  await expect(previewBtn).toHaveAttribute("aria-pressed", "true");
+
+  // Simulate an active non-text tab (such as an Agent tab in another split) where textEditorActive is false,
+  // and click Live Preview without focusing the button first (matching macOS WKWebView button clicks).
+  await page.evaluate(async () => {
+    const contextModule = "/src/platform/context.ts";
+    const apiModule = "/src/editor/api.ts";
+    const { setContext } = await import(/* @vite-ignore */ contextModule);
+    const { _setActiveEditor } = await import(/* @vite-ignore */ apiModule);
+    _setActiveEditor(null);
+    setContext("textEditorActive", false);
+  });
+
+  const liveBtn = page.getByRole("button", { name: "Live Preview", exact: true });
+  await liveBtn.evaluate((btn: HTMLButtonElement) => btn.click());
+
+  await expect(liveBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-markdown-rich-editor]")).toBeVisible();
+});
+
+test("balances wide Markdown table columns in Preview Only and Live Preview", async ({ workbench: page }) => {
+  const columns = Array.from({ length: 16 }, (_, i) => i);
+  const sample = [
+    "# Engine Comparison",
+    "",
+    "| Dimension | Option A: Dedicated Engine (`cluster-west-staging`) | Option B: Native Cloud Tables (`analytics-db.west`) |",
+    "| --- | --- | --- |",
+    "| **Query Latency** | **10–30 ms** dedicated (100% hot in worker RAM) | ~100–300 ms (and `< 10 ms` behind API cache) |",
+    "| **Mergeable Sketches** | Native `AGGREGATE KEY` (`HLL_UNION`, `PERCENTILE_UNION`) | Native `hll_merge` + `merge_tdigest` |",
+    "| **Self-Service Iteration** | Full DDL control in your own namespace today | Needs `infra-config` PR (`tables.tf`) for DB/Admin/Ingestor grants |",
+    "| **Co-location & Ops** | Runs 1 FE + 1 BE + 200 GiB PVC in cluster (isolated DB) | **Zero DB ops**; co-located with `ClusterState`, `EventTelemetry.PartitionUsageByDirectory` (tombstones!), and `MetricsStore.AccountSummaryV3` |",
+    "",
+    "| Metric | Value |",
+    "| --- | --- |",
+    "| Latency | `12.4 ms` |",
+    "",
+    "- A wide table in a list:",
+    "",
+    `  | ${columns.map((i) => `Heading${i}`).join(" | ")} |`,
+    `  | ${columns.map(() => "---").join(" | ")} |`,
+    `  | ${columns.map((i) => `some_long_value_${i}`).join(" | ")} |`,
+    "",
+  ].join("\n");
+
+  await openSample(page, sample);
+
+  const measure = (rootSelector: string) =>
+    page.locator(rootSelector).evaluate((root) => {
+      const [comp, small] = [...root.querySelectorAll("table")];
+      const compCols = [...comp!.rows[0]!.cells].map((c) => Math.round(c.getBoundingClientRect().width));
+      const compTotal = compCols.reduce((a, b) => a + b, 0);
+      return {
+        compBalanced: comp!.hasAttribute("data-col-balanced"),
+        compCols,
+        compRatios: compCols.map((w) => w / compTotal),
+        overflow: root.scrollWidth - root.clientWidth,
+        smallBalanced: small!.hasAttribute("data-col-balanced"),
+      };
+    });
+
+  const previewSelector = '[role="document"][aria-label="Markdown preview"]';
+  const liveSelector = '[data-markdown-rich-editor] [role="textbox"][aria-label="Rich Markdown editor"]';
+
+  const previewBtn = page.getByRole("button", {
+    name: "Preview Only",
+    exact: true,
+  });
+  await previewBtn.click();
+  await expect(page.locator(".cm-content")).toBeHidden();
+  await expect(page.locator(previewSelector).locator("table")).toHaveCount(3);
+  await expect
+    .poll(async () => (await measure(previewSelector)).compCols.reduce((a, b) => a + b, 0))
+    .toBeGreaterThan(800);
+
+  const preview = await measure(previewSelector);
+  expect(preview.compBalanced).toBe(true);
+  expect(preview.smallBalanced).toBe(false);
+  // The table in the list scrolls by itself, not the whole preview.
+  expect(preview.overflow).toBe(0);
+  expect(preview.compRatios[2]! - preview.compRatios[1]!).toBeLessThan(0.12);
+
+  await page.getByRole("button", { name: "Live Preview", exact: true }).click();
+  await expect(page.locator(liveSelector).locator("table")).toHaveCount(3);
+  const live = await measure(liveSelector);
+  expect(live.compBalanced).toBe(true);
+  expect(live.smallBalanced).toBe(false);
+  expect(live.compRatios[2]! - live.compRatios[1]!).toBeLessThan(0.12);
+});
+
+test("opens a link with Mod+Click in Live Preview and keeps its URL", async ({ workbench: page }) => {
+  const source = "Read [the `setup` guide](docs/setup.md) first.\n";
+  await openSample(page, source);
+  await page.getByRole("button", { name: "Live Preview", exact: true }).click();
+  const rich = page.locator("[data-markdown-rich-editor]");
+  const link = rich.locator("a", { hasText: "guide" });
+  await expect(link).toBeVisible();
+  await page.evaluate(async () => {
+    const contributionsPath = "/src/workbench/contributions.ts";
+    const { editorService } = await import(/* @vite-ignore */ contributionsPath);
+    const opened: string[] = [];
+    Object.assign(window, { opened });
+    editorService().openFile = async (path: string) => void opened.push(path);
+  });
+  const opened = () => page.evaluate(() => (window as unknown as { opened: string[] }).opened);
+  const text = () =>
+    page.evaluate(async () => {
+      const apiPath = "/src/editor/api.ts";
+      const { editorsFor } = await import(/* @vite-ignore */ apiPath);
+      return editorsFor("/dev/acme-api/README.md")[0].view.state.doc.toString();
+    });
+
+  await link.locator("code").click();
+  await page.waitForTimeout(300);
+  expect(await opened()).toEqual([]);
+  expect(await text()).toBe(source);
+
+  await link.locator("code").click({ modifiers: ["ControlOrMeta"] });
+  await expect.poll(opened).toEqual(["/dev/acme-api/docs/setup.md"]);
+  await expect(link).toHaveAttribute("href", "docs/setup.md");
+  expect(await text()).toBe(source);
 });

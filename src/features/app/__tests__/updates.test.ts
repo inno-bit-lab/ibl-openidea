@@ -75,6 +75,7 @@ const {
   INSTALL_TASK_ID,
   UPDATE_KEY,
 } = await import("../updates");
+const { emitLocalUpdateInstall } = await import("@/platform/updateInstall");
 const { provideNotificationService } = await import("@/workbench/contributions");
 const { updateSource } = await import("@/platform/updateSource");
 const { useProject } = await import("@/platform/project");
@@ -215,22 +216,21 @@ describe("Install and Restart", () => {
   });
 
   it.each([
-    ["a failed", "unavailable", "github", "CNB", "cnb"],
-    ["a failed", "unavailable", "cnb", "GitHub", "github"],
-    ["a cancelled (likely slow)", "cancelled", "cnb", "GitHub", "github"],
-  ])("offers %s download from %s again from the other source", async (_case, kind, from, label, to) => {
-    useProject.setState({ settings: { general: { updateSource: from }, appearance: {} } as unknown as Settings });
+    ["a failed", "unavailable"],
+    ["a cancelled", "cancelled"],
+  ])("offers %s download again, and no other source: the fork has one", async (_case, kind) => {
     const first = installUpdate("0.1.22");
     install.resolve({ status: "error", error: { kind, message: kind } });
     await first;
-    const action = notes.at(-1)!.actions!.at(-1)!;
-    expect(action.label).toBe(`Retry with ${label}`);
+    const actions = notes.at(-1)!.actions!;
+    expect(actions.map((a) => a.label)).toEqual(["Retry"]);
 
     install = deferred();
-    action.run();
+    const calls = appInstallUpdate.mock.calls.length;
+    actions[0]!.run();
     await tick();
-    expect(settingsSet).toHaveBeenCalledWith("global", "general.updateSource", JSON.stringify(to));
-    expect(appInstallUpdate.mock.calls.at(-1)![0]).toBe(to);
+    expect(appInstallUpdate).toHaveBeenCalledTimes(calls + 1);
+    expect(settingsSet).not.toHaveBeenCalled();
     install.resolve(ok(null));
     await tick();
   });
@@ -504,5 +504,125 @@ describe("progressText", () => {
       fraction: null,
     });
     expect(progressText({ type: "downloading", downloaded: 10, total: 5 }).fraction).toBe(1);
+  });
+});
+
+describe("Multi-window update observation", () => {
+  it("mirrors an install started in another window, allows cancelling it, and offers Restart when done", async () => {
+    const dispose = installUpdateChecks();
+    await tick();
+    try {
+      emitLocalUpdateInstall({
+        id: 1,
+        version: "0.1.56",
+        source: "cnb",
+        requestId: 77,
+        phase: "downloading",
+        downloaded: 21 * 1024 * 1024,
+        total: 84 * 1024 * 1024,
+      });
+      expect(task(INSTALL_TASK_ID)).toMatchObject({
+        title: "Downloading IBLOpenIdea 0.1.56",
+        message: "21.0 MB of 84.0 MB",
+        fraction: 0.25,
+        done: false,
+      });
+      expect(notes.at(-1)).toMatchObject({
+        title: "Downloading IBLOpenIdea 0.1.56",
+        key: UPDATE_KEY,
+        sticky: true,
+      });
+      expect(notes.at(-1)!.actions![0]!.label).toBe("Cancel");
+
+      // Cancelling from the observing window cancels the backend's shared requestId.
+      task(INSTALL_TASK_ID)!.cancel!();
+      expect(cancelRequest).toHaveBeenCalledWith(77);
+
+      // An automatic updateAvailable event while another window is installing is suppressed.
+      const beforeAvailable = notes.length;
+      updateListeners.get("updateAvailable")!({
+        update: { version: "0.1.56", currentVersion: "0.1.55", notes: null, date: null },
+      });
+      await tick();
+      expect(notes).toHaveLength(beforeAvailable);
+
+      // Entering installing removes Cancel and marks the task uncancellable.
+      emitLocalUpdateInstall({
+        id: 1,
+        version: "0.1.56",
+        source: "cnb",
+        requestId: 77,
+        phase: "installing",
+      });
+      expect(task(INSTALL_TASK_ID)).toMatchObject({
+        message: "Installing…",
+        fraction: null,
+        cancel: undefined,
+      });
+      expect(notes.at(-1)!.actions).toBeUndefined();
+
+      // Completing the install after the initiating window closed shows Restart in this window.
+      emitLocalUpdateInstall({
+        id: 1,
+        version: "0.1.56",
+        source: "cnb",
+        requestId: 77,
+        phase: "installed",
+      });
+      expect(task(INSTALL_TASK_ID)?.done).toBe(true);
+      const installedNote = notes.at(-1)!;
+      expect(installedNote).toMatchObject({
+        title: "IBLOpenIdea 0.1.56 is installed",
+        key: UPDATE_KEY,
+        sticky: true,
+      });
+      installedNote.actions![0]!.run();
+      expect(appRestart).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("shows failure and cancellation from another window with Retry actions", async () => {
+    const dispose = installUpdateChecks();
+    await tick();
+    try {
+      emitLocalUpdateInstall({
+        id: 2,
+        version: "0.1.56",
+        source: "cnb",
+        requestId: 88,
+        phase: "downloading",
+        downloaded: 1024,
+        total: 4096,
+      });
+      emitLocalUpdateInstall({
+        id: 2,
+        version: "0.1.56",
+        source: "cnb",
+        requestId: 88,
+        phase: "failed",
+        message: "connection reset",
+      });
+      expect(task(INSTALL_TASK_ID)?.done).toBe(true);
+      expect(notes.at(-1)).toMatchObject({
+        level: "error",
+        title: "Could not install the update",
+        body: "connection reset",
+      });
+      expect(notes.at(-1)!.actions!.map((a) => a.label)).toEqual(["Retry"]);
+
+      emitLocalUpdateInstall({
+        id: 3,
+        version: "0.1.56",
+        source: "github",
+        requestId: 89,
+        phase: "cancelled",
+      });
+      expect(notes.at(-1)).toMatchObject({ level: "info", title: "Update cancelled", key: UPDATE_KEY });
+      expect(notes.at(-1)!.actions!.map((a) => a.label)).toEqual(["Retry"]);
+    } finally {
+      dispose();
+    }
   });
 });

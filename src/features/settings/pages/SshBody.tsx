@@ -10,12 +10,18 @@ import {
   DEFAULT_SSH_CONFIG,
   newRemoteId,
   sshLabel,
+  sshProxySecretKey,
   type SshAuthValid,
   type SshConfigValid,
+  type SshProxyKindValid,
+  type SshProxyValid,
 } from "@/platform/remoteSettings";
+import { PROXY_DEFAULT_PORT } from "@/platform/proxySettings";
 import { Button, Checkbox, IconButton, Input, type SelectOption, T } from "@/ui";
 import { Row, Section, Select } from "../components/Form";
 import { useSetting } from "../components/context";
+import { useSavedPassword } from "../components/savedPassword";
+import { SshFolderDialog } from "../components/SshFolderDialog";
 import { stageSshSecret, useSettingsDialog } from "../model/staging";
 import { parseSshPort, sshTestRemedy, type SshTestRemedy } from "./sshConnection";
 import styles from "./Workflow.module.css";
@@ -24,6 +30,12 @@ const AUTH: Array<SelectOption<SshAuthValid>> = [
   { value: "password", label: "Password" },
   { value: "keyPair", label: "Key pair (OpenSSH or PuTTY)" },
   { value: "openSsh", label: "OpenSSH config and authentication agent" },
+];
+
+const PROXY_KINDS: Array<SelectOption<SshProxyKindValid>> = [
+  { value: "none", label: "No proxy" },
+  { value: "http", label: "HTTP" },
+  { value: "socks", label: "SOCKS5" },
 ];
 
 type TestState =
@@ -37,13 +49,11 @@ function Field({
   value,
   onChange,
   placeholder,
-  mono,
 }: {
   label: string;
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
-  mono?: boolean;
 }) {
   const id = useId();
   const tx = useTx();
@@ -51,7 +61,6 @@ function Field({
     <Row label={label} htmlFor={id} className={styles.alignedRow}>
       <Input
         id={id}
-        mono={mono}
         className={styles.wide}
         value={value}
         placeholder={placeholder && tx(placeholder)}
@@ -61,20 +70,32 @@ function Field({
   );
 }
 
-function HostRow({ config, update }: { config: SshConfigValid; update: (p: Partial<SshConfigValid>) => void }) {
+function HostRow({
+  label,
+  placeholder,
+  defaultPort,
+  value,
+  update,
+}: {
+  label: string;
+  placeholder: string;
+  defaultPort: string;
+  value: { host: string; port: number | null };
+  update: (p: { host: string } | { port: number | null }) => void;
+}) {
   const hostId = useId();
   const portId = useId();
   const tx = useTx();
   // What is typed (e.g. an invalid port); the form is keyed by configuration.
-  const [portText, setPortText] = useState(config.port?.toString() ?? "");
+  const [portText, setPortText] = useState(value.port?.toString() ?? "");
   return (
-    <Row label="Host" htmlFor={hostId} className={styles.alignedRow}>
+    <Row label={label} htmlFor={hostId} className={styles.alignedRow}>
       <span className={styles.inlineRow}>
         <Input
           id={hostId}
           className={styles.medium}
-          value={config.host}
-          placeholder={tx(config.auth === "openSsh" ? "host or ~/.ssh/config alias" : "example.com")}
+          value={value.host}
+          placeholder={tx(placeholder)}
           onChange={(e) => update({ host: e.target.value })}
         />
         <label htmlFor={portId}>
@@ -85,7 +106,7 @@ function HostRow({ config, update }: { config: SshConfigValid; update: (p: Parti
           className={styles.small}
           inputMode="numeric"
           value={portText}
-          placeholder="22"
+          placeholder={defaultPort}
           invalid={!!portText.trim() && parseSshPort(portText) === null}
           onChange={(e) => {
             setPortText(e.target.value);
@@ -130,14 +151,148 @@ function KeyFileRow({ value, onChange }: { value: string; onChange: (v: string) 
   );
 }
 
+/** Whether `a` and `b` connect the same way: the fields `SshManager::set_configs` compares. */
+function sameConnection(a: SshConfigValid, b: SshConfigValid) {
+  return (
+    a.host === b.host &&
+    a.port === b.port &&
+    a.user === b.user &&
+    a.auth === b.auth &&
+    a.keyFile === b.keyFile &&
+    a.proxy.kind === b.proxy.kind &&
+    a.proxy.host === b.proxy.host &&
+    a.proxy.port === b.proxy.port &&
+    a.proxy.login === b.proxy.login
+  );
+}
+
+/** The proxy the connection is made through. */
+function ProxyRows({
+  proxy,
+  password,
+  update,
+}: {
+  proxy: SshProxyValid;
+  password: ReturnType<typeof useSavedPassword>;
+  update: (patch: Partial<SshProxyValid>) => void;
+}) {
+  const passwordId = useId();
+  const tx = useTx();
+  return (
+    <>
+      <Row label="Proxy" className={styles.alignedRow}>
+        <Select value={proxy.kind} options={PROXY_KINDS} onChange={(kind) => update({ kind })} aria-label="Proxy" />
+      </Row>
+      {proxy.kind !== "none" && (
+        <>
+          <HostRow
+            label="Proxy host"
+            placeholder="proxy.example.com"
+            defaultPort={String(PROXY_DEFAULT_PORT[proxy.kind])}
+            value={proxy}
+            update={update}
+          />
+          <Field
+            label="Proxy login"
+            value={proxy.login}
+            placeholder="No authentication"
+            onChange={(login) => update({ login })}
+          />
+          {proxy.login.trim() && (
+            <>
+              <Row label="Proxy password" htmlFor={passwordId} className={styles.alignedRow}>
+                <Input
+                  id={passwordId}
+                  type="password"
+                  autoComplete="off"
+                  className={styles.wide}
+                  value={password.value.password}
+                  placeholder={password.saved && !password.value.password ? tx("Password already stored") : undefined}
+                  onChange={(e) => password.set({ ...password.value, password: e.target.value })}
+                />
+              </Row>
+              <Checkbox
+                checked={password.value.save}
+                onChange={(save) => password.set({ ...password.value, save })}
+                label="Save proxy password"
+              />
+            </>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
+function SshStartDirectoryRow({
+  config,
+  proxyPassword,
+  onChange,
+}: {
+  config: SshConfigValid;
+  proxyPassword: string | null;
+  onChange: (v: string) => void;
+}) {
+  const id = useId();
+  const tx = useTx();
+  const [browsing, setBrowsing] = useState(false);
+  const applied = useSettingsDialog((s) => {
+    const saved = s.globalBase.ssh.configs.find((c) => c.id === config.id);
+    return (
+      !!saved &&
+      sameConnection(saved, config) &&
+      saved.saveSecret === config.saveSecret &&
+      s.stagedSecrets[config.id] === undefined &&
+      !proxyPassword
+    );
+  });
+  return (
+    <Row label="Start directory" htmlFor={id} className={styles.alignedRow}>
+      <span className={styles.inlineRow}>
+        <Input
+          id={id}
+          mono
+          className={styles.wide}
+          value={config.startDirectory}
+          placeholder={tx("Home directory")}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        <IconButton
+          icon="folder-open"
+          size="small"
+          title={applied ? "Browse…" : "Apply the changes first."}
+          aria-label="Browse"
+          disabled={!isTauri() || !config.host.trim() || !applied}
+          onClick={() => setBrowsing(true)}
+        />
+      </span>
+      {browsing && (
+        <SshFolderDialog
+          title="Choose Remote Folder"
+          sshConfig={config.id}
+          saveSecret={config.saveSecret}
+          initial={config.startDirectory.trim()}
+          onClose={() => setBrowsing(false)}
+          onChoose={(path) => {
+            setBrowsing(false);
+            onChange(path);
+          }}
+        />
+      )}
+    </Row>
+  );
+}
+
 /** Test with the staged credential, offering host key trust and authentication retries. */
 function TestConnection({
   config,
   secret,
+  proxyPassword,
   focusSecret,
 }: {
   config: SshConfigValid;
   secret: string | undefined;
+  proxyPassword: string | null;
   focusSecret: () => void;
 }) {
   const tx = useTx();
@@ -146,7 +301,9 @@ function TestConnection({
   const run = async () => {
     setState({ status: "running" });
     try {
-      const text = await call(commands.sshTest(config, config.auth === "openSsh" ? null : (secret ?? null)));
+      const text = await call(
+        commands.sshTest(config, config.auth === "openSsh" ? null : (secret ?? null), proxyPassword),
+      );
       setState({ status: "ok", text });
     } catch (e) {
       const text = e instanceof Error ? e.message : String(e);
@@ -215,6 +372,12 @@ function SshConfigForm({
     s.globalBase.ssh.configs.some((c) => c.id === config.id && c.auth === "password"),
   );
   const hasSecret = secret !== undefined;
+  const { proxy } = config;
+  const proxyPassword = useSavedPassword("sshProxyPassword", sshProxySecretKey(config.id), proxy.kind !== "none", () =>
+    useSettingsDialog.getState().globalBase.ssh.configs.some((c) => c.id === config.id),
+  );
+  // A password typed but not applied yet is what Test Connection logs in with.
+  const typedProxyPassword = (proxy.kind !== "none" && proxy.login.trim() && proxyPassword.value.password) || null;
   useEffect(() => {
     let live = true;
     if (!hasSecret && config.auth === "password" && storedPasswordConfig && isTauri()) {
@@ -231,7 +394,13 @@ function SshConfigForm({
   return (
     <Section title="Connection">
       <Field label="Name" value={config.name} onChange={(name) => update({ name })} />
-      <HostRow config={config} update={update} />
+      <HostRow
+        label="Host"
+        placeholder={config.auth === "openSsh" ? "host or ~/.ssh/config alias" : "example.com"}
+        defaultPort="22"
+        value={config}
+        update={update}
+      />
       <Field
         label="User name"
         value={config.user}
@@ -277,7 +446,18 @@ function SshConfigForm({
           label={config.auth === "password" ? "Save password" : "Save passphrase"}
         />
       )}
-      <TestConnection config={config} secret={secret} focusSecret={() => secretInput.current?.focus()} />
+      <ProxyRows proxy={proxy} password={proxyPassword} update={(patch) => update({ proxy: { ...proxy, ...patch } })} />
+      <SshStartDirectoryRow
+        config={config}
+        proxyPassword={typedProxyPassword}
+        onChange={(startDirectory) => update({ startDirectory })}
+      />
+      <TestConnection
+        config={config}
+        secret={secret}
+        proxyPassword={typedProxyPassword}
+        focusSecret={() => secretInput.current?.focus()}
+      />
     </Section>
   );
 }

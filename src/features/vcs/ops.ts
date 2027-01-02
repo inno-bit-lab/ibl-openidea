@@ -36,6 +36,9 @@ import {
   useVcs,
   vcsKindOf,
 } from "./store";
+import { errorMessage } from "./errorMessage";
+
+export { errorMessage };
 
 // ---------------------------------------------------------------------------
 // Console (Git tool window → Console tab)
@@ -83,10 +86,6 @@ export function clearConsole() {
   useVcsConsole.setState({ lines: [] });
 }
 
-export function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
 export interface RepoFailure {
   name: string;
   message: string;
@@ -103,7 +102,10 @@ export function summarizeRepoError(message: string): string {
     .filter(Boolean);
   const picked =
     lines.find((l) => /^fatal:/i.test(l)) ?? lines.find((l) => /^error:/i.test(l)) ?? lines[0] ?? message.trim();
-  return picked.replace(/^(?:fatal|error):\s*/i, "");
+  const summary = picked.replace(/^(?:fatal|error):\s*/i, "");
+  // Where local changes that were not restored wait stays readable beside the error (`savedChangesActions` opens it).
+  const saved = lines.find((l) => l !== picked && l.includes("uncommitted changes were saved to the"));
+  return saved ? `${summary} (${saved})` : summary;
 }
 
 /** Failures of a multi-repository remote operation for a balloon: one line per repository, at most `maxShown`. */
@@ -125,6 +127,16 @@ export function notify(n: Omit<Parameters<NotificationService["notify"]>[0], "gr
   });
 }
 
+/** Outcome of an operation that runs one repository after another. */
+export function completedText(completed: readonly string[]): string {
+  const repositories = completed.join(", ");
+  return completed.length ? tx`Completed in ${repositories}.` : "";
+}
+
+export function stoppedText(name: string, completed: readonly string[]): string {
+  return [tx`Stopped in ${name}.`, completedText(completed)].filter(Boolean).join("\n");
+}
+
 // ---------------------------------------------------------------------------
 // Local operations
 
@@ -139,6 +151,18 @@ export interface OpOptions<T> {
   quiet?: boolean;
   /** Called with the failure message; returning true suppresses the error balloon. */
   onError?: (message: string, error: unknown) => boolean | Promise<boolean>;
+}
+
+let stageQueue: Promise<void> = Promise.resolve();
+
+/** Serial only the index-writing `vcsStage` calls; the rest of each Git operation stays independent. */
+export function stageInOrder<T>(task: () => Promise<T>): Promise<T> {
+  const run = stageQueue.then(task, task);
+  stageQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
 }
 
 /** Runs `fn`, logging to the console and reporting failures. `undefined` on error. */
@@ -171,10 +195,10 @@ export async function runOp<T>(title: string, fn: () => Promise<T>, opts: OpOpti
   }
 }
 
-/** Saves all documents so git sees the editor contents. */
-export async function saveAll() {
+/** Saves all documents so git sees the editor contents, and adds the paths it wrote to `written`. */
+export async function saveAll(written?: Set<string>): Promise<void> {
   try {
-    await saveDiffWindows();
+    await saveDiffWindows(written);
   } catch (error) {
     notify({
       level: "error",
@@ -184,11 +208,21 @@ export async function saveAll() {
     throw error;
   }
   try {
-    await maybeEditorService()?.saveAll();
+    await maybeEditorService()?.saveAll({ written });
   } catch {
     // Saving is best effort; git then works on what is on disk.
   }
   await flushChangelists();
+}
+
+/** Refresh in Local Changes: unsaved edits are saved first, so the files they are in get listed. */
+export async function refreshChanges(): Promise<void> {
+  try {
+    await saveAll();
+  } catch {
+    // Reported by `saveAll`; what is on disk is still read again.
+  }
+  await refreshNow();
 }
 
 export function startShelfBatch(targets: readonly (string | null)[], enabled = true) {
@@ -201,6 +235,7 @@ export function startShelfBatch(targets: readonly (string | null)[], enabled = t
     let error: string | null = null;
     await runOp("Restore shelved changes", () => call(commands.vcsFinishShelfBatch(batch, [...roots])), {
       refresh: false,
+      errorActions: (message) => savedChangesActions([message]),
       onError: async (message) => {
         error = message;
         if (!(await stoppedOnConflicts())) return false;
@@ -318,6 +353,25 @@ export function notifyPushResults(outcomes: readonly RepoPushOutcome[], showRepo
   notify({ level: "info", key: "vcs.remote", title, body: lines.join("\n") || undefined });
 }
 
+/**
+ * Changes put aside around an operation that could not be brought back (the backend names where
+ * they wait): an action that shows them, as IDEA's "Local changes were not restored" does.
+ */
+export function savedChangesActions(messages: readonly string[]): Array<{ label: string; run: () => void }> {
+  const project = useProject.getState().project;
+  const show = (label: string, action: string) => ({
+    label,
+    run: () => {
+      if (useProject.getState().project === project) void executeAction(action);
+    },
+  });
+  if (messages.some((m) => m.includes("uncommitted changes were saved to the shelf")))
+    return [show("Show Shelf", "vcs.showShelf")];
+  if (messages.some((m) => m.includes("uncommitted changes were saved to the Git stash")))
+    return [show("Show Stash", "vcs.showStashes")];
+  return [];
+}
+
 export function gitConsoleNotificationAction() {
   const project = useProject.getState().project;
   return {
@@ -361,6 +415,8 @@ export async function runRemoteRound<Op extends RemoteOp>(
     return null;
   }
   const [progressText, doneTitle] = REMOTE_TITLE[first.op];
+  // As plain text, "Delete … failed" could be matched by the catalog's "Delete {name}".
+  const failedTitle = doneTitle.startsWith("Delete ") ? tx`${txPart(doneTitle)} failed` : `${doneTitle} failed`;
   const isFetch = first.op === "fetch" || first.op === "fetchRemote";
   const project = useProject.getState().project;
   const state = useVcs.getState();
@@ -648,12 +704,13 @@ export async function runRemoteRound<Op extends RemoteOp>(
             ? tx("Push partially failed")
             : first.op === "unshallow"
               ? tx("Could not fetch full Git history")
-              : `${doneTitle} failed`;
+              : failedTitle;
         const help = await githubHttpsFailureHelp(remaining.map(({ error }) => errorMessage(error)));
         if (cancelRequested || useProject.getState().project !== project)
           throw new IpcError({ kind: "cancelled", message: "cancelled" });
         // Fork: a multi-repository failure balloon also offers the Git console, which keeps the full output.
         const actions = [
+          ...savedChangesActions(remaining.map(({ error }) => errorMessage(error))),
           ...(partial || isFetch || targets.length > 1 ? [gitConsoleNotificationAction()] : []),
           ...(help ? [help.action] : []),
         ];
@@ -722,9 +779,9 @@ export async function runRemoteRound<Op extends RemoteOp>(
       notify({
         level: "error",
         key: "vcs.remote",
-        title: `${doneTitle} failed`,
+        title: failedTitle,
         body: message,
-        actions: [gitConsoleNotificationAction()],
+        actions: [...savedChangesActions([message]), gitConsoleNotificationAction()],
       });
     return null;
   } finally {

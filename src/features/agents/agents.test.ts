@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentConfigOption, AgentEntry, AgentProvider, AgentStatus, AgentTask } from "@/bindings";
+import { iconMarkup } from "@/ui/icons";
+import type { AgentConfigOption, AgentEntry, AgentProvider, AgentStatus, AgentTask, ProjectInfo } from "@/bindings";
+import type { AgentPreset } from "./storePersistence";
 import {
   applyCompletion,
   approvalDefaults,
@@ -51,11 +53,13 @@ import {
   findSubagent,
   groupTasks,
   providerIcon,
+  providerLogo,
   subagentTitle,
   turnNumbers,
   upsertEntry,
   type SubagentEntry,
 } from "./model";
+import { agentIcon } from "./store";
 import { markdownHtml } from "./Markdown";
 
 const argsApi = vi.hoisted(() => ({ agentProviders: vi.fn(), agentSetArgs: vi.fn(), agentCreate: vi.fn() }));
@@ -105,11 +109,73 @@ const option = (category: string, values: string[], current: string | null): Age
   via: "option",
 });
 
+describe("providerLogo", () => {
+  const svg = (name: string) => `data:image/svg+xml;base64,${btoa(name)}`;
+
+  it("is the bundled or generic icon without an image", () => {
+    expect(providerLogo({ id: "claude" })).toBe("agent-claude");
+    expect(providerLogo({ id: "work", base: "claude", icon: null })).toBe("agent-claude");
+    // The file is named but cannot be used.
+    expect(providerLogo({ id: "mine", icon: { url: null, urlDark: null } })).toBe("toolwindow-agents");
+  });
+
+  it("is one name per image, whichever agent shows it", () => {
+    const name = providerLogo({ id: "mine", icon: { url: svg("a") } });
+    expect(name).toBe(providerLogo({ id: "other", icon: { url: svg("a") } }));
+    expect(name).not.toBe(providerLogo({ id: "mine", icon: { url: svg("b") } }));
+    expect(name).not.toBe(providerLogo({ id: "mine", icon: { url: svg("a"), urlDark: svg("b") } }));
+  });
+
+  it("reads an entry's images once, and names the same image alike in a refreshed entry", () => {
+    const entry = () => ({ id: "mine", icon: { url: svg("once"), urlDark: svg("once dark") } });
+    const agent = entry();
+    const name = providerLogo(agent);
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      expect(providerLogo(agent)).toBe(name);
+      expect(providerLogo({ ...agent })).toBe(name);
+      expect(stringify).not.toHaveBeenCalled();
+    } finally {
+      stringify.mockRestore();
+    }
+    expect(providerLogo(entry())).toBe(name);
+  });
+
+  it("keeps each agent's own fallback when agents share an icon object", () => {
+    const icon = { url: svg("shared") };
+    const mine = providerLogo({ id: "mine", icon });
+    const copy = providerLogo({ id: "work", base: "claude", icon });
+    expect(iconMarkup(mine)?.replace(/data-icon="[^"]*"/, "")).toBe(
+      iconMarkup("toolwindow-agents")?.replace(/data-icon="[^"]*"/, ""),
+    );
+    expect(copy).not.toBe(mine);
+    expect(providerLogo({ id: "mine", icon })).toBe(mine);
+    expect(providerLogo({ id: "claude", icon })).toBe(copy);
+  });
+
+  it("uses the registry's icon only for agents without a bundled logo", () => {
+    const icon = { registryUrl: "https://cdn.example.com/x.svg" };
+    expect(providerLogo({ id: "cline", icon })).toBe("agent-cline");
+    expect(providerLogo({ id: "unbundled", icon })).not.toBe("toolwindow-agents");
+  });
+
+  it("follows the agent list for tasks, also for a copy or a removed agent", () => {
+    const providers = [
+      { id: "mine", icon: { url: svg("a") } },
+      { id: "work", base: "claude" },
+    ] as AgentProvider[];
+    expect(agentIcon("mine", providers)).toBe(providerLogo({ id: "mine", icon: { url: svg("a") } }));
+    expect(agentIcon("work", providers)).toBe("agent-claude");
+    expect(agentIcon("gone", providers)).toBe("toolwindow-agents");
+  });
+});
+
 describe("providerIcon", () => {
   it("uses the agent's logo, shared by its legacy and adapter ids", () => {
     expect(providerIcon("devin")).toBe("agent-devin");
     expect(providerIcon("amp-acp")).toBe("agent-amp-acp");
     expect(providerIcon("claude-acp")).toBe("agent-claude");
+    expect(providerIcon("codebuddy")).toBe("agent-codebuddy-code");
     expect(providerIcon("codex-acp")).toBe("agent-codex");
     expect(providerIcon("kimi-code")).toBe("agent-kimi");
     expect(providerIcon("opencode-v2")).toBe("agent-opencode");
@@ -218,6 +284,24 @@ describe("agent composer", () => {
       { kind: "text", value: "。then " },
       { kind: "command", value: "/review" },
       { kind: "text", value: "." },
+    ]);
+  });
+
+  it("keeps full-width parentheses in a reference's file name", () => {
+    expect(messageTokens("路由 /my-route @设计文档-库存管理（终稿）.md")).toEqual([
+      { kind: "text", value: "路由 " },
+      { kind: "command", value: "/my-route" },
+      { kind: "text", value: " " },
+      { kind: "file", value: "@设计文档-库存管理（终稿）.md" },
+    ]);
+  });
+
+  it("ends a reference at a full-width parenthetical note after the path", () => {
+    expect(messageTokens("看 @a.md（见附件） 和 @报告（终稿）")).toEqual([
+      { kind: "text", value: "看 " },
+      { kind: "file", value: "@a.md" },
+      { kind: "text", value: "（见附件） 和 " },
+      { kind: "file", value: "@报告（终稿）" },
     ]);
   });
 
@@ -545,7 +629,7 @@ describe("agent composer", () => {
         "x",
         "https://agentclientprotocol.com/protocol/session-modes#agent",
         "https://agentclientprotocol.com/protocol/session-modes#autopilot",
-      ].map(modeIcon),
+      ].map((mode) => modeIcon(mode)),
     ).toEqual(["lock", "edit", "todo", "run", "unlock", "edit", "eye", "toolwindow-inspection", "lock", "run", "run"]);
     expect(bypassDefaults([...config, permissions])).toEqual({
       allow_all: "on",
@@ -561,6 +645,19 @@ describe("agent composer", () => {
       name: "a.png",
     });
     expect(imageFromDataUrl("data:text/plain;base64,AAA")).toBeNull();
+  });
+
+  it("keeps the eye off Codex's Ask mode, which edits after asking", () => {
+    const modes = ["read-only", "ask", "auto", "auto-review", "full-access"];
+    expect(modes.map((mode) => modeIcon(mode, "codex"))).toEqual([
+      "eye",
+      "lock",
+      "run",
+      "toolwindow-inspection",
+      "unlock",
+    ]);
+    expect(modeIcon("ask")).toBe("eye");
+    expect(modeIcon("ask", "cursor")).toBe("eye");
   });
 
   it("renders an ACP boolean config option as a two-state setting", () => {
@@ -782,9 +879,9 @@ describe("agents model", () => {
 
   it("gives the text of a list item with a nested list its own block", () => {
     const html = markdownHtml("- **parent** text:\n  - child\n- plain");
-    expect(html).toContain("<li><div><strong>parent</strong> text:</div><ul>");
-    expect(html).toContain("<li>child</li>");
-    expect(html).toContain("<li>plain</li>");
+    expect(html).toContain('<li dir="ltr"><div><strong>parent</strong> text:</div><ul dir="ltr">');
+    expect(html).toContain('<li dir="ltr">child</li>');
+    expect(html).toContain('<li dir="ltr">plain</li>');
   });
 });
 
@@ -896,7 +993,7 @@ describe("fork agent selections and arguments", () => {
     expect(providerIcon("custom")).toBe("toolwindow-agents");
   });
 
-  it("migrates presets, disabled ids and the selected draft once without touching prompt history", async () => {
+  it("migrates presets and disabled ids once, and reads the draft's legacy agent id without touching prompt history", async () => {
     localStorage.setItem("openidea.agents.presets.v1", JSON.stringify([preset("a", "agy"), preset("p", "pi")]));
     localStorage.setItem("openidea.agents.disabled.v1", JSON.stringify(["agy", "antigravity-acp", "pi"]));
     localStorage.setItem(
@@ -914,21 +1011,18 @@ describe("fork agent selections and arguments", () => {
     const saved = vi.spyOn(Storage.prototype, "setItem");
     const { useAgents, applyPreset } = await import("./store");
     expect(useAgents.getState().presets.map((p) => p.provider)).toEqual(["antigravity-acp", "pi-acp"]);
-    expect(useAgents.getState().disabledProviders).toEqual(["antigravity-acp", "pi-acp"]);
-    expect(useAgents.getState().draft).toMatchObject({ provider: "pi-acp", presetId: "p", projectRoot: "/member" });
+    expect(useAgents.getState().hiddenProviders).toEqual(["antigravity-acp", "pi-acp"]);
+    // Upstream: only the agent and model follow from the global entry; presets are picked per project.
+    expect(useAgents.getState().draft).toMatchObject({ provider: "pi-acp", config: { model: "saved" } });
     expect(useAgents.getState().history).toEqual(["ask agy about pi"]);
-    expect(saved).toHaveBeenCalledTimes(3);
+    expect(saved).toHaveBeenCalledTimes(2);
     saved.mockClear();
     vi.resetModules();
     await import("./store");
     expect(saved).not.toHaveBeenCalled();
     saved.mockRestore();
     applyPreset("a");
-    expect(useAgents.getState().draft).toMatchObject({
-      provider: "antigravity-acp",
-      presetId: "a",
-      projectRoot: "/member",
-    });
+    expect(useAgents.getState().draft).toMatchObject({ provider: "antigravity-acp", presetId: "a" });
   });
 
   it("parses quoted arguments while preserving Windows paths and formats them losslessly", async () => {
@@ -1047,10 +1141,38 @@ describe("fork agent selections and arguments", () => {
     const { useAgents, updateComposer, startTask, HOME } = await import("./store");
     useAgents.setState({
       providers: backend,
-      disabledProviders: ["codex"],
+      hiddenProviders: ["codex"],
       draft: { provider: "codex", config: {}, isolation: "local", base: null },
     });
     updateComposer(HOME, { text: "Do something" });
+    await startTask();
+    expect(argsApi.agentCreate).not.toHaveBeenCalled();
+  });
+
+  it("takes over the agents disabled in v0.5.0 once, and from then on reads only the shared list", async () => {
+    localStorage.setItem("openidea.agents.disabled.v1", JSON.stringify(["pi"]));
+    const { useAgents, toggleProviderEnabled } = await import("./store");
+    expect(useAgents.getState().hiddenProviders).toEqual(["pi-acp"]);
+    toggleProviderEnabled("pi-acp", true);
+    expect(useAgents.getState().hiddenProviders).toEqual([]);
+    vi.resetModules();
+    expect((await import("./store")).useAgents.getState().hiddenProviders).toEqual([]);
+  });
+
+  it("moves a plain draft off a disabled agent, but never a preset to another agent", async () => {
+    const { useAgents, toggleProviderEnabled, applyPreset, updateComposer, startTask, HOME } = await import("./store");
+    useAgents.setState({
+      providers: backend,
+      presets: [preset("a", "codex")],
+      draft: { provider: "codex", config: {}, isolation: "local", base: null },
+    });
+    toggleProviderEnabled("codex", false);
+    expect(useAgents.getState().draft.provider).toBe("antigravity-acp");
+    toggleProviderEnabled("codex", true);
+    applyPreset("a");
+    toggleProviderEnabled("codex", false);
+    expect(useAgents.getState().draft).toMatchObject({ provider: "codex", presetId: "a" });
+    updateComposer(HOME, { text: "Work" });
     await startTask();
     expect(argsApi.agentCreate).not.toHaveBeenCalled();
   });
@@ -1100,6 +1222,34 @@ describe("fork agent selections and arguments", () => {
     expect(JSON.parse(localStorage.getItem(argsKey)!)).toEqual({ agy: "--keep" });
   });
 
+  it("brings another project's saved draft up to date when its preset is edited or deleted", async () => {
+    const { useAgents, savePresets, applyPreset, setDraftOption } = await import("./store");
+    const { projectDraftKey } = await import("./storePersistence");
+    const { useProject } = await import("@/platform/project");
+    const open = (root: string) => useProject.setState({ project: { root, trusted: true } as ProjectInfo });
+    const saved = (root: string) => JSON.parse(localStorage.getItem(projectDraftKey(root, null))!);
+    const edited = { ...preset("a", "codex"), mode: "bypass" };
+    const other = preset("b", "codex");
+    savePresets([edited, other]);
+    open("/one");
+    applyPreset("a");
+    open("/unchanged");
+    applyPreset("b");
+    setDraftOption("mode", "manual");
+    open("/two");
+    applyPreset("a");
+
+    savePresets([{ ...edited, mode: "read-only" }, other]);
+    expect(saved("/one")).toMatchObject({ presetId: "a", config: { mode: "read-only" }, thoughtLevels: {} });
+    expect(saved("/two")).toMatchObject({ presetId: "a", config: { mode: "read-only" } });
+    expect(saved("/unchanged")).toMatchObject({ presetId: "b", config: { mode: "manual" } });
+
+    savePresets([other]);
+    expect(saved("/one").presetId).toBeNull();
+    expect(useAgents.getState().draft.presetId).toBeNull();
+    useProject.setState({ project: null });
+  });
+
   describe("a preset's effort reaches the created task", () => {
     const option = (id: string, category: string, values: string[], current: string) =>
       ({
@@ -1121,7 +1271,7 @@ describe("fork agent selections and arguments", () => {
         ...provider("claude"),
         config: [
           option("model", "model", ["big", "small"], "big"),
-          option("mode", "mode", ["default", "plan"], "default"),
+          option("mode", "mode", ["default", "plan", "edit"], "default"),
         ],
         thoughtLevels,
       }) as unknown as AgentProvider;
@@ -1138,7 +1288,7 @@ describe("fork agent selections and arguments", () => {
       store.useAgents.setState({
         providers: [claude(levels)],
         presets: [effortPreset("high", "high"), effortPreset("plain", "low"), effortPreset("small", "high", "small")],
-        disabledProviders: [],
+        hiddenProviders: [],
         draft: { provider: "claude", config: {}, isolation: "local", base: null },
       });
       steps(store);
@@ -1213,6 +1363,27 @@ describe("fork agent selections and arguments", () => {
         s.savePresets(s.useAgents.getState().presets.map((p) => (p.id === "high" ? { ...p, effort: "max" } : p)));
       });
       expect(config.effort).toBe("max");
+    });
+
+    it("keeps what was picked by hand when presets are saved, except what was edited in the active one", async () => {
+      const saved = (edit: (preset: AgentPreset) => Partial<AgentPreset>) =>
+        created((s) => {
+          s.applyPreset("high");
+          s.setDraftOption("model", "small");
+          s.setDraftOption("effort", "medium");
+          s.setDraftOption("mode", "default");
+          s.savePresets(s.useAgents.getState().presets.map((p) => ({ ...p, ...edit(p) })));
+        });
+      const active = (patch: Partial<AgentPreset>) => (p: AgentPreset) => (p.id === "high" ? patch : {});
+      const picked = { model: "small", effort: "medium", mode: "default" };
+      // Edited: another preset, or only the name or the instructions of this one.
+      expect(await saved((p) => (p.id === "high" ? {} : { name: "Renamed", mode: "edit" }))).toEqual(picked);
+      expect(await saved(active({ name: "Renamed", instructions: "Be brief." }))).toEqual(picked);
+
+      expect(await saved(active({ mode: "edit" }))).toEqual({ ...picked, mode: "edit" });
+      expect(await saved(active({ effort: "minimal" }))).toEqual({ ...picked, effort: "minimal" });
+      // The effort was picked for the other model; this one gets the preset's.
+      expect(await saved(active({ model: "" }))).toEqual({ ...picked, model: "big", effort: "high" });
     });
   });
 });

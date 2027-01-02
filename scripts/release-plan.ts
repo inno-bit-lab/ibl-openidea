@@ -7,7 +7,7 @@
  *
  * - A manual run (workflow_dispatch) builds what its inputs tick: `WINDOWS_X64`, `LINUX_X64`,
  *   `WINDOWS_ARM64`, `LINUX_ARM64`, `MACOS_ARM64`, `MACOS_X64` ("true"/"false") and `SERVERS`
- *   (a list such as "linux-x86_64,macos-aarch64", "all" or "none").
+ *   (a list such as "linux-x86_64,windows-x86_64", "all" or "none").
  * - A tag push builds the repository variables `RELEASE_TARGETS` and `RELEASE_SERVERS` (same
  *   list syntax, desktop names as in {@link DESKTOP}), or the defaults when they are unset.
  *
@@ -18,7 +18,8 @@ import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export type DesktopBuild = { name: string; os: string; target: string; bundles: string };
-export type ServerBuild = { runner: string; target: string; os: string; arch: string };
+/** `ext`: the extension of the built binary (Windows); the release asset has none. */
+export type ServerBuild = { runner: string; target: string; os: string; arch: string; ext?: string };
 
 type Desktop = DesktopBuild & { toggle: string; updater: string[] };
 
@@ -87,6 +88,20 @@ export const SERVERS: Record<string, ServerBuild> = {
   "linux-aarch64": { runner: "ubuntu-24.04-arm", target: "aarch64-unknown-linux-musl", os: "linux", arch: "aarch64" },
   "macos-aarch64": { runner: "macos-latest", target: "aarch64-apple-darwin", os: "macos", arch: "aarch64" },
   "macos-x86_64": { runner: "macos-latest", target: "x86_64-apple-darwin", os: "macos", arch: "x86_64" },
+  "windows-x86_64": {
+    runner: "windows-latest",
+    target: "x86_64-pc-windows-msvc",
+    os: "windows",
+    arch: "x86_64",
+    ext: ".exe",
+  },
+  "windows-aarch64": {
+    runner: "windows-11-arm",
+    target: "aarch64-pc-windows-msvc",
+    os: "windows",
+    arch: "aarch64",
+    ext: ".exe",
+  },
 };
 
 export const DEFAULT_TARGETS = ["windows-x64", "linux-x64", "macos-arm64"];

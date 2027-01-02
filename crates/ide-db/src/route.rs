@@ -64,7 +64,7 @@ impl Connection {
         routed_target(source, self.route.as_ref())
     }
 
-    fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.pool.is_closed() || self.route.as_ref().and_then(|s| s.get()).is_some_and(Route::is_closed)
     }
 }
@@ -93,6 +93,9 @@ impl DbManager {
         let ssh = source.ssh.as_ref().filter(|ssh| ssh.enabled && tunneled(source.driver));
         if external.is_none() && ssh.is_none() {
             return Ok((source.clone(), None));
+        }
+        if source.driver == DbDriver::Mongodb {
+            mongo::options::check_tunnel(source)?;
         }
         if external.is_some() {
             match purpose {

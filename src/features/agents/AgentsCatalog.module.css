@@ -113,7 +113,6 @@
   color: var(--fg);
   font: inherit;
   text-align: left;
-  cursor: pointer;
 }
 .presetItem:hover {
   background: var(--bg-hover);
@@ -159,7 +158,6 @@
   color: var(--fg-strong);
   font: inherit;
   font-weight: 600;
-  cursor: pointer;
   align-self: flex-start;
 }
 

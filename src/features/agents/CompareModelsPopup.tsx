@@ -17,7 +17,8 @@ import {
 } from "@/ui";
 import { useAgentSettings } from "@/platform/agentSettings";
 import { MAX_COMPARE_ATTEMPTS, type CompareAttemptTarget, type CompareJudgeTarget } from "./compareModel";
-import { agentIcon, draftConfig, refreshModelsForProvider, useAgents } from "./store";
+import { isClientApproval } from "./ConfigPickers";
+import { agentIcon, compareTargetOptions, refreshModelsForProvider, useAgents, useVisibleProviders } from "./store";
 import styles from "./CompareModelsPopup.module.css";
 
 interface CatalogModelEntry {
@@ -27,6 +28,9 @@ interface CatalogModelEntry {
   modelValue: string | null;
   modelLabel: string;
 }
+
+/** What decides whether an agent asks before it acts; an agent may have several of them. */
+const APPROVAL_CATEGORIES: readonly (string | null)[] = ["mode", "approval", "permissions"];
 
 let nextSlotSeq = 1;
 function makeSlotId(): string {
@@ -51,7 +55,7 @@ export function CompareModelsPopup({
   onClose: () => void;
 }) {
   const tx = useTx();
-  const providers = useAgents((s) => s.providers);
+  const providers = useVisibleProviders();
   const catalogs = useAgents((s) => s.modelCatalogs);
   const draft = useAgents((s) => s.draft);
   const { defaults, newTaskApprovals } = useAgentSettings();
@@ -80,12 +84,7 @@ export function CompareModelsPopup({
     configOverride: Record<string, string>,
   ): AgentConfigOption[] => {
     const providerDefs = defaults[provider.id] || {};
-    return draftConfig(
-      provider,
-      { ...draft, provider: provider.id, config: configOverride },
-      providerDefs,
-      newTaskApprovals,
-    );
+    return compareTargetOptions(provider, configOverride, draft, providerDefs, newTaskApprovals);
   };
 
   const catalogGroups = useMemo(() => {
@@ -317,8 +316,8 @@ export function CompareModelsPopup({
                   slotProvider?.name ??
                   slot.provider;
                 const effortOpt = opts.find((o) => o.category === "thought_level" && o.values.length > 0);
-                const approvalOpt = opts.find(
-                  (o) => (o.category === "approval" || o.category === "mode") && o.values.length > 0,
+                const approvalOpts = opts.filter(
+                  (o) => APPROVAL_CATEGORIES.includes(o.category) && o.values.length > 0,
                 );
                 return (
                   <div key={slot.id} className={styles.attemptRow} data-testid={`compare-slot-${idx}`}>
@@ -330,32 +329,6 @@ export function CompareModelsPopup({
                     >
                       {modelName}
                     </span>
-                    {effortOpt && (
-                      <Select
-                        variant="ghost"
-                        aria-label="Effort Level"
-                        value={slot.config[effortOpt.id] ?? effortOpt.current ?? null}
-                        options={effortOpt.values.map((v) => ({
-                          value: v.value,
-                          label: v.name,
-                          verbatim: true,
-                        }))}
-                        onChange={(v) => updateSlotOption(slot.id, effortOpt.id, v)}
-                      />
-                    )}
-                    {approvalOpt && (
-                      <Select
-                        variant="ghost"
-                        aria-label="Approval mode"
-                        value={slot.config[approvalOpt.id] ?? approvalOpt.current ?? null}
-                        options={approvalOpt.values.map((v) => ({
-                          value: v.value,
-                          label: v.name,
-                          verbatim: true,
-                        }))}
-                        onChange={(v) => updateSlotOption(slot.id, approvalOpt.id, v)}
-                      />
-                    )}
                     <IconButton
                       size="small"
                       icon="copy"
@@ -364,6 +337,38 @@ export function CompareModelsPopup({
                       onClick={() => duplicateSlot(slot)}
                     />
                     <IconButton size="small" icon="close" title="Remove attempt" onClick={() => removeSlot(slot.id)} />
+                    {(effortOpt || approvalOpts.length > 0) && (
+                      <div className={styles.attemptSettings}>
+                        {effortOpt && (
+                          <Select
+                            variant="ghost"
+                            aria-label="Effort Level"
+                            value={effortOpt.current}
+                            options={effortOpt.values.map((v) => ({
+                              value: v.value,
+                              label: v.name,
+                              verbatim: true,
+                            }))}
+                            onChange={(v) => updateSlotOption(slot.id, effortOpt.id, v)}
+                          />
+                        )}
+                        {approvalOpts.map((o, i) => (
+                          <Select
+                            key={o.id}
+                            variant="ghost"
+                            aria-label={i === 0 ? "Approval mode" : o.name}
+                            value={o.current}
+                            options={o.values.map((v) => ({
+                              value: v.value,
+                              // "On" alone would not say what is on.
+                              label: o.category === "permissions" ? `${tx(o.name)}: ${v.name}` : v.name,
+                              verbatim: !isClientApproval(o),
+                            }))}
+                            onChange={(v) => updateSlotOption(slot.id, o.id, v)}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               })}

@@ -7,9 +7,19 @@ import { phoneServes } from "@/phone/route";
 import { onPhoneProjectsChanged } from "@/phone/project";
 import { executeAction, useActions } from "@/platform/actions";
 import { call, commands, isTauri, type OpenProject } from "@/platform/ipc";
-import { HighlightedText, Icon, IconButton, PickerPopup, SearchField, showContextMenu, type IconName, T } from "@/ui";
+import {
+  HighlightedText,
+  Icon,
+  IconButton,
+  PickerPopup,
+  pointerRests,
+  SearchField,
+  showContextMenu,
+  type IconName,
+  T,
+} from "@/ui";
 import type { ProjectPopupProps } from "@/workbench/contributions";
-import { askRemoveRecent, ProjectBadge, projectAppearanceMenu, recentMenu, unavailableTitle } from "./RecentList";
+import { askRemoveRecent, openProjectMenu, ProjectBadge, recentMenu, unavailableTitle } from "./RecentList";
 import { RemoteKindTag } from "@/workbench/ProjectBadge";
 import { filterRecent, loadRecent, openRecent, useRecent, type RecentMatch } from "./recent";
 import styles from "./ProjectPopup.module.css";
@@ -183,18 +193,15 @@ export function ProjectPopup({ anchor, onClose }: ProjectPopupProps) {
               aria-selected={i === current}
               data-index={i}
               className={clsx(styles.row, e.kind === "project" && styles.projectRow, i === current && styles.active)}
-              onMouseMove={() => i !== current && setActive(i)}
+              onMouseMove={(ev) => i !== current && !pointerRests(ev) && setActive(i)}
               onClick={(ev) => activate(e, projectWindowOverride(ev))}
               onContextMenu={(ev) => {
                 if (e.kind !== "project") return;
                 // Not the title bar's own menu: the popup sits inside it.
                 ev.preventDefault();
                 setActive(i);
-                // An open project is switched to, not opened or removed: only its colour and icon.
-                showContextMenu(
-                  ev,
-                  e.open ? projectAppearanceMenu(e.m.project) : recentMenu(e.m.project, onClose, onClose),
-                );
+                // An open project is switched to, not opened or removed: its folder actions, colour and icon.
+                showContextMenu(ev, e.open ? openProjectMenu(e.m.project) : recentMenu(e.m.project, onClose, onClose));
               }}
             >
               {e.kind === "action" ? (

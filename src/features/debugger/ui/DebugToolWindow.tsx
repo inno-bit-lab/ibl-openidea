@@ -24,6 +24,7 @@ import {
   SplitPanel,
   Tabs,
   Toolbar,
+  lazyComponent,
   showContextMenu,
   type MenuItem,
   type TabItem,
@@ -53,7 +54,7 @@ import {
 } from "../state";
 import { ContributedToolbar } from "@/workbench/ContributedToolbar";
 import { remoteWaitingNote } from "../remote";
-import { sessionTabs } from "./sessionTabs";
+import { sessionTabGroups } from "./sessionTabs";
 import { debugTabMenu } from "../tabActions";
 import { stopNote } from "../js/eventBreakpoints";
 import { NetworkView } from "../js/NetworkView";
@@ -65,6 +66,7 @@ import { memoryViewRevealed, useMemoryView } from "../memoryView/memoryViewState
 import { DisassemblyPane } from "../disassembly/DisassemblyPane";
 import { disassemblyRevealed, useDisassembly } from "../disassembly/disassemblyState";
 import { DebugConsole } from "./DebugConsole";
+import { useInlineWatches } from "../inlineWatches";
 import { VariablesView, type VarRoot } from "./VariablesView";
 import { useExpressionCompletion } from "./ExpressionCompletion";
 import { pushHistory, readHistory } from "./expressionHistory";
@@ -74,6 +76,8 @@ import { useDebugSessionExtensions, usePaneShown } from "@/workbench/contributio
 import { useToolWindowPanelAnchor } from "@/workbench/toolwindows/store";
 import styles from "./DebugToolWindow.module.css";
 import { tx, useTx } from "@/platform/i18n";
+
+const ParallelStacks = lazyComponent(() => import("../parallel/ParallelStacks").then((m) => m.ParallelStacks));
 
 function ToolButton({ action, icon, tone }: { action: string; icon: string; tone?: "danger" }) {
   const enabled = useActionEnabled(action);
@@ -98,6 +102,7 @@ const MORE_ITEMS: MenuItem[] = [
   { kind: "separator" },
   { kind: "action", action: "debug.runToCursor", icon: "run-to-cursor" },
   { kind: "action", action: "debug.forceRunToCursor", icon: "force-run-to-cursor" },
+  { kind: "action", action: "debug.setNextStatement" },
   { kind: "separator" },
   { kind: "action", action: "debug.showExecutionPoint", icon: "show-execution-point" },
   { kind: "separator" },
@@ -155,15 +160,15 @@ function statusText(s: DebugSession): string {
   return s.status === "paused" ? "Suspended" : "Running";
 }
 
-/** Tool window header: one tab per debug session (`main ×`), like IDEA's content tabs. */
+/** Tool window header: one tab per root debug session (`main ×`), like IDEA's content tabs. */
 export function DebugTabs() {
   const sessions = useDebug((s) => s.sessions);
   const active = useDebug((s) => s.active);
   const list = Object.values(sessions);
   if (!list.length) return null;
-  const tabs = sessionTabs(list);
-  const ownerOf = (id: string) => tabs.find((t) => t.session.id === +id)?.owner ?? +id;
-  const items: TabItem[] = tabs.map(({ session: s, child, owner }) => ({
+  const groups = sessionTabGroups(list);
+  const ownerOf = (id: string) => groups.find((g) => g.tab.session.id === +id)?.tab.owner ?? +id;
+  const items: TabItem[] = groups.map(({ tab: { session: s, child, owner } }) => ({
     id: String(s.id),
     label: child ? tx`${s.name} (child)` : s.name,
     text: s.name,
@@ -175,24 +180,59 @@ export function DebugTabs() {
     tooltip: statusText(s),
   }));
   // A browser launch's own session has no tab: its page's tab stands for it.
-  const shown = tabs.find((t) => t.session.id === active) ?? tabs.find((t) => t.owner === active);
+  const activeGroup =
+    groups.find((g) => g.tab.session.id === active || g.tab.owner === active) ??
+    groups.find((g) => g.children.some((c) => c.session.id === active || c.owner === active));
+  const activeChild = activeGroup?.children.find((c) => c.session.id === active || c.owner === active);
+  const children = activeGroup?.children ?? [];
+  const childOptions: SelectOption[] = children.map(({ session: child }) => ({
+    value: String(child.id),
+    label: child.name,
+    verbatim: true,
+    icon: "debug",
+    tree: { depth: childDepth(child, activeGroup!.tab.session.id, sessions) },
+  }));
+  const shown = activeGroup?.tab.session.id;
   return (
-    <Tabs
-      variant="compact"
-      className={styles.sessionTabs}
-      aria-label="Debug sessions"
-      items={items}
-      activeId={shown ? String(shown.session.id) : null}
-      onSelect={(id) => selectSession(+id)}
-      onClose={(id) => void closeSessionTab(ownerOf(id))}
-      onTogglePin={(id) => void executeAction("debug.pinTab", ownerOf(id))}
-      onContextMenu={(id, e) => {
-        e.preventDefault();
-        showContextMenu(e, debugTabMenu(ownerOf(id)), { owner: e.currentTarget });
-      }}
-      panelIdPrefix="openidea-debug"
-    />
+    <div className={styles.sessionHeader}>
+      <Tabs
+        variant="compact"
+        className={styles.sessionTabs}
+        aria-label="Debug sessions"
+        items={items}
+        activeId={shown != null ? String(shown) : null}
+        onSelect={(id) => selectSession(+id)}
+        onClose={(id) => void closeSessionTab(ownerOf(id))}
+        onTogglePin={(id) => void executeAction("debug.pinTab", ownerOf(id))}
+        onContextMenu={(id, e) => {
+          e.preventDefault();
+          showContextMenu(e, debugTabMenu(ownerOf(id)), { owner: e.currentTarget });
+        }}
+        panelIdPrefix="openidea-debug"
+      />
+      {children.length > 0 && (
+        <Select
+          variant="ghost"
+          className={styles.sessionChildren}
+          aria-label={tx("Processes")}
+          title={tx("Processes")}
+          placeholder={tx("Processes")}
+          value={activeChild ? String(activeChild.session.id) : null}
+          options={childOptions}
+          onChange={(id) => selectSession(+id)}
+          searchable={children.length > 5}
+        />
+      )}
+    </div>
   );
+}
+
+/** Indentation of a child session under its root tab: direct children at 1. */
+function childDepth(session: DebugSession, root: number, sessions: Record<number, DebugSession>): number {
+  let depth = 1;
+  for (let parent = session.parent; parent != null && parent !== root; parent = sessions[parent]?.parent ?? null)
+    depth++;
+  return depth;
 }
 
 /**
@@ -270,7 +310,7 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
       status: active.status,
       // A breakpoint or exception brings Threads & Variables to the front unless its Focus On Breakpoint
       // is off; finishing a step keeps the tab the user is on (e.g. Console, to watch the output while
-      // stepping), and so do Memory, the Memory View and the Disassembly view.
+      // stepping), and so do Memory, the Memory View, the Disassembly view and Parallel Stacks.
       tab:
         active.status === "starting"
           ? "console"
@@ -278,6 +318,7 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
               view.tab !== "memory" &&
               view.tab !== "memoryView" &&
               view.tab !== "disassembly" &&
+              view.tab !== "parallelStacks" &&
               active.stopReason !== "step" &&
               workflowSettings().debugger.variablesOnBreakpoint
             ? "variables"
@@ -318,7 +359,7 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
     <div className={styles.root}>
       <div className={styles.toolbar}>
         <Toolbar className={styles.actions} aria-label="Debugger actions">
-          <ToolButton action="debug.rerun" icon="rerun" />
+          <ToolButton action="debug.rerun" icon="restart-debug" />
           <ToolButton action="debug.stop" icon="stop" tone="danger" />
           <span className={styles.sep} aria-hidden />
           <ToolButton action="debug.resume" icon="resume" />
@@ -375,6 +416,7 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
           {(
             [
               ["variables", "Threads & Variables"],
+              ["parallelStacks", "Parallel Stacks"],
               ["console", extension?.consoleLabel ?? "Console"],
               ...extraTabs.map((t) => [t.id, t.label] as const),
               ...(hasMemory ? [["memory", "Memory"] as const] : []),
@@ -418,6 +460,8 @@ function DebugView({ consolePane, sideDocked = false }: { consolePane?: ReactNod
       <div role="tabpanel" id={`debug-panel-${tab}`} aria-labelledby={`debug-tab-${tab}`} className={styles.panel}>
         {tab === "variables" ? (
           <ThreadsAndVariables session={active} sideDocked={sideDocked} />
+        ) : tab === "parallelStacks" ? (
+          <ParallelStacks key={active.id} session={active} />
         ) : tab === "memory" ? (
           memoryPending ? (
             <div className={styles.emptyWrap}>
@@ -457,7 +501,7 @@ function tabExists(
     extraTabs: readonly { id: string }[];
   },
 ): boolean {
-  if (tab === "variables" || tab === "console") return true;
+  if (tab === "variables" || tab === "parallelStacks" || tab === "console") return true;
   if (tab === "memory") return opts.hasMemory;
   if (tab === "memoryView") return opts.hasMemoryView;
   if (tab === "disassembly") return opts.hasDisassembly;
@@ -701,6 +745,8 @@ interface EvalRow {
 
 function VariablesPane({ session }: { session: DebugSession }) {
   const watches = useDebug((s) => s.watches);
+  const inlineWatches = useInlineWatches((s) => s.watches);
+  const inlineResults = useInlineWatches((s) => s.results);
   const stopSeq = useDebug((s) => s.stopSeq);
   const variablesEpoch = useDebug((s) => s.variablesEpoch);
   const settings = useProject((s) => s.settings);
@@ -723,6 +769,7 @@ function VariablesPane({ session }: { session: DebugSession }) {
     rows: [],
   });
   const frame = session.status === "paused" ? session.selectedFrame : null;
+  const framePath = session.frames.find((f) => f.id === frame)?.path;
   // The stop, refresh and frame the variables are shown for. Variable references are only valid within it.
   const generation = (stopSeq * 1000 + (variablesEpoch % 1000)) * 100000 + (frame ?? 0);
   const historyOpen = frame != null && history?.sessionId === session.id && history.stopSeq === stopSeq;
@@ -755,6 +802,8 @@ function VariablesPane({ session }: { session: DebugSession }) {
     };
   }, [session.id, frame, generation]);
 
+  // Rows are matched by expression, so Move Watch Up / Down doesn't evaluate them again (a watch can have side effects).
+  const watchSet = useMemo(() => JSON.stringify([...watches].sort()), [watches]);
   // Watches are re-evaluated on every stop / frame change, and when the adapter has new values (kotlin-lsp first
   // answers "Collecting data…").
   useEffect(() => {
@@ -778,7 +827,7 @@ function VariablesPane({ session }: { session: DebugSession }) {
     };
     // `session` identity changes on every patch; frame/stopSeq capture what matters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.id, frame, stopSeq, variablesEpoch, watches]);
+  }, [session.id, frame, stopSeq, variablesEpoch, watchSet]);
 
   const roots = useMemo<VarRoot[]>(() => {
     const out: VarRoot[] = [];
@@ -790,6 +839,19 @@ function VariablesPane({ session }: { session: DebugSession }) {
         variable: lastEval.result,
         error: lastEval.error,
       });
+    for (const w of inlineWatches) {
+      if (frame == null || w.path !== framePath) continue;
+      const r = inlineResults[w.id];
+      out.push({
+        // An edited watch is another row: nothing loaded for the old expression applies to it.
+        key: `inline:${w.id}:${w.expression}`,
+        kind: "watch",
+        name: w.expression,
+        variable: r?.variable ?? null,
+        error: r?.error ?? null,
+        inlineWatch: w,
+      });
+    }
     // While the program runs, a debugger that evaluates without suspending gives the values.
     const watchRows = frame == null ? liveWatches : watchData.generation === generation ? watchData.rows : [];
     for (const w of watches) {
@@ -827,7 +889,19 @@ function VariablesPane({ session }: { session: DebugSession }) {
       }
     }
     return out;
-  }, [lastEval, watches, watchData, scopeData, frame, generation, live, liveWatches]);
+  }, [
+    lastEval,
+    inlineWatches,
+    inlineResults,
+    framePath,
+    watches,
+    watchData,
+    scopeData,
+    frame,
+    generation,
+    live,
+    liveWatches,
+  ]);
 
   const run = async () => {
     const e = expression.trim();

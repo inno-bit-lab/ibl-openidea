@@ -193,6 +193,10 @@
 .mappingsTable > .toolbar {
   flex: none;
 }
+.mappingRows:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: -2px;
+}
 .mappingRows {
   flex: 1;
   min-height: 0;
@@ -208,6 +212,22 @@
   background: var(--bg-control);
   border-bottom: 0;
   box-shadow: inset 0 -1px var(--border);
+}
+/* The sticky header covers the top of the focus ring. */
+.mappingRows:focus-visible th {
+  box-shadow:
+    inset 0 2px var(--focus-ring, var(--accent)),
+    inset 0 -1px var(--border);
+}
+.mappingRows:focus-visible th:first-child {
+  box-shadow:
+    inset 2px 2px var(--focus-ring, var(--accent)),
+    inset 0 -1px var(--border);
+}
+.mappingRows:focus-visible th:last-child {
+  box-shadow:
+    inset -2px 2px var(--focus-ring, var(--accent)),
+    inset 0 -1px var(--border);
 }
 .mappingVcsColumn {
   width: 112px;
@@ -384,33 +404,6 @@
 }
 .toolsLayout .alignedRow {
   grid-template-columns: subgrid;
-}
-
-/* Multi-line setting (agent instructions): a text field frame, full width. */
-.instructions {
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 72px;
-  padding: var(--space-1-5) var(--space-2);
-  border: 0;
-  border-radius: var(--radius-control, 4px);
-  background: var(--bg-field, var(--bg-button));
-  box-shadow: inset 0 0 0 1px var(--border-button);
-  color: var(--fg-strong);
-  font: inherit;
-  font-size: var(--fs-ui);
-  resize: vertical;
-  outline: none;
-  -webkit-user-select: text;
-  user-select: text;
-}
-.instructions::placeholder {
-  color: var(--fg-faint);
-}
-.instructions:focus {
-  box-shadow:
-    inset 0 0 0 1px var(--focus-ring),
-    0 0 0 1px var(--focus-ring);
 }
 
 @container settings-content (max-width: 480px) {

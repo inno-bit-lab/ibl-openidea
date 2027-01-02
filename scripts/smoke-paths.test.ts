@@ -135,11 +135,13 @@ describe("GitHub path filters", () => {
     const globs = [
       "src/platform/**",
       "!src/platform/locales/text/**",
+      "!src/platform/locales/brand/**",
       "!src/platform/locales/*.json",
       "src/platform/locales/en.json",
     ];
     expect(matchesPathFilters(globs, "src/platform/ipc.ts")).toBe(true);
     expect(matchesPathFilters(globs, "src/platform/locales/text/en.json")).toBe(false);
+    expect(matchesPathFilters(globs, "src/platform/locales/brand/en.json")).toBe(false);
     expect(matchesPathFilters(globs, "src/platform/locales/zh.json")).toBe(false);
     expect(matchesPathFilters(globs, "src/platform/locales/en.json")).toBe(true);
   });

@@ -474,6 +474,10 @@ pub(crate) fn log(r: &Repo, q: &LogQuery, cancel: &CancellationToken) -> IdeResu
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
+    if q.list_only {
+        // Its own index: a list neither waits for a Log that is loading nor changes its caches.
+        return log_indexed(r, q, cancel, &Default::default());
+    }
     let result = if q.summary_only {
         let mut all = q.clone();
         all.skip = 0;
@@ -555,6 +559,13 @@ pub(crate) fn log(r: &Repo, q: &LogQuery, cancel: &CancellationToken) -> IdeResu
             if stop {
                 break;
             }
+        }
+        // The branch that colours each row, so a shared stretch takes the colour of the branch that
+        // outranks the others even when that branch's own commits are outside the page.
+        let ids: Vec<ObjectId> = view.rows.iter().skip(start).take(result.len()).map(|row| row.id).collect();
+        let containing = index.colour_branches_batch(&repo, &ids, &shallow, cancel)?;
+        for (commit, branches) in result.iter_mut().zip(containing) {
+            commit.containing_branches = branches;
         }
         Ok(result)
     } else {
@@ -663,7 +674,11 @@ fn log_indexed(
     shared: &std::sync::Mutex<crate::log_index::LogIndex>,
 ) -> IdeResult<Vec<Commit>> {
     let repo = r.gix()?;
-    lock(shared).mailmap(&repo, r);
+    if q.list_only {
+        lock(shared).load_mailmap(&repo, r, true);
+    } else {
+        lock(shared).mailmap(&repo, r);
+    }
     let shallow: HashSet<ObjectId> =
         repo.shallow_commits().map_err(gx)?.map(|ids| ids.iter().copied().collect()).unwrap_or_default();
     let (decorations, head, _) = r.ref_decorations(&repo)?;
@@ -697,10 +712,20 @@ fn log_indexed(
         && q.since_ms.is_none()
         && q.until_ms.is_none()
     {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
         let mut guard = lock(shared);
         let index = &mut *guard;
-        update_head_reachable(&repo, index, head, cancel)?;
         let id = tips[0];
+        if q.list_only {
+            let mut commit = (*index.get(&repo, id)?).clone();
+            commit.refs = decorations.get(&id).cloned().unwrap_or_default();
+            commit.message = index.message(&repo, id)?;
+            commit.message_truncated = false;
+            return Ok(vec![commit]);
+        }
+        update_head_reachable(&repo, index, head, cancel)?;
         let record = index.get(&repo, id)?;
         let mut commit = (*record).clone();
         let shown_parents: Vec<String> = if shallow.contains(&id) {
@@ -727,6 +752,10 @@ fn log_indexed(
         commit.refs = decorations.get(&id).cloned().unwrap_or_default();
         commit.message = index.message(&repo, id)?;
         commit.message_truncated = false;
+        // The same projection the paged path applies, so a single-commit query carries the
+        // branch that colours it too.
+        commit.containing_branches =
+            index.colour_branches_batch(&repo, &[id], &shallow, cancel)?.pop().unwrap_or_default();
         return Ok(vec![commit]);
     }
     let rows = log_indexed_rows(r, q, head, cancel, shared)?;
@@ -741,6 +770,21 @@ fn log_indexed(
             return Err(IdeError::cancelled());
         }
         out.push(materialize_row(&repo, index, table.as_ref(), row, &shallow, &decorations, q.summary_only, None)?);
+    }
+    if q.list_only {
+        for commit in &mut out {
+            commit.graph_parents = None;
+            commit.graph_boundary_parents.clear();
+            commit.on_current_branch = None;
+        }
+        return Ok(out);
+    }
+    // The branch that colours each row, so a shared stretch takes the colour of the branch that
+    // outranks the others even when that branch's own commits are outside the visible page.
+    let ids: Vec<ObjectId> = rows.iter().map(|row| row.id).collect();
+    let containing = index.colour_branches_batch(&repo, &ids, &shallow, cancel)?;
+    for (commit, branches) in out.iter_mut().zip(containing) {
+        commit.containing_branches = branches;
     }
     Ok(out)
 }
@@ -920,9 +964,11 @@ fn log_indexed_rows(
     let index = &mut *guard;
     // Under the guard that builds the rows: a query run meanwhile (after a branch switch)
     // may have moved the shared set to another HEAD.
-    update_head_reachable(&repo, index, head, cancel)?;
+    if !q.list_only {
+        update_head_reachable(&repo, index, head, cancel)?;
+    }
     // A query started before a shallow change may have reset `nodes` to its older set.
-    if index.shallow != shallow {
+    if !q.list_only && index.shallow != shallow {
         index.ensure_nodes(&repo, &tips, &shallow, cancel)?;
     }
     let db = index.db().cloned();
@@ -971,7 +1017,7 @@ fn log_indexed_rows(
                 .collect::<IdeResult<Vec<_>>>()?;
             (parents, (record.commit_time_ms / 1000.0) as i64)
         };
-        let shown_parents = if shallow.contains(&id) {
+        let shown_parents = if q.list_only || shallow.contains(&id) {
             Vec::new()
         } else if unfiltered {
             parents
@@ -1105,22 +1151,19 @@ fn sort_subset(
                             pruned.insert(curr, ancestors);
                         } else {
                             let sources = pruned.remove(&curr).unwrap_or(ancestors);
-                            let mut combined = Vec::new();
-                            for a in &sources {
-                                for &p in projected.get(a).into_iter().flatten() {
-                                    if !combined.contains(&p) {
-                                        combined.push(p);
-                                    }
-                                }
-                            }
-                            // Projections of several parents overlap: keep the commits not reachable through another.
-                            if sources.len() > 1 && combined.len() > 1 {
-                                let commits = combined.iter().map(|&p| ids[p]).collect();
-                                combined = without_redundant_parents(commits, cancel, &lookup)?
+                            let combined = if sources.len() > 1 {
+                                // Projections of several parents overlap: keep the commits not reachable through another.
+                                let groups = sources
+                                    .iter()
+                                    .map(|a| projected.get(a).into_iter().flatten().map(|&p| ids[p]).collect())
+                                    .collect();
+                                without_redundant_projections(groups, MAX_PROJECTED_PARENTS, cancel, &lookup)?
                                     .iter()
                                     .map(|id| positions[id])
-                                    .collect();
-                            }
+                                    .collect()
+                            } else {
+                                sources.first().and_then(|a| projected.get(a)).cloned().unwrap_or_default()
+                            };
                             projected.insert(curr, combined);
                         }
                     }
@@ -1218,21 +1261,46 @@ fn sort_subset(
 /// the same hidden ancestry for each visible child, without a truncation limit.
 /// How many commits one ancestry check of [`without_redundant_parents`] may walk.
 const REDUNDANT_PARENT_WALK: usize = 2_000;
+/// How many shown commits a hidden commit's graph parents may project onto.
+const MAX_PROJECTED_PARENTS: usize = 8;
 
 /// `parents` of a commit the graph hides, without those that are ancestors of another of them:
 /// whatever such a parent leads to is reached through the other one too. Without this, hiding the
 /// merges of a pull-request history (`M_k = merge(M_k-1, F_k)`) projects every merge onto all older
 /// features, so the projection grows with each merge and a long history never finishes.
-/// `lookup` gives a commit's parents and time (`None`: not available). Each check walks back from
-/// the other parent, skipping commits older than the candidate, for at most
-/// [`REDUNDANT_PARENT_WALK`] commits; when unsure the parent is kept.
+/// `lookup` gives a commit's parents and time (`None`: not available). Walks skip commits older
+/// than the parents they look for and stop after [`REDUNDANT_PARENT_WALK`] commits per parent;
+/// when unsure a parent is kept.
 fn without_redundant_parents(
-    mut parents: Vec<ObjectId>,
+    parents: Vec<ObjectId>,
+    cancel: &CancellationToken,
+    lookup: impl FnMut(ObjectId) -> IdeResult<Option<(Vec<ObjectId>, i64)>>,
+) -> IdeResult<Vec<ObjectId>> {
+    without_redundant_projections(parents.into_iter().map(|p| vec![p]).collect(), usize::MAX, cancel, lookup)
+}
+
+/// The union of `groups`, in order, without the commits that are ancestors of another of them.
+/// Commits within one group are taken as already free of each other's ancestors (the projections of
+/// a hidden commit's parents), so each group walks back once, only as far as the oldest commit of
+/// the other groups. At most `limit` commits are kept, the newest: hiding the merges of a history
+/// with hundreds of pull requests open at a time otherwise links every commit to all of them, and
+/// No Merges never finished loading (#11403).
+fn without_redundant_projections(
+    groups: Vec<Vec<ObjectId>>,
+    limit: usize,
     cancel: &CancellationToken,
     mut lookup: impl FnMut(ObjectId) -> IdeResult<Option<(Vec<ObjectId>, i64)>>,
 ) -> IdeResult<Vec<ObjectId>> {
+    let (mut parents, mut group_of) = (Vec::new(), Vec::new());
     let mut seen = HashSet::new();
-    parents.retain(|p| seen.insert(*p));
+    for (g, group) in groups.iter().enumerate() {
+        for &id in group {
+            if seen.insert(id) {
+                parents.push(id);
+                group_of.push(g);
+            }
+        }
+    }
     if parents.len() < 2 {
         return Ok(parents);
     }
@@ -1240,39 +1308,49 @@ fn without_redundant_parents(
     for p in &parents {
         times.push(lookup(*p)?.map(|(_, t)| t));
     }
+    let index: HashMap<ObjectId, usize> = parents.iter().enumerate().map(|(i, p)| (*p, i)).collect();
     let mut keep = vec![true; parents.len()];
-    for i in 0..parents.len() {
-        let Some(target_time) = times[i] else { continue };
-        for j in 0..parents.len() {
-            if i == j || !keep[j] || times[j].is_some_and(|t| t < target_time) {
-                continue;
-            }
-            if cancel.is_cancelled() {
-                return Err(IdeError::cancelled());
-            }
-            let (mut stack, mut visited) = (vec![parents[j]], HashSet::new());
-            let mut found = false;
-            while let Some(id) = stack.pop() {
-                if visited.len() >= REDUNDANT_PARENT_WALK {
-                    break;
-                }
-                if !visited.insert(id) {
-                    continue;
-                }
-                let Some((ps, time)) = lookup(id)? else { continue };
-                if id != parents[j] && time < target_time {
-                    continue;
-                }
-                if ps.contains(&parents[i]) {
-                    found = true;
-                    break;
-                }
-                stack.extend(ps);
-            }
-            if found {
-                keep[i] = false;
+    for g in 0..groups.len() {
+        let starts: Vec<ObjectId> =
+            (0..parents.len()).filter(|&i| group_of[i] == g && keep[i]).map(|i| parents[i]).collect();
+        let others = (0..parents.len()).filter(|&i| group_of[i] != g && keep[i]);
+        let Some(floor) = others.filter_map(|i| times[i]).min() else { continue };
+        if starts.is_empty() {
+            continue;
+        }
+        // Reachability is transitive: a commit reached from any start is expanded once.
+        let budget = REDUNDANT_PARENT_WALK * starts.len();
+        let mut visited: HashSet<ObjectId> = starts.iter().copied().collect();
+        let (mut stack, mut walked) = (starts, 0);
+        while let Some(id) = stack.pop() {
+            if walked >= budget {
                 break;
             }
+            walked += 1;
+            if walked % 1024 == 0 && cancel.is_cancelled() {
+                return Err(IdeError::cancelled());
+            }
+            let Some((ps, time)) = lookup(id)? else { continue };
+            if time < floor {
+                continue;
+            }
+            for p in ps {
+                if let Some(&i) = index.get(&p)
+                    && times[i].is_some()
+                {
+                    keep[i] = false;
+                }
+                if visited.insert(p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    let mut kept: Vec<usize> = (0..parents.len()).filter(|&i| keep[i]).collect();
+    if kept.len() > limit {
+        kept.sort_by_key(|&i| std::cmp::Reverse(times[i].unwrap_or(i64::MAX)));
+        for &i in &kept[limit..] {
+            keep[i] = false;
         }
     }
     let mut keep = keep.into_iter();
@@ -1378,9 +1456,9 @@ impl Visibility<'_> {
     }
 
     /// `parents` of a hidden commit without those reachable through another of them.
-    fn prune(&mut self, repo: &gix::Repository, parents: Vec<ObjectId>) -> IdeResult<Vec<ObjectId>> {
+    fn prune(&mut self, repo: &gix::Repository, groups: Vec<Vec<ObjectId>>, limit: usize) -> IdeResult<Vec<ObjectId>> {
         let (index, table, shallow) = (&mut *self.index, self.table, &self.shallow);
-        without_redundant_parents(parents, self.cancel, |id| {
+        without_redundant_projections(groups, limit, self.cancel, |id| {
             if let Some((ps, time)) = index.nodes.get(&id) {
                 return Ok(Some((if shallow.contains(&id) { Vec::new() } else { ps.clone() }, *time)));
             }
@@ -1426,24 +1504,21 @@ impl Visibility<'_> {
                             .collect::<IdeResult<Vec<_>>>()?
                     };
                     if !expanded {
-                        let ancestors = self.prune(repo, ancestors)?;
+                        let ancestors =
+                            self.prune(repo, ancestors.into_iter().map(|p| vec![p]).collect(), usize::MAX)?;
                         stack.push((id, true));
                         stack.extend(ancestors.iter().rev().map(|p| (*p, false)));
                         self.pruned.insert(id, ancestors);
                     } else {
                         let sources = self.pruned.remove(&id).unwrap_or(ancestors);
-                        let mut nearest = Vec::new();
-                        for p in &sources {
-                            for ancestor in self.projected.get(p).into_iter().flatten() {
-                                if !nearest.contains(ancestor) {
-                                    nearest.push(*ancestor);
-                                }
-                            }
-                        }
-                        // Projections of several parents overlap: keep the commits not reachable through another.
-                        if sources.len() > 1 && nearest.len() > 1 {
-                            nearest = self.prune(repo, nearest)?;
-                        }
+                        let nearest = if sources.len() > 1 {
+                            // Projections of several parents overlap: keep the commits not reachable through another.
+                            let groups =
+                                sources.iter().map(|p| self.projected.get(p).cloned().unwrap_or_default()).collect();
+                            self.prune(repo, groups, MAX_PROJECTED_PARENTS)?
+                        } else {
+                            sources.first().and_then(|p| self.projected.get(p)).cloned().unwrap_or_default()
+                        };
                         self.projected.insert(id, nearest);
                     }
                 }
@@ -1623,9 +1698,6 @@ pub(crate) fn decorations(repo: &gix::Repository) -> IdeResult<(RefLabels, Optio
     let platform = repo.references().map_err(gx)?;
     for reference in platform.all().map_err(gx)? {
         let Ok(mut reference) = reference else { continue };
-        if reference.target().try_name().is_some() {
-            continue;
-        }
         let full = reference.name().as_bstr().to_owned();
         let label = if let Some(n) = full.strip_prefix(b"refs/heads/").or_else(|| full.strip_prefix(b"refs/remotes/")) {
             to_string(n.as_bstr())
@@ -1634,6 +1706,11 @@ pub(crate) fn decorations(repo: &gix::Repository) -> IdeResult<(RefLabels, Optio
         } else {
             continue;
         };
+        // Symbolic references are aliases of the branches they point at, not branches of their
+        // own; the graph takes a remote's `HEAD` from the branches that reach a commit instead.
+        if reference.target().try_name().is_some() {
+            continue;
+        }
         let Ok(id) = reference.peel_to_id() else { continue };
         map.entry(id.detach()).or_default().push(label);
     }
@@ -1912,7 +1989,7 @@ fn merge_commit_changes(
 
 #[cfg(test)]
 mod tests {
-    use super::{LogSignature, LogSignatureCache, SIGNATURE_TTL, revision_args};
+    use super::{LogSignature, LogSignatureCache, SIGNATURE_TTL, log_indexed, revision_args};
     use gix::ObjectId;
     use std::time::{Duration, Instant};
 
@@ -1944,6 +2021,23 @@ mod tests {
         cache.store(before_refresh, refreshed, entry("E"));
         cache.store(cache.generation, now, entry("E"));
         assert_eq!(cache.get(&id, refreshed).unwrap().code, "G");
+    }
+
+    #[test]
+    fn the_single_commit_path_checks_for_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = "-c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m one";
+        for args in ["init -q", args] {
+            let status = std::process::Command::new("git").args(args.split(' ')).current_dir(tmp.path()).status();
+            assert!(status.unwrap().success());
+        }
+        let repo = crate::Repo::discover(tmp.path()).unwrap().unwrap();
+        let query = crate::LogQuery { limit: 1, list_only: true, ..Default::default() };
+        let cancel = ide_core::CancellationToken::new();
+        assert_eq!(log_indexed(&repo, &query, &cancel, &Default::default()).unwrap().len(), 1);
+        cancel.cancel();
+        let error = log_indexed(&repo, &query, &cancel, &Default::default()).unwrap_err();
+        assert_eq!(error.kind, ide_core::error::ErrorKind::Cancelled);
     }
 
     #[test]

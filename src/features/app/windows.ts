@@ -16,6 +16,7 @@ import {
   basename,
   confirmLeaveProject,
   dirname,
+  markStartupLaunchedProject,
   openLightEdit,
   openLightEditUntitled,
   openProject,
@@ -26,12 +27,13 @@ import { confirmProjectTrust } from "@/platform/projectTrust";
 import { ask, confirm } from "@/workbench/messages";
 import { connectRemote, isRemoteWindow, parseRemoteLocation } from "@/platform/remote";
 import { holdSplash } from "@/platform/splash";
+import { featuresReady } from "@/platform/startupReadiness";
+import { releaseStartupSplash, startupLaunchHandlingInstalled } from "@/platform/startupSplash";
 import { editorService, maybeEditorService, notifications } from "@/workbench/contributions";
 import { chooseProjectWindow, openRemoteProject, type ProjectWindowOverride } from "@/workbench/projectWindow";
 import { openTabColorPicker } from "@/workbench/TabColorPicker";
 import { cycleWindowTab, useWindowGroup } from "@/platform/windowGroups";
-import { editorSwitching } from "@/editor/api";
-import { showWorkspaceDialog } from "./WorkspaceDialog";
+import { showWorkspaceDialog } from "./workspaceDialogState";
 import { sharedWindowActions } from "./sharedWindowActions";
 
 export const LAUNCH_EVENT = "openidea://launch";
@@ -161,8 +163,13 @@ async function openProjectWindow(path: string, newWindow: boolean, files: readon
 /** The phone has one window: a project opens in it, as a recent project does there. */
 async function openOnPhone(path: string, files: readonly string[]): Promise<void> {
   if (useProject.getState().project?.root === path) return openInEditor(files);
+  const { openPhoneProject, switchPhoneProject } = await import("@/phone/project");
+  const switching = switchPhoneProject(path);
+  if (switching) {
+    if (await switching) await openInEditor(files);
+    return;
+  }
   if (!(await confirmLeaveProject(false))) return;
-  const { openPhoneProject } = await import("@/phone/project");
   try {
     const next = await openPhoneProject(path);
     useProject.setState({ project: next, settings: next.settings, lightEdit: false });
@@ -324,10 +331,13 @@ async function openProjectTab(path: string, files: readonly string[], failed = o
   }
 }
 
-/** LightEdit: opens the current file's folder as a project ("Open project in" applies) and the file there. */
-export async function openLightEditFileAsProject(): Promise<void> {
+/**
+ * LightEdit: opens the folder of `file` (default: the current one) as a project ("Open project in"
+ * applies) and the file there.
+ */
+export async function openLightEditFileAsProject(file?: unknown): Promise<void> {
   if (!useProject.getState().lightEdit) return;
-  const path = maybeEditorService()?.activePath();
+  const path = typeof file === "string" ? file : maybeEditorService()?.activePath();
   if (path) await openProjectWithPolicy(dirname(path), [path]);
 }
 
@@ -359,6 +369,8 @@ export function consumeLaunch(): Promise<void> {
 
 async function consumePendingLaunch(): Promise<void> {
   if (!isTauri()) return;
+  // Editor kinds and tool windows register with the deferred features; open the launch once they are in.
+  await featuresReady();
   const launch = await commands.windowTakeLaunch().catch(() => null);
   if (!launch) return;
   try {
@@ -381,6 +393,9 @@ async function consumePendingLaunch(): Promise<void> {
       await openCliDiff(diff).catch((e) => openFailed(diff.right, e));
     }
     if (launch.project) {
+      // The launch opened this window's project: an explicit launch wins over the last
+      // session's windows (startupLaunchedProject, read by the window-group restore).
+      markStartupLaunchedProject();
       await openInEditor(files, positions);
     } else if (files.length) await openFilesHere(files, positions);
     else if (launch.remote) {
@@ -395,11 +410,23 @@ async function consumePendingLaunch(): Promise<void> {
 
 /**
  * `openidea diff a.txt b.txt [base.txt]`: the two files side by side in the diff viewer (both
- * editable); with a base, the three panes left | base | right.
+ * editable); with a base, the three panes left | base | right. Two folders (or archives) open
+ * Compare Directories, as `idea diff dir1 dir2` does.
  * Without a project or LightEdit session the right file opens one first, like a launched file does.
  */
 async function openCliDiff(diff: { left: string; right: string; base?: string | null }): Promise<void> {
   const s = useProject.getState();
+  const { isArchiveComparisonPath, showDirectoryComparison } = await import("@/features/vcs/directoryCompareKind");
+  const folder = async (path: string) => {
+    const archive = isArchiveComparisonPath(path);
+    const kind = await call(commands.fsEntryKind(archive ? path.split("!")[0]! : path)).catch(() => null);
+    return kind === (archive ? "file" : "dir");
+  };
+  if (!diff.base && (await folder(diff.left)) && (await folder(diff.right))) {
+    if (!s.project && !s.lightEdit) await openLightEditUntitled().catch(() => {});
+    showDirectoryComparison(diff.left, diff.right);
+    return;
+  }
   if (!s.project && !s.lightEdit) await openLightEdit(diff.right).catch(() => {});
   const [{ openVcsDiff }, { compareFilesData }] = await Promise.all([
     import("@/features/vcs/diffInput"),
@@ -587,6 +614,26 @@ export function windowActions(): Action[] {
       },
     },
     {
+      id: "window.hibernateTab",
+      title: "Hibernate Project Tab",
+      hidden: true,
+      when: "windowGrouped",
+      whileProjectOpens: true,
+      run: async ({ arg }) => {
+        if (typeof arg !== "string") return;
+        try {
+          await call(commands.windowGroupHibernate(arg));
+        } catch (e) {
+          notifications().notify({
+            level: "error",
+            title: tx("Cannot hibernate tab"),
+            body: errorText(e),
+            userInitiated: true,
+          });
+        }
+      },
+    },
+    {
       id: "window.closeOtherTabs",
       title: "Close Other Project Tabs",
       category: t("app.category.window"),
@@ -690,7 +737,7 @@ export function windowActions(): Action[] {
       icon: "folder-open",
       keywords: ["light edit", "project", "folder"],
       when: "lightEdit",
-      run: openLightEditFileAsProject,
+      run: ({ arg }) => openLightEditFileAsProject(arg),
     },
     {
       // The recent lists pass `{ path, window }` when a modifier key picks the window.
@@ -749,30 +796,9 @@ export function windowActions(): Action[] {
   ];
 }
 
-async function closeThisWindow(): Promise<void> {
-  if (!isTauri()) return;
-  const { getCurrentWindow } = await import("@tauri-apps/api/window");
-  await getCurrentWindow().close();
-}
-
-/**
- * LightEdit: closing its last editor tab closes the window, through the close guard.
- * The last window returns to Welcome unless "Close the window instead of showing the
- * Welcome screen" is on.
- */
-export function installLightEditAutoClose(closeWindow: () => Promise<void> = closeThisWindow): () => void {
-  const editor = maybeEditorService();
-  const off = editor?.onActiveInputChange?.((input) => {
-    // A mode switch clears and re-fills the tabs in place: while it runs, the
-    // momentarily empty editor must not read as "the user closed everything".
-    if (input || !useProject.getState().lightEdit || editor?.openTabs?.().length || editorSwitching()) return;
-    void closeWindow().catch((e) => console.warn("could not close the window", e));
-  });
-  return () => off?.();
-}
-
 export function installLaunchHandling(): () => void {
   if (!isTauri()) return () => {};
+  startupLaunchHandlingInstalled();
   let disposed = false;
   let unlisten: (() => void) | undefined;
   const launch = import("@tauri-apps/api/webviewWindow").then(async ({ getCurrentWebviewWindow }) => {
@@ -792,6 +818,7 @@ export function installLaunchHandling(): () => void {
   const shown = new Promise<void>((resolve) => {
     const done = () => {
       off();
+      releaseStartupSplash();
       resolve();
     };
     const off = useProject.subscribe((s) => {
@@ -803,6 +830,7 @@ export function installLaunchHandling(): () => void {
   holdSplash(shown);
   return () => {
     disposed = true;
+    releaseStartupSplash();
     unlisten?.();
   };
 }

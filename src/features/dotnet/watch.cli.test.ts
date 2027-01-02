@@ -47,7 +47,14 @@ describe.each(sdks)("dotnet watch with SDK %s", (sdk) => {
     child = spawn(command, args, {
       cwd: sb.root,
       detached: true,
-      env: { ...process.env, HOME: sb.home, DOTNET_CLI_HOME: sb.home, DOTNET_CLI_UI_LANGUAGE: "en", DEMO: "profile" },
+      env: {
+        ...process.env,
+        HOME: sb.home,
+        DOTNET_CLI_HOME: sb.home,
+        DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: "false",
+        DOTNET_CLI_UI_LANGUAGE: "en",
+        DEMO: "profile",
+      },
     });
     child.stdout!.on("data", (d) => (output += d));
     child.stderr!.on("data", (d) => (output += d));

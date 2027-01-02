@@ -346,3 +346,134 @@ it("asks over the splash of a window launched for an untrusted project, not over
     splash.remove();
   }
 });
+
+function restrictedWorkspace(projects: string[]) {
+  useProject.setState({
+    project: {
+      root: "/ws",
+      name: "ws",
+      trusted: false,
+      isGit: false,
+      settings: {},
+      workspace: { version: 1, name: "ws", projects },
+    },
+  });
+  const Banner = useContributions.getState().workbenchBanners.get("project.restrictedMode")!.component;
+  render(
+    <>
+      <Banner />
+      <OverlayHost />
+    </>,
+  );
+}
+
+it("names and trusts the project that keeps a workspace restricted", async () => {
+  // "/ws/new" has no decision of its own: the workspace's covers it.
+  status.mockImplementation(async (root: string) => ({
+    status: "ok",
+    data: { root, trusted: root === "/ws", decided: root !== "/ws/new" },
+  }));
+  restrictedWorkspace(["/ws/new", "/restricted"]);
+  await screen.findByTitle("/restricted");
+  expect(screen.queryByTitle("/ws/new")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Trust Project" }));
+  expect(await screen.findByRole("dialog", { name: "Trust and Open Project?" })).toHaveTextContent("/restricted");
+  fireEvent.click(screen.getAllByRole("button", { name: "Trust Project" }).at(-1)!);
+  await act(async () => {});
+  expect(decide).toHaveBeenCalledWith("/restricted", true, false);
+});
+
+// Fork (trust): the workspace's trust does not cover a project outside its folder.
+it("names an undecided project outside the workspace folder", async () => {
+  status.mockImplementation(async (root: string) => ({
+    status: "ok",
+    data: { root, trusted: root === "/ws", decided: root === "/ws" },
+  }));
+  restrictedWorkspace(["/ws/new", "/ws-other/app"]);
+  await screen.findByTitle("/ws-other/app");
+  expect(screen.queryByTitle("/ws/new")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Trust Project" }));
+  expect(await screen.findByRole("dialog", { name: "Trust and Open Project?" })).toHaveTextContent("/ws-other/app");
+  fireEvent.click(screen.getAllByRole("button", { name: "Trust Project" }).at(-1)!);
+  await act(async () => {});
+  expect(decide).toHaveBeenCalledWith("/ws-other/app", true, false);
+});
+
+// Attached projects: the main project comes first in the list.
+it("does not name an attached project inside the main project's folder", async () => {
+  status.mockImplementation(async (root: string) => ({
+    status: "ok",
+    data: { root, trusted: root === "/ws", decided: root === "/ws" },
+  }));
+  restrictedWorkspace(["/ws", "/ws/tools", "/other"]);
+  await screen.findByTitle("/other");
+  expect(screen.queryByTitle("/ws/tools")).toBeNull();
+});
+
+it("names the main project of attached ones while it is undecided", async () => {
+  status.mockImplementation(async (root: string) => ({
+    status: "ok",
+    data: { root, trusted: false, decided: false },
+  }));
+  restrictedWorkspace(["/ws", "/ws/tools", "/other"]);
+  await screen.findByTitle("/ws");
+});
+
+it("trusts the undecided projects one after the other until the workspace is trusted", async () => {
+  const trusted = new Set(["/ws"]);
+  status.mockImplementation(async (root: string) => ({
+    status: "ok",
+    data: { root, trusted: trusted.has(root), decided: trusted.has(root) },
+  }));
+  // As the backend: a project's own trust changes first, the window's with the last of them.
+  decide.mockImplementation(async (root: string) => {
+    trusted.add(root);
+    emitLocalIdeEvent({ type: "projectTrustChanged", root, trusted: true });
+    if (trusted.has("/one") && trusted.has("/two"))
+      emitLocalIdeEvent({ type: "projectTrustChanged", root: "/ws", trusted: true });
+    return { status: "ok", data: null };
+  });
+  restrictedWorkspace(["/one", "/two"]);
+  for (const path of ["/one", "/two"]) {
+    // oxlint-disable-next-line no-await-in-loop -- the second project is named once the first is trusted.
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(path));
+    fireEvent.click(screen.getByRole("button", { name: "Trust Project" }));
+    // oxlint-disable-next-line no-await-in-loop -- see above.
+    expect(await screen.findByRole("dialog", { name: "Trust and Open Project?" })).toHaveTextContent(path);
+    fireEvent.click(screen.getAllByRole("button", { name: "Trust Project" }).at(-1)!);
+    // oxlint-disable-next-line no-await-in-loop -- see above.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  }
+  expect(decide.mock.calls).toEqual([
+    ["/one", true, false],
+    ["/two", true, false],
+  ]);
+  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  expect(useProject.getState().project?.trusted).toBe(true);
+});
+
+it("names an undecided project below a restricted folder of the workspace", async () => {
+  status.mockImplementation(async (root: string) => ({
+    status: "ok",
+    data: { root, trusted: root === "/ws", decided: root === "/ws" || root === "/ws/vendor" },
+  }));
+  restrictedWorkspace(["/ws/apps/new", "/ws/vendor/lib/app"]);
+  await screen.findByTitle("/ws/vendor/lib/app");
+  expect(screen.queryByTitle("/ws/apps/new")).toBeNull();
+});
+
+it("trusts the workspace folder first when it is not trusted itself", async () => {
+  useProject.setState({
+    project: {
+      root: "/ws",
+      name: "ws",
+      trusted: false,
+      isGit: false,
+      settings: {},
+      workspace: { version: 1, name: "ws", projects: ["/restricted"] },
+    },
+  });
+  status.mockImplementation(async (root: string) => ({ status: "ok", data: { root, trusted: false, decided: true } }));
+  await act(async () => executeAction("project.trust"));
+  expect(decide).toHaveBeenCalledWith("/ws", true, false);
+});

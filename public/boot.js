@@ -1,35 +1,37 @@
-/* global document, localStorage, navigator, window */
+/* global document, localStorage, location, navigator, sessionStorage, window */
 // Keep this independent of the module graph: a dependency can fail before main.tsx runs.
 (() => {
   const zh = navigator.language.toLowerCase().startsWith("zh");
   const text = zh
     ? {
-        title: "OpenIDEA 无法启动",
+        title: "IBLOpenIdea 无法启动",
         report: "请复制下方详情，并附在 GitHub 问题中。",
         link: "报告问题",
         copy: "复制详情",
         copied: "已复制",
+        retry: "重试",
         manual: "无法复制。请选择下方详情并手动复制。",
         details: "启动错误详情",
         timeout: "启动未在 60 秒内完成。",
         outdatedMac:
-          "这台 Mac 的系统网页引擎过旧：OpenIDEA 的界面运行在 macOS 自带的 WebKit 引擎上，需要 macOS 12 Monterey 或更高版本（引擎为 Safari 15.4 或更新）。macOS 11 Big Sur 上请先通过「软件更新」安装最新的 Safari 更新，OpenIDEA 会加载 Apple 随该更新暂存的新版 WebKit；若系统引擎仍低于 Safari 15.4，则无法启动。",
+          "这台 Mac 的系统网页引擎过旧：IBLOpenIdea 的界面运行在 macOS 自带的 WebKit 引擎上，需要 macOS 12 Monterey 或更高版本（引擎为 Safari 15.4 或更新）。macOS 11 Big Sur 上请先通过「软件更新」安装最新的 Safari 更新，IBLOpenIdea 会加载 Apple 随该更新暂存的新版 WebKit；若系统引擎仍低于 Safari 15.4，则无法启动。",
         outdated:
-          "系统的 WebKitGTK 版本过旧：OpenIDEA 需要较新的 WebKitGTK（webkit2gtk-4.1）。请通过系统的包管理器更新后重新打开 OpenIDEA。",
+          "系统的 WebKitGTK 版本过旧：IBLOpenIdea 需要较新的 WebKitGTK（webkit2gtk-4.1）。请通过系统的包管理器更新后重新打开 IBLOpenIdea。",
       }
     : {
-        title: "OpenIDEA could not start",
+        title: "IBLOpenIdea could not start",
         report: "Copy the details below and include them in a GitHub issue.",
         link: "Report an issue",
         copy: "Copy details",
         copied: "Copied",
+        retry: "Try again",
         manual: "Could not copy. Select the details below and copy them.",
         details: "Startup error details",
         timeout: "Startup did not finish within 60 seconds.",
         outdatedMac:
-          "The system web engine on this Mac is too old: OpenIDEA's interface runs on macOS's built-in WebKit and needs macOS 12 Monterey or later (Safari 15.4 or newer). On macOS 11 Big Sur, install the latest Safari update in Software Update; OpenIDEA then loads the newer WebKit Apple stages alongside it. Without that update the system engine is too old to start.",
+          "The system web engine on this Mac is too old: IBLOpenIdea's interface runs on macOS's built-in WebKit and needs macOS 12 Monterey or later (Safari 15.4 or newer). On macOS 11 Big Sur, install the latest Safari update in Software Update; IBLOpenIdea then loads the newer WebKit Apple stages alongside it. Without that update the system engine is too old to start.",
         outdated:
-          "The system's WebKitGTK is too old: OpenIDEA needs a recent WebKitGTK (webkit2gtk-4.1). Update it with your package manager, then open OpenIDEA again.",
+          "The system's WebKitGTK is too old: IBLOpenIdea needs a recent WebKitGTK (webkit2gtk-4.1). Update it with your package manager, then open IBLOpenIdea again.",
       };
   // The bundle targets Safari 15.4 (vite.config.ts), so an older system web engine can't
   // even parse it. structuredClone came with Safari 15.4, and WebKit's user agent doesn't
@@ -73,7 +75,7 @@
       const details = document.createElement("textarea");
       details.readOnly = true;
       details.setAttribute("aria-label", text.details);
-      details.value = `OpenIDEA startup failure\n${navigator.userAgent}\n\n${describe(reason)}`;
+      details.value = `IBLOpenIdea startup failure\n${navigator.userAgent}\n\n${describe(reason)}`;
       const actions = document.createElement("div");
       actions.className = "boot-error-actions";
       const copy = document.createElement("button");
@@ -91,12 +93,16 @@
           status.textContent = text.manual;
         }
       });
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = text.retry;
+      retry.addEventListener("click", () => location.reload());
       const report = document.createElement("a");
       report.href = "https://github.com/inno-bit-lab/ibl-openidea/issues/new?template=bug_report.yml";
       report.target = "_blank";
       report.rel = "noreferrer";
       report.textContent = text.link;
-      actions.append(copy, report);
+      actions.append(copy, retry, report);
       panel.append(title, hint, details, actions, status);
       document.getElementById("splash")?.remove();
       document.body.appendChild(panel);
@@ -105,10 +111,29 @@
     if (document.body) render();
     else document.addEventListener("DOMContentLoaded", render, { once: true });
   };
+  // The scripts ship with the app, so one that fails to load was a passing fault of the web
+  // engine (WebView2 short of memory): load the page again, once, before giving up.
+  const RELOADED = "openidea.bootReloaded";
+  const reload = () => {
+    if (failed || ready) return false;
+    try {
+      if (sessionStorage.getItem(RELOADED)) {
+        sessionStorage.removeItem(RELOADED);
+        return false;
+      }
+      sessionStorage.setItem(RELOADED, "1");
+    } catch {
+      return false;
+    }
+    failed = true;
+    window.clearTimeout(timer);
+    location.reload();
+    return true;
+  };
   const onError = (event) => {
     const target = event.target;
     if (target?.tagName === "SCRIPT" || (target?.tagName === "LINK" && target.rel === "modulepreload")) {
-      show(`Could not load startup script: ${target.src || target.href}`);
+      if (!reload()) show(`Could not load startup script: ${target.src || target.href}`);
     } else if (event.error || event.message) {
       // ResizeObserver defers undelivered notifications to the next frame; startup can
       // continue. Blink reports the loop as a bare message, WebKit (Tauri on Linux) as an
@@ -132,6 +157,11 @@
   const onReady = () => {
     ready = true;
     window.clearTimeout(timer);
+    try {
+      sessionStorage.removeItem(RELOADED);
+    } catch {
+      /* storage unavailable */
+    }
     window.removeEventListener("error", onError, true);
     window.removeEventListener("unhandledrejection", onRejection);
     window.removeEventListener("openidea:boot-error", onBootError);

@@ -2,7 +2,7 @@ import { resolveLocale } from "@/platform/i18n";
 import type { UpdateSource } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 
-/** System Settings > Updates > Update source; `auto` picks the CNB mirror for the Chinese UI. */
+/** `general.updateSource`; `auto` picks upstream's CNB mirror for the Chinese UI. Fork: no row sets it, and the host ignores it. */
 export function updateSource(): UpdateSource {
   const { settings } = useProject.getState();
   const chosen = settings?.general?.updateSource;

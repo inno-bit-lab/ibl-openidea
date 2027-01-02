@@ -52,7 +52,7 @@ pub fn install(launcher: &Path, dir: &Path) -> io::Result<PathBuf> {
     if link.symlink_metadata().is_ok() && !is_launcher_link(&link) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{} already exists and is not an OpenIDEA command", link.display()),
+            format!("{} already exists and is not an IBLOpenIdea command", link.display()),
         ));
     }
     let direct = std::fs::create_dir_all(dir).and_then(|()| {
@@ -122,7 +122,10 @@ const WRAPPER_MARKER: &str = "OpenIDEA command launcher v1";
 pub fn stable_executable(exe: &Path, appimage: Option<&Path>) -> io::Result<PathBuf> {
     let path = appimage.unwrap_or(exe);
     if !path.is_absolute() || !path.is_file() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "the OpenIDEA executable must be in a permanent location"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the IBLOpenIdea executable must be in a permanent location",
+        ));
     }
     Ok(path.to_path_buf())
 }
@@ -163,7 +166,7 @@ pub fn install_wrapper(exe: &Path, dir: &Path, windows: bool) -> io::Result<Path
         if !is_wrapper(&path, windows) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{} already exists and is not an OpenIDEA command", path.display()),
+                format!("{} already exists and is not an IBLOpenIdea command", path.display()),
             ));
         }
         std::fs::remove_file(&path)?;
@@ -265,12 +268,12 @@ pub fn install_current() -> io::Result<Installation> {
     let exe = std::env::current_exe()?;
     if cfg!(target_os = "macos") {
         let launcher = bundled_launcher(&exe).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "install the command from the packaged OpenIDEA app")
+            io::Error::new(io::ErrorKind::NotFound, "install the command from the packaged IBLOpenIdea app")
         })?;
         if translocated(&launcher) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "move OpenIDEA to the Applications folder first",
+                "move IBLOpenIdea to the Applications folder first",
             ));
         }
         let dir = link_dir(std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref());

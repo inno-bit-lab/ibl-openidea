@@ -15,6 +15,7 @@ import { useChromeIconSize } from "@/ui/density";
 import menuStyles from "@/ui/Menu.module.css";
 import { javaFileNameOf, menuLabelParams } from "./menuLabels";
 import styles from "./TitleBar.module.css";
+import { toolbarMenuWidth } from "./toolbarLabelWidth";
 
 function label(id: string, fallback: string): string {
   const key = `menu.${id}`;
@@ -90,13 +91,14 @@ export function menuItems(nodes: MenuNode[]): MenuItem[] {
 }
 
 /**
- * Calls `onAlt` when Alt is pressed and released with nothing else in between
- * (no other key, no click): Alt+1, Alt+Enter or Alt+click never open the menu.
+ * Alt is not a lone press if it starts during a drag, even if the pointer
+ * is released before Alt (e.g. a rectangular editor selection).
  */
 export function onLoneAlt(target: Window, onAlt: () => void): () => void {
   let armed = false;
+  const pointers = new Set<number>();
   const down = (e: globalThis.KeyboardEvent) => {
-    armed = e.key === "Alt" && !e.repeat && !e.ctrlKey && !e.shiftKey && !e.metaKey;
+    armed = e.key === "Alt" && !e.repeat && !e.ctrlKey && !e.shiftKey && !e.metaKey && pointers.size === 0;
   };
   const up = (e: globalThis.KeyboardEvent) => {
     const fire = armed && e.key === "Alt";
@@ -105,17 +107,27 @@ export function onLoneAlt(target: Window, onAlt: () => void): () => void {
     e.preventDefault();
     onAlt();
   };
+  const pointerDown = (e: PointerEvent) => {
+    pointers.add(e.pointerId);
+    armed = false;
+  };
+  const pointerEnd = (e: PointerEvent) => pointers.delete(e.pointerId);
   const cancel = () => {
+    pointers.clear();
     armed = false;
   };
   target.addEventListener("keydown", down, true);
   target.addEventListener("keyup", up, true);
-  target.addEventListener("pointerdown", cancel, true);
+  target.addEventListener("pointerdown", pointerDown, true);
+  target.addEventListener("pointerup", pointerEnd, true);
+  target.addEventListener("pointercancel", pointerEnd, true);
   target.addEventListener("blur", cancel);
   return () => {
     target.removeEventListener("keydown", down, true);
     target.removeEventListener("keyup", up, true);
-    target.removeEventListener("pointerdown", cancel, true);
+    target.removeEventListener("pointerdown", pointerDown, true);
+    target.removeEventListener("pointerup", pointerEnd, true);
+    target.removeEventListener("pointercancel", pointerEnd, true);
     target.removeEventListener("blur", cancel);
   };
 }
@@ -223,16 +235,20 @@ function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged
     return () => onExpandedChange?.(false);
   }, [merged, expanded, onExpandedChange]);
 
-  // Only the space above each drag spacer's minimum is available to the menu.
   useLayoutEffect(() => {
     const container = slot.current;
     const copy = measure.current;
     if (!merged || !container || !copy || !menus.length) return;
-    const spacers = () => container.parentElement?.querySelectorAll<HTMLElement>("[data-toolbar-spacer]") ?? [];
+    const toolbar = container.parentElement;
+    const spacers = () => toolbar?.querySelectorAll<HTMLElement>("[data-toolbar-spacer]") ?? [];
     const update = () => {
       let available = container.getBoundingClientRect().width;
-      for (const spacer of spacers()) {
-        available += spacer.getBoundingClientRect().width - (parseFloat(getComputedStyle(spacer).minWidth) || 0);
+      if (toolbar?.querySelector("[data-toolbar-label]")) {
+        available = toolbarMenuWidth(toolbar);
+      } else {
+        for (const spacer of spacers()) {
+          available += spacer.getBoundingClientRect().width - (parseFloat(getComputedStyle(spacer).minWidth) || 0);
+        }
       }
       const boxes = Array.from(copy.children, (child) => child.getBoundingClientRect());
       const chevron = boxes.pop()!;
@@ -250,7 +266,7 @@ function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged
     observer.observe(container);
     observer.observe(copy);
     for (const spacer of spacers()) observer.observe(spacer);
-    if (container.parentElement) observer.observe(container.parentElement);
+    if (toolbar) observer.observe(toolbar);
     update();
     return () => observer.disconnect();
   }, [merged, menus, visible]);
@@ -472,6 +488,7 @@ function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged
           )}
           <MenuList
             key={openMenu?.id ?? "overflow"}
+            speedSearch={false}
             items={menuItems(openMenu?.children ?? menus.slice(count))}
             onDone={closeForAction}
             aria-labelledby={titledMenu ? `${titleId}-${openTitle}` : `${titleId}-name`}
@@ -482,7 +499,7 @@ function MainMenuBar({ merged, row, onExpandedChange }: MainMenuProps & { merged
   );
   if (!merged) return row || expanded ? titles : button;
   return (
-    <div ref={slot} className={clsx(styles.mainMenuSlot, count === 1 && styles.menuMinimum)}>
+    <div ref={slot} data-toolbar-menu="" className={clsx(styles.mainMenuSlot, count === 1 && styles.menuMinimum)}>
       <div ref={measure} className={clsx(styles.menuBar, styles.menuMeasure)} aria-hidden="true" inert>
         {menus.map((m) => (
           <span key={m.id} className={styles.menuTitle}>

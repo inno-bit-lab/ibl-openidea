@@ -9,6 +9,8 @@ use std::sync::Arc;
 /// current tokio runtime and no project environment. Override fields with
 /// `HostConfig { sink_for: .., ..common::host_config(base) }`. Call it inside a runtime.
 pub fn host_config(base: &Path) -> HostConfig {
+    // An agent's environment is a saved secret: no test may leave one in the user's keychain.
+    ide_ssh::secrets::testing::use_memory_store();
     HostConfig {
         config_dir: base.join("config"),
         data_dir: base.join("data"),
@@ -35,4 +37,12 @@ pub struct EditorProvidersGuard(#[allow(dead_code)] std::sync::MutexGuard<'stati
 pub fn editor_providers_guard() -> EditorProvidersGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     EditorProvidersGuard(LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// The address a diff's revision pane gives `path` at `revision` of the repository `repo`.
+#[allow(dead_code)]
+pub fn revision_uri(repo: &Path, revision: &str, path: &Path) -> String {
+    let payload = serde_json::to_vec(&serde_json::json!({ "repo": repo, "revision": revision, "path": path })).unwrap();
+    let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+    format!("git-revision:{hex}/{}", path.file_name().unwrap().to_string_lossy())
 }

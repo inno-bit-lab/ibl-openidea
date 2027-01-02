@@ -6,9 +6,11 @@
  */
 import { useContributedFileTemplates } from "@/workbench/contributions";
 export { addContributedFileTemplate } from "@/workbench/contributions";
+import { registerJavaDocTemplateSource } from "@/platform/javaDocTemplates";
 import { create } from "zustand";
 import { useProject } from "@/platform/project";
 import { loadJson, saveJson } from "../storage";
+import { knownUser } from "../userName";
 import { BUILTIN_CODE_TEMPLATES, BUILTIN_FILE_TEMPLATES, BUILTIN_INCLUDES } from "./builtins";
 import { fragmentResolver, type FileTemplate, type IncludeResolver, type TemplateFragment } from "./model";
 
@@ -120,6 +122,10 @@ function snapshot(root: string | null): FileTemplatesState {
 }
 
 export const useFileTemplates = create<FileTemplatesState>(() => snapshot(projectRoot()));
+registerJavaDocTemplateSource({
+  templates: () => useFileTemplates.getState().codeTemplates,
+  user: () => knownUser() ?? "",
+});
 useContributedFileTemplates.subscribe(() => {
   useFileTemplates.setState((s) => ({ templates: mergeFileTemplates(s.custom) }));
 });
@@ -138,6 +144,11 @@ function commit(custom: Customizations, scheme = useFileTemplates.getState().sch
 }
 
 const custom = () => useFileTemplates.getState().custom;
+
+/** Settings keeps every template. Creation commands and the chooser follow the open project. */
+export function availableFileTemplates(templates: FileTemplate[], unity = !!useProject.getState().project?.unity) {
+  return templates.filter((t) => t.enabled !== false && (unity || (t.id !== "asmdef" && t.id !== "asmref")));
+}
 
 export const fileTemplates = () => useFileTemplates.getState().templates;
 export const isBuiltinFileTemplate = (id: string) => isBase(id);
@@ -239,6 +250,6 @@ export function reloadFileTemplates() {
 /** Follows the open project (its scheme and Project templates). */
 export function watchTemplateProject(): () => void {
   return useProject.subscribe((s, prev) => {
-    if (s.project?.root !== prev.project?.root) reloadFileTemplates();
+    if (s.project?.root !== prev.project?.root || !!s.project?.unity !== !!prev.project?.unity) reloadFileTemplates();
   });
 }

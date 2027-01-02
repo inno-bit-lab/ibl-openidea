@@ -421,10 +421,11 @@ export async function smokeInputs(root: string, workflow: Workflow): Promise<Clo
   const closure = importClosure(root, [...tests, configFile, ...setup], alias, parsed?.options ?? {});
   const files = new Map(closure.files);
   // Smoke always runs in the default English locale and never calls `setLocale`, so the lazy
-  // `import.meta.glob` locale catalogs in `src/platform/i18n.ts` are never loaded.
+  // `import.meta.glob` locale catalogs in `src/platform/i18n.ts` are never loaded. Fork: nor is the
+  // table of the texts that name the app, in `brand/`.
   for (const path of [...files.keys()]) {
     if (
-      path.startsWith("src/platform/locales/text/") ||
+      /^src\/platform\/locales\/(text|brand)\//.test(path) ||
       (/^src\/platform\/locales\/[^/]+\.json$/.test(path) && path !== "src/platform/locales/en.json")
     ) {
       files.delete(path);

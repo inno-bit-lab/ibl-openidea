@@ -4,21 +4,26 @@
  * the build system of the project or module: Maven, Gradle, Cargo, Go,
  * TypeScript, CMake or javac.
  */
+import { fileIconName, lazyComponent } from "@/ui";
 import type { DotnetCommand } from "@/bindings";
 import { getContext, type ContextKeys } from "@/platform/context";
 import { registerActions } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
+import { isArchiveEntryPath } from "@/platform/paths";
 import { basename, useProject } from "@/platform/project";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import {
   maybeEditorService,
+  registerEditorKind,
+  registerFileEditorProvider,
   registerLaunchBuildFollower,
   registerMenuGroup,
   registerTitleItem,
   registerToolWindow,
+  toolWindowService,
 } from "@/workbench/contributions";
 import { BuildTitleItem } from "./BuildTitleItem";
-import { BuildHeaderActions, BuildView } from "./BuildView";
+import { useBuildSync } from "@/platform/buildSync";
 import {
   BUILD_RUNNING,
   followLaunchBuild,
@@ -32,9 +37,27 @@ import {
   startDotnetPublish,
   stopBuild,
   useBuildRun,
+  useBuildTab,
+  type BuildRerun,
 } from "./store";
 
+const BuildHeaderActions = lazyComponent(() => import("./BuildView").then((m) => m.BuildHeaderActions));
+const BuildTabs = lazyComponent(() => import("./BuildView").then((m) => m.BuildTabs));
+const BuildView = lazyComponent(() => import("./BuildView").then((m) => m.BuildView));
+
+/** The editor kind of MSBuild binary logs. */
+const BINLOG = "binlog";
+
 const WHEN = `projectOpen && !${BUILD_RUNNING}`;
+
+function showSync(focus: boolean) {
+  useBuildTab.setState({ tab: "sync" });
+  try {
+    toolWindowService().show("build", focus);
+  } catch {
+    // No workbench (tests / settings window).
+  }
+}
 
 /** The module to build: the invoker's path (project view) or the active editor's file. */
 function moduleTarget(arg: unknown): string | null {
@@ -71,6 +94,7 @@ export function activate(): () => void {
       stripe: "onUse",
       order: 6,
       component: BuildView,
+      headerContent: BuildTabs,
       headerActions: BuildHeaderActions,
       useBadge: useErrorBadge,
     }),
@@ -188,6 +212,7 @@ export function activate(): () => void {
         },
       },
       // The .NET tool window's Build, Clean and Restore run this; `onDone` gets whether it succeeded.
+      // `rerun`: what the Build window's rerun button runs instead of the same command.
       {
         id: "build.dotnetCommand",
         title: "Run dotnet build, clean or restore",
@@ -199,9 +224,10 @@ export function activate(): () => void {
             file: string;
             command: DotnetCommand;
             options?: string[];
+            rerun?: BuildRerun;
             onDone?: (success: boolean) => unknown;
           };
-          const result = await startDotnetCommand(a.file, a.command, a.options ?? []);
+          const result = await startDotnetCommand(a.file, a.command, a.options ?? [], a.rerun);
           if (result) await a.onDone?.(result.success);
         },
       },
@@ -246,7 +272,30 @@ export function activate(): () => void {
         when: BUILD_RUNNING,
         run: () => stopBuild(),
       },
+      {
+        id: "build.showSync",
+        title: "Show Sync in Build",
+        description: "Shows the last Gradle sync, build by build, in the Build tool window",
+        category: "Build",
+        when: "projectOpen",
+        run: () => showSync(true),
+      },
     ]),
+    registerEditorKind({
+      kind: BINLOG,
+      component: lazyComponent(() => import("./binlog/BinlogViewer").then((m) => m.BinlogViewer)),
+      title: (input) => basename(input.path ?? input.key),
+      icon: (input) => fileIconName(basename(input.path ?? input.key)),
+      restorable: true,
+      // Switching back keeps the open nodes instead of reading the log again.
+      keepAlive: true,
+    }),
+    registerFileEditorProvider({
+      id: "build.binlog",
+      order: 40,
+      matches: (path) => /\.binlog$/i.test(path) && !isVirtualUri(path) && !isArchiveEntryPath(path),
+      resolve: (path) => ({ kind: BINLOG, key: `${BINLOG}:${path}`, path }),
+    }),
     registerMenuGroup({
       id: "build.module",
       menus: ["projectView"],
@@ -270,6 +319,10 @@ export function activate(): () => void {
     }),
     useProject.subscribe((s, prev) => {
       if (s.project?.root !== prev.project?.root) resetBuildRun();
+    }),
+    // A failed sync shows its Sync tab, as IDEA does; one that succeeds stays out of the way.
+    useBuildSync.subscribe((s, prev) => {
+      if (s.run?.status === "failed" && prev.run?.status === "running" && s.run.id === prev.run.id) showSync(false);
     }),
   ];
   return () => {

@@ -9,11 +9,15 @@ const jumpToSource = ["F3"];
 
 export const eclipseMacos: Record<string, string[]> = {
   "editor.copyPathWithLineNumber": [],
+  "editor.copyJsonPointer": [],
   "editor.copyAbsolutePathWithLineNumber": [],
   ...intellijMacos,
   "agents.focusInput": ["Meta+L"],
   "agents.cycleEffort": ["Alt+T"],
   // $Undo / $Redo stay unbound as in the parent keymap: the focused editor or view handles them.
+  // Their keys are Build Project and Auto-Indent Lines here.
+  "markdown.toggleBold": [],
+  "markdown.toggleItalic": [],
   "code.autoIndentLines": ["Meta+I"],
   "navigate.back": ["Meta+[", "Button4", "SwipeRight"],
   "refactor.changeSignature": ["Alt+Meta+C"],
@@ -122,8 +126,10 @@ export const eclipseMacos: Record<string, string[]> = {
   "editor.moveToPageTop": [],
   "editor.moveToPageBottom": [],
   "code.quickDocumentation": ["F2"],
+  "code.externalDocumentation": ["Shift+F2"],
   "db.quickDoc": ["F2"],
   "localHistory.recentChanges": [],
+  "localHistory.showSelectionHistory": [],
   "db.reformatValue": ["Shift+Meta+F"],
   "db.findInValue": [],
   "code.reformat": ["Shift+Meta+F"],
@@ -162,6 +168,10 @@ export const eclipseMacos: Record<string, string[]> = {
   "navigate.navigationBar": ["Alt+Meta+B"],
   "code.moveLineDown": [],
   "code.moveLineUp": [],
+  "debug.moveWatchUp": [],
+  "debug.moveWatchDown": [],
+  "debug.jumpToTypeSource": [],
+  "debug.markObject": [],
   "code.cyclicExpandWord": ["Ctrl+."],
   "code.cyclicExpandWordBackward": [],
   "refactor.safeDelete": [],

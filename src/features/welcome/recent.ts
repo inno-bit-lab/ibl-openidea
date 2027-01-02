@@ -12,7 +12,7 @@ import {
   type RecentProjectGroup,
   type RemoteTarget,
 } from "@/platform/ipc";
-import { closeProject, confirmLeaveProject, openProject, useProject } from "@/platform/project";
+import { confirmLeaveProject, openProject, useProject } from "@/platform/project";
 import {
   connectRemote,
   forgetRemote,
@@ -22,6 +22,7 @@ import {
   resolveRemoteLocation,
   sameTarget,
   targetName,
+  type DevContainerOpening,
 } from "@/platform/remote";
 import { tx } from "@/platform/i18n";
 import { fuzzyMatch } from "@/ui";
@@ -170,18 +171,13 @@ async function openRecentNow(
     return false;
   }
   if (import.meta.env.VITE_OPENIDEA_PHONE) {
-    const { directPhoneProject, forgetPhoneProject, lastPhoneProject, openPhoneProject } =
-      await import("@/phone/project");
-    const direct = directPhoneProject(project.path);
-    if (!direct && lastPhoneProject() === project.path) return true;
+    const { switchPhoneProject, lastPhoneProject, openPhoneProject } = await import("@/phone/project");
+    const switching = switchPhoneProject(project.path);
+    if (switching) return switching;
+    if (lastPhoneProject() === project.path) return true;
     if (!(await confirmLeaveProject(false))) return false;
     useRecent.setState({ opening: project.path });
     try {
-      if (direct) {
-        await closeProject();
-        forgetPhoneProject();
-        return await direct();
-      }
       const next = await openPhoneProject(project.path);
       useProject.setState({ project: next, settings: next.settings, lightEdit: false });
       return true;
@@ -247,9 +243,9 @@ async function openRemote(
   remote: { target: RemoteTarget; path: string },
   override?: ProjectWindowOverride | null,
 ): Promise<boolean> {
-  const here = async () => {
+  const here = async (opening?: DevContainerOpening) => {
     useRecent.setState({ opening: project.path });
-    await connectRemote(remote.target, remote.path);
+    await connectRemote(remote.target, remote.path, opening);
   };
   try {
     return override

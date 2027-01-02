@@ -20,6 +20,15 @@
   font-size: var(--fs-ui);
   white-space: nowrap;
 }
+.last {
+  flex: none;
+  overflow: hidden;
+  padding: var(--space-1) var(--space-2);
+  color: var(--fg-secondary);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .detail {
   flex: none;
   padding-right: var(--space-2);

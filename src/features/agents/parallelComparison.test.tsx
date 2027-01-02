@@ -1,5 +1,6 @@
+import { conversationOf } from "@/test/conversation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type {
   AgentBatchCreated,
   AgentConfigOption,
@@ -25,7 +26,16 @@ import { HomeEditor } from "./HomeEditor";
 import { ParallelComparisonEditor } from "./ParallelComparisonEditor";
 import { AgentsView } from "./AgentsView";
 import { COMPARE_KIND, compareKey } from "./model";
-import { HOME, clearCompareTargets, disconnect, updateComposer, updateDraft, useAgents } from "./store";
+import {
+  HOME,
+  clearCompareTargets,
+  disconnect,
+  setCompareTargets,
+  startCompareTasks,
+  updateComposer,
+  updateDraft,
+  useAgents,
+} from "./store";
 
 const ipcMocks = vi.hoisted(() => ({
   providers: [] as AgentProvider[],
@@ -76,6 +86,9 @@ vi.mock("@/platform/ipc", async (original) => {
       agentJudgeBatch: (batchId: string, target: unknown) => ipcMocks.judge(batchId, target),
       agentRenameBatch: (batchId: string, title: string) => ipcMocks.renameBatch(batchId, title),
       agentDelete: (task: string, removeWorktree: boolean) => ipcMocks.deleteTask(task, removeWorktree),
+      get agentConversation(): ReturnType<typeof conversationOf> {
+        return conversationOf(this.agentEntries);
+      },
       agentEntries: () => ok([]),
       agentChanges: (task: string) => ok((ipcMocks.changesByTask[task] ?? []) as never),
     },
@@ -366,6 +379,124 @@ describe("parallel model comparison", () => {
       }),
       expect.objectContaining({ focus: true }),
     );
+  });
+
+  /** Opens Compare Models: the agent and model of the page are its first attempt. */
+  const openPopup = async () => {
+    render(<HomeEditor />);
+    act(() => updateComposer(HOME, { text: "Add profile display name validation" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add Context" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Compare Models…" }));
+    await screen.findByText("Select two or more models to run one prompt in parallel.");
+  };
+  const pick = (slot: number, list: string, value: string) => {
+    fireEvent.click(within(screen.getByTestId(`compare-slot-${slot}`)).getByRole("button", { name: list }));
+    fireEvent.click(screen.getByRole("option", { name: value }));
+  };
+  const sentConfigs = () =>
+    (ipcMocks.createBatch.mock.calls[0]![0] as NewAgentBatch).targets.map(({ config }) =>
+      Object.fromEntries(config.map((c) => [c.id, c.value])),
+    );
+
+  it("runs each attempt with the effort chosen for it", async () => {
+    ipcMocks.createBatch.mockResolvedValue(ok({ batchId: "b", tasks: [], failures: [] } satisfies AgentBatchCreated));
+    await openPopup();
+    fireEvent.click(screen.getByRole("button", { name: "Duplicate attempt" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Duplicate attempt" })[1]!);
+    pick(0, "Effort Level", "low");
+    pick(2, "Effort Level", "high");
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    fireEvent.click(screen.getByRole("button", { name: /Run 3 Attempts/i }));
+    await waitFor(() => expect(ipcMocks.createBatch).toHaveBeenCalledTimes(1));
+    expect(sentConfigs().map((c) => c.effort)).toEqual(["low", "medium", "high"]);
+  });
+
+  it("neither shows nor sends an effort that the attempt's model does not offer", async () => {
+    ipcMocks.createBatch.mockResolvedValue(ok({ batchId: "b", tasks: [], failures: [] } satisfies AgentBatchCreated));
+    const [claude, codex] = ipcMocks.providers;
+    const only = [effortOption(["minimal", "high"], "minimal")];
+    ipcMocks.providers = [{ ...claude!, thoughtLevels: { ...claude!.thoughtLevels, "sonnet-4.6": only } }, codex!];
+    useAgents.setState({ providers: ipcMocks.providers });
+    await openPopup();
+    act(() =>
+      setCompareTargets([
+        { id: "1", provider: "claude", config: { model: "sonnet-4.6", effort: "low" } },
+        { id: "2", provider: "claude", config: { model: "sonnet-4.6", effort: "high" } },
+      ]),
+    );
+    const shown = [0, 1].map((i) =>
+      within(screen.getByTestId(`compare-slot-${i}`)).getByRole("button", { name: "Effort Level" }),
+    );
+    expect(shown.map((button) => button.textContent)).toEqual(["minimal", "high"]);
+    await act(() => startCompareTasks());
+    expect(sentConfigs().map((c) => c.effort)).toEqual(["minimal", "high"]);
+  });
+
+  it("keeps the effort of the one attempt left when Compare Models is closed", async () => {
+    await openPopup();
+    pick(0, "Effort Level", "high");
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    const { draft } = useAgents.getState();
+    expect(draft.compareTargets).toEqual([]);
+    expect(draft.thoughtLevels?.["opus-4.6"]).toEqual({ effort: "high" });
+    expect(draft.config).toEqual({ model: "opus-4.6" });
+  });
+
+  it("shows every setting of an attempt that lets its agent act without asking", async () => {
+    const option = (id: string, category: string, name: string, values: [string, string][]): AgentConfigOption => ({
+      ...effortOption([], values[0]![0]),
+      id,
+      category,
+      name,
+      values: values.map(([value, label]) => ({ value, name: label, description: null })),
+    });
+    const copilot = makeProvider("copilot", "Copilot", ["gpt-5.4"]);
+    copilot.config.push(
+      option("mode", "mode", "Mode", [
+        ["agent", "Agent"],
+        ["plan", "Plan"],
+      ]),
+      option("allow_all", "permissions", "Allow All", [
+        ["off", "Off"],
+        ["on", "On"],
+      ]),
+    );
+    const cursor = makeProvider("cursor", "Cursor", ["auto"]);
+    cursor.config.push(
+      option("mode", "mode", "Mode", [["agent", "Agent"]]),
+      option("openidea.cursor.approval", "approval", "Approvals", [
+        ["ask", "Ask for approval"],
+        ["bypass", "Bypass approvals"],
+      ]),
+    );
+    ipcMocks.providers = [copilot, cursor];
+    useAgents.setState({ providers: ipcMocks.providers });
+    updateDraft({ provider: "copilot" });
+    await openPopup();
+    act(() =>
+      setCompareTargets([
+        { id: "1", provider: "copilot", config: {} },
+        { id: "2", provider: "cursor", config: {} },
+      ]),
+    );
+    const shown = (slot: number) =>
+      within(screen.getByTestId(`compare-slot-${slot}`))
+        .getAllByRole("button")
+        .map((b) => [b.getAttribute("aria-label"), b.textContent])
+        .filter(([, text]) => text);
+    expect(shown(0)).toEqual([
+      ["Effort Level", "medium"],
+      ["Approval mode", "Agent"],
+      ["Allow All", "Allow All: On"],
+    ]);
+    expect(shown(1).slice(1)).toEqual([
+      ["Approval mode", "Agent"],
+      ["Approvals", "Bypass approvals"],
+    ]);
+    pick(0, "Allow All", "Allow All: Off");
+    ipcMocks.createBatch.mockResolvedValue(ok({ batchId: "b", tasks: [], failures: [] } satisfies AgentBatchCreated));
+    await act(() => startCompareTasks());
+    expect(sentConfigs()[0]).toMatchObject({ mode: "agent", allow_all: "off" });
   });
 
   it("renders side-by-side grid, judge scorecard, broadcast follow-ups, and swap/undo accept in ParallelComparisonEditor", async () => {

@@ -343,6 +343,16 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The end of an import path tells packages apart: cut off its start. */
+.testPackage {
+  direction: rtl;
+  text-align: left;
+}
+/* Left-to-right marks keep the path in order. With <bdi>, WebKit draws the ellipsis over the text. */
+.testPackage::before,
+.testPackage::after {
+  content: "\200e";
+}
 .testDuration {
   flex: none;
   padding-right: 8px;
@@ -440,13 +450,19 @@
 }
 .stopCount {
   position: absolute;
-  right: 6px;
-  bottom: 3px;
+  right: 14%;
+  bottom: 7%;
+  /* The button's fill masks the glyph's bottom-right corner, leaving a notch for the count. */
+  padding: 4px 0 0 1px;
   font-size: var(--fs-tiny);
   font-weight: 600;
   line-height: 1;
   color: var(--fg-on-accent, white);
+  background: var(--danger);
   pointer-events: none;
+}
+.stopButton:hover .stopCount {
+  filter: brightness(0.94);
 }
 .widgetStopping {
   display: inline-flex;
@@ -563,6 +579,7 @@
   max-width: 35%;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--fg-faint);
   font-size: var(--fs-small);
 }
@@ -636,7 +653,6 @@
   font: inherit;
   color: inherit;
   text-align: start;
-  cursor: pointer;
   user-select: none;
 }
 .chooserGroup:hover {
@@ -801,6 +817,16 @@
 }
 .formHeader > .field {
   grid-column: 1 / -1;
+}
+/* WebKit lays a scrolling subgrid's items on the parent's tracks without taking its scrollbar
+   off them, so the scrollbar (10px, global.css) covered the controls at the end of each row
+   (#10433). The options reach into a gutter the parent keeps free, and the scrollbar takes it;
+   engines that follow the spec count the gutter as the edge items' margin, to the same effect. */
+html[data-os="macos"] .configFields:not(.configFieldsTomcat) {
+  padding-inline-end: 10px;
+}
+html[data-os="macos"] .configFields:not(.configFieldsTomcat) > .formSettings {
+  margin-inline-end: -10px;
 }
 /* WebKitGTK shifts the tracks of a scrolling subgrid as the dialog resizes (#7469): on Linux the
    header and the options share a fixed label column instead. */
@@ -1362,6 +1388,27 @@ html[data-os="linux"] .formSettings {
 .userInput {
   color: var(--ansi-green);
 }
+/* What an input method is composing, before it commits. */
+.inputComposition {
+  text-decoration: underline;
+}
+/* Receives typed input (input methods compose only in an editable element); drawn by the console. */
+.inputSink {
+  position: absolute;
+  width: 1px;
+  height: 1em;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  overflow: hidden;
+  resize: none;
+  opacity: 0;
+  color: transparent;
+  background: transparent;
+  caret-color: transparent;
+  pointer-events: none;
+  font: inherit;
+}
 .inputCaret {
   display: inline-block;
   width: 1px;
@@ -1371,7 +1418,7 @@ html[data-os="linux"] .formSettings {
   background: transparent;
 }
 
-.console:focus .inputCaret {
+.console:focus-within .inputCaret {
   background: var(--fg);
   animation: caretBlink 1s steps(1) infinite;
 }
@@ -1405,7 +1452,7 @@ html[data-os="linux"] .formSettings {
   min-width: 0;
   min-height: 0;
   padding: 4px 0 0 8px;
-  background: var(--bg-island);
+  background: var(--bg-console);
 }
 
 /* Tomcat Server configuration tabs, sections, and Application Servers dialog */
@@ -1937,4 +1984,26 @@ html[data-os="linux"] .formSettings {
 .pairError {
   color: var(--danger);
   white-space: pre-wrap;
+}
+
+/* A folded command line: its program and ` ...` (IDEA's command line folding). */
+.commandFold {
+  padding-inline: 2px 6px;
+}
+/* Folds an expanded command line again from its end, as IDEA's gutter marks a fold's end too. */
+.commandFoldEnd {
+  display: inline-grid;
+  place-items: center;
+  width: var(--space-3);
+  margin-inline-start: 1ch;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-small);
+  background: none;
+  color: var(--fg-faint);
+  vertical-align: middle;
+}
+.commandFoldEnd:hover {
+  color: var(--fg);
+  background: var(--bg-fold-placeholder);
 }

@@ -2,9 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { Location } from "@/bindings";
 import { registerAction } from "@/platform/actions";
-import { useI18n } from "@/platform/i18n";
+import {
+  DEFAULT_DOCUMENTATION_SETTINGS,
+  DOCUMENTATION_SETTINGS_KEY,
+  useDocumentationSettings,
+} from "@/platform/documentationSettings";
+import { setLocale, tx, useI18n } from "@/platform/i18n";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
 import * as openUrl from "@/platform/openUrl";
+import * as clipboard from "@/platform/clipboard";
 import { usePlatform } from "@/platform/platformInfo";
 import "./semantic/kotlin";
 
@@ -22,10 +28,12 @@ vi.mock("@/workbench/contributions", async (orig) => {
 
 const { LspPopups, DocumentationWindow } = await import("./Popups");
 const { closePopup, focusPopup, openPopup, updatePopup, useLspPopup } = await import("./popupStore");
-const { useDocWindow, hoverDoc, pushHistory, stepHistory, hoverCandidates } = await import("./docs");
+const { useDocWindow, useDocWindowOptions, hoverDoc, pushHistory, stepHistory, hoverCandidates, setDocWindowPinned } =
+  await import("./docs");
 const { mountHoverDoc } = await import("./DocView");
 const { hoverSource } = await import("./hover");
-import type { ListPopupItem, ListPreview, LspPopup } from "./popupStore";
+import type { DocEntry, ListPopupItem, ListPreview, LspPopup } from "./popupStore";
+import popupStyles from "@/ui/Popup.module.css";
 import { registerImportsOnPasteActions } from "./importsOnPaste";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -39,8 +47,11 @@ const loc = (path: string, line: number): Location => ({
 afterEach(() => {
   act(() => {
     closePopup();
+    setDocWindowPinned(false);
     useDocWindow.setState({ entries: [], index: 0, themeClasses: "" });
+    useDocumentationSettings.setState(DEFAULT_DOCUMENTATION_SETTINGS, true);
   });
+  localStorage.clear();
   vi.restoreAllMocks();
   vi.clearAllMocks();
 });
@@ -51,7 +62,10 @@ describe("imports on paste dialog", () => {
     const onApply = vi.fn();
     openPopup({
       kind: "importsOnPaste",
-      imports: ["Import java.util.List", "Import java.util.Map"],
+      imports: [
+        { title: "Import java.util.List", choice: null },
+        { title: "Import java.util.Map", choice: null },
+      ],
       onApply,
       onClose: vi.fn(),
     });
@@ -67,10 +81,57 @@ describe("imports on paste dialog", () => {
     dispose();
   });
 
+  it("shows names as written when the catalog has a translation for one", () => {
+    const { texts } = useI18n.getState();
+    useI18n.setState({ texts: { ...texts, Path: "路徑" } });
+    try {
+      openPopup({
+        kind: "importsOnPaste",
+        imports: [{ title: "Path", choice: null }],
+        onApply: vi.fn(),
+        onClose: vi.fn(),
+      });
+      render(<LspPopups />);
+      expect(screen.getByRole("checkbox", { name: "Path" })).toBeChecked();
+    } finally {
+      useI18n.setState({ texts });
+    }
+  });
+
+  it("leaves the candidates of an ambiguous name to the user, one at a time", () => {
+    const dispose = registerImportsOnPasteActions();
+    const onApply = vi.fn();
+    openPopup({
+      kind: "importsOnPaste",
+      imports: [
+        { title: "Import java.util.Map", choice: null },
+        { title: "Import java.awt.List", choice: 0 },
+        { title: "Import java.util.List", choice: 0 },
+      ],
+      onApply,
+      onClose: vi.fn(),
+    });
+    render(<LspPopups />);
+    const boxes = screen.getAllByRole("checkbox");
+    const checked = () => boxes.map((box) => (box as HTMLInputElement).checked);
+    expect(checked()).toEqual([true, false, false]);
+    fireEvent.click(boxes[1]!);
+    fireEvent.click(boxes[2]!);
+    expect(checked()).toEqual([true, false, true]);
+    fireEvent.click(screen.getByRole("button", { name: "Add Imports" }));
+    expect(onApply).toHaveBeenCalledWith([0, 2]);
+    dispose();
+  });
+
   it("Cancel dismisses the dialog without applying imports", () => {
     const onClose = vi.fn();
     const onApply = vi.fn();
-    openPopup({ kind: "importsOnPaste", imports: ["Import java.util.List"], onApply, onClose });
+    openPopup({
+      kind: "importsOnPaste",
+      imports: [{ title: "Import java.util.List", choice: null }],
+      onApply,
+      onClose,
+    });
     render(<LspPopups />);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onClose).toHaveBeenCalledOnce();
@@ -80,6 +141,19 @@ describe("imports on paste dialog", () => {
 });
 
 describe("list popup", () => {
+  it("shows no header row for an untitled list", () => {
+    openPopup({
+      kind: "list",
+      anchor: { x: 0, y: 0 },
+      title: "",
+      compact: true,
+      items: [{ id: "a", label: "CK", run: vi.fn() }],
+    });
+    const { container } = render(<LspPopups />);
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["CK"]);
+    expect(container.ownerDocument.querySelector("[class*=listHeader]")).toBeNull();
+  });
+
   it("numbers rows 1-9 and runs a row by its number", () => {
     const run = vi.fn();
     openPopup({
@@ -130,6 +204,24 @@ describe("list popup", () => {
     expect(disable).toHaveBeenCalledOnce();
     expect(fix).not.toHaveBeenCalled();
     expect(useLspPopup.getState().popup).toBeNull();
+  });
+
+  it("names a row's → menu as the row shows it", async () => {
+    await setLocale("it");
+    try {
+      openPopup({
+        kind: "list",
+        anchor: { x: 0, y: 0 },
+        title: "Intentions",
+        // Rows are shown as given; the catalog has "Compila" for this one.
+        items: [{ id: "build", label: "Build", run: vi.fn(), submenu: [{ label: "Pin", run: vi.fn() }] }],
+      });
+      render(<LspPopups />);
+      fireEvent.keyDown(screen.getByRole("listbox"), { key: "ArrowRight" });
+      expect(screen.getByRole("menu", { name: "Build" })).toBeInTheDocument();
+    } finally {
+      await act(() => setLocale("en"));
+    }
   });
 
   it("reports the selected row and cleans up on close", () => {
@@ -188,6 +280,132 @@ describe("list popup", () => {
     });
     render(<LspPopups />);
     expect(document.activeElement).toBe(screen.getByRole("listbox"));
+  });
+
+  it("resizes target choosers by their edges and corner within bounds and remembers the size", () => {
+    const items = [
+      {
+        id: "0",
+        label: "OrderServiceImpl",
+        target: { container: null, path: "src/main/java/com/acme/orders/OrderServiceImpl.java:10" },
+        run: vi.fn(),
+      },
+      {
+        id: "1",
+        label: "CachedOrderService",
+        target: { container: null, path: "src/main/java/com/acme/orders/CachedOrderService.java:12" },
+        run: vi.fn(),
+      },
+    ];
+    openPopup({
+      kind: "list",
+      anchor: { x: 40, y: 40 },
+      title: "Choose Implementation of OrderService (2 found)",
+      targetKind: "implementation",
+      items,
+    });
+    render(<LspPopups />);
+    const popup = screen.getByRole("dialog", { name: "Choose Implementation of OrderService (2 found)" });
+    // Before resizing, the popup keeps its default CSS variable width and has no data-resized attribute.
+    expect(popup.hasAttribute("data-resized")).toBe(false);
+    expect(popup.style.width).toBe("");
+    expect(popup.style.getPropertyValue("--list-width")).toMatch(/^\d+px$/);
+
+    popup.getBoundingClientRect = () =>
+      new DOMRect(40, 40, parseFloat(popup.style.width) || 600, parseFloat(popup.style.height) || 320);
+
+    const drag = (handle: Element, dx: number, dy: number) => {
+      fireEvent.pointerDown(handle, { button: 0, clientX: 0, clientY: 0 });
+      fireEvent.pointerMove(window, { buttons: 1, clientX: dx, clientY: dy });
+      fireEvent.pointerUp(window);
+      return [popup.style.width, popup.style.height];
+    };
+
+    // Corner resize grows beyond the 720px default cap.
+    expect(drag(screen.getByRole("separator", { name: "Resize" }), 240, 160)).toEqual(["840px", "480px"]);
+    expect(popup.hasAttribute("data-resized")).toBe(true);
+    // Right edge changes width only; bottom edge changes height only.
+    expect(drag(popup.querySelector(`.${popupStyles.resizeRight}`)!, -40, 90)).toEqual(["800px", "480px"]);
+    expect(drag(popup.querySelector(`.${popupStyles.resizeBottom}`)!, 90, -60)).toEqual(["800px", "420px"]);
+    expect(JSON.parse(localStorage.getItem("openidea.lsp.targetPopupSize.implementation")!)).toEqual({
+      w: 800,
+      h: 420,
+    });
+
+    // Clamps to minimum bounds when shrunk past them.
+    expect(drag(screen.getByRole("separator", { name: "Resize" }), -2000, -2000)).toEqual(["280px", "76px"]);
+    expect(JSON.parse(localStorage.getItem("openidea.lsp.targetPopupSize.implementation")!)).toEqual({ w: 280, h: 76 });
+
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "ArrowDown" });
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Enter" });
+    expect(items[1]!.run).toHaveBeenCalledOnce();
+
+    // Another chooser has its own remembered size.
+    localStorage.setItem("openidea.lsp.targetPopupSize.declaration", JSON.stringify({ w: 860, h: 500 }));
+    act(() =>
+      openPopup({
+        kind: "list",
+        anchor: { x: 40, y: 40 },
+        title: "Choose Declaration of OrderService (2 found)",
+        items,
+      }),
+    );
+    const reopened = screen.getByRole("dialog", { name: "Choose Declaration of OrderService (2 found)" });
+    expect([reopened.style.width, reopened.style.height]).toEqual(["860px", "500px"]);
+    expect(reopened.hasAttribute("data-resized")).toBe(true);
+  });
+
+  it("clamps oversized remembered target chooser sizes to the window and ignores corrupt storage", () => {
+    const items = [{ id: "0", label: "A", target: { container: null, path: "src/A.java:1" }, run: vi.fn() }];
+    localStorage.setItem("openidea.lsp.targetPopupSize.declaration", JSON.stringify({ w: 9999, h: 9999 }));
+    openPopup({ kind: "list", anchor: { x: 20, y: 20 }, title: "Choose Declaration", items });
+    render(<LspPopups />);
+    const clamped = screen.getByRole("dialog", { name: "Choose Declaration" });
+    expect([clamped.style.width, clamped.style.height]).toEqual([
+      `${window.innerWidth - 12}px`,
+      `${window.innerHeight - 12}px`,
+    ]);
+
+    for (const bad of ["{bad json", JSON.stringify({ w: -10, h: 200 }), JSON.stringify({ w: "wide", h: 200 })]) {
+      localStorage.setItem("openidea.lsp.targetPopupSize.declaration", bad);
+      act(() => openPopup({ kind: "list", anchor: { x: 20, y: 20 }, title: "Choose Declaration", items }));
+      const popup = screen.getByRole("dialog", { name: "Choose Declaration" });
+      expect(popup.hasAttribute("data-resized")).toBe(false);
+      expect(popup.style.width).toBe("");
+    }
+  });
+
+  it("leaves non-target list popups non-resizable and keeps Copy Path independent of target chooser size", () => {
+    localStorage.setItem("openidea.lsp.targetPopupSize.declaration", JSON.stringify({ w: 900, h: 500 }));
+    openPopup({
+      kind: "list",
+      anchor: { x: 0, y: 0 },
+      title: "Refactor This",
+      compact: true,
+      items: [{ id: "a", label: "Rename…", run: vi.fn() }],
+    });
+    render(<LspPopups />);
+    const refactor = screen.getByRole("dialog", { name: "Refactor This" });
+    expect(screen.queryByRole("separator", { name: "Resize" })).toBeNull();
+    expect(refactor.hasAttribute("data-resized")).toBe(false);
+
+    act(() =>
+      openPopup({
+        kind: "list",
+        anchor: { x: 0, y: 0 },
+        title: "Copy Path/Reference…",
+        layout: "copyPath",
+        items: [{ id: "a", label: "Absolute Path", preview: "/p/A.java", run: vi.fn() }],
+      }),
+    );
+    const copyPath = screen.getByRole("dialog", { name: "Copy Path/Reference…" });
+    expect(screen.getByRole("separator", { name: "Resize" })).toBeInTheDocument();
+    expect(copyPath.hasAttribute("data-resized")).toBe(false);
+    copyPath.getBoundingClientRect = () => new DOMRect(0, 0, 500, 200);
+    fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), { button: 0, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 80, clientY: 40 });
+    fireEvent.pointerUp(window);
+    expect(JSON.parse(localStorage.getItem("openidea.lsp.targetPopupSize.declaration")!)).toEqual({ w: 900, h: 500 });
   });
 
   it("pins the results elsewhere from the header button", () => {
@@ -430,6 +648,44 @@ describe("documentation", () => {
     expect(example!.textContent).toBe(signature);
   });
 
+  it("renders structured Python docstrings and Sphinx links in Quick Documentation", async () => {
+    const markup = {
+      kind: "markdown" as const,
+      value: [
+        "```python",
+        "def load(path: str) -> bytes",
+        "```",
+        "",
+        "Load a file.",
+        "",
+        ":param path: read :func:`os.path.join`",
+        ":type path: str",
+        ":returns: file bytes",
+        ":rtype: bytes",
+        ":raises OSError: unreadable",
+      ].join("\n"),
+    };
+    openPopup({
+      kind: "doc",
+      anchor: { x: 0, y: 0 },
+      entries: [{ markup, language: "Python" }],
+      index: 0,
+      themeClasses: "",
+    });
+    render(<LspPopups />);
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-lsp-doc] h4")).toHaveLength(3));
+    const doc = document.querySelector("[data-lsp-doc]")!;
+    expect([...doc.querySelectorAll("h4")].map((heading) => heading.textContent)).toEqual([
+      tx("Parameters"),
+      tx("Returns"),
+      tx("Raises"),
+    ]);
+    const join = doc.querySelector("li a.cm-lsp-doc-role");
+    expect(join?.textContent).toBe("os.path.join");
+    expect(join?.getAttribute("href")).toContain("docs.python.org");
+    expect(doc.querySelector("li code")?.textContent).toBe("path");
+  });
+
   it("scrolls the focused documentation popup by line and page without claiming modified keys", () => {
     openPopup({
       kind: "doc",
@@ -567,6 +823,24 @@ describe("documentation", () => {
     expect(external()).not.toBeInTheDocument();
   });
 
+  it("reads a popup entry's external documentation URL only when More Actions opens", () => {
+    let reads = 0;
+    const entry: DocEntry = {
+      markup: { kind: "plaintext", value: "docs" },
+      language: null,
+      get externalUrl() {
+        reads++;
+        return "https://example.com/manual";
+      },
+    };
+    openPopup({ kind: "doc", anchor: { x: 0, y: 0 }, entries: [entry], index: 0, themeClasses: "" });
+    render(<LspPopups />);
+    expect(reads).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: "More Actions" }));
+    expect(screen.getByRole("menuitem", { name: "External Documentation" })).toBeInTheDocument();
+    expect(reads).toBeGreaterThan(0);
+  });
+
   it("replaces the displayed document when a second popup moves to the same history slot", () => {
     const text = (value: string) => ({ markup: { kind: "plaintext" as const, value }, language: null });
     useDocWindow.setState({ entries: [text("First document")], index: 0, themeClasses: "" });
@@ -633,6 +907,79 @@ describe("documentation", () => {
     } finally {
       act(() => useI18n.setState({ texts: before }));
     }
+  });
+
+  it("pins the Documentation tool window without disturbing its history, position or theme", () => {
+    const text = (value: string) => ({ markup: { kind: "plaintext" as const, value }, language: null });
+    useDocWindow.setState({
+      entries: [text("First document"), text("Second document")],
+      index: 1,
+      themeClasses: "cm-theme-dark",
+    });
+    render(<DocumentationWindow />);
+    const pin = screen.getByRole("button", { name: "Keep This Documentation" });
+    expect(pin).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(pin);
+    expect(pin).toHaveAttribute("aria-pressed", "true");
+    expect(useDocWindowOptions.getState().pinned).toBe(true);
+    expect(useDocWindow.getState()).toEqual({
+      entries: [text("First document"), text("Second document")],
+      index: 1,
+      themeClasses: "cm-theme-dark",
+    });
+
+    fireEvent.click(pin);
+    expect(pin).toHaveAttribute("aria-pressed", "false");
+    expect(useDocWindowOptions.getState().pinned).toBe(false);
+  });
+
+  it("toggles Auto-Update from the Documentation tool window toolbar and saves it", () => {
+    const text = (value: string) => ({ markup: { kind: "plaintext" as const, value }, language: null });
+    useDocWindow.setState({ entries: [text("Documentation")], index: 0, themeClasses: "" });
+    render(<DocumentationWindow />);
+    const autoUpdate = screen.getByRole("button", { name: "Auto-Update" });
+    expect(autoUpdate).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(autoUpdate);
+    expect(autoUpdate).toHaveAttribute("aria-pressed", "false");
+    expect(useDocumentationSettings.getState().autoUpdate).toBe(false);
+    expect(JSON.parse(localStorage.getItem(DOCUMENTATION_SETTINGS_KEY)!)).toEqual({
+      openInPopup: false,
+      autoUpdate: false,
+    });
+
+    fireEvent.click(autoUpdate);
+    expect(autoUpdate).toHaveAttribute("aria-pressed", "true");
+    expect(useDocumentationSettings.getState().autoUpdate).toBe(true);
+  });
+
+  it("offers the popup-first preference in More Actions without closing the menu", () => {
+    const text = (value: string) => ({ markup: { kind: "plaintext" as const, value }, language: null });
+    openPopup({
+      kind: "doc",
+      anchor: { x: 0, y: 0 },
+      entries: [text("Documentation")],
+      index: 0,
+      themeClasses: "",
+    });
+    render(<LspPopups />);
+    fireEvent.click(screen.getByRole("button", { name: "More Actions" }));
+    const toggle = () => screen.getByRole("menuitemcheckbox", { name: "Open quick documentation in popup" });
+    expect(toggle()).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(useDocumentationSettings.getState().openInPopup).toBe(true);
+    expect(JSON.parse(localStorage.getItem(DOCUMENTATION_SETTINGS_KEY)!)).toEqual({
+      openInPopup: true,
+      autoUpdate: true,
+    });
+
+    fireEvent.click(toggle());
+    expect(toggle()).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("menu")).toBeInTheDocument();
   });
 
   it("finds and navigates matches only in the Documentation tool window", () => {
@@ -811,6 +1158,32 @@ describe("hover documentation", () => {
     view.destroy();
   });
 
+  it("shows and copies the import statement of the current entry only", async () => {
+    const copy = vi.spyOn(clipboard, "writeClipboardText").mockResolvedValue();
+    const statement = (value: string | null) => vi.fn(async () => value);
+    const first = { ...text("first"), importStatement: statement("from shop.pricing import total") };
+    const doc = hoverDoc(first, vi.fn());
+    doc.setState({ entries: [first, text("second"), { ...text("third"), importStatement: statement(null) }] });
+    const onResize = vi.fn();
+    const el = document.body.appendChild(document.createElement("div"));
+    await act(async () => void mountHoverDoc(el, doc, onResize));
+    expect(frame(el).textContent).toContain("from shop.pricing import total");
+    expect(onResize).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Copy Import Statement" }));
+    expect(copy).toHaveBeenCalledWith("from shop.pricing import total");
+    // The copy button is gone on the next page: the view keeps the keyboard.
+    screen.getByRole("button", { name: "Copy Import Statement" }).focus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(frame(el)).toHaveFocus();
+    await act(async () => void fireEvent.keyDown(frame(el), { key: "ArrowLeft" }));
+    for (const next of ["second", "third"]) {
+      // oxlint-disable-next-line no-await-in-loop -- one history step after the other
+      await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Forward" })));
+      expect(frame(el).textContent).toContain(next);
+      expect(screen.queryByRole("button", { name: "Copy Import Statement" })).toBeNull();
+    }
+  });
+
   it("walks its history with ← / →; Edit Source closes the hover", async () => {
     const close = vi.fn();
     const source = vi.fn(async () => loc("/p/b.ts", 3));
@@ -863,6 +1236,16 @@ describe("hover documentation", () => {
     expect(close).toHaveBeenCalled();
     expect(show).toHaveBeenCalledWith("documentation", true);
     expect(useDocWindow.getState().entries[0]?.markup.value).toBe("hovered");
+  });
+
+  it("keeps the hover's theme classes when moving to the Documentation tool window", async () => {
+    useDocWindow.setState({ entries: [], index: 0, themeClasses: "" });
+    const el = document.body.appendChild(document.createElement("div"));
+    await act(async () => void mountHoverDoc(el, hoverDoc(text("hovered"), vi.fn(), "cm-theme-hover")));
+    render(<DocumentationWindow />);
+    fireEvent.click(screen.getByRole("button", { name: "Show in Documentation Tool Window" }));
+    expect(useDocWindow.getState().themeClasses).toBe("cm-theme-hover");
+    expect(document.querySelector<HTMLElement>('[data-lsp-doc="window"]')!).toHaveClass("cm-theme-hover");
   });
 });
 
@@ -972,5 +1355,58 @@ describe("reformat dialog", () => {
       optimizeImports: false,
       rearrange: true,
     });
+  });
+});
+
+describe("plugin rename policy dialog", () => {
+  it("blocks invalid or unvalidated names and ignores an older answer", async () => {
+    vi.useFakeTimers();
+    const waiters = new Map<string, (reason: string | null) => void>();
+    const validate = vi.fn((name: string) => new Promise<string | null>((resolve) => waiters.set(name, resolve)));
+    const onSubmit = vi.fn();
+    try {
+      openPopup({ kind: "symbolRename", title: "Rename 'old'", initial: "old", themeClasses: "", validate, onSubmit });
+      render(<LspPopups />);
+      const field = screen.getByLabelText("New name");
+      const rename = screen.getByRole("button", { name: "Rename" });
+      expect(rename).toBeDisabled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+        waiters.get("old")?.(null);
+      });
+      expect(rename).toBeEnabled();
+
+      fireEvent.change(field, { target: { value: "bad name" } });
+      expect(rename).toBeDisabled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+        waiters.get("bad name")?.("No spaces in alias");
+      });
+      expect(screen.getByText("No spaces in alias")).toBeVisible();
+      expect(rename).toBeDisabled();
+
+      fireEvent.change(field, { target: { value: "stale" } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      fireEvent.change(field, { target: { value: "new.alias" } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+        waiters.get("new.alias")?.(null);
+      });
+      expect(rename).toBeEnabled();
+      await act(async () => {
+        waiters.get("stale")?.("stale error");
+      });
+      expect(screen.queryByText("stale error")).not.toBeInTheDocument();
+      expect(rename).toBeEnabled();
+      // A change that trims to the same name must not clear the validated result forever.
+      fireEvent.change(field, { target: { value: "new.alias " } });
+      expect(rename).toBeEnabled();
+      fireEvent.click(rename);
+      expect(onSubmit).toHaveBeenCalledExactlyOnceWith("new.alias");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

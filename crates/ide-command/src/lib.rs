@@ -32,9 +32,11 @@ use syn::{FnArg, GenericArgument, Ident, ItemFn, Pat, PathArguments, ReturnType,
 /// keep answering clients older than the argument.
 ///
 /// Options:
-/// - `trust = always | outside_restricted | trusted` (required): where the command may run;
-///   `always` includes Restricted Mode, `outside_restricted` needs no project or a trusted
-///   one, `trusted` needs a trusted project.
+/// - `trust = always | outside_restricted | outside_project | trusted_file | trusted` (required):
+///   where the command may run; `always` includes Restricted Mode, `outside_restricted` needs no
+///   project or a trusted one, `outside_project` also allows a window editing loose files,
+///   `trusted_file` needs a trusted project or, for loose files, that the file of its `doc` is
+///   trusted, `trusted` needs a trusted project.
 /// - `desktop_body = async | sync | spawn`: the Tauri adapter calls the hand-written fn of the
 ///   same name in `src-tauri` instead of this one, which stays the server's implementation.
 ///   `spawn` runs that sync body off the invoking thread.
@@ -802,6 +804,41 @@ fn type_argument(seg: &syn::PathSegment) -> Option<&Type> {
     }
 }
 
+mod send_sync;
+
+/// `#[derive(SendSync)]` on a struct that holds much of the app's state: `Send` and `Sync`, proved once.
+///
+/// rustc proves these traits by walking every type a struct reaches. It doesn't keep the answer if
+/// one of those types has a lifetime, and every `dyn Trait` has one (`'static` if nothing else), so
+/// it walks again for each future that holds the struct, at every `.await`. The impls derived here
+/// end that walk. Every field is still checked, once: the struct has both traits exactly when it
+/// would without the derive, or it doesn't compile.
+///
+/// ```
+/// #[derive(ide_command::SendSync)]
+/// pub struct Project {
+///     root: std::path::PathBuf,
+///     on_change: Box<dyn Fn(&str) + Send + Sync>,
+/// }
+///
+/// fn shared<T: Send + Sync>() {}
+/// shared::<Project>();
+/// ```
+///
+/// A field that isn't both:
+///
+/// ```compile_fail,E0277
+/// #[derive(ide_command::SendSync)]
+/// pub struct Project {
+///     root: std::path::PathBuf,
+///     on_change: Box<dyn Fn(&str) + Send>,
+/// }
+/// ```
+#[proc_macro_derive(SendSync)]
+pub fn send_sync(item: TokenStream) -> TokenStream {
+    send_sync::expand(syn::parse_macro_input!(item)).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
 fn error(span: impl ToTokens, message: &str) -> syn::Error {
     syn::Error::new_spanned(span, message)
 }
@@ -874,10 +911,12 @@ impl Opts {
         match self.value("trust").flatten().map(|t| t.to_string()).as_deref() {
             Some("always") => Ok(quote!(Always)),
             Some("outside_restricted") => Ok(quote!(OutsideRestricted)),
+            Some("outside_project") => Ok(quote!(OutsideProject)),
+            Some("trusted_file") => Ok(quote!(TrustedFile)),
             Some("trusted") => Ok(quote!(Trusted)),
             _ => Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
-                "every command declares its trust class: `trust = always | outside_restricted | trusted`",
+                "every command declares its trust class: `trust = always | outside_restricted | outside_project | trusted_file | trusted`",
             )),
         }
     }
