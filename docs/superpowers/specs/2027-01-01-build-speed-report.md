@@ -1,18 +1,18 @@
 # Build and CI speed: where the time goes and what to do about it
 
-First checkpoint, 2027-01-01, updated 2027-01-02. Branch `claude/build-speed-4e327d`, cut from `sync/upstream-v0.1.65` at 43af946f9e. Nothing here has been pushed, and no workflow has run with these changes.
+First checkpoint, 2027-01-01, updated 2027-01-02. Branch `claude/build-speed-4e327d`, cut from `sync/upstream-v0.1.65` at 43af946f9e. Everything except measure 6 is in `sync/upstream-v0.1.65`, and one full CI run confirmed the times (53265281486, 2027-01-02). Two of its test jobs ended red, for three unstable tests described below.
 
-"Measured" means read from a CI log or timed on the development PC (Ryzen AI MAX+ 395, 16 cores, 64 GB, Windows 11). Everything else is marked as an estimate.
+"Measured" means read from a CI run or timed on the development PC (Ryzen AI MAX+ 395, 16 cores, 64 GB, Windows 11). Everything else is marked as an estimate.
 
 ## Summary
 
 The Rust build was slow mostly because two things in `ide-host` made the compiler repeat the same work thousands of times. Three small changes stop that. On the development PC, compiling the tests of everything above `ide-ssh` went from 980 to 377 seconds. None of them changes what the app does.
 
-One more line, still a proposal, would shorten the release build from 115 to 71 minutes on the PC.
+One more line, still a proposal, would shorten the release build from 115 to 71 minutes on the PC. An app built that way starts and works on Windows.
 
-The rest of the time goes to CI jobs that do one thing after another where they could run side by side. With everything on this branch, the longest Rust job should take about 36 minutes instead of 75 on Linux and 52 instead of 104 on Windows. macOS, now at 170, could come down to about 80, but that is the least certain figure. All three are estimates until a CI run.
+The rest of the time went to CI jobs that did one thing after another where they could run side by side. A full run with macOS now takes 80 minutes instead of 170, and 463 runner minutes instead of 569. The longest Rust job went from 75 to 36 minutes on Linux, from 104 to 56 on Windows and from 170 to 79 on macOS.
 
-Converting the app to blood isn't possible today: it would drop macOS 11 to 14, and the language lacks things our code uses everywhere. A pilot on one small crate is ready to start.
+Converting the app to blood isn't possible today: it would drop macOS 11 to 14, and the language lacks things our code uses everywhere. A pilot on one small crate worked, but it built no faster than Rust.
 
 ## Where the time goes
 
@@ -76,19 +76,21 @@ Use 6 to 8 jobs: `CARGO_BUILD_JOBS=8`. With the default 20 the build ran out of 
 
 Ranked by what they save in waiting time. "Sync cost" is what the change adds to every merge from upstream.
 
-| #   | Measure                                                                | Gain                                                                                                                                                                                                           | Risk                                                                                                                | Sync cost                                                                                                                | State                          |
-| --- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------ |
-| 1   | Stop rustc from proving the same thing again in `ide-host` and the app | Test build 980 to 377 s on the PC (measured). In CI, test build and clippy together: about 19 minutes less on Linux and 25 on Windows (estimate); macOS perhaps 65, least certain                              | Low: same behaviour, every field still checked                                                                      | One line on each of four structs, 35 added lines in `ide-command`, about eight changed lines in `ide-ssh`, two new files | On the branch                  |
-| 2   | Run clippy and the `ide-build` tests beside the other Rust tests       | Linux 73 to about 50 minutes, Windows 102 to 70, macOS 168 to 131, before measure 1 (estimate). Costs 2 to 4 more runner minutes of setup per platform                                                         | Low                                                                                                                 | A few lines in `ci.yml`                                                                                                  | On the branch                  |
-| 3   | Frontend unit tests in four shards                                     | 41 to about 11 minutes (estimate)                                                                                                                                                                              | Low: each file runs in exactly one shard                                                                            | One job in `ci.yml`                                                                                                      | On the branch                  |
-| 4   | E2E in six shards instead of four                                      | 50 to about 26 minutes (estimate)                                                                                                                                                                              | Low: the six lists add up to the same 2,271 tests                                                                   | Three lines in `ci.yml`                                                                                                  | On the branch                  |
-| 5   | Don't save Rust caches that no release can read                        | Frees 5.1 of the 10.5 GB in use, so the caches of `main` stay                                                                                                                                                  | None: releases always started cold                                                                                  | Two lines                                                                                                                | On the branch                  |
-| 6   | Build `src-tauri`'s library as `rlib` only                             | Release build on the PC 6,907 to 4,256 s (measured), 38% less. The test build gains little: 377 to 366 s. In CI, at the same ratio: Linux 65 to about 40 minutes, Windows 79 to 49, macOS 139 to 86 (estimate) | Low, but it touches what ships. `openidea.exe` comes out 1,536 bytes smaller, of 436 MB; it hasn't been started yet | One line                                                                                                                 | Proposal                       |
-| 7   | Split the Windows and macOS test runs in two                           | 43 to about 22 minutes and 40 to about 20 (estimate)                                                                                                                                                           | Low                                                                                                                 | A few lines                                                                                                              | Proposal, costs runner minutes |
+| #   | Measure                                                                | Gain                                                                                                                                                                                                           | Risk                                                                                                                                                       | Sync cost                                                                                                                | State                          |
+| --- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------ |
+| 1   | Stop rustc from proving the same thing again in `ide-host` and the app | Test build 980 to 377 s on the PC (measured). In CI, the test build went from 42 to 34 minutes on Windows and from 97 to 44 on macOS (measured)                                                                | Low: same behaviour, every field still checked                                                                                                             | One line on each of four structs, 35 added lines in `ide-command`, about eight changed lines in `ide-ssh`, two new files | In the sync branch             |
+| 2   | Run clippy and the `ide-build` tests beside the other Rust tests       | With measure 1, the longest Rust job: Linux 75 to 36 minutes, Windows 104 to 56, macOS 170 to 79 (measured)                                                                                                    | Low                                                                                                                                                        | A few lines in `ci.yml`                                                                                                  | In the sync branch             |
+| 3   | Frontend unit tests in four shards                                     | 41 to 11 minutes (measured)                                                                                                                                                                                    | Low: each file runs in exactly one shard                                                                                                                   | One job in `ci.yml`                                                                                                      | In the sync branch             |
+| 4   | E2E in six shards instead of four                                      | 51 to 28 minutes (measured)                                                                                                                                                                                    | Low: the six lists add up to the same 2,271 tests                                                                                                          | Three lines in `ci.yml`                                                                                                  | In the sync branch             |
+| 5   | Don't save Rust caches that no release can read                        | Frees 5.1 of the 10.5 GB in use, so the caches of `main` stay                                                                                                                                                  | None: releases always started cold                                                                                                                         | Two lines                                                                                                                | In the sync branch             |
+| 6   | Build `src-tauri`'s library as `rlib` only                             | Release build on the PC 6,907 to 4,256 s (measured), 38% less. The test build gains little: 377 to 366 s. In CI, at the same ratio: Linux 65 to about 40 minutes, Windows 79 to 49, macOS 139 to 86 (estimate) | Low, but it touches what ships. `openidea.exe` comes out 1,536 bytes smaller, of 436 MB; that app starts and works on Windows, Linux and macOS are untried | One line                                                                                                                 | Proposal                       |
+| 7   | Split the Windows and macOS test runs in two                           | 20 to about 10 minutes and 34 to about 17 (estimate)                                                                                                                                                           | Low                                                                                                                                                        | A few lines                                                                                                              | Proposal, costs runner minutes |
 
 On measure 6: `src-tauri` asks for its library in three formats, a static library, a DLL and the Rust one. Nothing uses the first two, because the phone app is a crate of its own in `mobile`. Because of them the compiler translates every dependency twice, links an 81 MB DLL that nobody ships, and can't start on the app until `ide-host` is completely done.
 
 Both builds started from an empty folder with 10 jobs and measure 1 in place, except for `AppState`. The last step, which neither format affects, took 1,688 and 1,675 s, so the PC was equally fast both times.
+
+A third build, with the real interface inside and the PC in use for other work, took 82 minutes. That app was started on Windows with a profile of its own: first response after one second, and no error or warning in its log. Opening a project and a file, editing and saving, the commit window, the Git history, search in files and the terminal all worked. The tests of `openidea` pass with this change, except `installs_a_server_and_finds_it_again`, which fails now and then without it too; run alone it passed 20 times out of 20.
 
 Looked at and left out:
 
@@ -106,7 +108,7 @@ Looked at and left out:
 
 ## Converting the project to blood
 
-Answer: no for the application, yes to a small pilot that ships nothing. This is a desk reading of blood v0.0.30 (2027-01-01) and its documents; nothing has been installed yet.
+Answer: no for the application. The next two sections are a desk reading of blood v0.0.30 (2027-01-01) and its documents. The pilot after them was built and measured.
 
 [blood](https://github.com/anomalyco/blood) is a programming language that compiles to native code and WebAssembly. Its repository is three weeks old, its README calls it "early pre-alpha" with no compatibility before 1.0, and it releases several times a week. Converting to it means rewriting code.
 
@@ -129,9 +131,35 @@ Those small crates are not what makes the build slow. `ide-jvm-attach`, 2,600 li
 
 The pilot converts the text-only part of `ide-jvm-attach`: class histograms, Java properties files, JDK version strings and heap dump replies. That is about 250 lines of logic with 17 tests, and it uses no files, processes or network. The crates with the fewest lines fit worse: `ide-command` is a procedural macro, `ide-fonts` and `ide-drag-out` call system APIs, and `ide-jvm-inspect` has 4 tests and an async stream.
 
-The blood version sits in a folder of its own next to an equal Rust extract, and nothing in the app uses either. For both we compare a clean build, a one-line change, the test run, the size of a library with the same C function, the number of lines, and what had to be given up.
+The blood version sits in a folder of its own next to an equal Rust extract, and nothing in the app uses either. blood and the LLVM tools it needs on Windows came from the official GitHub releases, 374 MB with both checksums verified. They were unpacked in one folder, without an installer and without touching the system `PATH`.
 
-It needs two downloads from the official GitHub releases, 374 MB in all: blood v0.0.30 for Windows (112 MB) and LLVM 23.1.7 (262 MB), which blood needs on Windows. Both are unpacked in one folder, without an installer and without touching the system `PATH`.
+All 17 tests pass in blood too. On 200,000 random texts the two versions gave the same results.
+
+Seconds on the development PC, median of five runs, and sizes:
+
+|                                       | Rust    | blood   |
+| ------------------------------------- | ------- | ------- |
+| Tests, from nothing                   | 2.28    | 4.07    |
+| Tests, one line changed               | 1.77    | 2.62    |
+| Tests, nothing changed                | 0.12    | 0.30    |
+| Check only, one line changed          | 0.30    | 0.31    |
+| Optimised DLL, from nothing           | 2.33    | 2.18    |
+| Optimised DLL, one line changed       | 2.17    | 1.45    |
+| DLL size, bytes                       | 127,488 | 125,440 |
+| Reading a 5.6 MB histogram, ms        | 45.6    | 29.4    |
+| Lines of code, without tests/comments | 245     | 251     |
+| Lines of tests                        | 179     | 130     |
+
+Tests, which is what a developer waits for, are slower in blood. The optimised DLL after a small change is faster. The reading times don't compare like with like, because the blood version handles fewer kinds of space.
+
+What had to be given up:
+
+- **Unicode spaces.** blood's `trim` knows ASCII spaces only. With a no-break space or a similar character in the text, three of the four parsers give a different result from Rust's.
+- **A static library.** blood refuses to build one on Windows, so the result is a DLL.
+- **Long durations.** blood's `Duration` ends at 292 years and ours can hold more, so the pilot has a type of its own.
+- **Errors across the C boundary.** When blood code traps, the C caller gets a 0 and has to ask for the error code separately.
+
+The pilot changes nothing in the answer: blood works for small text parsers, those parsers are not what makes the build slow, and macOS 11 to 14 would still be lost. It is worth another look when blood reaches 1.0 or supports older macOS.
 
 ## What is on the branch
 
@@ -147,28 +175,42 @@ It needs two downloads from the official GitHub releases, 374 MB in all: blood v
 
 The whole Rust suite ran once on this branch, on the development PC: 11,927 passed and 33 failed. 28 of the 33 fail on `sync/upstream-v0.1.65` too, without these changes. 14 of those need Maven Central. The other five passed three times out of three when run alone, so the load of the whole suite is the likely reason; two of them had hit a 5-second limit. Clippy is clean on the whole workspace.
 
-None of the workflow changes has run in CI. The three compiler fixes have been compiled and tested on Windows only. By reading, no code for Linux or macOS touches the wrapped SSH types, but the CI run has to confirm it.
+The CI run compiled the three fixes on Linux, Windows and macOS, with clippy clean on all three.
 
-The `ide-build` tests, run alone as the new job does, can't all pass on this PC without downloading packages. With Maven offline, 660 pass and 14 fail for packages that only Maven Central can supply. The same 14 fail in the binary built with the whole workspace, so running the crate alone isn't the cause. The CI run below has to confirm this job.
+Measure 6 is commit 93f29de1fd on `claude/build-speed-4e327d` only.
 
-One manual run of `ci.yml` with these commits in it, and macOS on, would prove measures 1 to 4. Expected for the longest Rust job:
+The `ide-build` tests, run alone as the new job does, can't all pass on this PC without downloading packages. With Maven offline, 660 pass and 14 fail for packages that only Maven Central can supply. The same 14 fail in the binary built with the whole workspace, so running the crate alone isn't the cause. In the CI run this job passes on all three platforms.
 
-| Platform | Before  | After (estimate) |
-| -------- | ------- | ---------------- |
-| Linux    | 75 min  | 36 min           |
-| Windows  | 104 min | 52 min           |
-| macOS    | 170 min | 79 min           |
+### The CI run
 
-These apply the ratio measured on a 64 GB PC. macOS is the least certain: its runner has 7 GB, and the largest compiler process still needs about 8 GB after the fixes (8.3 before), so it may gain less.
+Run 53265281486, started by hand on 2027-01-02 with macOS on, against run 53130689148. Both started without a cache. Minutes of the longest job of each kind:
 
-Compare that run with 53130689148, which also started without a cache. The split jobs give the Rust caches new names, so the first run on `main` after a merge starts cold too, and from then on `main` keeps three Rust caches per system instead of one.
+| Jobs           | Before | Estimate | Measured |
+| -------------- | ------ | -------- | -------- |
+| Rust, Linux    | 75     | 36       | 36       |
+| Rust, Windows  | 104    | 52       | 56       |
+| Rust, macOS    | 170    | 79       | 79       |
+| Frontend tests | 41     | 11       | 11       |
+| E2E            | 51     | 26       | 28       |
+
+23 of the 25 jobs that do the work passed. The Rust tests ended red on two platforms, for 1 test of 11,260 on Windows and 2 of 12,494 on macOS. A failed step makes the job skip its last two checks, which take 13 seconds on Linux, so the times above still hold.
+
+| Platform | Test                                                                               | Why it fails now and then (by reading)                                            |
+| -------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Windows  | `ide-terminal` `commands_come_from_the_shells_path`                                | Adds a file and expects the folder's time to change; on Windows it can stay equal |
+| macOS    | `ide-agent` `a_task_runs_until_its_last_opencode_child_ends`                       | Looks at a state 100 ms after the turn ends                                       |
+| macOS    | `ide-host` `wall_clock_timeout_records_wasm_cpu_and_stalled_host_call_diagnostics` | Expects a call to outlast a 160 ms limit                                          |
+
+The only change here near any of them is the derive on `PluginHost`, which adds nothing that runs. All three passed in the earlier full runs we looked at, and pass on the development PC. `.config/nextest.toml` already has a list of such tests that get a second and third attempt.
+
+The split jobs give the Rust caches new names, so the first run on `main` after a merge starts cold too, and from then on `main` keeps three Rust caches per system instead of one.
 
 The jobs have new names, such as `Rust (ubuntu-latest, clippy)` and `E2E (1/6)`. `main` has no required checks today, so nothing waits for the old ones. Pull requests still run Linux only.
 
 ## Decisions for the owner
 
 1. Decided on 2027-01-02: everything on this branch goes into `sync/upstream-v0.1.65`, the CI changes and this report included. The commit ids in this report are those of `sync/upstream-v0.1.65`.
-2. When to start the CI run that confirms the estimates. The full run planned for `sync/upstream-v0.1.65`, with macOS on, is enough.
-3. Whether to build `src-tauri` as `rlib` only. Recommended, after starting one app built that way on each platform.
-4. Whether to download blood and LLVM for the pilot (374 MB).
+2. Done on 2027-01-02: the CI run that checks the estimates.
+3. Whether to build `src-tauri` as `rlib` only. Recommended: it works on Windows. Linux compiles it with the next CI run, macOS with the next release or a run with macOS on.
+4. Done on 2027-01-02: the blood pilot. Recommended: stop here.
 5. Whether to offer the three fixes to upstream, which has the same slow build. If they take them, our merges get simpler.
