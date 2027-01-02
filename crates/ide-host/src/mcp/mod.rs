@@ -662,6 +662,16 @@ mod tests {
         assert!(super::allowed(&tool, true));
     }
 
+    /// Fork: agents pass these texts on to people, who know the application as IBLOpenIdea.
+    #[test]
+    fn what_a_tool_says_names_the_application_iblopenidea() {
+        for tool in super::tools(true) {
+            let tool = tool.metadata;
+            let text = format!("{} {} {:?}", tool.description, tool.input_schema, tool.output_schema);
+            assert!(!text.contains("OpenIDEA"), "{}: {text}", tool.name);
+        }
+    }
+
     #[test]
     fn dev_container_tools_that_start_run_or_stop_are_not_read_only() {
         let tools = super::devcontainer::tools();

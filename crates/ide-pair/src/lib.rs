@@ -63,7 +63,7 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
-    #[error("not an OpenIDEA pairing code")]
+    #[error("not an IBLOpenIdea pairing code")]
     Ticket,
     #[error("cannot reach the desktop: {0}")]
     Connect(String),

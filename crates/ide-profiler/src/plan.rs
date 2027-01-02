@@ -511,7 +511,7 @@ fn async_profiler(
 fn perf(config: &RunConfig) -> Result<PathBuf, Box<ProfilePrepared>> {
     if !cfg!(target_os = "linux") {
         return Err(Box::new(unsupported(
-            "Native programs are profiled with Linux perf; on this system there is no sampling profiler OpenIDEA can drive without root.",
+            "Native programs are profiled with Linux perf; on this system there is no sampling profiler IBLOpenIdea can drive without root.",
         )));
     }
     ide_core::process::find_executable("perf", &wrap::search_path(config)).ok_or_else(|| {

@@ -1268,7 +1268,7 @@ async fn initialize_server(
     }
     if info.version != env!("CARGO_PKG_VERSION") {
         tracing::warn!(
-            "{host}: openidea-server {} with OpenIDEA {}: commands added since are not available",
+            "{host}: openidea-server {} with IBLOpenIdea {}: commands added since are not available",
             info.version,
             env!("CARGO_PKG_VERSION")
         );

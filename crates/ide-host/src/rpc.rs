@@ -42,7 +42,7 @@ const _: () = assert!(PROTOCOL_VERSION == ide_pair::ssh::RPC_VERSION);
 pub const SESSION_REPLACED: &str = "session_replaced";
 /// What `openidea-server --attach` reports when another build's backend keeps the project
 /// (clients match it to offer stopping that backend).
-pub const OTHER_BUILD_BUSY: &str = "Another build of OpenIDEA still has this project open, is running tasks, or has \
+pub const OTHER_BUILD_BUSY: &str = "Another build of IBLOpenIdea still has this project open, is running tasks, or has \
      unsaved changes. Reconnect with that build, or stop its backend and open the project again.";
 pub const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 

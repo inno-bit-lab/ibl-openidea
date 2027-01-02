@@ -1985,7 +1985,7 @@ fn discards_undrained(driver: DbDriver) -> bool {
 
 pub(crate) fn read_only_unsupported(driver: DbDriver) -> IdeError {
     IdeError::invalid(format!(
-        "{} has no read-only session: OpenIDEA refuses to run statements on it without one",
+        "{} has no read-only session: IBLOpenIdea refuses to run statements on it without one",
         driver_name(driver)
     ))
 }

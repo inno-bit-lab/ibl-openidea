@@ -317,7 +317,7 @@ impl ProviderSpec {
             enterprise_host.map(str::trim).filter(|host| !host.is_empty()).map(enterprise_host_url).transpose()?;
         let mut launch =
             self.resolve_login(cwd, terminal_auth_args, true, enterprise_host.as_deref()).ok_or_else(|| {
-                IdeError::unavailable(format!("{} cannot be signed in directly from OpenIDEA", self.name))
+                IdeError::unavailable(format!("{} cannot be signed in directly from IBLOpenIdea", self.name))
             })?;
         let mut env = launch.env.into_iter().collect();
         crate::node_runtime::prepare(&self.name, &mut launch.program, &mut launch.args, &mut env, cwd)?;

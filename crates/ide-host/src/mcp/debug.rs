@@ -216,7 +216,7 @@ fn start_debugger_session() -> Tool {
 Launch overrides (`programArguments`, `workingDirectory`, `envs`) apply to this launch only; pass them only when \
 the configuration reports `supportsDynamicLaunchOverrides=true`, as other configurations refuse them. Missing or \
 empty string keeps the configured value; a whitespace-only string clears it for this launch.\n\
-In OpenIDEA the user is asked first, then the IDE's own Debug action starts the configuration: the same launch, \
+In IBLOpenIdea the user is asked first, then the IDE's own Debug action starts the configuration: the same launch, \
 before-launch tasks and Debug tool window as when you press Debug. This needs a project window (it does not work \
 for a background project without one). If the program has already stopped, the result has its `exitCode` and the \
 end of its console output (`output`); otherwise read the output with `xdebug_get_console_output`.",
@@ -340,7 +340,7 @@ fn control_session() -> Tool {
 DRAIN_EVENTS. `STEP_*` and `RESUME` need a suspended session; if the program is running use \
 WAIT_FOR_PAUSE or PAUSE first. After RESUME, call WAIT_FOR_PAUSE to confirm the next suspension. Paused results \
 include a `frameValues` snapshot of the top frame. The result carries `status`: `running`, `paused` or `stopped`.\n\
-JVM-only breakpoint errors and tracepoint output are not buffered by OpenIDEA, so DRAIN_EVENTS returns empty tails; \
+JVM-only breakpoint errors and tracepoint output are not buffered by IBLOpenIdea, so DRAIN_EVENTS returns empty tails; \
 breakpoint verification messages come from `xdebug_list_breakpoints`.",
         |call| async move {
             let all = sessions(&call)?;
@@ -674,7 +674,7 @@ fn set_breakpoint() -> Tool {
 1-based `line`; by id pass a canonical `breakpointId` from `xdebug_set_breakpoint` or `xdebug_list_breakpoints` \
 (optionally with a new `filePath`/`line` to relocate it). Fields you pass are applied to the breakpoint; fields you \
 omit keep their current value, and an explicit null clears a string field. `isLogMessage`/`logMessage` make a \
-tracepoint. `isLogStack`, `temporary` and `suspendPolicy` are accepted for compatibility but OpenIDEA always \
+tracepoint. `isLogStack`, `temporary` and `suspendPolicy` are accepted for compatibility but IBLOpenIdea always \
 suspends the thread and does not implement one-shot or stack-logging breakpoints. A successful result includes \
 `lineText` so the placement can be checked before RESUME. The breakpoint is shown in the editor's gutter and \
 persists with the project; this needs a project window.",

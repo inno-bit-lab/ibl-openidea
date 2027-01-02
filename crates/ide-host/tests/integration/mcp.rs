@@ -3625,7 +3625,7 @@ async fn tools_fed_by_a_window_say_that_a_background_project_has_none() {
         let root = inventory.display();
         let expected = format!(
             "{tool} needs the project open in a window: {root} is served in the background. \
-             Ask the user to open it in OpenIDEA.{hint}"
+             Ask the user to open it in IBLOpenIdea.{hint}"
         );
         assert_eq!(error, expected);
     }
@@ -3663,7 +3663,7 @@ async fn tools_that_need_a_window_refuse_in_a_background_project_before_asking()
                 error,
                 format!(
                     "{tool} needs the project open in a window: {root} is served in the background. \
-                     Ask the user to open it in OpenIDEA."
+                     Ask the user to open it in IBLOpenIdea."
                 )
             );
         }

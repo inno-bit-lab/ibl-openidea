@@ -70,19 +70,19 @@ pub(crate) fn resolve(
 pub(crate) fn refusal(mode: McpBackgroundProjects, decisions: &TrustDecisions, path: &Path) -> &'static str {
     match mode {
         McpBackgroundProjects::Off => {
-            "Only projects open in a window are served: ask the user to open this folder in OpenIDEA."
+            "Only projects open in a window are served: ask the user to open this folder in IBLOpenIdea."
         }
         McpBackgroundProjects::Listed => {
-            "Without a window only the folders listed there are served: ask the user to open this one in OpenIDEA or \
-             to list it."
+            "Without a window only the folders listed there are served: ask the user to open this one in IBLOpenIdea \
+             or to list it."
         }
         McpBackgroundProjects::Trusted => {
             let path = ide_core::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
             if trusted_here(&decisions.clone().on_drive_of(&path), &path) {
-                "It is trusted but no project (it has no .git, .jj or .openidea): ask the user to open it in OpenIDEA \
-                 or to list it there."
+                "It is trusted but no project (it has no .git, .jj or .openidea): ask the user to open it in \
+                 IBLOpenIdea or to list it there."
             } else {
-                "It is not trusted: ask the user to open it in OpenIDEA and trust it."
+                "It is not trusted: ask the user to open it in IBLOpenIdea and trust it."
             }
         }
     }
@@ -222,7 +222,9 @@ mod tests {
             ("trusted without a marker", Trusted, &code, "code/plain", "no project"),
         ] {
             let refusal = refusal(mode, decisions, &base.join(path));
-            assert!(refusal.contains(reason) && refusal.contains("ask the user"), "{what}: {refusal}");
+            for part in [reason, "ask the user", "in IBLOpenIdea"] {
+                assert!(refusal.contains(part), "{what}: {refusal}");
+            }
         }
     }
 

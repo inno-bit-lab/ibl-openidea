@@ -125,7 +125,7 @@ impl Tools {
                 std::fs::write(dir.join(PENDING), serde_json::to_vec_pretty(&update).unwrap_or_default())?;
                 emit(InstallEvent::Line {
                     text: format!(
-                        "{} {} downloaded; it is installed the next time OpenIDEA starts",
+                        "{} {} downloaded; it is installed the next time IBLOpenIdea starts",
                         spec.display, update.version
                     ),
                 });

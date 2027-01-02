@@ -680,7 +680,7 @@ impl super::auth::Service for ClientLoopbacks {
         if port != 0 && !uri.contains(&format!(":{port}/")) {
             self.close(plugin, id);
             return Err(ide_plugin::HostError::Failed(format!(
-                "desktop OpenIDEA does not support fixed OAuth loopback port {port}; update desktop OpenIDEA"
+                "desktop IBLOpenIdea does not support fixed OAuth loopback port {port}; update desktop IBLOpenIdea"
             )));
         }
         Ok((id, uri))

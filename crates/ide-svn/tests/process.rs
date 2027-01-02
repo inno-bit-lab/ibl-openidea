@@ -415,7 +415,7 @@ fn an_old_or_missing_svn() {
         std::sync::Arc::new(ide_svn::SvnContext::new(ide_svn::Settings { executable: Some(exe), ..Default::default() }))
     };
     let err = ide_svn::WorkingCopy::discover(&base, with(old)).unwrap_err();
-    assert!(err.message.contains("Subversion 1.7 is too old; OpenIDEA needs 1.8 or later"), "{err:?}");
+    assert!(err.message.contains("Subversion 1.7 is too old; IBLOpenIdea needs 1.8 or later"), "{err:?}");
     assert!(!ran.exists(), "no command ran");
     let err = ide_svn::WorkingCopy::discover(&base, with(base.join("nowhere/svn"))).unwrap_err();
     assert!(err.data.is_some(), "a missing tool: {err:?}");

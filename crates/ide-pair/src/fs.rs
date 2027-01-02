@@ -91,7 +91,7 @@ impl FsError {
             ),
             PairError::Refused(msg) => Self::new(FsErrorKind::PermissionDenied, msg),
             PairError::Connect(msg) => Self::new(FsErrorKind::Unavailable, msg),
-            PairError::Ticket => Self::new(FsErrorKind::InvalidInput, "not an OpenIDEA pairing code"),
+            PairError::Ticket => Self::new(FsErrorKind::InvalidInput, "not an IBLOpenIdea pairing code"),
             PairError::Io(e) => Self::from_io(None, e),
         }
     }

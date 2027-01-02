@@ -263,7 +263,7 @@ pub fn mcp_server_tools(host: &Host, window: &str) -> IdeResult<ide_agent::McpPr
         .collect();
     Ok(ide_agent::McpProbeResult {
         ok: true,
-        server_name: Some("OpenIDEA".into()),
+        server_name: Some("IBLOpenIdea".into()),
         server_version: Some(env!("CARGO_PKG_VERSION").into()),
         protocol_version: Some(ide_mcp::PROTOCOL_VERSION.into()),
         tools,
@@ -366,7 +366,7 @@ mod tests {
         // Without an open project (e.g. Welcome screen Settings), all built-in tools are listed.
         let without_project = mcp_server_tools(&host, "welcome").unwrap();
         assert!(without_project.ok);
-        assert_eq!(without_project.server_name.as_deref(), Some("OpenIDEA"));
+        assert_eq!(without_project.server_name.as_deref(), Some("IBLOpenIdea"));
         assert!(without_project.tools.iter().any(|t| t.name == "search_text"));
         assert!(without_project.tools.iter().any(|t| t.name == "run_command"));
 

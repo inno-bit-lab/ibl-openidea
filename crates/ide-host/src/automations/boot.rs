@@ -336,7 +336,7 @@ impl BootServiceManager {
         if should_register {
             let exe = self
                 .scheduler_executable()
-                .ok_or_else(|| IdeError::unavailable("cannot locate OpenIDEA executable for --scheduler"))?;
+                .ok_or_else(|| IdeError::unavailable("cannot locate IBLOpenIdea executable for --scheduler"))?;
             let content = render_service_file_for(platform, &exe, base_dir)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;

@@ -2547,7 +2547,7 @@ impl events::Host for StoreData {
 
     fn subscribe(&mut self, kind: String) -> Fallible<()> {
         let Some(kind) = EventKind::parse(&kind) else {
-            return Ok(Err(wit::Error::Invalid(format!("no event kind {kind:?} in this OpenIDEA"))));
+            return Ok(Err(wit::Error::Invalid(format!("no event kind {kind:?} in this IBLOpenIdea"))));
         };
         if matches!(
             kind,

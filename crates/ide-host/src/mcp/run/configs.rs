@@ -135,7 +135,7 @@ Only pass those override parameters when this flag is `true` for the selected co
 With `filePath`, this tool discovers executable entry points (run points) in that file, such as test methods,
 main methods, or other executable entry points where the IDE shows a Run gutter icon. The result contains `filePath` and
 `runPoints`; use the returned line numbers with `execute_run_configuration` to run from code.
-In OpenIDEA the configurations are the saved ones and those detected from the build files (package.json scripts, \
+In IBLOpenIdea the configurations are the saved ones and those detected from the build files (package.json scripts, \
 Cargo targets, Gradle/Maven tasks, Go, Python, Makefile…); `description` is the configuration type and `commandLine` \
 the whole command. Run points are found in Rust, JavaScript/TypeScript, Python, Go and PHP (PHPUnit and Pest) files, \
 and, with the project open in a window, in Java, Kotlin, Scala and Groovy files.",
@@ -983,7 +983,7 @@ Behavior:
 - `fullOutputPath` points to a temp file with the full raw output and may continue growing while the process is alive.
 
 Returns the execution result including current output snapshot, optional exit code, and optional `fullOutputPath`.
-In OpenIDEA the user is asked first for every call; `programArguments` replace the program's own \
+In IBLOpenIdea the user is asked first for every call; `programArguments` replace the program's own \
 arguments and keep what it runs (the main class and VM options of `java`, the script of `python`, `npm run dev`); the run appears in the Run tool \
 window like a run the user started, with its console and Stop; while it is still running, the result carries `runId`, \
 which `stop_run` stops; output files are private and deleted after a day.",
