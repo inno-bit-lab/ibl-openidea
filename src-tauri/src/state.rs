@@ -13,6 +13,7 @@ pub use ide_host::{Host, Project};
 
 /// Process-wide state shared by all windows: the backend [`Host`] (reachable
 /// through `Deref`) plus what only the desktop shell has.
+#[derive(ide_command::SendSync)]
 pub struct AppState {
     pub app: AppHandle,
     pub host: Arc<Host>,
