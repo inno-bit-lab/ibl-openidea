@@ -314,9 +314,15 @@ mod tests {
         program(first.path(), "tool-c");
         // Some file systems keep a folder's time to the second or two.
         let later = SystemTime::now() + std::time::Duration::from_secs(60);
-        if let Ok(folder) = std::fs::File::open(first.path()) {
-            folder.set_modified(later).ok();
-        }
+        #[cfg(unix)]
+        let folder = std::fs::File::open(first.path());
+        #[cfg(windows)]
+        let folder = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(first.path())
+        };
+        folder.unwrap().set_modified(later).unwrap();
         assert_eq!(names(complete(&request("tool"))), ["tool-a", "tool-b", "tool-c"]);
         // With a `/` the word is a path: programs and folders only.
         std::fs::create_dir(first.path().join("tools")).unwrap();
