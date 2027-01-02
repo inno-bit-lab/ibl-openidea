@@ -1,6 +1,6 @@
 # Build and CI speed: where the time goes and what to do about it
 
-First checkpoint, 2027-01-01, updated 2027-01-02. Branch `claude/build-speed-4e327d`, cut from `sync/upstream-v0.1.65` at 43af946f9e. Everything except measure 6 is in `sync/upstream-v0.1.65`, and one full CI run confirmed the times (53265281486, 2027-01-02). Two of its test jobs ended red, for three unstable tests described below.
+First checkpoint, 2027-01-01, updated 2027-01-02. Branch `claude/build-speed-4e327d`, cut from `sync/upstream-v0.1.65` at 43af946f9e. Measures 1 to 6 are in `sync/upstream-v0.1.65`. One full CI run confirmed the times of the first four (53265281486, 2027-01-02); measure 6 came after it. Two of its test jobs ended red, for three unstable tests described below.
 
 "Measured" means read from a CI run or timed on the development PC (Ryzen AI MAX+ 395, 16 cores, 64 GB, Windows 11). Everything else is marked as an estimate.
 
@@ -8,7 +8,7 @@ First checkpoint, 2027-01-01, updated 2027-01-02. Branch `claude/build-speed-4e3
 
 The Rust build was slow mostly because two things in `ide-host` made the compiler repeat the same work thousands of times. Three small changes stop that. On the development PC, compiling the tests of everything above `ide-ssh` went from 980 to 377 seconds. None of them changes what the app does.
 
-One more line, still a proposal, would shorten the release build from 115 to 71 minutes on the PC. An app built that way starts and works on Windows.
+One more line shortens the release build from 115 to 71 minutes on the PC. An app built that way starts and works on Windows.
 
 The rest of the time went to CI jobs that did one thing after another where they could run side by side. A full run with macOS now takes 80 minutes instead of 170, and 463 runner minutes instead of 569. The longest Rust job went from 75 to 36 minutes on Linux, from 104 to 56 on Windows and from 170 to 79 on macOS.
 
@@ -83,7 +83,7 @@ Ranked by what they save in waiting time. "Sync cost" is what the change adds to
 | 3   | Frontend unit tests in four shards                                     | 41 to 11 minutes (measured)                                                                                                                                                                                    | Low: each file runs in exactly one shard                                                                                                                   | One job in `ci.yml`                                                                                                      | In the sync branch             |
 | 4   | E2E in six shards instead of four                                      | 51 to 28 minutes (measured)                                                                                                                                                                                    | Low: the six lists add up to the same 2,271 tests                                                                                                          | Three lines in `ci.yml`                                                                                                  | In the sync branch             |
 | 5   | Don't save Rust caches that no release can read                        | Frees 5.1 of the 10.5 GB in use, so the caches of `main` stay                                                                                                                                                  | None: releases always started cold                                                                                                                         | Two lines                                                                                                                | In the sync branch             |
-| 6   | Build `src-tauri`'s library as `rlib` only                             | Release build on the PC 6,907 to 4,256 s (measured), 38% less. The test build gains little: 377 to 366 s. In CI, at the same ratio: Linux 65 to about 40 minutes, Windows 79 to 49, macOS 139 to 86 (estimate) | Low, but it touches what ships. `openidea.exe` comes out 1,536 bytes smaller, of 436 MB; that app starts and works on Windows, Linux and macOS are untried | One line                                                                                                                 | Proposal                       |
+| 6   | Build `src-tauri`'s library as `rlib` only                             | Release build on the PC 6,907 to 4,256 s (measured), 38% less. The test build gains little: 377 to 366 s. In CI, at the same ratio: Linux 65 to about 40 minutes, Windows 79 to 49, macOS 139 to 86 (estimate) | Low, but it touches what ships. `openidea.exe` comes out 1,536 bytes smaller, of 436 MB; that app starts and works on Windows, Linux and macOS are untried | One line                                                                                                                 | In the sync branch             |
 | 7   | Split the Windows and macOS test runs in two                           | 20 to about 10 minutes and 34 to about 17 (estimate)                                                                                                                                                           | Low                                                                                                                                                        | A few lines                                                                                                              | Proposal, costs runner minutes |
 
 On measure 6: `src-tauri` asks for its library in three formats, a static library, a DLL and the Rust one. Nothing uses the first two, because the phone app is a crate of its own in `mobile`. Because of them the compiler translates every dependency twice, links an 81 MB DLL that nobody ships, and can't start on the app until `ide-host` is completely done.
@@ -177,7 +177,7 @@ The whole Rust suite ran once on this branch, on the development PC: 11,927 pass
 
 The CI run compiled the three fixes on Linux, Windows and macOS, with clippy clean on all three.
 
-Measure 6 is commit 93f29de1fd on `claude/build-speed-4e327d` only.
+Measure 6 is the commit "build(app): compile the desktop library in one form only". No CI run has compiled it yet.
 
 The `ide-build` tests, run alone as the new job does, can't all pass on this PC without downloading packages. With Maven offline, 660 pass and 14 fail for packages that only Maven Central can supply. The same 14 fail in the binary built with the whole workspace, so running the crate alone isn't the cause. In the CI run this job passes on all three platforms.
 
@@ -201,7 +201,7 @@ Run 53265281486, started by hand on 2027-01-02 with macOS on, against run 531306
 | macOS    | `ide-agent` `a_task_runs_until_its_last_opencode_child_ends`                       | Looks at a state 100 ms after the turn ends                                       |
 | macOS    | `ide-host` `wall_clock_timeout_records_wasm_cpu_and_stalled_host_call_diagnostics` | Expects a call to outlast a 160 ms limit                                          |
 
-The only change here near any of them is the derive on `PluginHost`, which adds nothing that runs. All three passed in the earlier full runs we looked at, and pass on the development PC. `.config/nextest.toml` already has a list of such tests that get a second and third attempt.
+The only change here near any of them is the derive on `PluginHost`, which adds nothing that runs. All three passed in the earlier full runs we looked at. On the development PC the Windows one fails too: 23 times in 167 runs, with a binary built before these changes. `.config/nextest.toml` already has a list of such tests that get a second and third attempt.
 
 The split jobs give the Rust caches new names, so the first run on `main` after a merge starts cold too, and from then on `main` keeps three Rust caches per system instead of one.
 
@@ -211,6 +211,6 @@ The jobs have new names, such as `Rust (ubuntu-latest, clippy)` and `E2E (1/6)`.
 
 1. Decided on 2027-01-02: everything on this branch goes into `sync/upstream-v0.1.65`, the CI changes and this report included. The commit ids in this report are those of `sync/upstream-v0.1.65`.
 2. Done on 2027-01-02: the CI run that checks the estimates.
-3. Whether to build `src-tauri` as `rlib` only. Recommended: it works on Windows. Linux compiles it with the next CI run, macOS with the next release or a run with macOS on.
+3. Decided on 2027-01-02: `src-tauri` is built as `rlib` only. It works on Windows. Linux compiles it with the next CI run, macOS with the next release or a run with macOS on.
 4. Done on 2027-01-02: the blood pilot. Recommended: stop here.
 5. Whether to offer the three fixes to upstream, which has the same slow build. If they take them, our merges get simpler.
